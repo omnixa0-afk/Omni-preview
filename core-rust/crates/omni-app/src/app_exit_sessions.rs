@@ -337,11 +337,11 @@ fn db_key(storage: &Storage) -> String {
 
 fn close_client(client: ClientSession, mesh: Option<&Arc<MeshRuntime>>) {
     let _ = client.cancel.send_replace(true);
-    if let Some(endpoint) = &client.endpoint {
-        endpoint.close(0u32.into(), b"disconnected");
-    }
-    if let Some(mesh) = mesh {
-        mesh.close_tunnel(client.peer, client.session_id);
+    match (&client.endpoint, mesh) {
+        (Some(endpoint), Some(mesh)) => mesh.end_tunnel(client.peer, client.session_id, endpoint.clone(), b"disconnected"),
+        (Some(endpoint), None) => endpoint.close(0u32.into(), b"disconnected"),
+        (None, Some(mesh)) => mesh.close_tunnel(client.peer, client.session_id),
+        (None, None) => {}
     }
     // The proxy's listener is told to stop with it (Drop, which never blocks: this runs under the
     // sessions lock too). Whoever binds the kept port next closes it with `close_client_and_wait`.
@@ -360,9 +360,9 @@ fn close_client_and_wait(mut client: ClientSession, mesh: Option<&Arc<MeshRuntim
 fn end_served(session: ServedSession, session_id: TunnelSessionId, mesh: Option<&Arc<MeshRuntime>>, reason: &[u8]) {
     session.serving.standing.store(false, Ordering::SeqCst);
     let _ = session.cancel.send_replace(true);
-    session.endpoint.close(0u32.into(), reason);
-    if let Some(mesh) = mesh {
-        mesh.close_tunnel(session.peer, session_id);
+    match mesh {
+        Some(mesh) => mesh.end_tunnel(session.peer, session_id, session.endpoint, reason),
+        None => session.endpoint.close(0u32.into(), reason),
     }
 }
 

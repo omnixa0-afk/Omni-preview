@@ -224,7 +224,7 @@ public sealed partial class MainWindow
             windowState.SelectedContactRevision = null;
             ContactManagementStatusTextBlock.Text = Loc.F("Контакт переименован: {0}.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
-            RefreshChatsList(true, windowState.CurrentPeerKey);
+            RefreshChatsList(true);
         }
         catch (Exception ex)
         {
@@ -318,7 +318,7 @@ public sealed partial class MainWindow
             ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} принят.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshSelectedContactCard();
-            RefreshChatsList(true, chatTarget?.DialogKey ?? windowState.CurrentPeerKey);
+            RefreshChatsList(true, chatTarget?.DialogKey);
             RefreshChatHeaderSummary();
             if (chatTarget is not null)
             {
@@ -383,7 +383,7 @@ public sealed partial class MainWindow
             ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} отклонён.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshSelectedContactCard();
-            RefreshChatsList(true, windowState.CurrentPeerKey);
+            RefreshChatsList(true);
             RefreshChatHeaderSummary();
             UpdateControlStates();
         }
@@ -480,7 +480,7 @@ public sealed partial class MainWindow
             windowState.SelectedContactRevision = null;
             ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} заблокирован.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
-            RefreshChatsList(true, windowState.CurrentPeerKey);
+            RefreshChatsList(true);
         }
         catch (Exception ex)
         {
@@ -575,7 +575,7 @@ public sealed partial class MainWindow
             RefreshChatHeaderSummary();
             RefreshMessages(force: true);
             RefreshContactsList(true, windowState.SelectedContactId);
-            RefreshChatsList(true, windowState.CurrentPeerKey);
+            RefreshChatsList(true);
 
             try
             {

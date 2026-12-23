@@ -182,10 +182,32 @@ const MAX_DURABLE_FRAMES_PER_SOURCE: usize = 512;
 /// How long a frame the store had no room for is not asked for again (`durable_refused`). Asked for at
 /// every reconcile, it came whole each time only to be dropped.
 const REFUSED_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(30 * 60);
+/// An offer the peer has had this many times and that has not changed is sent ever more seldom: from
+/// [`SAME_OFFER_PAUSE_MIN`], twice as long each time, to [`SAME_OFFER_PAUSE_MAX`].
+const SAME_OFFER_AT_ONCE: u32 = 3;
+const SAME_OFFER_PAUSE_MIN: Duration = Duration::from_secs(60);
+const SAME_OFFER_PAUSE_MAX: Duration = Duration::from_secs(10 * 60);
 /// How many handled frames are remembered past their place in the store (`durable_done`).
 const MAX_DURABLE_DONE: usize = 4 * MAX_DURABLE_FRAMES;
 /// How many durable frames may be on their way through the app at once (see `durable_in_flight`).
 const DURABLE_IN_FLIGHT_MAX: usize = 4096;
+
+/// An offer sent to a neighbour, and how often the same one went.
+struct SentOffer {
+    fingerprint: u64,
+    times: u32,
+    at: Instant,
+}
+
+impl SentOffer {
+    /// How long the same offer waits before it goes once more.
+    fn pause(&self) -> Duration {
+        match self.times.checked_sub(SAME_OFFER_AT_ONCE) {
+            None => Duration::ZERO,
+            Some(more) => (SAME_OFFER_PAUSE_MIN * 2u32.pow(more.min(8))).min(SAME_OFFER_PAUSE_MAX),
+        }
+    }
+}
 
 /// A durable frame handed to the app and not settled yet — handled, or given up on. Dropped, it is
 /// settled: a frame cannot keep its place in [`DURABLE_IN_FLIGHT_MAX`] whatever becomes of it on the
@@ -1010,6 +1032,9 @@ pub struct Network {
     /// [`REFUSED_ASKED_AGAIN_AFTER`]. Forgotten when what we need changes (a group joined, a contact
     /// approved): the frame may be ours to take now.
     durable_refused: SyncMutex<HashMap<(FeedId, u64), Instant>>,
+    /// The last offer to each neighbour (what it answered and what was in it), how many times it went
+    /// and when: see [`SAME_OFFER_AT_ONCE`].
+    last_offers: SyncMutex<HashMap<NeighborId, SentOffer>>,
     #[cfg(test)]
     durable_turned_away: std::sync::atomic::AtomicUsize,
     /// Every frame the app has handled, with the UNIX second it expires at: remembered until then, also
@@ -1467,6 +1492,7 @@ impl Network {
             durable_reconcile: Arc::new(SyncMutex::new(ReconcileEngine::new())),
             durable_handled: SyncMutex::new(HashSet::new()),
             durable_refused: SyncMutex::new(HashMap::new()),
+            last_offers: SyncMutex::new(HashMap::new()),
             #[cfg(test)]
             durable_turned_away: std::sync::atomic::AtomicUsize::new(0),
             durable_done: SyncMutex::new(HashMap::new()),
@@ -3482,6 +3508,7 @@ impl Network {
                 }
             };
 
+            crate::frame_tally::note_received(&bytes);
             let frame = match NetworkFrame::decode_from_wire(&bytes) {
                 Ok(f) => f,
                 Err(NetworkFrameError::UnknownKind(_)) => {
@@ -3896,6 +3923,7 @@ impl Network {
 
     fn prune_path_after_close(&self, neighbor: &NeighborId, udp_timeout: bool) -> Option<NodeAddress> {
         let own_identity = self.verified_neighbors.lock().remove(neighbor);
+        self.last_offers.lock().remove(neighbor);
         self.last_seen.lock().remove(neighbor);
         // Clear every routing-table entry that forwards over this dead neighbour, too — otherwise
         // `decide_data_forward` (which routes purely by `path_table.lookup`) keeps choosing the dead
@@ -5417,6 +5445,7 @@ impl Network {
     /// store-and-forward frame walks A→B→C across links over time, not only when
     /// a fresh link comes up. See mesh-durable-delivery.md §anti-entropy.
     pub async fn reconcile_all_peers(&self) {
+        crate::frame_tally::report_if_due();
         let targets: Vec<(NodeAddress, NeighborId, InterfaceHandle)> = {
             let map = self.peer_paths.lock();
             map.iter()
@@ -6552,8 +6581,8 @@ impl Network {
         iface: &InterfaceHandle,
     ) {
         let mut peer = ReconcileState::new();
-        for (feed, seq) in have.marks {
-            peer.set(feed, seq);
+        for (feed, seq) in &have.marks {
+            peer.set(*feed, *seq);
         }
         // Record the peer's advertised interests (its subscribed dests) + whether it forwards for us,
         // so we can scope the offer: we hand a held frame to this peer only if the frame's dest is one
@@ -6602,8 +6631,39 @@ impl Network {
         if entries.is_empty() {
             return;
         }
+        if !self.offer_is_due(neighbor, &have, &entries) {
+            return;
+        }
         let frame = NetworkFrame::AntiEntropyOffer(AntiEntropyOfferFrame { entries });
         let _ = iface.send_frame(neighbor, &frame.encode_to_wire()).await;
+    }
+
+    /// Whether this offer goes to `neighbor` now. A peer that has no room for our frames, or that lacks
+    /// an old one below them (its mark stands still), got the same list of up to 64 KB every 20
+    /// seconds for as long as the link was up — on a phone, day and night. Anything new (in what it
+    /// has, wants or is offered, or a new link) goes at once; the same is repeated a few times, for a
+    /// frame lost on the way, and then seldom.
+    fn offer_is_due(&self, neighbor: &NeighborId, have: &AntiEntropyHaveFrame, entries: &[(FeedId, u64, u64)]) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        have.interests.hash(&mut hasher);
+        // Marks of the feeds offered only: the peer's other feeds change nothing here.
+        let offered: HashSet<&FeedId> = entries.iter().map(|(feed, _, _)| feed).collect();
+        have.marks.iter().filter(|(feed, _)| offered.contains(feed)).for_each(|mark| mark.hash(&mut hasher));
+        entries.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        let now = Instant::now();
+        let mut offers = self.last_offers.lock();
+        if let Some(last) = offers.get_mut(neighbor).filter(|last| last.fingerprint == fingerprint) {
+            if now.duration_since(last.at) < last.pause() {
+                return false;
+            }
+            last.times += 1;
+            last.at = now;
+            return true;
+        }
+        offers.insert(neighbor.clone(), SentOffer { fingerprint, times: 1, at: now });
+        true
     }
 
     /// Peer offered `(feed, seq, msg_id)` entries → request the msg_ids we lack.
@@ -9854,6 +9914,34 @@ mod tests {
         .expect("needed now, the frame is taken");
         a.shutdown();
         b.shutdown();
+    }
+
+    /// A list of held frames the peer does not take is not sent every 20 seconds for good; a change on
+    /// either side sends it at once.
+    #[test]
+    fn an_unchanged_offer_is_repeated_ever_more_seldom() {
+        let net = Network::new(fresh_signing(), vec![]);
+        let peer = NeighborId("peer".into());
+        let have = |mark: u64, interest: u8| AntiEntropyHaveFrame {
+            marks: vec![([1; 16], mark), ([2; 16], u64::from(interest))],
+            interests: vec![NodeAddress::from_bytes([interest; 20])],
+        };
+        let entries = vec![([1u8; 16], 5u64, 50u64), ([1; 16], 6, 60)];
+        for _ in 0..SAME_OFFER_AT_ONCE {
+            assert!(net.offer_is_due(&peer, &have(3, 1), &entries));
+        }
+        assert!(!net.offer_is_due(&peer, &have(3, 1), &entries), "the same for the fourth time in a row waits");
+        // An hour of rounds, one every 20 s: a handful of offers, not 180.
+        let mut sent = 0;
+        for _ in 0..180 {
+            net.last_offers.lock().get_mut(&peer).unwrap().at -= Duration::from_secs(20);
+            sent += u32::from(net.offer_is_due(&peer, &have(3, 1), &entries));
+        }
+        assert!((5..=10).contains(&sent), "{sent} in an hour");
+        assert!(net.offer_is_due(&peer, &have(4, 1), &entries), "the peer took a frame");
+        assert!(net.offer_is_due(&peer, &have(4, 2), &entries), "it wants something else now");
+        assert!(net.offer_is_due(&peer, &have(4, 2), &entries[..1]), "we hold something else now");
+        assert!(net.offer_is_due(&NeighborId("another".into()), &have(4, 2), &entries[..1]), "another link");
     }
 
     // --- mesh-level frame dedup window ---

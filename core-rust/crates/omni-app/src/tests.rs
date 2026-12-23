@@ -9949,6 +9949,61 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .is_none());
     }
 
+    /// Two devices of one account start a session with each other at once, and the first one's bootstrap
+    /// is followed by a newer one (its answer was on the way): whichever device has the smaller
+    /// address, the newer bootstrap is taken. It was thrown away by the smaller one — an own device is
+    /// nobody's approved contact — and the two had no session for good.
+    #[test]
+    fn a_newer_bootstrap_from_our_own_device_is_taken_by_either_of_them() {
+        for laptop_starts in [true, false] {
+            let laptop = create_stage5_peer("own-boot-laptop", "Alice", "Alice Laptop");
+            let desktop = copy_to_second_device(&laptop, "own-boot-desktop");
+            let (from, to) = if laptop_starts { (&laptop.app, &desktop) } else { (&desktop, &laptop.app) };
+            let now = current_unix_ms();
+            let target = super::prekey_bundle_from_protocol(&to.get_local_prekey_bundle().unwrap()).unwrap();
+            for step in 0..2 {
+                let (_, message, _) =
+                    super::bootstrap_session_for_remote_bundle(&from.storage, &target, now + step).unwrap();
+                assert_eq!(
+                    super::transport_accept_session_bootstrap(&to.storage, &message).unwrap(),
+                    super::InboundBootstrapOutcome::Accepted,
+                    "bootstrap {step}"
+                );
+            }
+        }
+    }
+
+    /// What was told once per link is told again when the session under the link is replaced: the frame
+    /// went out in the old one and the other device could not open it.
+    #[test]
+    fn what_was_told_in_a_replaced_session_is_told_again() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("told-again-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("told-again-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        alice.app.send_text(bob.dialog_key.as_str(), "hi").unwrap();
+        wait_for_message_status(&alice.app, bob.dialog_key.as_str(), "hi", MessageStatus::Delivered);
+        let account = bob.account.descriptor.account_id.clone();
+        let mut told = std::collections::HashSet::new();
+        let mut prefix = || {
+            crate::told_on_this_link(&alice.app.storage, &alice.app.transport, &mut told, &account, &bob.dialog_key).map(|prefix| {
+                let known = told.contains(&format!("{prefix}x"));
+                told.insert(format!("{prefix}x"));
+                known
+            })
+        };
+        assert_eq!(prefix(), Some(false), "not told yet");
+        let _session = crate::lock_app_session_guard(&alice.app.session_lock).unwrap();
+        prefix();
+        assert_eq!(prefix(), Some(true), "told on this link, in this session");
+        let mut session = alice.app.storage.get_session_for_dialog(&account, &bob.dialog_key).unwrap().unwrap();
+        session.created_at_unix_ms += 1;
+        alice.app.storage.replace_session_record(&mut session).unwrap();
+        assert_eq!(prefix(), Some(false), "another session: told again");
+    }
+
     #[test]
     fn established_session_ignores_a_stale_bootstrap_but_accepts_a_newer_one() {
         let alice = create_stage5_peer("stale-boot-alice", "Alice", "Alice PC");

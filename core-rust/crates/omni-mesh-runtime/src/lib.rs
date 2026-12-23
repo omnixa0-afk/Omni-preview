@@ -776,6 +776,9 @@ fn monotonic_now_ms() -> u64 {
 /// can't accept a send in this window is effectively dead for the live path; callers already
 /// treat a send error as "fall back to durable/retry".
 const RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an ended tunnel session is kept to let its close out and drain (three probe timeouts of the
+/// inner QUIC, seconds at most on a slow path).
+const TUNNEL_CLOSE_DRAIN: Duration = Duration::from_secs(5);
 
 /// UPnP port-mapping lease (seconds); refreshed at ~80% so the mapping never lapses.
 const MESH_UPNP_LEASE_SECS: u32 = 60 * 60;
@@ -3209,6 +3212,19 @@ impl MeshRuntime {
     /// Close tunnel session `session` to `peer`: its packets are dropped from now on.
     pub fn close_tunnel(&self, peer: MeshNodeAddress, session: TunnelSessionId) {
         self.tunnel_routes.lock().remove(&(peer, session));
+    }
+
+    /// End tunnel session `session` to `peer`: `endpoint` closes at once with `reason`, and its packets
+    /// are taken until the close is out and drained. Cut off together with the close, the endpoint
+    /// stopped before it sent it, and the other side kept a dead session until its idle limit
+    /// (docs/bugs/one-shot-notices-lost.md).
+    pub fn end_tunnel(&self, peer: MeshNodeAddress, session: TunnelSessionId, endpoint: tunnel_quinn::Endpoint, reason: &[u8]) {
+        endpoint.close(0u32.into(), reason);
+        let routes = Arc::clone(&self.tunnel_routes);
+        self.runtime.spawn(async move {
+            let _ = tokio::time::timeout(TUNNEL_CLOSE_DRAIN, endpoint.wait_idle()).await;
+            routes.lock().remove(&(peer, session));
+        });
     }
 
     /// How many tunnel sessions are open (the trace, the tests).

@@ -1,3 +1,5 @@
+mod statement_cache;
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -121,7 +123,7 @@ impl SetAsideLocalData {
 }
 
 pub struct Storage {
-    connection: Connection,
+    connection: statement_cache::CachingConnection,
     db_path: PathBuf,
     /// Files and folders whose rows went in a transaction still open: removed once it commits,
     /// kept if it rolls back — a rollback never leaves rows naming files already gone (code audit
@@ -411,7 +413,7 @@ impl Storage {
             .map_err(map_sqlite_error)?;
 
         Ok(Self {
-            connection,
+            connection: statement_cache::CachingConnection::new(connection),
             db_path: path.to_path_buf(),
             after_commit: Default::default(),
             after_rollback: Default::default(),

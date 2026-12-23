@@ -5,8 +5,8 @@
 // beacon goes where the other device looks, and we look where it posts: a contact who set up its own
 // courier on a VPS is met there, and one who turned a courier off is not posted to through it.
 //
-// Told once per live link (the caller keeps what it told, per dialog, and forgets a dialog whose link
-// dropped) and again whenever our set changes.
+// Told once per live link and session (the caller keeps what it told, per dialog, and forgets a dialog
+// whose link dropped) and again whenever our set changes.
 
 /// Bumped whenever a profile's courier set changes (any profile: a spare pass elsewhere is harmless).
 static COURIER_SET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -53,12 +53,12 @@ fn courier_set_fingerprint(set: &omni_types::CourierSetV1) -> u64 {
 }
 
 /// Tell every device we have a live link with our courier set, unless it already heard this one on
-/// this link. `told`: dialog → the link and the fingerprint of the set told there. `true` when a device on a live link
+/// this link in this session. `told`: dialog → the link, the session and the fingerprint of the set told there. `true` when a device on a live link
 /// is still owed it (its session was not ready yet) — the caller tries again soon.
 fn tell_devices_our_couriers(
     storage: &Storage,
     transport: &TransportManager,
-    told: &mut std::collections::HashMap<String, (u64, u64)>,
+    told: &mut std::collections::HashMap<String, (u64, i64, u64)>,
 ) -> bool {
     let mut owed = false;
     let set = our_courier_set(storage);
@@ -81,11 +81,11 @@ fn tell_devices_our_couriers(
         }
     }
     for (account_id, dialog_key) in dialogs {
-        let Some(link) = transport.connection_snapshot_for_dialog(&dialog_key).map(|connection| connection.link) else {
+        let Some((link, session)) = link_and_session(storage, transport, &account_id, &dialog_key) else {
             told.remove(&dialog_key);
             continue;
         };
-        if told.get(&dialog_key) == Some(&(link, fingerprint)) {
+        if told.get(&dialog_key) == Some(&(link, session, fingerprint)) {
             continue;
         }
         match send_account_event_to_dialog(
@@ -98,7 +98,7 @@ fn tell_devices_our_couriers(
             "our courier set waits",
         ) {
             Ok(()) => {
-                told.insert(dialog_key, (link, fingerprint));
+                told.insert(dialog_key, (link, session, fingerprint));
             }
             Err(error) => {
                 owed = true;

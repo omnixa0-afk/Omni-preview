@@ -208,15 +208,37 @@ fn sender_is_revoked_device(storage: &Storage, session: &omni_crypto::SessionRec
     )
 }
 
-/// What was told to `dialog_key` on its live link starts with the returned prefix; what was told on
-/// an earlier link is forgotten. `None` — no live link.
+/// The live link to `dialog_key` and the session over it (its birth, 0 — none yet). What was told once
+/// is told again when either changes: a frame sent in a session the other device was just replacing
+/// does not open there, and nobody asks for it again (docs/bugs/one-shot-notices-lost.md).
+/// `None` — no live link.
+fn link_and_session(
+    storage: &Storage,
+    transport: &TransportManager,
+    remote_account_id: &AccountId,
+    dialog_key: &str,
+) -> Option<(u64, i64)> {
+    let link = transport.connection_snapshot_for_dialog(dialog_key)?.link;
+    let session = storage
+        .get_session_for_dialog(remote_account_id, dialog_key)
+        .ok()
+        .flatten()
+        .map_or(0, |session| session.created_at_unix_ms);
+    Some((link, session))
+}
+
+/// What was told to `dialog_key` on its live link, in its present session, starts with the returned
+/// prefix; what was told on an earlier one is forgotten. `None` — no live link.
 fn told_on_this_link(
+    storage: &Storage,
     transport: &TransportManager,
     told: &mut std::collections::HashSet<String>,
+    remote_account_id: &AccountId,
     dialog_key: &str,
 ) -> Option<String> {
     let dialog = format!("{dialog_key}|");
-    let link = transport.connection_snapshot_for_dialog(dialog_key).map(|connection| format!("{dialog}{}|", connection.link));
+    let link = link_and_session(storage, transport, remote_account_id, dialog_key)
+        .map(|(link, session)| format!("{dialog}{link}|{session}|"));
     told.retain(|key| !key.starts_with(&dialog) || link.as_ref().is_some_and(|link| key.starts_with(link)));
     link
 }
@@ -251,7 +273,7 @@ fn tell_contacts_about_revocations(
             .list_contact_device_dialogs(&contact.contact_id)
             .unwrap_or_default()
         {
-            let Some(prefix) = told_on_this_link(transport, told, &device_dialog.dialog_key) else {
+            let Some(prefix) = told_on_this_link(storage, transport, told, &contact_account_id, &device_dialog.dialog_key) else {
                 continue;
             };
             for revocation in &revocations {

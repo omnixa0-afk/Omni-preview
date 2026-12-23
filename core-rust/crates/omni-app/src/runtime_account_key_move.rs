@@ -93,7 +93,7 @@ fn tell_contacts_about_key_move(
             if except_dialog == Some(device_dialog.dialog_key.as_str()) {
                 continue;
             }
-            let Some(prefix) = told_on_this_link(transport, told, &device_dialog.dialog_key) else {
+            let Some(prefix) = told_on_this_link(storage, transport, told, &contact_account_id, &device_dialog.dialog_key) else {
                 continue;
             };
             let key = format!("{prefix}{tag}");

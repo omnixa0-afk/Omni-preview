@@ -291,7 +291,7 @@ mod tests {
 
     fn verify_old_peer_book_migration(has_transport_column: bool) {
         let storage = Storage {
-            connection: rusqlite::Connection::open_in_memory().unwrap(),
+            connection: crate::statement_cache::CachingConnection::new(rusqlite::Connection::open_in_memory().unwrap()),
             db_path: ":memory:".into(),
             after_commit: Default::default(),
             after_rollback: Default::default(),

@@ -240,9 +240,7 @@ impl OmniApp {
         dialog_key_or_selector: impl Into<String>,
     ) -> OmniResult<omni_types::ChatSessionSummary> {
         let _ = self.ensure_runtime_profile_active("end_chat_session")?;
-        let dialog_key = pause_chat_session_for_profile(&self.storage, dialog_key_or_selector.into().trim())?;
-        let now_unix_ms = current_unix_ms();
-        let _ = mark_contact_offline_for_dialog(&self.storage, &dialog_key, now_unix_ms);
+        let dialog_key = resolve_canonical_dialog_key_for_selector(&self.storage, dialog_key_or_selector.into().trim())?;
         let mut transport_dialog_key = dialog_key.clone();
         let mut connection = self.transport.connection_snapshot_for_dialog(&transport_dialog_key);
         if connection.is_none() {
@@ -257,6 +255,12 @@ impl OmniApp {
                 }
             }
         }
+        // Paused only now that the connection is known: the worker's presence tick lets the connection
+        // of a paused chat go, and one that ran in between left nobody to send the notice to
+        // (docs/bugs/one-shot-notices-lost.md).
+        pause_chat_session_for_profile(&self.storage, &dialog_key)?;
+        let now_unix_ms = current_unix_ms();
+        let _ = mark_contact_offline_for_dialog(&self.storage, &dialog_key, now_unix_ms);
         if let Some(connection) = connection {
             let mut sent_pause_notice = false;
             // The notice is encrypted with the pair's ratchet session, so it is read, stored and sent

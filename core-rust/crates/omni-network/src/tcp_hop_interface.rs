@@ -871,6 +871,7 @@ impl Interface for TcpHopInterface {
                 format!("no TCP hop to {neighbor:?}"),
             )
         })?;
+        crate::frame_tally::note_sent(frame);
         conn.session.send_control(frame).await
     }
 

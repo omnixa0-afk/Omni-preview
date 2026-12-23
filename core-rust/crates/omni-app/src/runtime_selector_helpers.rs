@@ -53,7 +53,8 @@ fn existing_session_should_absorb_incoming_bootstrap(
     local_device_id: &DeviceId,
     existing_session: &omni_crypto::SessionRecord,
     message: &SessionBootstrapMessageV1,
-    has_approved_contact: bool,
+    // The sender is an approved contact, or another device of our own account.
+    trusted_sender: bool,
     // Newest bootstrap `created_at_unix_ms` already seen from this peer (peer's clock), if any.
     last_seen_bootstrap_created_at: Option<i64>,
 ) -> bool {
@@ -72,7 +73,7 @@ fn existing_session_should_absorb_incoming_bootstrap(
     // Established. It matches neither the identity check above (the winner's session is an initiator
     // one, built from the peer's BUNDLE, so its `remote_ratchet_public_key` is not the bootstrap's
     // ephemeral) nor the collision clause (state is no longer `InitiatorBootstrapCreated`), so it
-    // fell through to the approved-contact clause and rebuilt a responder session over the working
+    // fell through to the trusted-sender clause and rebuilt a responder session over the working
     // one. The ratchets desynced and messages stopped arriving — silently, and permanently, because
     // the backstop keeps re-delivering the same bootstrap.
     //
@@ -101,7 +102,7 @@ fn existing_session_should_absorb_incoming_bootstrap(
         );
     }
 
-    !has_approved_contact
+    !trusted_sender
         && existing_session.bootstrap_state == omni_crypto::SessionBootstrapState::Established
         && local_endpoint_wins_session_collision(
             local_account_id,

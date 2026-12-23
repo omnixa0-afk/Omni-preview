@@ -39,7 +39,7 @@ struct QueueWorkerState {
     // "dialog|device" of the revocations already handed to a contact's device on its current link.
     revocations_told_to_contacts: std::collections::HashSet<String>,
     // Per dialog of a device we talk to: the courier set we told it on its current link.
-    courier_sets_told: std::collections::HashMap<String, (u64, u64)>,
+    courier_sets_told: std::collections::HashMap<String, (u64, i64, u64)>,
     // The live links and our courier generation at the last courier pass: a new link or a changed
     // set is told at once, not at the next reconcile.
     courier_pass_key: u64,

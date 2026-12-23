@@ -4355,9 +4355,13 @@ fn transport_accept_session_bootstrap(
         remote_account_id: AccountId(message.initiator_account_id.clone()),
         remote_device_id: DeviceId(message.initiator_device_id.clone()),
     };
-    let has_approved_contact = storage
-        .find_contact_by_remote_account_id(&AccountId(message.initiator_account_id.clone()))?
-        .is_some_and(|contact| contact.relationship_state == ContactRelationshipState::Approved);
+    // A device of our own account is trusted like an approved contact's, and is nobody's contact: taken
+    // for a stranger, its fresh bootstrap was thrown away by the smaller address for good, and the two
+    // devices never had a session (docs/bugs/one-shot-notices-lost.md).
+    let trusted_sender = session_address.remote_account_id == local_account.descriptor.account_id
+        || storage
+            .find_contact_by_remote_account_id(&session_address.remote_account_id)?
+            .is_some_and(|contact| contact.relationship_state == ContactRelationshipState::Approved);
     // Recorded only now that it is verified, and recorded even when absorbed below: an echo we
     // ignore must still count as "seen", so every later re-delivery of it is recognised too.
     let last_seen_bootstrap_created_at = match note_inbound_session_bootstrap(storage, message, current_unix_ms())? {
@@ -4392,7 +4396,7 @@ fn transport_accept_session_bootstrap(
             &local_device.device_id,
             &existing_session,
             message,
-            has_approved_contact,
+            trusted_sender,
             last_seen_bootstrap_created_at,
         ) {
             omni_app_trace_log(

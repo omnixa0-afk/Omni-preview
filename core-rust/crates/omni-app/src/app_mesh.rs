@@ -6647,7 +6647,8 @@ fn early_rendezvous_contacts(
     }
     let now = std::time::Instant::now();
     let my_node = *runtime.node_address().as_bytes();
-    let my_relay_bundle = build_my_relay_bundle_token(storage, db_path).ok().flatten();
+    // Built for a dial only: most ticks have nobody to look for.
+    let my_relay_bundle = std::cell::LazyCell::new(|| build_my_relay_bundle_token(storage, db_path).ok().flatten());
     for peer in rendezvous_peers(storage) {
         let node_addr = peer.node;
         let node = *node_addr.as_bytes();
@@ -6678,7 +6679,7 @@ fn early_rendezvous_contacts(
                 db_path,
                 &peer,
                 my_node,
-                my_relay_bundle.as_deref(),
+                (*my_relay_bundle).as_deref(),
                 None,
             )
             .is_some()

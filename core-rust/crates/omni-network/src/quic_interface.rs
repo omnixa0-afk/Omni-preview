@@ -776,6 +776,7 @@ impl Interface for QuicOverUdpInterface {
     async fn send_frame(&self, neighbor: &NeighborId, frame: &[u8]) -> io::Result<()> {
         // The receiving hop reads a stream up to this and drops the rest: say so here instead.
         crate::protocol::check_wire_frame_size(frame)?;
+        crate::frame_tally::note_sent(frame);
         let conn = self
             .connections
             .lock()
@@ -821,6 +822,7 @@ impl Interface for QuicOverUdpInterface {
                 Ok(s) => s,
                 Err(_) => continue, // dead connection — skip
             };
+            crate::frame_tally::note_sent(frame);
             let _ = stream.write_all(frame).await;
             let _ = stream.finish();
         }

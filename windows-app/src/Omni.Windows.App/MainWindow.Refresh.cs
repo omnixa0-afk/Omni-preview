@@ -75,7 +75,7 @@ public sealed partial class MainWindow
         // pattern. Messages already load async via RefreshMessages→StartTailRebaseTranscriptLoad.
         LoadContactsListAsync(windowState.SelectedContactId);
         lastMeshReading = null; // another profile's, if there was one
-        LoadChatsListAsync(windowState.CurrentPeerKey);
+        LoadChatsListAsync();
         _ = PreloadWorkspacesAsync();
         // The keys work from the first moment: the focus starts on the open section (its frame shows
         // only when the keyboard was used last), not nowhere.
@@ -124,7 +124,8 @@ public sealed partial class MainWindow
 
     /// Read the heavy chats list snapshot OFF the UI thread, then apply it on the UI thread. Same rationale
     /// as <see cref="LoadContactsListAsync"/> — boot + tab switch to Chats without a UI-thread freeze.
-    private async void LoadChatsListAsync(string? selectDialogKey)
+    // The row to select is asked for when the list is there: by then another chat, or a group, may be open.
+    private async void LoadChatsListAsync()
     {
         try
         {
@@ -138,7 +139,7 @@ public sealed partial class MainWindow
                 });
             if (windowState.Onboarding.ShellMode == AppShellMode.Authenticated)
             {
-                ApplyChatThreadProjections(projections, force: true, selectDialogKey, groupRows: groupRows);
+                ApplyChatThreadProjections(projections, force: true, groupRows: groupRows);
             }
         }
         catch (Exception ex)

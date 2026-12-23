@@ -237,7 +237,7 @@ public sealed partial class MainWindow
         else if (windowState.CurrentSection is AuthenticatedShellSection.Chats)
         {
             // Heavy full-list read OFF the UI thread so switching TO Chats flips instantly (see Contacts).
-            LoadChatsListAsync(windowState.CurrentPeerKey);
+            LoadChatsListAsync();
             TryRefresh("chats.header", RefreshChatHeaderSummaryAsync);
             TryRefresh("chats.messages", () => RefreshMessages(force: true));
             TryRefresh("chats.queue", RefreshQueueDiagnostics);
