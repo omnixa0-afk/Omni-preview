@@ -1977,9 +1977,11 @@ impl OmniApp {
                                                     "peer={peer} wire-envelope DROPPED (no node_ctx, no persisted route)"
                                                 ),
                                             );
-                                            // The route may come with this peer's hello: a durable
-                                            // frame is offered again then.
-                                            answer_durable(&mut durable, MeshDurableOutcome::Retry);
+                                            // The route may come with this peer's hello or bootstrap: a
+                                            // durable frame is offered again for a while, and once more
+                                            // when something of ours is handled. Not for as long as it is
+                                            // held: a stranger's frames would keep the app's places.
+                                            answer_durable(&mut durable, MeshDurableOutcome::RetryAWhile);
                                         }
                                     }
                                 }

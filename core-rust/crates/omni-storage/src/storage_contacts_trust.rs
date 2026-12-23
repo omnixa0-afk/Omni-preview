@@ -711,6 +711,14 @@ impl Storage {
                 )
                 .map_err(map_sqlite_error)?;
         }
+        // Its nodes lead to no chat any more. Forgotten in memory only, they came back with the next start,
+        // and what the removed contact had sent was offered to the app for days
+        // (docs/bugs/removed-contact-frames-came-back.md).
+        for dialog_key in &dialog_keys_to_delete {
+            self.connection
+                .execute("DELETE FROM mesh_dialog_route WHERE dialog_key = ?1", params![dialog_key])
+                .map_err(map_sqlite_error)?;
+        }
         self.connection
             .execute(
                 "DELETE FROM contact_dialog_links WHERE contact_id = ?1 AND profile_id = ?2",

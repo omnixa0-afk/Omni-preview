@@ -1537,6 +1537,35 @@ mod tests {
             .contains("limit must be greater than zero"));
     }
 
+    /// A removed contact's node kept its route in the database: back with the next start, it led the
+    /// frames the contact had sent to a chat that was gone (live 2026-12-23).
+    #[test]
+    fn forgetting_a_contact_forgets_the_route_of_its_node() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("forget-route-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Alice", "Office PC", 1_000).expect("account");
+        let mut contacts = Vec::new();
+        for (name, node) in [("bob", 0xB0u8), ("carol", 0xC0u8)] {
+            let dialog_key = dialog_key_from_instance_id(&format!("inst-{name}"));
+            let input = AddContactInput {
+                petname: name.to_string(),
+                remote_account_id: Some(AccountId(format!("acct-{name}"))),
+                public_display_name: None,
+                remote_instance_id: Some(format!("inst-{name}")),
+                primary_dialog_key: Some(dialog_key.clone()),
+                initial_observation: None,
+            };
+            contacts.push(storage.add_contact(&input, 1_100).expect("contact"));
+            storage.set_mesh_dialog_route(&[node; 20], &dialog_key).unwrap();
+        }
+        storage.forget_contact(&contacts[0].contact_id, 1_200).unwrap();
+        let left: Vec<Vec<u8>> = storage.load_mesh_dialog_routes().unwrap().into_iter().map(|(node, _)| node).collect();
+        assert_eq!(left, vec![vec![0xC0u8; 20]], "only the removed contact's route goes");
+    }
+
     #[test]
     fn forgetting_contact_removes_dialog_history_and_queue_rows() {
         let db_path = std::env::temp_dir()

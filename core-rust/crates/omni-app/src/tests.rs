@@ -5634,6 +5634,36 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         drop(held);
     }
 
+    /// A held frame waits for its session as long as it takes only when somebody is there to open one:
+    /// a contact. From a removed contact it was offered to the app every five minutes for a week
+    /// (live 2026-12-23).
+    #[test]
+    fn a_held_frame_waits_for_a_session_only_from_a_contact() {
+        use omni_mesh_runtime::MeshDurableOutcome;
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-held-frame", "alice"), "Alice", "A");
+        let dialog_key = "dialog:instance:inst-bob";
+        let context = app.transport.received_context_for_dialog_key(dialog_key);
+        let outcome = || crate::durable_outcome_for(&crate::load_receive_session(&app.storage, &context).map(|_| ()));
+        assert!(outcome() == MeshDurableOutcome::RetryAWhile, "a stranger's");
+        let contact = app
+            .storage
+            .add_contact(
+                &AddContactInput {
+                    petname: "Bob".to_string(),
+                    remote_account_id: Some(AccountId("acct-bob".to_string())),
+                    public_display_name: None,
+                    remote_instance_id: Some("inst-bob".to_string()),
+                    primary_dialog_key: Some(dialog_key.to_string()),
+                    initial_observation: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(outcome() == MeshDurableOutcome::Retry, "a contact's, before the session is there");
+        app.storage.forget_contact(&contact.contact_id, 2_000).unwrap();
+        assert!(outcome() == MeshDurableOutcome::RetryAWhile, "a removed contact's");
+    }
+
     /// Blind audit 2026-11-13, pass 20: a message that waits for an epoch we are not in yet was
     /// taken as handled even when it was not kept (the queue full of junk "from" that epoch, which
     /// nobody checks before it opens) — the mesh did not bring it again, and it was lost. Not kept,
@@ -11671,7 +11701,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(read_played(stream, 0, 100), bytes[..100]);
         let place = 4 * block + 3 * leaf;
         let mut one = [0_u8; 16];
-        assert_eq!(crate::read_media_stream(stream, place, &mut one), crate::MediaRead::NotYet);
+        // A read waits a little for its place, so a quick holder may have sent it by then.
+        let first_look = crate::read_media_stream(stream, place, &mut one);
+        assert!(matches!(first_look, crate::MediaRead::NotYet | crate::MediaRead::Bytes(16)), "{first_look:?}");
         // The place is served while the stream asked for first still stands.
         gate.wait_for(AttachmentSendEvent::Chunk(place as i64));
         assert_eq!(read_played(stream, place, 100), bytes[place as usize..place as usize + 100]);

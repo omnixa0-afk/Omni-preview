@@ -2553,6 +2553,11 @@ fn stored_receive_session(
             Some(remote_account_id) => {
                 storage.get_session_for_dialog(&remote_account_id, &receive_context.dialog_key)?
             }
+            // Nobody's dialog: a contact removed since, or one whose request is still on its way. A
+            // device of ours has no contact either, and its session is only a matter of time.
+            None if storage.remote_device_for_dialog(&receive_context.dialog_key)?.is_none() => {
+                return Err(not_yet(format!("no contact behind {}", receive_context.dialog_key)));
+            }
             None => None,
         }
     };
