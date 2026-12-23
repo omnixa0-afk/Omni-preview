@@ -219,6 +219,12 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # The text of the release: .github/releases/<tag>.md.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/releases
+          path: source
+
       - uses: actions/download-artifact@v4
         with:
           name: Omni-${{ github.sha }}
@@ -227,6 +233,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cp "source/.github/releases/$GITHUB_REF_NAME.md" notes.md
+          printf '\nBuilt by the release workflow from %s.\n' "$GITHUB_SHA" >> notes.md
           gh release create "$GITHUB_REF_NAME" Omni.exe THIRD_PARTY_NOTICES.txt LICENSE.txt SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Omni $GITHUB_REF_NAME" \
-            --notes "Built by this repository's release workflow from $GITHUB_SHA."
+            --notes-file notes.md
