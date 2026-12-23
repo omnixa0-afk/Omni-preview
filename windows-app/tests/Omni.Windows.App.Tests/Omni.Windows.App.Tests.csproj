@@ -19,5 +19,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Omni.Windows.App\Omni.Windows.App.csproj" />
+    <EmbeddedResource Include="..\..\..\native\omni-webrtc-media\include\omni_webrtc_media.h" LogicalName="omni_webrtc_media.h" />
   </ItemGroup>
 </Project>

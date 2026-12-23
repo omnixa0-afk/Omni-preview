@@ -100,7 +100,7 @@ pub(crate) fn on_welcome(
         storage.clear_group_branch_state(group_id)?;
         // Requests we kept while out are from before we came back; a member still out asks again.
         storage.drop_group_readd_requests(group_id)?;
-        insert_system_line(storage, group_id, "Ветки группы сведены: вы снова вместе со всеми", now)?;
+        insert_system_line(storage, group_id, &omni_types::ui_text("Ветки группы сведены: вы снова вместе со всеми", &[]), now)?;
         Ok(Some(view))
     })?;
     let Some(view) = view else {
@@ -174,7 +174,7 @@ fn branch_round(storage: &Storage, state: &omni_storage::GroupBranchState, now: 
         insert_system_line(
             storage,
             &state.group_id,
-            "Группа разошлась: часть участников жила отдельно. Сводим ветки — ваши сообщения не потеряются",
+            &omni_types::ui_text("Группа разошлась: часть участников жила отдельно. Сводим ветки — ваши сообщения не потеряются", &[]),
             now,
         )?;
         crate::record_group_changed_event(&storage.db_path().to_string_lossy(), &state.group_id);

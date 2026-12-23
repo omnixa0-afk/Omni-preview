@@ -594,8 +594,8 @@ pub(crate) fn labels(storage: &Storage, members: &[GroupMemberRecord]) -> HashMa
             Some((
                 m.member_pub.clone(),
                 match owner_name.filter(|_| confirmed) {
-                    Some(name) => format!(" · агент {name}"),
-                    None => " · агент".to_string(),
+                    Some(name) => omni_types::ui_text(" · агент {0}", &[&name]),
+                    None => omni_types::ui_text(" · агент", &[]),
                 },
             ))
         })
@@ -660,7 +660,7 @@ fn apply(storage: &Storage, group_id: &str, sender: &MemberCard, event: &Workspa
             }
             log.stop = Some(StopRecord { stopped: *stopped, at_unix_ms: *at_unix_ms, by_name: sender.display_name.clone() });
             store_log(storage, group_id, log)?;
-            line(if *stopped { format!("{} остановил всех агентов", sender.display_name) } else { format!("{} пустил агентов", sender.display_name) })
+            line(if *stopped { omni_types::ui_text("{0} остановил всех агентов", &[&sender.display_name]) } else { omni_types::ui_text("{0} пустил агентов", &[&sender.display_name]) })
         }
         WorkspaceAgentsEventV1::Ask { id, owner, action, repo, branch, oid, text, at_unix_ms, thread } => {
             // Dated as a discussion line is: not ahead of our clock (pass 15).
@@ -690,13 +690,13 @@ fn apply(storage: &Storage, group_id: &str, sender: &MemberCard, event: &Workspa
             });
             store_log(storage, group_id, log)?;
             let said = match action {
-                WorkspaceAgentAskV1::Main => format!("просит в main · {repo}: {branch} ({})", short(oid)),
-                WorkspaceAgentAskV1::Other => format!("спрашивает: {text}"),
+                WorkspaceAgentAskV1::Main => omni_types::ui_text("просит в main · {0}: {1} ({2})", &[repo, branch, short(oid)]),
+                WorkspaceAgentAskV1::Other => omni_types::ui_text("спрашивает: {0}", &[text]),
             };
             if let Some(thread) = thread {
                 super::talk::note_card(storage, group_id, thread, &sender.display_name, &said, *at_unix_ms)?;
             }
-            line(format!("{} {said}", sender.display_name))
+            line(omni_types::ui_text("{0} {1}", &[&sender.display_name, &said]))
         }
         WorkspaceAgentsEventV1::Answer { id, allow, reason, .. } => {
             let Some(ask) = log.asks.iter_mut().find(|a| &a.id == id) else { return Ok(()) };
@@ -706,12 +706,14 @@ fn apply(storage: &Storage, group_id: &str, sender: &MemberCard, event: &Workspa
             ask.answer = Some(*allow);
             ask.reason = reason.clone();
             ask.answered_unix_ms = current_unix_ms();
-            let why = if reason.is_empty() { String::new() } else { format!(": {reason}") };
-            let text = match (ask.action, *allow) {
-                (WorkspaceAgentAskV1::Main, true) => format!("{} применил изменения {} в общую версию «{}»", sender.display_name, ask.agent_name, ask.repo),
-                (WorkspaceAgentAskV1::Main, false) => format!("{} вернул {} на доработку изменения «{}»{why}", sender.display_name, ask.agent_name, ask.repo),
-                (WorkspaceAgentAskV1::Other, true) => format!("{} ответил {} «да» на «{}»", sender.display_name, ask.agent_name, ask.text),
-                (WorkspaceAgentAskV1::Other, false) => format!("{} ответил {} «нет» на «{}»{why}", sender.display_name, ask.agent_name, ask.text),
+            let who = [sender.display_name.as_str(), ask.agent_name.as_str()];
+            let text = match (ask.action, *allow, reason.is_empty()) {
+                (WorkspaceAgentAskV1::Main, true, _) => omni_types::ui_text("{0} применил изменения {1} в общую версию «{2}»", &[who[0], who[1], &ask.repo]),
+                (WorkspaceAgentAskV1::Main, false, true) => omni_types::ui_text("{0} вернул {1} на доработку изменения «{2}»", &[who[0], who[1], &ask.repo]),
+                (WorkspaceAgentAskV1::Main, false, false) => omni_types::ui_text("{0} вернул {1} на доработку изменения «{2}»: {3}", &[who[0], who[1], &ask.repo, reason]),
+                (WorkspaceAgentAskV1::Other, true, _) => omni_types::ui_text("{0} ответил {1} «да» на «{2}»", &[who[0], who[1], &ask.text]),
+                (WorkspaceAgentAskV1::Other, false, true) => omni_types::ui_text("{0} ответил {1} «нет» на «{2}»", &[who[0], who[1], &ask.text]),
+                (WorkspaceAgentAskV1::Other, false, false) => omni_types::ui_text("{0} ответил {1} «нет» на «{2}»: {3}", &[who[0], who[1], &ask.text, reason]),
             };
             store_log(storage, group_id, log)?;
             line(text)
@@ -730,11 +732,11 @@ fn apply(storage: &Storage, group_id: &str, sender: &MemberCard, event: &Workspa
                 thread: thread.clone(),
             });
             store_log(storage, group_id, log)?;
-            let said = format!("просит проверить · {repo}: {branch} ({})", short(oid));
+            let said = omni_types::ui_text("просит проверить · {0}: {1} ({2})", &[repo, branch, short(oid)]);
             if let Some(thread) = thread {
                 super::talk::note_card(storage, group_id, thread, &sender.display_name, &said, *at_unix_ms)?;
             }
-            line(format!("{} {said}", sender.display_name))
+            line(omni_types::ui_text("{0} {1}", &[&sender.display_name, &said]))
         }
         WorkspaceAgentsEventV1::Review { repo, branch, oid, accepted, tests_passed, notes, at_unix_ms } => {
             // Dated as a discussion line is: not ahead of our clock (pass 15).
@@ -754,14 +756,14 @@ fn apply(storage: &Storage, group_id: &str, sender: &MemberCard, event: &Workspa
             let asked_in = log.review_asks.iter().rev().find(|a| a.repo == *repo && a.oid == *oid).and_then(|a| a.thread.clone());
             store_log(storage, group_id, log)?;
             let verdict = match (accepted, tests_passed) {
-                (true, true) => "принято",
-                (true, false) => "принято, но тесты не прошли",
-                (false, _) => "нужны правки",
+                (true, true) => omni_types::ui_text("принято", &[]),
+                (true, false) => omni_types::ui_text("принято, но тесты не прошли", &[]),
+                (false, _) => omni_types::ui_text("нужны правки", &[]),
             };
             if let Some(thread) = asked_in {
-                super::talk::note_card(storage, group_id, &thread, &sender.display_name, &format!("{branch} — {verdict}"), *at_unix_ms)?;
+                super::talk::note_card(storage, group_id, &thread, &sender.display_name, &omni_types::ui_text("{0} — {1}", &[branch, &verdict]), *at_unix_ms)?;
             }
-            line(format!("{} · {repo}: {branch} ({}) — {verdict}", sender.display_name, short(oid)))
+            line(omni_types::ui_text("{0} · {1}: {2} ({3}) — {4}", &[&sender.display_name, repo, branch, short(oid), &verdict]))
         }
         WorkspaceAgentsEventV1::ThreadOpen { thread, topic, task, at_unix_ms } => {
             super::talk::apply_open(storage, group_id, sender, thread, topic, task.as_deref(), *at_unix_ms, mine)
@@ -1223,7 +1225,7 @@ impl OmniApp {
                 .and_then(|record| branch_tip(Path::new(&record.published_path), &oid))
                 .is_some_and(|found| found == oid);
             if !here {
-                return Err(OmniError::InvalidInput(format!("коммита {} здесь ещё нет — сначала заберите ветку, потом проверяйте", &oid[..oid.len().min(8)])));
+                return Err(OmniError::InvalidInput(omni_types::ui_text("коммита {0} здесь ещё нет — сначала заберите ветку, потом проверяйте", &[&oid[..oid.len().min(8)]])));
             }
         }
         send(

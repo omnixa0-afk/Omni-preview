@@ -50,7 +50,7 @@ public sealed partial class WorkspacesSectionControl
         Dictionary<string, FrameworkElement> bubbles = [];
 
         // «New» stands over the list it adds to, as in the chats.
-        Button create = PlainButton("+ Новое", false, null);
+        Button create = PlainButton(Loc.T("+ Новое"), false, null);
         SetPlaceBar();
 
         void Say(string text, StatusKind kind = StatusKind.Done)
@@ -67,7 +67,7 @@ public sealed partial class WorkspacesSectionControl
 
         StackPanel list = new() { Spacing = 2 };
         Grid listHead = new() { Margin = new Thickness(0, 0, 0, 8) };
-        TextBlock listTitle = SectionTitle("Обсуждения", first: true);
+        TextBlock listTitle = SectionTitle(Loc.T("Обсуждения"), first: true);
         listTitle.VerticalAlignment = VerticalAlignment.Center;
         listHead.Children.Add(listTitle);
         create.HorizontalAlignment = HorizontalAlignment.Right;
@@ -226,19 +226,19 @@ public sealed partial class WorkspacesSectionControl
         {
             listDrawn = ListSignature();
             list.Children.Clear();
-            listTitle.Text = threads.Count > 0 ? $"Обсуждения · {threads.Count}" : "Обсуждения";
+            listTitle.Text = threads.Count > 0 ? Loc.F("Обсуждения · {0}", threads.Count) : Loc.T("Обсуждения");
             if (threads.Count == 0 && starting is null)
             {
-                list.Children.Add(Caption("Обсуждение открывается, когда вы даёте работу агенту или пишете в обсуждение задачи. Здесь видно, что люди и агенты пишут о работе, и можно вступить."));
-                list.Children.Add(Caption("Обсуждения, которые шли до вашего подключения к workspace, сюда не приходят."));
+                list.Children.Add(Caption(Loc.T("Обсуждение открывается, когда вы даёте работу агенту или пишете в обсуждение задачи. Здесь видно, что люди и агенты пишут о работе, и можно вступить.")));
+                list.Children.Add(Caption(Loc.T("Обсуждения, которые шли до вашего подключения к workspace, сюда не приходят.")));
                 return;
             }
             if (starting is { } s && current is not null)
-                list.Children.Add(ThreadRow(current, s.Topic, "Ещё не начато — первое сообщение его откроет.", "", true));
+                list.Children.Add(ThreadRow(current, s.Topic, Loc.T("Ещё не начато — первое сообщение его откроет."), "", true));
             foreach (WorkspaceTalkThread t in threads)
             {
-                string topic = t.Topic.Length > 0 ? t.Topic : "Обсуждение";
-                string last = t.LastAuthor is { Length: > 0 } who ? $"{who}: {t.LastText}" : "Пока без сообщений";
+                string topic = t.Topic.Length > 0 ? t.Topic : Loc.T("Обсуждение");
+                string last = t.LastAuthor is { Length: > 0 } who ? $"{who}: {Loc.Core(t.LastText)}" : Loc.T("Пока без сообщений");
                 string about = MainWindowPresentation.FormatMessageTime(t.LastAtUnixMs > 0 ? t.LastAtUnixMs : t.AtUnixMs)
                     + (t.Agents.Count > 0 ? " · " + string.Join(", ", t.Agents) : "");
                 list.Children.Add(ThreadRow(t.Id, topic, last, about, t.Id == current));
@@ -266,29 +266,29 @@ public sealed partial class WorkspacesSectionControl
             composer.Visibility = Shown() ? Visibility.Visible : Visibility.Collapsed;
             if (!Shown())
             {
-                if (threads.Count > 0) lines.Children.Add(Caption("Выберите обсуждение слева."));
+                if (threads.Count > 0) lines.Children.Add(Caption(Loc.T("Выберите обсуждение слева.")));
                 return;
             }
             if (narrow == true)
             {
-                Button back = PlainButton("Все обсуждения", false, () => _ = Select(null));
+                Button back = PlainButton(Loc.T("Все обсуждения"), false, () => _ = Select(null));
                 back.Margin = new Thickness(0, 0, 0, 4);
                 header.Children.Add(back);
             }
             WorkspaceTalkThread? record = talk?.Thread;
-            string topic = starting?.Topic ?? (record?.Topic is { Length: > 0 } named ? named : "Обсуждение");
+            string topic = starting?.Topic ?? (record?.Topic is { Length: > 0 } named ? named : Loc.T("Обсуждение"));
             header.Children.Add(new TextBlock { Text = topic, Style = CardTitle, TextWrapping = TextWrapping.Wrap });
             if (starting is not null)
-                header.Children.Add(Caption("Этого обсуждения ещё нет: первое сообщение его откроет, его увидят все участники workspace."));
+                header.Children.Add(Caption(Loc.T("Этого обсуждения ещё нет: первое сообщение его откроет, его увидят все участники workspace.")));
             else if (record is not null && record.Topic.Length == 0)
-                header.Children.Add(Caption("Начало обсуждения сюда не пришло: оно было до вашего подключения к workspace или ещё в пути."));
+                header.Children.Add(Caption(Loc.T("Начало обсуждения сюда не пришло: оно было до вашего подключения к workspace или ещё в пути.")));
             else if (record is not null)
-                header.Children.Add(Caption($"Начал(а) {record.OpenedByName} · {MainWindowPresentation.FormatMessageTime(record.AtUnixMs)}"
-                    + (record.Agents.Count > 0 ? " · агенты: " + string.Join(", ", record.Agents) : "")));
+                header.Children.Add(Caption(Loc.F("Начал(а) {0} · {1}", record.OpenedByName, MainWindowPresentation.FormatMessageTime(record.AtUnixMs))
+                    + (record.Agents.Count > 0 ? Loc.T(" · агенты: ") + string.Join(", ", record.Agents) : "")));
 
             if (talk is null)
             {
-                lines.Children.Add(Caption(starting is null ? "Читаю обсуждение…" : ""));
+                lines.Children.Add(Caption(starting is null ? Loc.T("Читаю обсуждение…") : ""));
             }
             else
             {
@@ -298,7 +298,7 @@ public sealed partial class WorkspacesSectionControl
                     .Select((l, i) => (l.AtUnixMs, Bubble(l, i > 0 ? talk.Lines[i - 1] : null, i + 1 < talk.Lines.Count ? talk.Lines[i + 1] : null, byId)))
                     .ToList();
                 timeline.AddRange(CardsHere());
-                if (timeline.Count == 0 && starting is null) lines.Children.Add(Caption("Пока ни одного сообщения."));
+                if (timeline.Count == 0 && starting is null) lines.Children.Add(Caption(Loc.T("Пока ни одного сообщения.")));
                 foreach ((_, FrameworkElement shown) in timeline.OrderBy(t => t.At)) lines.Children.Add(shown);
             }
             DrawPeople();
@@ -320,9 +320,9 @@ public sealed partial class WorkspacesSectionControl
             {
                 if (ask.CanAnswer) yield return (ask.AtUnixMs, CardInTalk(AskCard(cards, ask)));
                 else if (ask.Answer is null)
-                    yield return (ask.AtUnixMs, OmniLine("Ждёт ответа", "Caution", ask.Action == "main"
-                        ? $"{ask.AgentName} просит хозяина применить изменения в общую версию «{ask.Repo}»"
-                        : $"{ask.AgentName} спрашивает хозяина: «{ask.Text}»", ask.AtUnixMs));
+                    yield return (ask.AtUnixMs, OmniLine(Loc.T("Ждёт ответа"), "Caution", ask.Action == "main"
+                        ? Loc.F("{0} просит хозяина применить изменения в общую версию «{1}»", ask.AgentName, ask.Repo)
+                        : Loc.F("{0} спрашивает хозяина: «{1}»", ask.AgentName, ask.Text), ask.AtUnixMs));
                 else
                 {
                     (string chip, string tone) = Answered(ask);
@@ -334,12 +334,12 @@ public sealed partial class WorkspacesSectionControl
             foreach (WorkspaceReviewAsk ask in (place.ReviewAsks ?? []).Where(r => r.Thread == current))
                 yield return (ask.AtUnixMs, ask.CanReview
                     ? CardInTalk(ReviewCard(cards, ask))
-                    : OmniLine("Ждёт проверки", "Caution", $"{ask.AuthorName} просит проверить изменения в «{ask.Repo}» · {ask.Branch}", ask.AtUnixMs));
+                    : OmniLine(Loc.T("Ждёт проверки"), "Caution", Loc.F("{0} просит проверить изменения в «{1}» · {2}", ask.AuthorName, ask.Repo, ask.Branch), ask.AtUnixMs));
             foreach (WorkspaceAgentReview review in place.Reviews.Where(r => r.Thread == current))
             {
-                (string chip, string tone) = review.Accepted && review.TestsPassed ? ("Принято", "Success") : review.Accepted ? ("Тесты не прошли", "Caution") : ("Нужны правки", "Caution");
+                (string chip, string tone) = review.Accepted && review.TestsPassed ? (Loc.T("Принято"), "Success") : review.Accepted ? (Loc.T("Тесты не прошли"), "Caution") : (Loc.T("Нужны правки"), "Caution");
                 string notes = string.IsNullOrEmpty(review.Notes) ? "" : $" — «{review.Notes}»";
-                yield return (review.AtUnixMs, OmniLine(chip, tone, $"{review.ReviewerName} проверил(а) изменения в «{review.Repo}» · {review.Branch}{notes}", review.AtUnixMs));
+                yield return (review.AtUnixMs, OmniLine(chip, tone, Loc.F("{0} проверил(а) изменения в «{1}» · {2}{3}", review.ReviewerName, review.Repo, review.Branch, notes), review.AtUnixMs));
             }
         }
 
@@ -370,7 +370,7 @@ public sealed partial class WorkspacesSectionControl
             static bool SameRun(WorkspaceTalkLine a, WorkspaceTalkLine b) => a.Mine == b.Mine && a.AuthorName == b.AuthorName;
             static DateTime Day(WorkspaceTalkLine l) => DateTimeOffset.FromUnixTimeMilliseconds(l.AtUnixMs).ToLocalTime().Date;
             bool newDay = before is null || Day(before) != Day(line);
-            string got = line.SeenBy is { Count: > 0 } seen ? $" · ✓ получил{(seen.Count > 1 ? "и" : "")}: {string.Join(", ", seen)}" : "";
+            string got = line.SeenBy is { Count: > 0 } seen ? Loc.F(" · ✓ получил{0}: {1}", (seen.Count > 1 ? Loc.T("и") : ""), string.Join(", ", seen)) : "";
             Features.Chats.ChatTranscriptPeer peer = new();
             peer.Set(line.AuthorName.Length > 0 ? line.AuthorName[..1].ToUpperInvariant() : "?", null, line.AuthorName);
             Features.Shared.MessageRow row = new(line.Id)
@@ -381,15 +381,15 @@ public sealed partial class WorkspacesSectionControl
                 SenderName = line.AuthorName,
                 ShowSender = newDay || !SameRun(before!, line),
                 IsRunTail = after is null || Day(after) != Day(line) || !SameRun(line, after),
-                NoteText = line.Agent ? (line.OwnerName is { Length: > 0 } owner ? $"агент {owner}" : "агент") : "",
-                ChipText = line.CommandTo.Count > 0 ? $"поручение: {string.Join(", ", line.CommandTo)}" : "",
+                NoteText = line.Agent ? (line.OwnerName is { Length: > 0 } owner ? Loc.F("агент {0}", owner) : Loc.T("агент")) : "",
+                ChipText = line.CommandTo.Count > 0 ? Loc.F("поручение: {0}", string.Join(", ", line.CommandTo)) : "",
                 Peer = peer,
             };
             row.SetDayHeader(newDay ? MainWindowPresentation.FormatDayHeader(line.AtUnixMs, DateTime.Today) : null);
             row.UpdateBubbleMaxWidth(BubbleWidth());
             row.ApplyReactions(line.Reactions);
             if (line.ReplyTo is { } answered && byId.TryGetValue(answered, out WorkspaceTalkLine? first))
-                row.SetQuote(answered, first.Mine ? "Вы" : first.AuthorName, first.Text);
+                row.SetQuote(answered, first.Mine ? Loc.T("Вы") : first.AuthorName, first.Text);
             Features.Shared.MessageBubble bubble = new() { Row = row };
             bubble.ReplyRequested += (_, _) => SetReply(line);
             bubble.ReactionChosen += async (_, emoji) =>
@@ -403,7 +403,7 @@ public sealed partial class WorkspacesSectionControl
             {
                 string? thread = current;
                 if (thread is null || XamlRoot is null) return;
-                if (await Features.Shared.MessageActions.AskDeleteAsync(XamlRoot, 1, "У всех", everyoneOnly: true) is null) return;
+                if (await Features.Shared.MessageActions.AskDeleteAsync(XamlRoot, 1, Loc.T("У всех"), everyoneOnly: true) is null) return;
                 await Run(new("talk_delete", id, Thread: thread, Line: line.Id));
             };
             bubble.ForwardRequested += async (_, shownRow) =>
@@ -422,7 +422,7 @@ public sealed partial class WorkspacesSectionControl
 
         // Who a line here can name; an agent's note says whose it is.
         void DrawPeople() => composer.SetMentionCandidates((talk?.People ?? [])
-            .Select(p => new Features.Shared.MentionCandidate(p.Account, p.Name, p.Agent ? (p.OwnerName.Length > 0 ? $"агент {p.OwnerName}" : "агент") : ""))
+            .Select(p => new Features.Shared.MentionCandidate(p.Account, p.Name, p.Agent ? (p.OwnerName.Length > 0 ? Loc.F("агент {0}", p.OwnerName) : Loc.T("агент")) : ""))
             .ToList());
 
         // What the line will be, seen before it goes; a line naming nobody is simply for everyone.
@@ -433,8 +433,8 @@ public sealed partial class WorkspacesSectionControl
             List<string> parts = [];
             string work = string.Join(", ", named.Where(p => p.Agent && p.Commanded).Select(p => p.Name));
             string data = string.Join(", ", named.Where(p => p.Agent && !p.Commanded).Select(p => p.Name));
-            if (work.Length > 0) parts.Add($"{work}: поручение.");
-            if (data.Length > 0) parts.Add($"{data}: только сведения, поручения даёт хозяин агента.");
+            if (work.Length > 0) parts.Add(Loc.F("{0}: поручение.", work));
+            if (data.Length > 0) parts.Add(Loc.F("{0}: только сведения, поручения даёт хозяин агента.", data));
             hint.Text = string.Join(" ", parts);
             hint.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -447,13 +447,13 @@ public sealed partial class WorkspacesSectionControl
                 composer.ClearReply();
                 return;
             }
-            composer.ShowReply(line.Mine ? "Вы" : line.AuthorName, line.Text);
+            composer.ShowReply(line.Mine ? Loc.T("Вы") : line.AuthorName, line.Text);
             // Answering an agent addresses it: as work when it is ours to give, else as a mention.
             if (line.Agent && !line.Mine)
             {
                 string note = talk?.People.FirstOrDefault(p => p.Account == line.AuthorAccount) is { Agent: true } person && person.OwnerName.Length > 0
-                    ? $"агент {person.OwnerName}"
-                    : "агент";
+                    ? Loc.F("агент {0}", person.OwnerName)
+                    : Loc.T("агент");
                 composer.AddressTo(new Features.Shared.MentionCandidate(line.AuthorAccount, line.AuthorName, note));
             }
         }
@@ -507,10 +507,10 @@ public sealed partial class WorkspacesSectionControl
                 try { open = (await Task.Run(() => core.WorkspaceFiles(new("tasks", id, TasksRepo)))).Tasks?.Tasks.Where(t => t.Status != "done").OrderBy(t => t.Number).ToList() ?? []; }
                 catch (Exception) { /* without the board a discussion is still started by its topic */ }
                 StackPanel form = new() { Spacing = 10, MinWidth = 440 };
-                form.Children.Add(Body("Обсуждение видят все участники workspace и их агенты. Агент берёт его в работу, только когда ему пишет поручение тот, кто может его дать."));
-                TextBox topic = new() { Header = "О чём", PlaceholderText = "Например: размеры крышки", MaxLength = 200 };
-                ComboBox task = new() { Header = "Задача", HorizontalAlignment = HorizontalAlignment.Stretch };
-                task.Items.Add(new ComboBoxItem { Content = "Без задачи", Tag = "" });
+                form.Children.Add(Body(Loc.T("Обсуждение видят все участники workspace и их агенты. Агент берёт его в работу, только когда ему пишет поручение тот, кто может его дать.")));
+                TextBox topic = new() { Header = Loc.T("О чём"), PlaceholderText = Loc.T("Например: размеры крышки"), MaxLength = 200 };
+                ComboBox task = new() { Header = Loc.T("Задача"), HorizontalAlignment = HorizontalAlignment.Stretch };
+                task.Items.Add(Loc.Item("Без задачи", ""));
                 foreach (WorkspaceTask t in open) task.Items.Add(new ComboBoxItem { Content = $"#{t.Number} {t.Title}", Tag = t.Id });
                 task.SelectedIndex = 0;
                 InfoBar error = new() { IsOpen = false, IsClosable = false, Severity = InfoBarSeverity.Error };
@@ -520,8 +520,8 @@ public sealed partial class WorkspacesSectionControl
                 ContentDialog dialog = new()
                 {
                     XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                    Title = "Новое обсуждение", Content = form,
-                    PrimaryButtonText = "Начать", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Primary,
+                    Title = Loc.T("Новое обсуждение"), Content = form,
+                    PrimaryButtonText = Loc.T("Начать"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
                     IsPrimaryButtonEnabled = false,
                 };
                 string? TaskId() => (task.SelectedItem as ComboBoxItem)?.Tag is string { Length: > 0 } t ? t : null;

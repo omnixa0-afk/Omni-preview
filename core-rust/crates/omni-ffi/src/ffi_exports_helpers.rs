@@ -1,3 +1,27 @@
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn omni_android_courier_token() -> *mut c_char {
+    catch_unwind(|| std::ffi::CString::new(omni_app::android_courier_token()).unwrap().into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn omni_android_courier_start(token: *const c_char) -> i32 {
+    if token.is_null() { return 0; }
+    catch_unwind(|| {
+        let token = unsafe { std::ffi::CStr::from_ptr(token) };
+        token.to_str().ok().and_then(|s| omni_rendezvous_helper::start_android(s).ok())
+            .map(i32::from).unwrap_or(0)
+    }).unwrap_or(0)
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn omni_android_courier_port(port: i32) {
+    omni_app::android_courier_port(u16::try_from(port).unwrap_or(0));
+}
+
 // Helper-process entry point (multi-call / self-exec). Windows cannot start a process from memory,
 // so a SINGLE-FILE host has no sibling `omni-rendezvous-helper.exe` / `omni-dht-helper.exe` to spawn
 // — and the helpers must stay separate PROCESSES (that isolation is the whole point: key-free,

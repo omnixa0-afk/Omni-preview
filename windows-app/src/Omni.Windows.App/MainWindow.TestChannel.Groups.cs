@@ -72,6 +72,20 @@ public sealed partial class MainWindow
                 rustBridge.SendGroupText(args[0], string.Join(' ', args.Skip(1)));
                 return "ok";
 
+            // Several files at once, as the composer sends them (albums; pictures as photos).
+            case "group.files":
+            {
+                if (args.Count < 2 || args.Skip(1).Any(path => !File.Exists(path)))
+                {
+                    return "error: group.files needs a group id and existing file paths";
+                }
+
+                Features.Shared.DraftFiles draft = new();
+                draft.Add(args.Skip(1).Select(path => (path, (string?)null)));
+                rustBridge.SendGroupAttachments(args[0], string.Empty, await draft.ToOutgoingAsync());
+                return "ok";
+            }
+
             case "group.file":
             case "group.photo":
                 if (args.Count < 2)
@@ -90,7 +104,7 @@ public sealed partial class MainWindow
             {
                 string tapped = GroupConversation.TapLastPhotoForUiTest();
                 await Task.Delay(300);
-                return $"{tapped} viewer={ImageViewerHost.IsOpen}";
+                return $"{tapped} viewer={ImageViewerHost.IsOpen} video={VideoViewerHost.IsOpen}";
             }
 
             case "group.log":

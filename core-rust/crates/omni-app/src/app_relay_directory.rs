@@ -15,7 +15,8 @@
 // the plan when the switch goes off.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use omni_mesh_runtime::MeshRuntime;
@@ -100,6 +101,8 @@ fn store_relay_sightings(db_path: &str, sightings: &HashMap<String, u64>) {
 struct Posted {
     taken: HashMap<String, u64>,
     fingerprint: u64,
+    /// The last due post was not made: our address is not reachable from outside.
+    unreachable: bool,
 }
 
 static RELAY_DIRECTORY_POSTS: OnceLock<Mutex<HashMap<String, Posted>>> = OnceLock::new();
@@ -197,10 +200,19 @@ pub(crate) trait MainlineShelves: Sync {
 pub(crate) struct LiveMainline<'a> {
     pub(crate) db_path: &'a str,
     pub(crate) runtime: &'a MeshRuntime,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) helper_endpoint: Option<&'a str>,
 }
 
 /// How long one probe (dial «whoever you are», then the card) may take.
 const MAINLINE_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
+impl LiveMainline<'_> {
+    fn remaining(&self, limit: Duration) -> Option<Duration> {
+        let remaining = self.deadline.map_or(limit, |deadline| limit.min(deadline.saturating_duration_since(Instant::now())));
+        (!remaining.is_zero()).then_some(remaining)
+    }
+}
 
 impl MainlineShelves for LiveMainline<'_> {
     fn announce(&self, info_hash: &[u8; 20], port: u16) -> bool {
@@ -211,20 +223,25 @@ impl MainlineShelves for LiveMainline<'_> {
 
     fn peers(&self, info_hash: &[u8; 20]) -> Option<Vec<std::net::SocketAddr>> {
         if !crate::dht_locally_blocked(self.db_path) {
+            let timeout = self.remaining(Duration::from_secs(30))?;
+            if self.deadline.is_some() {
+                return crate::dht_helper_peers_within(self.helper_endpoint?, info_hash, timeout);
+            }
             return crate::dht_helper_endpoint(self.db_path)
-                .and_then(|endpoint| crate::dht_helper_peers(&endpoint, info_hash));
+                .and_then(|endpoint| crate::dht_helper_peers_within(&endpoint, info_hash, timeout));
         }
+        self.remaining(Duration::from_secs(5))?;
         let own = crate::own_device_nodes_for(self.db_path);
         crate::dht_friends_in_order(self.runtime.dht_proxy_candidates(), &own).into_iter().find_map(|proxy| {
             self.runtime
-                .dht_peers_over_peer(proxy, *info_hash, std::time::Duration::from_secs(5))
+                .dht_peers_over_peer(proxy, *info_hash, self.remaining(Duration::from_secs(5))?)
                 .map(|peers| peers.into_iter().map(std::net::SocketAddr::V4).collect())
         })
     }
 
     fn probe(&self, addr: std::net::SocketAddr) -> Option<([u8; 20], Vec<u8>)> {
         self.runtime
-            .probe_relay_at(addr, MAINLINE_PROBE_DEADLINE)
+            .probe_relay_at(addr, self.remaining(MAINLINE_PROBE_DEADLINE)?)
             .map(|(node, card)| (*node.as_bytes(), card))
     }
 }
@@ -303,7 +320,7 @@ pub(crate) fn sweep_relay_directory(
     runtime: &MeshRuntime,
     db_path: &str,
 ) {
-    let mainline = LiveMainline { db_path, runtime };
+    let mainline = LiveMainline { db_path, runtime, deadline: None, helper_endpoint: None };
     sweep_relay_directory_with(storage, courier, Some(&mainline), runtime, db_path);
 }
 
@@ -350,8 +367,10 @@ fn sweep_relay_directory_with(
     let (udp, tcp) = crate::public_relay_endpoints(runtime);
     let entry = build_entry(&seed, pubkey, udp, tcp, &role.name, role.since_ms, 30 * 60, now_ms);
     if entry.is_withdrawal() || !entry.endpoints_are_public() {
-        // Unreachable from outside: nobody could use the entry.
+        // Unreachable from outside: nobody could use the entry. Noted, so the switch says why it is
+        // not in the list — by the very test that kept it out.
         omni_app_trace_log("relay-directory/publish", &format!("skip=not_reachable udp={:?} tcp={:?}", entry.udp, entry.tcp));
+        posts().insert(db_path.to_string(), Posted { unreachable: true, ..Posted::default() });
         return;
     }
     let fingerprint = entry_fingerprint(&entry);
@@ -367,6 +386,7 @@ fn sweep_relay_directory_with(
     );
     if !took.is_empty() {
         next.fingerprint = fingerprint;
+        next.unreachable = false;
         for kind in took {
             next.taken.insert(kind, now_ms);
         }
@@ -485,6 +505,17 @@ pub(crate) fn search_public_relays_via(
     sightings: &mut HashMap<String, u64>,
     now_ms: u64,
 ) -> RelaySearchResultV1 {
+    search_public_relays_before(courier, mainline, my_pubkey, sightings, now_ms, None)
+}
+
+pub(crate) fn search_public_relays_before(
+    courier: &dyn RendezvousCourier,
+    mainline: Option<&dyn MainlineShelves>,
+    my_pubkey: Option<[u8; 32]>,
+    sightings: &mut HashMap<String, u64>,
+    now_ms: u64,
+    deadline: Option<Instant>,
+) -> RelaySearchResultV1 {
     // Each kind reads only its own shelves (the others do not keep them, and asking spends quota), all
     // of them in one call: a courier is asked once for every shelf it holds, over one connection —
     // 16 handshakes at once to one Nostr relay drew 429 (stand, 2026-10-14). The two kinds in parallel.
@@ -496,7 +527,11 @@ pub(crate) fn search_public_relays_via(
                 scope.spawn(move || {
                     let topics: Vec<String> =
                         relay_read_topics(*kind, now_ms).into_iter().map(|(topic, _)| topic.id()).collect();
-                    let (blobs, reached) = courier.fetch_many_with_reach(&topics, *legs).unwrap_or_default();
+                    let fetched = match deadline {
+                        Some(deadline) => courier.fetch_many_with_reach_before(&topics, *legs, deadline),
+                        None => courier.fetch_many_with_reach(&topics, *legs),
+                    };
+                    let (blobs, reached) = fetched.unwrap_or_default();
                     (*label, blobs, reached)
                 })
             })
@@ -578,12 +613,21 @@ pub(crate) fn search_public_relays_via(
 pub struct PublicRelayRoleV1 {
     pub on: bool,
     pub name: String,
+    /// While on: `listed` (the entry went out), `unreachable` (the last due post was not made — our
+    /// address is not reachable from outside), `pending` (not tried yet since the switch or start).
+    pub listing: String,
 }
 
 impl OmniApp {
     pub fn public_relay_role(&self) -> PublicRelayRoleV1 {
-        let role = load_relay_role(&self.storage.db_path().to_string_lossy());
-        PublicRelayRoleV1 { on: role.on, name: role.name }
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        let role = load_relay_role(&db_path);
+        let listing = match posts().get(&db_path) {
+            Some(posted) if posted.unreachable => "unreachable",
+            Some(posted) if !posted.taken.is_empty() => "listed",
+            _ => "pending",
+        };
+        PublicRelayRoleV1 { on: role.on, name: role.name, listing: listing.to_string() }
     }
 
     /// Turn "be a relay for everyone" on (with a name, ≤ 32 characters, may be empty) or off. On posts
@@ -605,13 +649,39 @@ impl OmniApp {
     /// Look for public relays on the web couriers and the Mainline shelves (only when asked — nothing
     /// in the background).
     pub fn search_public_relays(&self) -> OmniResult<RelaySearchResultV1> {
+        Ok(self.public_relay_search()?.run())
+    }
+
+    /// What a relay search needs from the app, taken now; the search itself runs without it.
+    pub fn public_relay_search(&self) -> OmniResult<RelaySearch> {
         let _ = self.ensure_runtime_profile_active("search_public_relays")?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let rendezvous = crate::profile_rendezvous_runtime(&db_path)?;
-        let my_pubkey = crate::app_screen_control::local_signing_identity(&self.storage).ok().map(|(_, public)| public);
+        Ok(RelaySearch {
+            rendezvous: crate::profile_rendezvous_runtime(&db_path)?,
+            my_pubkey: crate::app_screen_control::local_signing_identity(&self.storage).ok().map(|(_, public)| public),
+            mesh: self.mesh_runtime(),
+            db_path,
+        })
+    }
+}
+
+/// A relay search taken out of the app. It asks every courier and probes Mainline addresses for
+/// seconds — run under the app's lock (and the shell's bridge lock), it froze the whole window until
+/// the last courier answered (live 2026-12-11).
+pub struct RelaySearch {
+    db_path: String,
+    rendezvous: crate::RendezvousRuntime,
+    my_pubkey: Option<[u8; 32]>,
+    mesh: Option<Arc<MeshRuntime>>,
+}
+
+impl RelaySearch {
+    pub fn run(self) -> RelaySearchResultV1 {
+        let RelaySearch { db_path, rendezvous, my_pubkey, mesh } = self;
         let mut sightings = load_relay_sightings(&db_path);
-        let runtime = self.mesh_runtime();
-        let mainline = runtime.as_deref().map(|runtime| LiveMainline { db_path: &db_path, runtime });
+        let mainline = mesh.as_deref().map(|runtime| LiveMainline {
+            db_path: &db_path, runtime, deadline: None, helper_endpoint: None,
+        });
         let result = search_public_relays_via(
             rendezvous.helper.as_ref(),
             mainline.as_ref().map(|mainline| mainline as &dyn MainlineShelves),
@@ -630,7 +700,7 @@ impl OmniApp {
                 result.relays.iter().map(|relay| format!("{}:{}", &relay.node_id[..8], relay.found_on.join("+"))).collect::<Vec<_>>()
             ),
         );
-        Ok(result)
+        result
     }
 }
 

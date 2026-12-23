@@ -14,34 +14,9 @@ internal enum CallVideoMediaDirection
 internal sealed record CallVideoDeviceOption(string Key, string DisplayName);
 
 /// <summary>
-/// The concrete decision the media pipeline acts on after a user preference is
-/// resolved against the live capability probe. Either software, or a specific
-/// GPU identified by PCI <see cref="VendorId"/> (which the native encoder MFT
-/// filter / renderer adapter choice consume). <see cref="Explicit"/>: the person picked this
-/// card by name, so it must do the work even when another card would do a better codec.
-/// </summary>
-internal readonly record struct ResolvedVideoDevice(bool UseSoftware, uint VendorId, string Label, bool Explicit = false)
-{
-    internal static ResolvedVideoDevice Software(string label) => new(true, 0, label);
-
-    internal static ResolvedVideoDevice Hardware(uint vendorId, string label, bool explicitChoice = false)
-        => new(false, vendorId, label, explicitChoice);
-}
-
-/// <summary>
-/// Maps a user's per-direction device preference (Auto / Software / a specific
-/// GPU description) onto the real capabilities reported by the native probe.
-///
-/// The dropdown only ever offers hardware that genuinely works in that direction
-/// (decode = real D3D11 profile check, encode = functional test-encode), so e.g.
-/// Intel QSV — which configures but fails to actually encode — is never listed as
-/// an encoder. When a direction has no capable hardware the list collapses to
-/// Auto + Software (Auto then resolves to software), which is the honest empty
-/// state the product wants.
-///
-/// "Good auto-select" (the default) is energy-first: prefer an integrated GPU's
-/// media engine when it can do the job (the iGPU draws far less power than waking
-/// the discrete GPU for a 1:1 720p call), else any working hardware, else software.
+/// What Settings → «Звонки» offers for the encode and decode device: only hardware that really works
+/// in that direction (decode — the D3D11 profile check, encode — the probe's test encode). Which card a
+/// call takes, for a pick or for Auto, the core decides (omni-call-media, device_selection.rs).
 /// </summary>
 internal static class CallVideoDeviceSelection
 {
@@ -84,7 +59,7 @@ internal static class CallVideoDeviceSelection
         {
             if (vendorId != 0 &&
                 verifiedEncoderVendors is not null &&
-                verifiedEncoderVendors.TryGetValue(CallVideoCodecFactory.FormatCodec(codec), out uint vendor) &&
+                verifiedEncoderVendors.TryGetValue(CallVideoCodecNames.FormatCodec(codec), out uint vendor) &&
                 vendor == vendorId)
             {
                 codecs.Add(codec);
@@ -113,10 +88,10 @@ internal static class CallVideoDeviceSelection
         IReadOnlyList<NativeVideoDevice> devices,
         IReadOnlyDictionary<string, uint>? verifiedEncoderVendors = null)
     {
-        List<CallVideoDeviceOption> options = [new(AutoKey, "Авто")];
+        List<CallVideoDeviceOption> options = [new(AutoKey, Loc.T("Авто"))];
         if (SoftwareSelectable(direction))
         {
-            options.Add(new CallVideoDeviceOption(SoftwareKey, "Программно (CPU)"));
+            options.Add(new CallVideoDeviceOption(SoftwareKey, Loc.T("Программно (CPU)")));
         }
 
         foreach (NativeVideoDevice device in devices)
@@ -126,7 +101,7 @@ internal static class CallVideoDeviceSelection
                 continue;
             }
 
-            string suffix = device.Integrated ? " · встроенная" : " · дискретная";
+            string suffix = device.Integrated ? Loc.T(" · встроенная") : Loc.T(" · дискретная");
             if (direction == CallVideoMediaDirection.Encode)
             {
                 suffix += " · " + string.Join(", ", HardwareEncodeCodecs(
@@ -137,53 +112,5 @@ internal static class CallVideoDeviceSelection
         }
 
         return options;
-    }
-
-    /// <summary>
-    /// Resolve a stored preference key against the live device list into a concrete
-    /// pipeline decision. A stale or no-longer-capable explicit choice falls back to
-    /// Auto (never silently pretends an incapable device works).
-    /// </summary>
-    internal static ResolvedVideoDevice Resolve(
-        CallVideoMediaDirection direction,
-        string? preferenceKey,
-        IReadOnlyList<NativeVideoDevice> devices)
-    {
-        IReadOnlyList<NativeVideoDevice> capable = devices
-            .Where(device => IsCapable(device, direction))
-            .ToArray();
-
-        string key = string.IsNullOrWhiteSpace(preferenceKey) ? AutoKey : preferenceKey.Trim();
-
-        if (string.Equals(key, SoftwareKey, StringComparison.OrdinalIgnoreCase))
-        {
-            // Software encode isn't a real path yet — a stale software-encode pref must not break
-            // the call; fall through to Auto (which lands on a working HW encoder, else software).
-            if (SoftwareSelectable(direction))
-            {
-                return ResolvedVideoDevice.Software("Программно (CPU)");
-            }
-
-            key = AutoKey;
-        }
-
-        if (!string.Equals(key, AutoKey, StringComparison.OrdinalIgnoreCase))
-        {
-            // Explicit GPU choice — honor it only if that GPU still exists and is
-            // genuinely capable in this direction; otherwise drop through to Auto.
-            NativeVideoDevice? match = capable.FirstOrDefault(device =>
-                string.Equals(device.Description, key, StringComparison.OrdinalIgnoreCase));
-            if (match is not null)
-            {
-                return ResolvedVideoDevice.Hardware(match.VendorId, match.Description, explicitChoice: true);
-            }
-        }
-
-        // Auto: energy-first — integrated working GPU, else any working GPU, else software.
-        NativeVideoDevice? auto = capable.FirstOrDefault(device => device.Integrated)
-            ?? capable.FirstOrDefault();
-        return auto is not null
-            ? ResolvedVideoDevice.Hardware(auto.VendorId, $"Авто · {auto.Description}")
-            : ResolvedVideoDevice.Software("Авто · программно (CPU)");
     }
 }

@@ -12,9 +12,7 @@ internal static partial class NativeMethods
     private static OmniCallsAcceptCallDelegate? omniCallsAcceptCall;
     private static OmniCallsSetLocalMicMutedDelegate? omniCallsSetLocalMicMuted;
     private static OmniCallsGetInboxSnapshotDelegate? omniCallsGetInboxSnapshot;
-    private static OmniCallsPublishRealtimeMediaCapabilitiesDelegate? omniCallsPublishRealtimeMediaCapabilities;
     private static OmniCallsGetRealtimeMediaNegotiationDelegate? omniCallsGetRealtimeMediaNegotiation;
-    private static OmniCallsClearRealtimeMediaNegotiationDelegate? omniCallsClearRealtimeMediaNegotiation;
     private static OmniCallsWaitChangeDelegate? omniCallsWaitChange;
     private static OmniCallsMediaUnopenedTotalDelegate? omniCallsMediaUnopenedTotal;
 
@@ -27,9 +25,7 @@ internal static partial class NativeMethods
         LoadExport(ref omniCallsAcceptCall, nameof(omni_calls_accept_call));
         LoadExport(ref omniCallsSetLocalMicMuted, nameof(omni_calls_set_local_mic_muted));
         LoadExport(ref omniCallsGetInboxSnapshot, nameof(omni_calls_get_inbox_snapshot));
-        LoadExport(ref omniCallsPublishRealtimeMediaCapabilities, nameof(omni_calls_publish_realtime_media_capabilities));
         LoadExport(ref omniCallsGetRealtimeMediaNegotiation, nameof(omni_calls_get_realtime_media_negotiation));
-        LoadExport(ref omniCallsClearRealtimeMediaNegotiation, nameof(omni_calls_clear_realtime_media_negotiation));
         LoadExport(ref omniCallsWaitChange, nameof(omni_calls_wait_change));
         LoadExport(ref omniCallsMediaUnopenedTotal, nameof(omni_calls_media_unopened_total));
     }
@@ -92,22 +88,10 @@ internal static partial class NativeMethods
         return omniCallsGetInboxSnapshot!(handle);
     }
 
-    internal static IntPtr omni_calls_publish_realtime_media_capabilities(IntPtr handle, string requestJson)
-    {
-        EnsureLoaded();
-        return omniCallsPublishRealtimeMediaCapabilities!(handle, requestJson);
-    }
-
     internal static IntPtr omni_calls_get_realtime_media_negotiation(IntPtr handle, string requestJson)
     {
         EnsureLoaded();
         return omniCallsGetRealtimeMediaNegotiation!(handle, requestJson);
-    }
-
-    internal static IntPtr omni_calls_clear_realtime_media_negotiation(IntPtr handle, string requestJson)
-    {
-        EnsureLoaded();
-        return omniCallsClearRealtimeMediaNegotiation!(handle, requestJson);
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -145,18 +129,7 @@ internal static partial class NativeMethods
     private delegate ulong OmniCallsMediaUnopenedTotalDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniCallsPublishRealtimeMediaCapabilitiesDelegate(
-        IntPtr handle,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniCallsGetRealtimeMediaNegotiationDelegate(
         IntPtr handle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniCallsClearRealtimeMediaNegotiationDelegate(
-        IntPtr handle,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
 }

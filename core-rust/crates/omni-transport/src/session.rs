@@ -48,7 +48,7 @@ pub(crate) fn activate_connection_from_session_hello(
         });
 
     let dialog_key = dialog_key_from_instance_id(&hello.instance_id);
-    let connection = ConnectionState {
+    let mut connection = ConnectionState {
         peer_id: peer_id.to_string(),
         dialog_key: dialog_key.clone(),
         remote_instance_id: hello.instance_id.clone(),
@@ -57,11 +57,17 @@ pub(crate) fn activate_connection_from_session_hello(
         remote_account_id,
         remote_prekey_bundle: remote_prekey_bundle.clone(),
         initiated_locally,
+        link: 0,
     };
 
     {
         let mut state = lock_shared_state(shared);
         state.last_error = None;
+        // A hello opens a link; one marked as a reply answers ours on the link that is already here.
+        connection.link = match state.verified_connections.get(peer_id) {
+            Some(existing) if hello.reply => existing.link,
+            _ => NEXT_LINK.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
         let (should_promote_active, duplicate_observed) = match state.connection.as_ref() {
             None => (true, false),
             Some(active) if duplicate_connection_observed(

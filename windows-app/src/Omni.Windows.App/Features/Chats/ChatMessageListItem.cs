@@ -93,7 +93,7 @@ internal sealed class ChatMessageListItem : MessageRow
                 : MainWindowPresentation.BuildCallHistorySummary(message.CallHistoryEvent);
         StatusText = semanticStatusText;
         TimeText = message.ToldByContact
-            ? $"{MainWindowPresentation.FormatBubbleTime(message.CreatedAtUnixMs)} · со слов собеседника"
+            ? Loc.F("{0} · со слов собеседника", MainWindowPresentation.FormatBubbleTime(message.CreatedAtUnixMs))
             : MainWindowPresentation.FormatBubbleTime(message.CreatedAtUnixMs);
         ApplyDelivery(outgoing, message.Status, semanticStatusText);
         ApplyReactions(message.Reactions);
@@ -102,7 +102,7 @@ internal sealed class ChatMessageListItem : MessageRow
             message.Reply,
             message.Reply is { FromMe: false } && linkedContact is not null
                 ? MainWindowPresentation.ContactTitle(linkedContact.Contact)
-                : "Собеседник");
+                : Loc.T("Собеседник"));
         ApplyAttachment(
             attachment,
             hasAttachment ? MainWindowPresentation.BuildAttachmentStatusText(attachment!, outgoing) : string.Empty);
@@ -110,6 +110,6 @@ internal sealed class ChatMessageListItem : MessageRow
         AttachmentCanRevokeAccess = hasAttachment && MainWindowPresentation.CanRevokeAttachmentAccess(attachment!);
         AttachmentHasLocalCopy = hasAttachment &&
                                  (attachment!.LocalBlobAvailable ||
-                                  !string.IsNullOrWhiteSpace(attachment.LocalSavedPath));
+                                  !string.IsNullOrWhiteSpace(attachment.LocalCopyPath));
     }
 }

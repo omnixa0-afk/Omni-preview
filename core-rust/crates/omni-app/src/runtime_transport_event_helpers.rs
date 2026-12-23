@@ -46,6 +46,45 @@ static ATTACHMENT_REORDER_BUFFERS: OnceLock<Mutex<HashMap<String, BTreeMap<i64, 
 static ATTACHMENT_RECEIVE_WRITERS: OnceLock<
     Mutex<HashMap<String, SharedAttachmentReceiveWriter>>,
 > = OnceLock::new();
+
+type AttachmentReceiveControls = HashMap<(String, String), std::sync::Weak<AttachmentReceiveControl>>;
+static ATTACHMENT_RECEIVE_CONTROLS: OnceLock<Mutex<AttachmentReceiveControls>> = OnceLock::new();
+
+/// Shared by all streams of one transfer. Group pulls use the gate to serialize disk and DB
+/// changes with the receiver's commands. A 1:1 transfer already takes the session lock for those.
+pub(crate) struct AttachmentReceiveControl {
+    pub(crate) gate: Mutex<()>,
+    pub(crate) stop: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+pub(crate) fn attachment_send_worker_is_running(db_path: &str, transfer_id: &str) -> bool {
+    ATTACHMENT_SEND_WORKERS_IN_FLIGHT.get_or_init(Mutex::default).lock().unwrap()
+        .contains_key(&format!("{db_path}::{transfer_id}"))
+}
+
+#[cfg(test)]
+pub(crate) fn attachment_send_worker_plays_from(db_path: &str, transfer_id: &str) -> Option<u64> {
+    ATTACHMENT_SEND_WORKERS_IN_FLIGHT.get_or_init(Mutex::default).lock().unwrap()
+        .get(&format!("{db_path}::{transfer_id}"))
+        .and_then(|worker| worker.play_from())
+}
+
+pub(crate) fn attachment_receive_control(db_path: &str, transfer_id: &str) -> Arc<AttachmentReceiveControl> {
+    let mut controls = ATTACHMENT_RECEIVE_CONTROLS.get_or_init(Mutex::default)
+        .lock().unwrap_or_else(|poison| poison.into_inner());
+    controls.retain(|_, control| control.strong_count() > 0);
+    let key = (db_path.to_string(), transfer_id.to_string());
+    if let Some(control) = controls.get(&key).and_then(std::sync::Weak::upgrade) {
+        return control;
+    }
+    let control = Arc::new(AttachmentReceiveControl {
+        gate: Mutex::new(()),
+        stop: tokio::sync::watch::Sender::new(false),
+    });
+    controls.insert(key, Arc::downgrade(&control));
+    control
+}
 // In-flight attachment SEND workers, keyed `{db_path}::{transfer_id}`. A duplicated/replayed
 // download request must NOT spawn a second sender for a transfer already streaming: that sends the
 // whole file twice (2x data + CPU) and starves the sender's UI thread. See
@@ -66,6 +105,8 @@ pub(crate) struct AttachmentSendWorker {
     write_blocked_since_ms: std::sync::atomic::AtomicI64,
     /// The dialog that asked: workers are counted per requester.
     requester: String,
+    /// The byte the receiver plays the file from now, plus one; 0 — it said none.
+    play_from: std::sync::atomic::AtomicI64,
 }
 
 /// How many send workers one requesting dialog may have in flight, and one profile in all. Each is a
@@ -87,6 +128,12 @@ impl AttachmentSendWorker {
     /// A newer request for the transfer took over: this worker stops at its next chunk.
     pub(crate) fn superseded(&self) -> bool {
         self.superseded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Where the receiver plays the file from, once it said so to this running stream.
+    pub(crate) fn play_from(&self) -> Option<u64> {
+        let byte = self.play_from.load(std::sync::atomic::Ordering::Relaxed);
+        (byte > 0).then(|| byte as u64 - 1)
     }
 
     fn stuck(&self, now_unix_ms: i64) -> bool {
@@ -384,6 +431,18 @@ pub(crate) fn clear_public_profile_syncs_for_profile(db_path: &str) {
 }
 
 pub(crate) fn clear_attachment_buffers_for_profile(db_path: &str) {
+    let mut controls = ATTACHMENT_RECEIVE_CONTROLS.get_or_init(Mutex::default)
+        .lock().unwrap_or_else(|poison| poison.into_inner());
+    controls.retain(|(db, _), control| {
+        if db != db_path {
+            return true;
+        }
+        if let Some(control) = control.upgrade() {
+            control.stop.send_replace(true);
+        }
+        false
+    });
+    drop(controls);
     let prefix = format!("{db_path}::");
     if let Ok(mut registry) = ATTACHMENT_REORDER_BUFFERS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -429,6 +488,8 @@ pub(crate) struct AttachmentReceiveWriter {
     pub(crate) block_leaves: std::collections::BTreeMap<u64, Vec<omni_crypto::ContentHash>>,
     /// Blocks closed since the last checkpoint: into the map once their data is synced.
     pub(crate) unsaved_blocks: Vec<(u64, omni_crypto::ContentHash)>,
+    /// The leaf written last: where the stream is, for a player waiting for the next ones.
+    pub(crate) last_leaf: Option<u64>,
 }
 
 impl AttachmentReceiveWriter {
@@ -439,7 +500,7 @@ impl AttachmentReceiveWriter {
 }
 
 /// The per-transfer writer, shared. One transfer has ONE temp file, ONE block map and ONE set of open
-/// blocks, so every chunk of that transfer must go through the same state no matter which carrier
+/// blocks, so every chunk of that transfer must go through the same state no matter which transport
 /// thread delivered it.
 ///
 /// This used to be take-out-of-the-registry / put-it-back, which is only safe while exactly one
@@ -641,6 +702,18 @@ pub(crate) fn reserve_attachment_send_worker(
     transfer_id: &str,
     requester_dialog_key: &str,
 ) -> Option<Arc<AttachmentSendWorker>> {
+    reserve_attachment_send_worker_over(db_path, transfer_id, requester_dialog_key, false)
+}
+
+/// As above; with `take_over`, a stream the same requester has running for the transfer ends at its
+/// next chunk and this one goes instead: its player jumped, and a group's stream carries no more than
+/// the blocks it was opened for.
+pub(crate) fn reserve_attachment_send_worker_over(
+    db_path: &str,
+    transfer_id: &str,
+    requester_dialog_key: &str,
+    take_over: bool,
+) -> Option<Arc<AttachmentSendWorker>> {
     let key = format!("{db_path}::{transfer_id}");
     let worker = Arc::new(AttachmentSendWorker { requester: requester_dialog_key.to_string(), ..Default::default() });
     let Ok(mut registry) = ATTACHMENT_SEND_WORKERS_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
@@ -660,17 +733,38 @@ pub(crate) fn reserve_attachment_send_worker(
         }
     }
     if let Some(running) = registry.get(&key) {
-        if !running.stuck(current_unix_ms()) {
+        let stuck = running.stuck(current_unix_ms());
+        if !stuck && !(take_over && running.requester == requester_dialog_key) {
             return None;
         }
         running.superseded.store(true, std::sync::atomic::Ordering::Relaxed);
-        omni_app_trace_log(
-            "attachment/send-worker",
-            &format!("transfer={transfer_id} its write is stuck: superseded by the new request"),
-        );
+        if stuck {
+            omni_app_trace_log(
+                "attachment/send-worker",
+                &format!("transfer={transfer_id} its write is stuck: superseded by the new request"),
+            );
+        }
     }
     registry.insert(key, Arc::clone(&worker));
     Some(worker)
+}
+
+/// The receiver plays the file and jumped: the stream already sending it goes on from there
+/// (docs/decisions/media-messages.md §7). `false` when none runs for `requester_dialog_key`, or it is
+/// stuck — the request is served as a new one.
+pub(crate) fn steer_attachment_send_worker(db_path: &str, transfer_id: &str, requester_dialog_key: &str, play_from: i64) -> bool {
+    let Ok(registry) = ATTACHMENT_SEND_WORKERS_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new())).lock() else {
+        return false;
+    };
+    let Some(running) = registry
+        .get(&format!("{db_path}::{transfer_id}"))
+        .filter(|running| running.requester == requester_dialog_key && !running.stuck(current_unix_ms()))
+    else {
+        return false;
+    };
+    running.play_from.store(play_from.clamp(0, i64::MAX - 1) + 1, std::sync::atomic::Ordering::Relaxed);
+    omni_app_trace_log("attachment/send-worker", &format!("transfer={transfer_id} plays from {play_from}"));
+    true
 }
 
 /// Release the in-flight slot once a send worker has finished (success or failure), so a later
@@ -766,6 +860,7 @@ pub(crate) fn record_inbound_message_event(
     message_id: &str,
     body: &str,
 ) {
+    crate::app_notifications::note_message(db_path, dialog_key, message_id);
     record_core_event(
         db_path,
         CoreEvent::InboundMessage {
@@ -837,7 +932,7 @@ mod attachment_send_worker_dedup_tests {
         let tid = "transfer-dedup-1";
         // First reservation for a transfer succeeds.
         let first = super::reserve_attachment_send_worker(db, tid, "dialog:dedup").unwrap();
-        // A concurrent duplicate (e.g. the same request re-delivered over a second carrier) is
+        // A concurrent duplicate (e.g. the same request re-delivered over a second transport) is
         // rejected while the first worker is still in flight - and while its write is blocked
         // briefly (back-pressure on a live link).
         assert!(super::reserve_attachment_send_worker(db, tid, "dialog:dedup").is_none());

@@ -47,6 +47,37 @@ fn clear_media_open_copies(db_path: &Path) {
     }
 }
 
+/// Room is short: the copies older than `kept_for` go now, not at the profile's stop. Returns how many.
+pub(crate) fn remove_old_open_copies(db_path: &Path, kept_for: std::time::Duration) -> usize {
+    let Some(entries) = media_open_copies_dir(db_path).and_then(|dir| fs::read_dir(dir).ok()) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry.metadata().and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age > kept_for)
+        })
+        .filter(|entry| {
+            let path = entry.path();
+            // One still open in a program does not go; it goes next time.
+            if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }.is_ok()
+        })
+        .count()
+}
+
+fn read_bounded(input: impl std::io::Read, most: i64) -> OmniResult<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    input
+        .take(most as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| OmniError::Storage(format!("failed to read the recording: {error}")))?;
+    if bytes.len() as i64 > most {
+        return Err(OmniError::InvalidInput("the recording is too large".to_string()));
+    }
+    Ok(bytes)
+}
+
 impl OmniApp {
     /// A recording from the shell (Opus packets, each with its length ahead, and the outline it drew)
     /// into a file; nothing of it is on the disk before this.
@@ -74,6 +105,39 @@ impl OmniApp {
         };
         let _ = self.ensure_runtime_profile_active("stage_video_note_recording")?;
         let path = self.storage.stage_video_note_recording(&decode(video_b64)?, &decode(preview_b64)?)?;
+        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
+    }
+
+    /// A file with no path of its own (a phone gives a descriptor) into our store, to be sent from there:
+    /// any size, read as a stream.
+    pub fn stage_outgoing_file(&self, input: impl std::io::Read) -> OmniResult<VoiceRecordingStaged> {
+        let _ = self.ensure_runtime_profile_active("stage_outgoing_file")?;
+        let (path, _) = self.storage.stage_outgoing_file(input)?;
+        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
+    }
+
+    /// A voice message the phone's own recorder wrote (Ogg/Opus), with the outline the shell drew.
+    pub fn stage_voice_file(&self, input: impl std::io::Read, waveform_b64: &str) -> OmniResult<VoiceRecordingStaged> {
+        use base64::Engine as _;
+        let _ = self.ensure_runtime_profile_active("stage_voice_file")?;
+        let waveform = base64::engine::general_purpose::STANDARD
+            .decode(waveform_b64)
+            .map_err(|_| OmniError::InvalidInput("the outline is not base64".to_string()))?;
+        let bytes = read_bounded(input, omni_storage::voice::VOICE_RECEIVED_MAX_BYTES)?;
+        let packets = omni_storage::voice::read_voice_ogg(&bytes)?.packets;
+        let path = self.storage.stage_voice_recording(&packets, &waveform)?;
+        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
+    }
+
+    /// A video message's recording (MP4) with its first frame's small JPEG.
+    pub fn stage_video_note_file(&self, input: impl std::io::Read, preview_b64: &str) -> OmniResult<VoiceRecordingStaged> {
+        use base64::Engine as _;
+        let _ = self.ensure_runtime_profile_active("stage_video_note_file")?;
+        let preview = base64::engine::general_purpose::STANDARD
+            .decode(preview_b64)
+            .map_err(|_| OmniError::InvalidInput("the preview is not base64".to_string()))?;
+        let bytes = read_bounded(input, omni_storage::video_note::VIDEO_NOTE_RECEIVED_MAX_BYTES)?;
+        let path = self.storage.stage_video_note_recording(&bytes, &preview)?;
         Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
     }
 

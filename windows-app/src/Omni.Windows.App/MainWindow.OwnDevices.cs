@@ -50,21 +50,21 @@ public sealed partial class MainWindow
             .Select(device => new RevokedDeviceRow(
                 device.DeviceId,
                 device.DeviceLabel,
-                device.RevokedAtUnixMs is long at ? $"отозвано {MainWindowPresentation.FormatMessageTime(at)}" : "отозвано"))
+                device.RevokedAtUnixMs is long at ? Loc.F("отозвано {0}", MainWindowPresentation.FormatMessageTime(at)) : Loc.T("отозвано")))
             .ToList();
         SettingsRevokedDevicesList.ItemsSource = revoked;
-        SettingsRevokedDevicesHeaderTextBlock.Text = $"Отозванные ({revoked.Count})";
+        SettingsRevokedDevicesHeaderTextBlock.Text = Loc.F("Отозванные ({0})", revoked.Count);
         SettingsRevokedDevicesExpander.Visibility = revoked.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         int others = devices.Count(device => !device.IsThisDevice && !device.Revoked);
         List<OwnDeviceView> added = devices.Where(device => device.IsNew).ToList();
         SettingsNewDeviceInfoBar.IsOpen = added.Count > 0;
         SettingsNewDeviceInfoBar.Message = added.Count > 0
-            ? $"{string.Join(", ", added.Select(device => $"«{device.DeviceLabel}»"))}. Если это не вы — отзовите: устройство сотрёт свой профиль, как только выйдет в сеть."
+            ? Loc.F("{0}. Если это не вы — отзовите: устройство сотрёт свой профиль, как только выйдет в сеть.", string.Join(", ", added.Select(device => $"«{device.DeviceLabel}»")))
             : string.Empty;
         SettingsDevicesSummaryTextBlock.Text = others == 0
-            ? "В аккаунте только это устройство. Чтобы добавить другое, скопируйте на него папку профиля."
-            : "Отозванное устройство стирает свой профиль, как только выходит в сеть.";
+            ? Loc.T("В аккаунте только это устройство. Чтобы добавить другое, скопируйте на него папку профиля.")
+            : Loc.T("Отозванное устройство стирает свой профиль, как только выходит в сеть.");
         UpdateNewDevicesBadge(added);
     }
 
@@ -137,10 +137,10 @@ public sealed partial class MainWindow
     private void UpdateNewDevicesBadge(IReadOnlyList<OwnDeviceView> added)
     {
         string tip = added.Count == 0
-            ? "Настройки"
+            ? Loc.T("Настройки")
             : added.Count == 1
-                ? $"Настройки — в аккаунте новое устройство «{added[0].DeviceLabel}». Это вы? Проверьте в «Устройства»."
-                : $"Настройки — в аккаунте новые устройства ({added.Count}): {string.Join(", ", added.Select(device => $"«{device.DeviceLabel}»"))}. Проверьте в «Устройства».";
+                ? Loc.F("Настройки — в аккаунте новое устройство «{0}». Это вы? Проверьте в «Устройства».", added[0].DeviceLabel)
+                : Loc.F("Настройки — в аккаунте новые устройства ({0}): {1}. Проверьте в «Устройства».", added.Count, string.Join(", ", added.Select(device => $"«{device.DeviceLabel}»")));
         if (SettingsNavigationItem.InfoBadge is InfoBadge shown && shown.Value == added.Count)
         {
             return;
@@ -162,7 +162,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsDevicesStatusTextBlock.Text = $"Не удалось сохранить: {NormalizeUserError(ex)}";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Не удалось сохранить: {0}", NormalizeUserError(ex));
         }
 
         RenderOwnDevicesSettings();
@@ -206,7 +206,7 @@ public sealed partial class MainWindow
             return false;
         }
 
-        const string message = "Аккаунт отозвал это устройство: профиль стёрт. Создайте профиль или восстановитесь по фразе.";
+        string message = Loc.T("Аккаунт отозвал это устройство: профиль стёрт. Создайте профиль или восстановитесь по фразе.");
         try
         {
             ReturnToInitialShellAfterProfileExit(message);
@@ -222,7 +222,7 @@ public sealed partial class MainWindow
     private static OwnDeviceRow DescribeOwnDevice(OwnDeviceView device) => new(
         device.DeviceId,
         device.DeviceLabel,
-        device.IsThisDevice ? "Это устройство" : device.Online ? "В сети" : "Не в сети",
+        device.IsThisDevice ? Loc.T("Это устройство") : device.Online ? Loc.T("В сети") : Loc.T("Не в сети"),
         device.IsNew ? Visibility.Visible : Visibility.Collapsed,
         // Only another device that has not been taken back can be revoked.
         device.IsThisDevice ? Visibility.Collapsed : Visibility.Visible);
@@ -249,7 +249,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsDevicesStatusTextBlock.Text = $"Не удалось убрать из списка: {NormalizeUserError(ex)}";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Не удалось убрать из списка: {0}", NormalizeUserError(ex));
         }
 
         RenderOwnDevicesSettings();
@@ -266,19 +266,19 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsDevicesStatusTextBlock.Text = $"Не удалось получить список устройств: {NormalizeUserError(ex)}";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Не удалось получить список устройств: {0}", NormalizeUserError(ex));
             return;
         }
 
         StackPanel content = new() { Spacing = 12 };
         content.Children.Add(new TextBlock
         {
-            Text = "Аккаунт перейдёт на новый ключ. Omni-ID, контакты и переписка сохранятся, а вор со старым ключом больше не сможет ни выдать себе устройство, ни отозвать ваши.",
+            Text = Loc.T("Аккаунт перейдёт на новый ключ. Omni-ID, контакты и переписка сохранятся, а вор со старым ключом больше не сможет ни выдать себе устройство, ни отозвать ваши."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         content.Children.Add(new TextBlock
         {
-            Text = "Оставьте только те устройства, которым доверяете. Остальные будут исключены из аккаунта — им ничего не сообщается. Это устройство остаётся всегда.",
+            Text = Loc.T("Оставьте только те устройства, которым доверяете. Остальные будут исключены из аккаунта — им ничего не сообщается. Это устройство остаётся всегда."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         List<(CheckBox Box, string DeviceId)> choices = new();
@@ -294,14 +294,14 @@ public sealed partial class MainWindow
         {
             content.Children.Add(new TextBlock
             {
-                Text = "Других устройств в аккаунте нет.",
+                Text = Loc.T("Других устройств в аккаунте нет."),
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
         }
 
         TextBox phraseBox = new()
         {
-            PlaceholderText = "Фраза восстановления (нужна, только если профиль скопирован с другого компьютера)",
+            PlaceholderText = Loc.T("Фраза восстановления (нужна, только если профиль скопирован с другого компьютера)"),
             TextWrapping = TextWrapping.Wrap,
             AcceptsReturn = false,
         };
@@ -309,16 +309,16 @@ public sealed partial class MainWindow
         PasswordBox? passwordBox = null;
         if (currentPasswordProtectionSummary?.Enabled == true)
         {
-            passwordBox = new PasswordBox { PlaceholderText = "Пароль профиля" };
+            passwordBox = new PasswordBox { PlaceholderText = Loc.T("Пароль профиля") };
             content.Children.Add(passwordBox);
         }
 
         ContentDialog dialog = new()
         {
-            Title = "Ключ аккаунта украден",
+            Title = Loc.T("Ключ аккаунта украден"),
             Content = content,
-            PrimaryButtonText = "Перейти на новый ключ",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Перейти на новый ключ"),
+            CloseButtonText = Loc.T("Отмена"),
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
         };
@@ -334,11 +334,11 @@ public sealed partial class MainWindow
         {
             AccountKeyMoveSummary summary = await Task.Run(() => rustBridge.MoveAccountToNewWorkingKey(keep, phrase, password));
             SettingsDevicesStatusTextBlock.Text =
-                $"Аккаунт перенесён на новый ключ (версия {summary.NewWorkingKeyVersion}). Устройств в аккаунте: {summary.KeptDevices}.";
+                Loc.F("Аккаунт перенесён на новый ключ (версия {0}). Устройств в аккаунте: {1}.", summary.NewWorkingKeyVersion, summary.KeptDevices);
         }
         catch (Exception ex)
         {
-            SettingsDevicesStatusTextBlock.Text = $"Не удалось перейти на новый ключ: {NormalizeUserError(ex)}";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Не удалось перейти на новый ключ: {0}", NormalizeUserError(ex));
         }
 
         RenderOwnDevicesSettings();
@@ -351,33 +351,33 @@ public sealed partial class MainWindow
         StackPanel content = new() { Spacing = 12 };
         content.Children.Add(new TextBlock
         {
-            Text = $"Устройство «{label}» будет исключено из аккаунта.",
+            Text = Loc.F("Устройство «{0}» будет исключено из аккаунта.", label),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         content.Children.Add(new TextBlock
         {
-            Text = "• Ваши остальные устройства и контакты перестанут слать ему сообщения и слушать его.\n"
-                 + "• Когда оно выйдет в сеть, оно СРАЗУ и безвозвратно сотрёт свой профиль.\n"
-                 + "• Отозвать можно только с устройства, у которого в этой папке есть ключ аккаунта.",
+            Text = Loc.T("• Ваши остальные устройства и контакты перестанут слать ему сообщения и слушать его.\n")
+                 + Loc.T("• Когда оно выйдет в сеть, оно СРАЗУ и безвозвратно сотрёт свой профиль.\n")
+                 + Loc.T("• Отозвать можно только с устройства, у которого в этой папке есть ключ аккаунта."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         // V-17 (review 2026-10-18), an accepted risk said out loud: a revocation is signed by the
         // account key, and a stolen device keeps it.
         content.Children.Add(new TextBlock
         {
-            Text = "Если устройство украдено, одного отзыва мало: на нём остался ключ аккаунта, а с ним можно "
-                 + "отзывать ваши устройства и открывать ваши резервные копии. Тогда после отзыва нажмите "
-                 + "«Сменить ключ…» в разделе «Ключ аккаунта украден» — понадобится фраза восстановления.",
+            Text = Loc.T("Если устройство украдено, одного отзыва мало: на нём остался ключ аккаунта, а с ним можно ")
+                 + Loc.T("отзывать ваши устройства и открывать ваши резервные копии. Тогда после отзыва нажмите ")
+                 + Loc.T("«Сменить ключ…» в разделе «Ключ аккаунта украден» — понадобится фраза восстановления."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         // A folder under a password keeps the account key under it: the password signs this one act.
         PasswordBox? passwordBox = null;
         if (currentPasswordProtectionSummary?.Enabled == true)
         {
-            passwordBox = new PasswordBox { PlaceholderText = "Пароль профиля" };
+            passwordBox = new PasswordBox { PlaceholderText = Loc.T("Пароль профиля") };
             content.Children.Add(new TextBlock
             {
-                Text = "Профиль защищён паролем — он нужен, чтобы подписать отзыв.",
+                Text = Loc.T("Профиль защищён паролем — он нужен, чтобы подписать отзыв."),
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
             content.Children.Add(passwordBox);
@@ -385,10 +385,10 @@ public sealed partial class MainWindow
 
         ContentDialog dialog = new()
         {
-            Title = "Отозвать устройство",
+            Title = Loc.T("Отозвать устройство"),
             Content = content,
-            PrimaryButtonText = "Отозвать",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Отозвать"),
+            CloseButtonText = Loc.T("Отмена"),
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
         };
@@ -401,11 +401,11 @@ public sealed partial class MainWindow
         {
             string? password = passwordBox?.Password;
             await Task.Run(() => rustBridge.RevokeOwnDevice(deviceId, password));
-            SettingsDevicesStatusTextBlock.Text = $"Устройство «{label}» отозвано.";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Устройство «{0}» отозвано.", label);
         }
         catch (Exception ex)
         {
-            SettingsDevicesStatusTextBlock.Text = $"Не удалось отозвать устройство: {NormalizeUserError(ex)}";
+            SettingsDevicesStatusTextBlock.Text = Loc.F("Не удалось отозвать устройство: {0}", NormalizeUserError(ex));
         }
 
         RenderOwnDevicesSettings();

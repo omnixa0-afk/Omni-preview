@@ -5,7 +5,8 @@
 .DESCRIPTION
     0. Checks the dependencies (scripts/check-dependencies.ps1 -Release); a finding stops the release.
     1. Publishes the single-file standalone build (win-x64-standalone profile).
-    2. Copies the exe to dist\Omni.exe and writes dist\SHA256SUMS.txt.
+    2. Generates dist\THIRD_PARTY_NOTICES.txt; a component without a license text stops the release.
+    3. Copies the exe and omni\LICENSE to dist (Omni.exe, LICENSE.txt) and writes dist\SHA256SUMS.txt.
 
 .PARAMETER TargetDir
     Cargo's target directory for the release core. Outside the source tree by default, so the release
@@ -49,8 +50,30 @@ $exe = Join-Path $publishDir 'Omni.exe'
 if (-not (Test-Path $exe)) { throw "Published exe not found: $exe" }
 
 New-Item -ItemType Directory -Force $dist | Out-Null
+
+# Third-party notices (scripts/generate-third-party-notices.ps1). Generated after publish so the
+# shell's project.assets.json exists; a component without license text fails the release. The
+# closure must match the publish: OmniDevTools adds omni-ffi/dev-tools to the core build.
+$notices = Join-Path $dist 'THIRD_PARTY_NOTICES.txt'
+$cargoFeatures = @()
+if ($env:OmniDevTools -eq 'true') { $cargoFeatures += 'omni-ffi/dev-tools' }
+$generatorArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    (Join-Path $PSScriptRoot 'generate-third-party-notices.ps1'), '-Output', $notices)
+if ($cargoFeatures.Count -gt 0) { $generatorArgs += @('-CargoFeatures', ($cargoFeatures -join ',')) }
+$publishDeps = @(Get-ChildItem (Join-Path $app 'obj') -Recurse -Filter 'Omni.deps.json' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match '\\Release\\' -and $_.FullName -match '\\win-x64\\' } |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+if ($publishDeps) { $generatorArgs += @('-PublishDeps', $publishDeps.FullName) }
+& powershell @generatorArgs
+if ($LASTEXITCODE -ne 0) { throw "third-party notices generation failed ($LASTEXITCODE)" }
+
 Copy-Item $exe (Join-Path $dist 'Omni.exe') -Force
-$hash = (Get-FileHash (Join-Path $dist 'Omni.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-[System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), "$hash  Omni.exe`n")
+Copy-Item (Join-Path $repo 'LICENSE') (Join-Path $dist 'LICENSE.txt') -Force
+$exeHash = (Get-FileHash (Join-Path $dist 'Omni.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+$noticesHash = (Get-FileHash $notices -Algorithm SHA256).Hash.ToLowerInvariant()
+$licenseHash = (Get-FileHash (Join-Path $dist 'LICENSE.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText((Join-Path $dist 'SHA256SUMS.txt'), "$exeHash  Omni.exe`n$noticesHash  THIRD_PARTY_NOTICES.txt`n$licenseHash  LICENSE.txt`n")
 Write-Host ''
-Write-Host "dist\Omni.exe  sha256 $hash" -ForegroundColor Green
+Write-Host "dist\Omni.exe  sha256 $exeHash" -ForegroundColor Green
+Write-Host "dist\THIRD_PARTY_NOTICES.txt  sha256 $noticesHash" -ForegroundColor Green
+Write-Host "dist\LICENSE.txt  sha256 $licenseHash" -ForegroundColor Green

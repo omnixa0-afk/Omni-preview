@@ -156,22 +156,22 @@ public sealed partial class MainWindow
             else if (TryGetDhtStatus() is { Enabled: false })
             {
                 SettingsDhtEntryNodeStatusTextBlock.Text =
-                    "Включите Mainline в списке выше — без него движок не запускается, и точка входа не работает.";
+                    Loc.T("Включите Mainline в списке выше — без него движок не запускается, и точка входа не работает.");
             }
             else if (!DhtHelperLaunchable())
             {
                 SettingsDhtEntryNodeStatusTextBlock.Text =
-                    "DHT-хелпер недоступен (ни рядом файлом, ни через self-exec) — точка входа не поднимется.";
+                    Loc.T("DHT-хелпер недоступен (ни рядом файлом, ни через self-exec) — точка входа не поднимется.");
             }
             else if (hasEndpoint)
             {
                 SettingsDhtEntryNodeStatusTextBlock.Text =
-                    "Ваш узел — точка входа сегмента. Адрес ниже раздайте; после перезапуска порт может смениться.";
+                    Loc.T("Ваш узел — точка входа сегмента. Адрес ниже раздайте; после перезапуска порт может смениться.");
             }
             else
             {
                 SettingsDhtEntryNodeStatusTextBlock.Text =
-                    "Поднимаем точку входа — адрес появится через несколько секунд. Если не появится, роутер не пробросил порт (UPnP выключен или провайдерская сеть).";
+                    Loc.T("Поднимаем точку входа — адрес появится через несколько секунд. Если не появится, роутер не пробросил порт (UPnP выключен или провайдерская сеть).");
             }
         }
         catch (Exception)
@@ -193,7 +193,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsDhtEntryNodeStatusTextBlock.Text = $"Не удалось изменить: {ex.Message}";
+            SettingsDhtEntryNodeStatusTextBlock.Text = Loc.F("Не удалось изменить: {0}", ex.Message);
             suppressDhtEntryNodeToggle = true;
             SettingsDhtEntryNodeToggle.IsOn = !SettingsDhtEntryNodeToggle.IsOn;
             suppressDhtEntryNodeToggle = false;
@@ -216,7 +216,7 @@ public sealed partial class MainWindow
         package.SetText(endpoint);
         global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
         SettingsDhtEntryNodeStatusTextBlock.Text =
-            "Адрес скопирован — друг добавит его у себя в «Узлы входа в рой».";
+            Loc.T("Адрес скопирован — друг добавит его у себя в «Узлы входа в рой».");
     }
 
     private void RefreshDhtBootstrap()
@@ -238,7 +238,7 @@ public sealed partial class MainWindow
         {
             list.Children.Add(new TextBlock
             {
-                Text = "Список пуст — DHT входит в рой через глобальные роутеры (недоступны в изолированном сегменте).",
+                Text = Loc.T("Список пуст — DHT входит в рой через глобальные роутеры (недоступны в изолированном сегменте)."),
                 Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
@@ -266,7 +266,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(label, 0);
         grid.Children.Add(label);
 
-        var remove = new Button { Content = "Удалить", VerticalAlignment = VerticalAlignment.Center };
+        var remove = new Button { Content = Loc.T("Удалить"), VerticalAlignment = VerticalAlignment.Center };
         remove.Click += (_, _) => RemoveDhtBootstrapNode(address);
         Grid.SetColumn(remove, 1);
         grid.Children.Add(remove);
@@ -283,7 +283,7 @@ public sealed partial class MainWindow
         string addr = (SettingsDhtBootstrapAddressTextBox.Text ?? string.Empty).Trim();
         if (addr.Length == 0)
         {
-            SettingsDhtBootstrapStatusTextBlock.Text = "Введите адрес DHT-узла внутри сегмента: ip:порт.";
+            SettingsDhtBootstrapStatusTextBlock.Text = Loc.T("Введите адрес DHT-узла внутри сегмента: ip:порт.");
             return;
         }
 
@@ -292,11 +292,11 @@ public sealed partial class MainWindow
             rustBridge.AddDhtBootstrapNode(addr);
             SettingsDhtBootstrapAddressTextBox.Text = string.Empty;
             SettingsDhtBootstrapStatusTextBlock.Text =
-                "Узел добавлен. Вступит в силу при следующем запуске профиля.";
+                Loc.T("Узел добавлен. Вступит в силу при следующем запуске профиля.");
         }
         catch (Exception ex)
         {
-            SettingsDhtBootstrapStatusTextBlock.Text = $"Не удалось добавить: {ex.Message}";
+            SettingsDhtBootstrapStatusTextBlock.Text = Loc.F("Не удалось добавить: {0}", ex.Message);
         }
 
         RefreshDhtBootstrap();
@@ -307,11 +307,11 @@ public sealed partial class MainWindow
         try
         {
             rustBridge.RemoveDhtBootstrapNode(address);
-            SettingsDhtBootstrapStatusTextBlock.Text = "Узел удалён.";
+            SettingsDhtBootstrapStatusTextBlock.Text = Loc.T("Узел удалён.");
         }
         catch (Exception ex)
         {
-            SettingsDhtBootstrapStatusTextBlock.Text = $"Не удалось удалить: {ex.Message}";
+            SettingsDhtBootstrapStatusTextBlock.Text = Loc.F("Не удалось удалить: {0}", ex.Message);
         }
 
         RefreshDhtBootstrap();
@@ -328,11 +328,11 @@ public sealed partial class MainWindow
             package.SetText(token);
             global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
             SettingsDhtBootstrapBundleStatusTextBlock.Text =
-                "Список скопирован как токен om3dhtboot:. Опубликуйте его внутри сегмента — импортировать сможет кто угодно.";
+                Loc.T("Список скопирован как токен om3dhtboot:. Опубликуйте его внутри сегмента — импортировать сможет кто угодно.");
         }
         catch (Exception ex)
         {
-            SettingsDhtBootstrapBundleStatusTextBlock.Text = $"Не удалось экспортировать: {ex.Message}";
+            SettingsDhtBootstrapBundleStatusTextBlock.Text = Loc.F("Не удалось экспортировать: {0}", ex.Message);
         }
     }
 
@@ -342,7 +342,7 @@ public sealed partial class MainWindow
         string token = (SettingsDhtBootstrapBundleTextBox.Text ?? string.Empty).Trim();
         if (token.Length == 0)
         {
-            SettingsDhtBootstrapBundleStatusTextBlock.Text = "Вставьте токен om3dhtboot:… для импорта.";
+            SettingsDhtBootstrapBundleStatusTextBlock.Text = Loc.T("Вставьте токен om3dhtboot:… для импорта.");
             return;
         }
 
@@ -351,12 +351,12 @@ public sealed partial class MainWindow
             long added = rustBridge.ImportDhtBootstrapBundle(token);
             SettingsDhtBootstrapBundleTextBox.Text = string.Empty;
             SettingsDhtBootstrapBundleStatusTextBlock.Text = added > 0
-                ? $"Импортировано новых узлов: {added}."
-                : "Все узлы из бандла уже были в списке.";
+                ? Loc.F("Импортировано новых узлов: {0}.", added)
+                : Loc.T("Все узлы из бандла уже были в списке.");
         }
         catch (Exception ex)
         {
-            SettingsDhtBootstrapBundleStatusTextBlock.Text = $"Не удалось импортировать: {ex.Message}";
+            SettingsDhtBootstrapBundleStatusTextBlock.Text = Loc.F("Не удалось импортировать: {0}", ex.Message);
         }
 
         RefreshDhtBootstrap();
@@ -465,11 +465,11 @@ public sealed partial class MainWindow
         }
 
         SettingsDhtRendezvousStatusTextBlock.Text =
-            !status.Enabled ? "⚪ Mainline выключен — включите его в списке выше, чтобы настройки ниже работали."
-            : !status.Running ? "🟡 Mainline запускается…"
+            !status.Enabled ? Loc.T("⚪ Mainline выключен — включите его в списке выше, чтобы настройки ниже работали.")
+            : !status.Running ? Loc.T("🟡 Mainline запускается…")
             : status.NodeCount <= 0 && status.EmptyForMs >= DhtBlockedAfterMs ? DhtBlockedStatus(status.WayIn, status.FriendProxy)
-            : status.NodeCount <= 0 ? "🟡 Подключаемся к рою Mainline…"
-            : $"🟢 Подключено к рою Mainline · {status.NodeCount} {NodesWord(status.NodeCount)}";
+            : status.NodeCount <= 0 ? Loc.T("🟡 Подключаемся к рою Mainline…")
+            : Loc.F("🟢 Подключено к рою Mainline · {0} {1}", status.NodeCount, NodesWord(status.NodeCount));
 
         // Immediate-apply also makes the entry-node public address appear without a manual refresh —
         // flip the status text from "поднимается…" to ready and show the shareable address live.
@@ -478,7 +478,7 @@ public sealed partial class MainWindow
             SettingsDhtEntryNodeAddressPanel.Visibility = Visibility.Visible;
             SettingsDhtEntryNodeAddressTextBlock.Text = status.EntryEndpoint;
             SettingsDhtEntryNodeStatusTextBlock.Text =
-                "🟢 Ваш узел — точка входа сегмента. Адрес ниже раздайте; после перезапуска порт может смениться.";
+                Loc.T("🟢 Ваш узел — точка входа сегмента. Адрес ниже раздайте; после перезапуска порт может смениться.");
         }
     }
 
@@ -486,12 +486,12 @@ public sealed partial class MainWindow
     /// friend's engine or the pkarr relays and says which way the last op went.
     private static string DhtBlockedStatus(string? wayIn, bool friendProxy) => wayIn switch
     {
-        "friend" => "🟡 Сеть не пропускает Mainline — в рой идём через друга (его узел ищет за нас).",
-        "pkarr relays" => "🟡 Сеть не пропускает Mainline — в рой идём через pkarr-relay (по HTTPS).",
-        "none" => "🟠 Сеть не пропускает Mainline, и обходы (через друга, через pkarr-relay) сейчас не отвечают. Поиск идёт через другие курьеры (ntfy, Nostr).",
+        "friend" => Loc.T("🟡 Сеть не пропускает Mainline — в рой идём через друга (его узел ищет за нас)."),
+        "pkarr relays" => Loc.T("🟡 Сеть не пропускает Mainline — в рой идём через pkarr-relay (по HTTPS)."),
+        "none" => Loc.T("🟠 Сеть не пропускает Mainline, и обходы (через друга, через pkarr-relay) сейчас не отвечают. Поиск идёт через другие курьеры (ntfy, Nostr)."),
         // Not tried yet: the way in is taken by the next search for a contact (every few minutes).
-        _ when friendProxy => "🟡 Сеть не пропускает Mainline — на связи друг, через которого можно ходить в рой; обход включится при следующем поиске контактов.",
-        _ => "🟠 Сеть не пропускает Mainline — ни один узел роя не отвечает. Обход через pkarr-relay включится при следующем поиске контактов; пока ищем через ntfy и Nostr.",
+        _ when friendProxy => Loc.T("🟡 Сеть не пропускает Mainline — на связи друг, через которого можно ходить в рой; обход включится при следующем поиске контактов."),
+        _ => Loc.T("🟠 Сеть не пропускает Mainline — ни один узел роя не отвечает. Обход через pkarr-relay включится при следующем поиске контактов; пока ищем через ntfy и Nostr."),
     };
 
     /// Russian plural for "узел" (1 узел / 2–4 узла / 5+ узлов, with the 11–14 exception).
@@ -501,14 +501,14 @@ public sealed partial class MainWindow
         long mod10 = count % 10;
         if (mod100 is >= 11 and <= 14)
         {
-            return "узлов";
+            return Loc.T("узлов");
         }
 
         return mod10 switch
         {
-            1 => "узел",
-            >= 2 and <= 4 => "узла",
-            _ => "узлов",
+            1 => Loc.T("узел"),
+            >= 2 and <= 4 => Loc.T("узла"),
+            _ => Loc.T("узлов"),
         };
     }
 
@@ -528,7 +528,7 @@ public sealed partial class MainWindow
             // Core not readable yet (still initializing / pre-sign-in). The card repopulates when the
             // Settings section is shown again — surface that instead of a blank line.
             SettingsRendezvousSegmentStatusTextBlock.Text =
-                "Список способов встречи появится после инициализации ядра.";
+                Loc.T("Список способов встречи появится после инициализации ядра.");
             return;
         }
 
@@ -573,8 +573,8 @@ public sealed partial class MainWindow
         }
 
         SettingsRendezvousSegmentStatusTextBlock.Text = local == 0
-            ? "Своего ящика в локальной сети нет — без внешнего интернета новых собеседников не встретить."
-            : $"Ящиков в локальной сети: {local} — встреча работает и без внешнего интернета.";
+            ? Loc.T("Своего ящика в локальной сети нет — без внешнего интернета новых собеседников не встретить.")
+            : Loc.F("Ящиков в локальной сети: {0} — встреча работает и без внешнего интернета.", local);
     }
 
     // Honest local status from the mesh connection state (no new probe). LAN neighbours are found by
@@ -583,7 +583,7 @@ public sealed partial class MainWindow
     private void UpdateLocalConnectivityStatus()
     {
         SettingsSegmentLocalStatusTextBlock.Text =
-            $"Сейчас этот узел: {BuildMeshNodeStatusText()}.";
+            Loc.F("Сейчас этот узел: {0}.", BuildMeshNodeStatusText());
     }
 
     // A provider reachable only inside the local segment: a private/loopback/link-local IP host or a
@@ -650,9 +650,9 @@ public sealed partial class MainWindow
 
         var controls = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         var mode = new ComboBox { MinWidth = 200 };
-        mode.Items.Add("Читать и публиковать");
-        mode.Items.Add("Только читать");
-        mode.Items.Add("Выключен");
+        mode.Items.Add(Loc.T("Читать и публиковать"));
+        mode.Items.Add(Loc.T("Только читать"));
+        mode.Items.Add(Loc.T("Выключен"));
         suppressProviderModeChange = true;
         mode.SelectedIndex = provider.Mode switch
         {
@@ -684,7 +684,7 @@ public sealed partial class MainWindow
         controls.Children.Add(mode);
         if (provider.Removable)
         {
-            var remove = new Button { Content = "Удалить", HorizontalAlignment = HorizontalAlignment.Right };
+            var remove = new Button { Content = Loc.T("Удалить"), HorizontalAlignment = HorizontalAlignment.Right };
             remove.Click += (_, _) => RemoveRendezvousProvider(id);
             controls.Children.Add(remove);
         }
@@ -714,10 +714,10 @@ public sealed partial class MainWindow
     // Who sees what, and what the courier is good at — the consequence of keeping it, not its protocol.
     private static string ProviderTradeOff(Core.RendezvousProviderDto provider) => provider.Kind switch
     {
-        "dht" => "Без владельца и лимитов. Ваш IP видят узлы роя, но не кого вы ищете. Контакт находится за 1–2 минуты",
-        "ntfy" => "Одна компания видит ваш IP и когда вы на связи. Мгновенно; 250 публикаций в сутки на роутер",
-        _ when provider.Pooled => "Реле видит ваш IP и часть контактов: каждую пару обслуживают 2–3 реле из шести. Мгновенно",
-        _ => "Реле видит ваш IP и всех, с кем вы встречаетесь через него. Мгновенно",
+        "dht" => Loc.T("Ничей, без лимитов. Находит контакт за 1–2 минуты"),
+        "ntfy" => Loc.T("Мгновенно. Сервис одной компании, видит ваш IP"),
+        _ when provider.Pooled => Loc.T("Мгновенно. Каждое реле видит ваш IP и часть контактов"),
+        _ => Loc.T("Мгновенно. Реле видит ваш IP и контакты, которых вы находите через него"),
     };
 
     // What the courier did last, in the user's terms.
@@ -725,26 +725,26 @@ public sealed partial class MainWindow
     {
         if (provider.Mode == "off")
         {
-            return "⚪ Выключен";
+            return Loc.T("⚪ Выключен");
         }
 
         string ago = provider.StatusAgeSecs is long secs ? $" · {AgoText(secs)}" : string.Empty;
         string detail = string.IsNullOrWhiteSpace(provider.StatusDetail) ? string.Empty : $": {provider.StatusDetail}";
         return provider.Status switch
         {
-            "ok" => $"🟢 Работает{ago}",
-            "quota" => $"🟠 Лимит на сегодня исчерпан — публикации идут через другие способы{ago}",
-            "cooling" => $"🟡 Пауза после сбоя, скоро попробуем снова{ago}",
-            "fail" => $"🔴 Не отвечает{detail}{ago}",
-            _ => "⚪ Ещё не использовался",
+            "ok" => Loc.F("🟢 Работает{0}", ago),
+            "quota" => Loc.F("🟠 Лимит на сегодня исчерпан — публикации идут через другие способы{0}", ago),
+            "cooling" => Loc.F("🟡 Пауза после сбоя, скоро попробуем снова{0}", ago),
+            "fail" => Loc.F("🔴 Не отвечает{0}{1}", detail, ago),
+            _ => Loc.T("⚪ Ещё не использовался"),
         };
     }
 
     private static string AgoText(long secs) => secs switch
     {
-        < 60 => "только что",
-        < 3600 => $"{secs / 60} мин назад",
-        _ => $"{secs / 3600} ч назад",
+        < 60 => Loc.T("только что"),
+        < 3600 => Loc.F("{0} мин назад", secs / 60),
+        _ => Loc.F("{0} ч назад", secs / 3600),
     };
 
     // Refresh each row's status line in place (the live poll).
@@ -763,9 +763,9 @@ public sealed partial class MainWindow
     // contributed (so a first contact on a restrictive network converges on a working shared set).
     private static string ProviderSourceLabel(string source) => source switch
     {
-        "base" => "по умолчанию",
-        "invite" => "из приглашения друга",
-        _ => "добавлен вами",
+        "base" => Loc.T("по умолчанию"),
+        "invite" => Loc.T("из приглашения друга"),
+        _ => Loc.T("добавлен вами"),
     };
 
     private void SetRendezvousProviderMode(long id, string mode)
@@ -775,14 +775,14 @@ public sealed partial class MainWindow
             rustBridge.SetRendezvousProviderMode(id, mode);
             SettingsProvidersStatusTextBlock.Text = mode switch
             {
-                "off" => "Выключено — уже не используется.",
-                "read" => "Теперь только ищем контакты через него, сами там не публикуемся.",
-                _ => "Включено — публикуемся и ищем контакты через него.",
+                "off" => Loc.T("Выключено — уже не используется."),
+                "read" => Loc.T("Теперь только ищем контакты через него, сами там не публикуемся."),
+                _ => Loc.T("Включено — публикуемся и ищем контакты через него."),
             };
         }
         catch (Exception ex)
         {
-            SettingsProvidersStatusTextBlock.Text = $"Не удалось изменить: {ex.Message}";
+            SettingsProvidersStatusTextBlock.Text = Loc.F("Не удалось изменить: {0}", ex.Message);
         }
 
         RefreshRendezvousProviders();
@@ -795,7 +795,7 @@ public sealed partial class MainWindow
         if (url.Length == 0)
         {
             SettingsProvidersStatusTextBlock.Text =
-                "Введите адрес: https://… для ntfy или wss://… для реле Nostr.";
+                Loc.T("Введите адрес: https://… для ntfy или wss://… для реле Nostr.");
             return;
         }
 
@@ -803,11 +803,11 @@ public sealed partial class MainWindow
         {
             rustBridge.AddRendezvousProvider(url);
             SettingsProviderUrlTextBox.Text = string.Empty;
-            SettingsProvidersStatusTextBlock.Text = "Добавлено и уже используется.";
+            SettingsProvidersStatusTextBlock.Text = Loc.T("Добавлено и уже используется.");
         }
         catch (Exception ex)
         {
-            SettingsProvidersStatusTextBlock.Text = $"Не удалось добавить: {ex.Message}";
+            SettingsProvidersStatusTextBlock.Text = Loc.F("Не удалось добавить: {0}", ex.Message);
         }
 
         RefreshRendezvousProviders();
@@ -818,11 +818,11 @@ public sealed partial class MainWindow
         try
         {
             rustBridge.RemoveRendezvousProvider(id);
-            SettingsProvidersStatusTextBlock.Text = "Удалено.";
+            SettingsProvidersStatusTextBlock.Text = Loc.T("Удалено.");
         }
         catch (Exception ex)
         {
-            SettingsProvidersStatusTextBlock.Text = $"Не удалось удалить: {ex.Message}";
+            SettingsProvidersStatusTextBlock.Text = Loc.F("Не удалось удалить: {0}", ex.Message);
         }
 
         RefreshRendezvousProviders();

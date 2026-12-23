@@ -332,8 +332,8 @@ fn call(slot: &Opened, cursor: &Arc<Mutex<tools::Cursor>>, params: &Value, cance
         _ => once(app, name, &args),
     };
     match outcome {
-        Ok(value) => json!({"content":[{"type":"text","text": text(&value)}], "isError": false}),
-        Err(error) => json!({"content":[{"type":"text","text": error}], "isError": true}),
+        Ok(value) => json!({"content":[{"type":"text","text": text(&in_words(value))}], "isError": false}),
+        Err(error) => json!({"content":[{"type":"text","text": omni_types::ui_text_russian(&error)}], "isError": true}),
     }
 }
 
@@ -341,6 +341,17 @@ fn text(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    }
+}
+
+/// The core keeps texts for people as template + values (`omni_types::ui_text`); an agent reads
+/// them as words — every such string in a tool's answer, however deep.
+fn in_words(value: Value) -> Value {
+    match value {
+        Value::String(s) if s.starts_with(omni_types::MARK) => Value::String(omni_types::ui_text_russian(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(in_words).collect()),
+        Value::Object(fields) => Value::Object(fields.into_iter().map(|(key, field)| (key, in_words(field))).collect()),
+        other => other,
     }
 }
 
@@ -404,6 +415,13 @@ pub(crate) fn files_command(app: &OmniApp, json: Value) -> Result<Value, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_reads_the_cores_texts_as_words_however_deep() {
+        let line = omni_types::ui_text("{0} в группе", &["Аня"]);
+        let answer = in_words(json!({"news": [{"text": line, "at": 1}], "name": "plain"}));
+        assert_eq!(answer, json!({"news": [{"text": "Аня в группе", "at": 1}], "name": "plain"}));
+    }
 
     /// A call that waits until cancelled (or 10 s) when its tool is `omni_wait`, else answers at once.
     fn fake_calls() -> Arc<Call> {

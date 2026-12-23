@@ -26,9 +26,11 @@ impl OmniApp {
                 Some(group_id) => line_is_of_my_account(&self.storage, group_id, message_id, &message.direction)?,
                 None => message.direction == ChatDirection::Outgoing,
             };
+        // Under the chat's key as it is now: what the other side is told is looked up by it.
+        let filed_under = self.stored_dialog_key(&message.dialog_key)?;
         // The tombstone first: nothing may bring the line back once the row is gone.
         let here = |storage: &Storage| {
-            storage.record_message_deletion(message_id, &message.dialog_key, now, for_everyone && group_id.is_none())?;
+            storage.record_message_deletion(message_id, &filed_under, now, for_everyone && group_id.is_none())?;
             storage.delete_message_here(message_id)
         };
         // In a group the others' deletion is queued with the deletion here, as one: a group keeps
@@ -44,6 +46,98 @@ impl OmniApp {
             return Ok(());
         }
         self.send_unsent_actions_now(&message.dialog_key)
+    }
+
+    /// Clears a chat on this device: every line up to `up_to_unix_ms` (`None`: up to now; «keep the last
+    /// months» names an earlier time), with its files and calls; the contact or the group stays. No
+    /// history brings the lines back. `for_both` in a 1:1 chat also asks the other side to clear its copy
+    /// — sent until it says it did; only its app carries it out (storage-growth.md §6.2). A group is
+    /// cleared here only. Returns how many lines went.
+    pub fn clear_chat_history(&self, dialog_key: &str, up_to_unix_ms: Option<i64>, for_both: bool) -> OmniResult<usize> {
+        let _ = self.ensure_runtime_profile_active("clear_chat_history")?;
+        let now = current_unix_ms();
+        let up_to = up_to_unix_ms.unwrap_or(now).min(now);
+        if up_to <= 0 {
+            return Err(OmniError::InvalidInput("the time to clear a chat up to must be positive".into()));
+        }
+        let chat_dialog_key = self.stored_dialog_key(dialog_key)?;
+        let account = account_of_chat(&self.storage, &chat_dialog_key)?;
+        let ask = for_both && account.is_some();
+        let cleared = self.storage.with_immediate_transaction("clear_chat_history", |storage| {
+            if ask {
+                storage.ask_chat_clear(&chat_dialog_key, up_to)?;
+            }
+            clear_chat_and_raise_horizon(storage, &chat_dialog_key, account.as_ref(), up_to)
+        })?;
+        crate::omni_app_trace_log("chat/clear", &format!("dialog={chat_dialog_key} up_to={up_to} lines={cleared} for_both={ask}"));
+        if ask {
+            self.send_unsent_actions_now(&chat_dialog_key)?;
+        }
+        Ok(cleared)
+    }
+
+    /// What [`Self::delete_chat_files`] would take: told in the question before it.
+    pub fn chat_files_summary(&self, dialog_key: &str, filter: omni_storage::ChatFilesFilter) -> OmniResult<omni_types::ChatFilesView> {
+        let _ = self.ensure_runtime_profile_active("chat_files_summary")?;
+        Ok(crate::app_retention::files_view(self.storage.chat_files_summary(&self.stored_dialog_key(dialog_key)?, filter)?))
+    }
+
+    /// Deletes a chat's files kept here; its messages stay. Returns how many messages lost their file.
+    pub fn delete_chat_files(&self, dialog_key: &str, filter: omni_storage::ChatFilesFilter) -> OmniResult<usize> {
+        let _ = self.ensure_runtime_profile_active("delete_chat_files")?;
+        let dialog_key = self.stored_dialog_key(dialog_key)?;
+        let deleted = self.storage.delete_chat_files_here(&dialog_key, filter, current_unix_ms())?;
+        crate::omni_app_trace_log("chat/files-deleted", &format!("dialog={dialog_key} files={deleted} filter={filter:?}"));
+        Ok(deleted)
+    }
+
+    /// The key a conversation's lines are stored under: a group's own, a contact's chat dialog.
+    pub(crate) fn stored_dialog_key(&self, dialog_key: &str) -> OmniResult<String> {
+        if dialog_key.starts_with(GROUP_DIALOG_PREFIX) {
+            return Ok(dialog_key.to_string());
+        }
+        self.storage.chat_dialog_key_for(dialog_key)
+    }
+
+    /// What the storage screen shows: the database, the files, every chat by size, the disk's free space.
+    pub fn storage_overview(&self) -> OmniResult<omni_types::StorageOverviewView> {
+        let _ = self.ensure_runtime_profile_active("storage_overview")?;
+        let summary = self.storage.storage_summary()?;
+        let retention = self.storage.retention_settings()?;
+        let mut chats: Vec<omni_types::ChatStorageView> = self
+            .storage
+            .chat_storage_usage()?
+            .into_iter()
+            .map(|chat| omni_types::ChatStorageView {
+                history_days: retention.chats.get(&chat.dialog_key).copied(),
+                dialog_key: chat.dialog_key,
+                lines: chat.lines,
+                text_bytes: chat.text_bytes,
+                attachments: chat.attachments,
+                media_bytes: chat.media_bytes,
+                voice_bytes: chat.voice_bytes,
+                file_bytes: chat.file_bytes,
+            })
+            .collect();
+        // An empty chat with a term of its own is listed too, or the term could not be seen or changed.
+        for (dialog_key, days) in &retention.chats {
+            if !chats.iter().any(|chat| &chat.dialog_key == dialog_key) {
+                chats.push(omni_types::ChatStorageView { dialog_key: dialog_key.clone(), history_days: Some(*days), ..Default::default() });
+            }
+        }
+        Ok(omni_types::StorageOverviewView {
+            database_bytes: summary.database_bytes,
+            attachments_folder_bytes: summary
+                .folders
+                .iter()
+                .find(|(name, _)| *name == "attachments")
+                .map_or(0, |(_, bytes)| *bytes),
+            disk_free_bytes: crate::app_disk_pressure::disk_space(&self.storage).map(|space| space.free_bytes),
+            disk_low: crate::app_disk_pressure::low_disk_free_bytes(&self.storage).is_some(),
+            chats,
+            history_days: retention.history_days,
+            files_days: retention.files_days,
+        })
     }
 
     /// Pins or unpins a message for the whole conversation.
@@ -71,11 +165,12 @@ impl OmniApp {
     /// A conversation's pins and recent deletions, for its open view.
     pub fn message_actions(&self, dialog_key: &str) -> OmniResult<omni_types::MessageActionsView> {
         let _ = self.ensure_runtime_profile_active("message_actions")?;
-        let dialog_key = if dialog_key.starts_with(GROUP_DIALOG_PREFIX) { dialog_key.to_string() } else { self.storage.chat_dialog_key_for(dialog_key)? };
+        let dialog_key = self.stored_dialog_key(dialog_key)?;
         Ok(omni_types::MessageActionsView {
             mark: self.storage.message_actions_mark()?.unwrap_or(0),
             pinned: self.storage.pinned_messages(&dialog_key)?,
             deleted: self.storage.recent_deletions_in_dialog(&dialog_key)?,
+            cleared_up_to_unix_ms: self.storage.chat_cleared_up_to(&dialog_key)?,
         })
     }
 
@@ -101,19 +196,149 @@ impl OmniApp {
         Ok(())
     }
 
-    fn send_unsent_actions_now(&self, dialog_key: &str) -> OmniResult<()> {
-        let Some(contact) = self.storage.resolve_contact_for_dialog(dialog_key)? else {
-            return Ok(());
-        };
-        let Some(remote_account_id) = contact.remote_account_id.as_ref() else {
-            return Ok(());
-        };
+    pub(crate) fn send_unsent_actions_now(&self, dialog_key: &str) -> OmniResult<()> {
         let _session_guard = crate::lock_app_session_guard(&self.session_lock)?;
-        if let Some(session) = self.storage.get_session_for_dialog(remote_account_id, dialog_key)? {
-            // Not sent now (no link): it stays unsent and goes with the next link.
-            let _ = send_unsent_message_actions_for_session(&self.storage, &self.transport, &session, dialog_key);
+        // Not sent now (no link): it stays unsent and goes with the next link.
+        if let Err(error) = send_unsent_chat_actions(&self.storage, &self.transport, dialog_key) {
+            crate::omni_app_trace_log("chat/action", &format!("dialog={dialog_key} waits: {error}"));
         }
         Ok(())
+    }
+}
+
+/// How long an action waits for the other side's word before it goes again; each time twice as long.
+const ACTION_RETRY_FIRST_MS: i64 = 5_000;
+const ACTION_RETRY_MAX_MS: i64 = 10 * 60_000;
+
+/// A dialog's actions the other side has not taken: when they go again.
+pub(crate) struct ActionRetry {
+    /// The link they last went by and the newest of them: a new one of either starts the waits over.
+    of: (u64, i64),
+    at_unix_ms: i64,
+    pause_ms: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct ActionRetries {
+    looked_at_unix_ms: i64,
+    dialogs: std::collections::HashMap<String, ActionRetry>,
+}
+
+/// Sends again what the other side has not said it took, while there is a link: a frame that went out on
+/// a session or a link that was just being replaced is lost without an error
+/// (docs/bugs/deleted-for-everyone-stayed-at-the-peer.md). Without a link nothing is sent — its start does.
+pub(crate) fn resend_unsent_chat_actions(storage: &Storage, transport: &TransportManager, retries: &mut ActionRetries, now: i64) -> OmniResult<()> {
+    if now.saturating_sub(retries.looked_at_unix_ms) < ACTION_RETRY_FIRST_MS {
+        return Ok(());
+    }
+    retries.looked_at_unix_ms = now;
+    let waiting = storage.dialogs_with_unsent_chat_actions()?;
+    retries.dialogs.retain(|dialog_key, _| waiting.iter().any(|(waits, _)| waits == dialog_key));
+    for (dialog_key, newest) in waiting {
+        let Some(link) = linked_dialogs_of_chat(storage, transport, &dialog_key)?.first().map(|(_, link)| *link) else {
+            continue;
+        };
+        let retry = retries.dialogs.entry(dialog_key.clone()).or_insert(ActionRetry { of: (0, 0), at_unix_ms: 0, pause_ms: 0 });
+        if retry.of != (link, newest) {
+            *retry = ActionRetry { of: (link, newest), at_unix_ms: now + ACTION_RETRY_FIRST_MS, pause_ms: ACTION_RETRY_FIRST_MS };
+            continue;
+        }
+        if now < retry.at_unix_ms {
+            continue;
+        }
+        retry.pause_ms = (retry.pause_ms * 2).min(ACTION_RETRY_MAX_MS);
+        retry.at_unix_ms = now + retry.pause_ms;
+        let sent = send_unsent_chat_actions(storage, transport, &dialog_key);
+        crate::omni_app_trace_log("chat/action", &format!("dialog={dialog_key} not taken yet, sent again: {sent:?}"));
+    }
+    Ok(())
+}
+
+/// The dialogs of a chat's contact that have a link now — one per device — with the link's number.
+fn linked_dialogs_of_chat(storage: &Storage, transport: &TransportManager, dialog_key: &str) -> OmniResult<Vec<(String, u64)>> {
+    let Some(contact) = storage.resolve_contact_for_dialog(dialog_key)? else {
+        return Ok(Vec::new());
+    };
+    if contact.relationship_state != omni_identity::ContactRelationshipState::Approved {
+        return Ok(Vec::new());
+    }
+    Ok(storage
+        .list_contact_device_dialogs(&contact.contact_id)?
+        .into_iter()
+        .filter_map(|device| transport.connection_snapshot_for_dialog(&device.dialog_key).map(|connection| (device.dialog_key, connection.link)))
+        .collect())
+}
+
+/// Everything of this chat the other side has not taken: to each device of the contact with a link, or
+/// by the chat's own dialog when none has one (the node may hold it for later).
+fn send_unsent_chat_actions(storage: &Storage, transport: &TransportManager, dialog_key: &str) -> OmniResult<()> {
+    let Some(contact) = storage.resolve_contact_for_dialog(dialog_key)? else {
+        return Ok(());
+    };
+    let Some(remote_account_id) = contact.remote_account_id.as_ref() else {
+        return Ok(());
+    };
+    let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
+    // Filed under a key the chat has since left.
+    storage.rebind_chat_actions(dialog_key, &chat_dialog_key)?;
+    let mut to: Vec<String> = linked_dialogs_of_chat(storage, transport, dialog_key)?.into_iter().map(|(key, _)| key).collect();
+    if to.is_empty() {
+        to.push(chat_dialog_key);
+    }
+    let mut result = Ok(());
+    for device_dialog_key in to {
+        // The session is read anew for each part: the one before moved it.
+        for part in [crate::app_message_reactions::send_unsent_reactions_for_session, send_unsent_message_actions_for_session] {
+            let Some(session) = storage.get_session_for_dialog(remote_account_id, &device_dialog_key)? else {
+                continue;
+            };
+            if let Err(error) = part(storage, transport, &session, &device_dialog_key) {
+                result = Err(error);
+            }
+        }
+    }
+    result
+}
+
+/// Tells the other side we took its action, so that it stops sending it. Lost, it is said again when the
+/// action comes again.
+pub(crate) fn say_action_taken(
+    storage: &Storage,
+    transport: &TransportManager,
+    session: &omni_crypto::SessionRecord,
+    dialog_key: &str,
+    taken: omni_types::ChatActionTakenV1,
+) {
+    let said = omni_messaging::build_encrypted_logical_event_envelope(
+        session,
+        &omni_types::LogicalEventEnvelopeV1::chat_action_taken(taken.clone()),
+        SecurityPayloadKind::ChatActionTaken,
+        current_unix_ms(),
+    )
+    .and_then(|mut outgoing| {
+        storage.store_session_record(&mut outgoing.updated_session)?;
+        transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)
+    });
+    crate::omni_app_trace_log("chat/action", &format!("dialog={dialog_key} took {taken:?} said={said:?}"));
+}
+
+/// The other side took an action of ours: it is settled.
+pub(crate) fn receive_action_taken(storage: &Storage, dialog_key: &str, taken: &omni_types::ChatActionTakenV1) -> OmniResult<()> {
+    use omni_types::ChatActionTakenV1 as Taken;
+    let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
+    // Its word on this chat's actions only: a contact who knew another chat's id could settle that one.
+    match taken {
+        Taken::Deletion { message_id } if storage.unsent_message_deletions(&chat_dialog_key)?.iter().any(|d| &d.message_id == message_id) => {
+            storage.mark_message_deletion_taken(message_id)
+        }
+        Taken::Pin { message_id, at_unix_ms } if storage.unsent_message_pins(&chat_dialog_key)?.iter().any(|p| &p.message_id == message_id) => {
+            storage.mark_message_pin_taken(message_id, *at_unix_ms)
+        }
+        Taken::Reaction { message_id, at_unix_ms } if storage.unsent_reactions(&chat_dialog_key)?.iter().any(|(_, r)| &r.message_id == message_id) => {
+            storage.mark_reaction_taken(message_id, *at_unix_ms)
+        }
+        Taken::Clear { up_to_unix_ms } => storage.mark_chat_clear_taken(&chat_dialog_key, *up_to_unix_ms),
+        _ => Ok(()),
     }
 }
 
@@ -135,8 +360,8 @@ fn author_account_is(storage: &Storage, group_id: &str, message_id: &str, accoun
     Ok(storage.list_group_members(group_id)?.iter().any(|m| m.member_pub == sender_pub && m.account_id == account))
 }
 
-/// What we deleted or pinned while the link was down; a link's start calls this too. `dialog_key` is
-/// where the link runs; the actions are filed under the chat's dialog.
+/// What we deleted, cleared or pinned and the other side has not taken yet. `dialog_key` is where the link
+/// runs; the actions are filed under the chat's dialog. Sent, they still wait for its word.
 pub(crate) fn send_unsent_message_actions_for_session(
     storage: &Storage,
     transport: &TransportManager,
@@ -158,7 +383,17 @@ pub(crate) fn send_unsent_message_actions_for_session(
         storage.store_session_record(&mut outgoing.updated_session)?;
         session = outgoing.updated_session.clone();
         transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)?;
-        storage.mark_message_deletion_sent(&deletion.message_id)?;
+    }
+    if let Some(clear) = storage.unsent_chat_clear(&chat_dialog_key)? {
+        let mut outgoing = omni_messaging::build_encrypted_logical_event_envelope(
+            &session,
+            &omni_types::LogicalEventEnvelopeV1::chat_clear(clear.clone()),
+            SecurityPayloadKind::ChatClear,
+            current_unix_ms(),
+        )?;
+        storage.store_session_record(&mut outgoing.updated_session)?;
+        session = outgoing.updated_session.clone();
+        transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)?;
     }
     for pin in storage.unsent_message_pins(&chat_dialog_key)? {
         let mut outgoing = omni_messaging::build_encrypted_logical_event_envelope(
@@ -170,7 +405,6 @@ pub(crate) fn send_unsent_message_actions_for_session(
         storage.store_session_record(&mut outgoing.updated_session)?;
         session = outgoing.updated_session.clone();
         transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)?;
-        storage.mark_message_pin_sent(&pin.message_id)?;
     }
     Ok(())
 }
@@ -179,15 +413,63 @@ pub(crate) fn send_unsent_message_actions_for_session(
 /// not here yet is taken back when it comes — if it is the contact's ([`apply_pending_message_deletes`]).
 pub(crate) fn receive_message_delete(storage: &Storage, dialog_key: &str, event: &MessageDeleteV1) -> OmniResult<()> {
     let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
+    if storage.message_is_deleted(&event.message_id)? {
+        return Ok(()); // said again: our word that it is gone was lost
+    }
     if !storage.message_exists(&event.message_id)? {
         return storage.record_message_delete_request(&event.message_id, &chat_dialog_key, "", "", event.at_unix_ms, current_unix_ms());
     }
     let message = storage.get_message(&event.message_id)?;
-    if message.dialog_key != chat_dialog_key || message.direction != ChatDirection::Incoming {
+    // By the chat, not the key the line was filed under: the chat's key may have moved since.
+    if storage.chat_dialog_key_for(&message.dialog_key)? != chat_dialog_key || message.direction != ChatDirection::Incoming {
+        crate::omni_app_trace_log("chat/action", &format!("message={} is not the contact's to delete here", event.message_id));
         return Ok(());
     }
     storage.record_message_deletion(&event.message_id, &chat_dialog_key, event.at_unix_ms, false)?;
     storage.delete_message_here(&event.message_id)
+}
+
+/// Whose 1:1 chat this is; `None` for a group.
+pub(crate) fn account_of_chat(storage: &Storage, chat_dialog_key: &str) -> OmniResult<Option<omni_identity::AccountId>> {
+    if chat_dialog_key.starts_with(GROUP_DIALOG_PREFIX) {
+        return Ok(None);
+    }
+    Ok(storage.resolve_contact_for_dialog(chat_dialog_key)?.and_then(|contact| contact.remote_account_id))
+}
+
+/// The lines go and the horizon rises as one: between them the tombstones are gone already, and a
+/// history sync would bring back what they kept out.
+pub(crate) fn clear_chat_and_raise_horizon(
+    storage: &Storage,
+    chat_dialog_key: &str,
+    account: Option<&omni_identity::AccountId>,
+    up_to: i64,
+) -> OmniResult<usize> {
+    storage.with_immediate_transaction("clear_chat_and_raise_horizon", |storage| {
+        if let Some(account) = account {
+            storage.raise_chat_history_horizon(account, up_to)?;
+        }
+        let cleared = storage.clear_chat_history_here(chat_dialog_key, up_to)?;
+        if let Some(account) = account {
+            storage.settle_history_check_after_clear(account, chat_dialog_key)?;
+        }
+        Ok(cleared)
+    })
+}
+
+/// The other side of a 1:1 chat cleared it and asks us to clear our copy: the lines up to its time (no
+/// later than now: a clock ahead must not take what is still to come), and the horizon with them.
+pub(crate) fn receive_chat_clear(
+    storage: &Storage,
+    dialog_key: &str,
+    from_account: &omni_identity::AccountId,
+    event: &omni_types::ChatClearV1,
+) -> OmniResult<()> {
+    let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
+    let up_to = event.up_to_unix_ms.min(current_unix_ms());
+    let cleared = clear_chat_and_raise_horizon(storage, &chat_dialog_key, Some(from_account), up_to)?;
+    crate::omni_app_trace_log("chat/clear", &format!("dialog={chat_dialog_key} lines={cleared} asked_by_peer=true"));
+    Ok(())
 }
 
 /// An incoming line `message_id` for `dialog_key` names a message that is already here in another

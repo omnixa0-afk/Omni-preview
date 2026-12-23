@@ -11,19 +11,19 @@
 // members feed one download at once (docs/decisions/attachment-content-tree.md, stage 3; who is
 // asked for what: `app_download_scheduler`). A holder serves only a node that is a member of the
 // group in its own MLS view: co-members need not be contacts (`group-trust-model.md`), and a pull is
-// not a door into a 1:1 chat.
+// not a TCP listener into a 1:1 chat.
 //
 // Receiving is the 1:1 receive path's storage half (start, chunk, complete), minus the 1:1 receipt:
 // a group has no pairwise session to carry one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use omni_group_mls::MemberCard;
-use omni_mesh_runtime::{MeshNodeAddress, MeshRuntime};
+use omni_mesh_runtime::{BulkEstablishment, MeshNodeAddress, MeshRuntime};
 use omni_protocol::{
     GroupAppPayloadV1, GroupAttachmentElsewhereV1, GroupAttachmentHolderNoteV1, GroupAttachmentPullV1,
     GROUP_ATTACHMENT_NOTE_ELSEWHERE_MAX, GROUP_ATTACHMENT_NOTE_MAGIC, GROUP_ATTACHMENT_NOTE_MAX_BYTES,
@@ -31,9 +31,10 @@ use omni_protocol::{
 };
 use omni_storage::{GroupMessageMeta, GroupRecord, Storage};
 use omni_transport::{AttachmentTransferFrameV2, AttachmentTransferStream};
-use omni_types::{AttachmentOfferV1, AttachmentTransferState, OmniError, OmniResult};
+use omni_types::{AttachmentOfferV1, OmniError, OmniResult};
 
 use crate::app_download_scheduler::{Ask, AskOutcome, PullPlan, GIVE_UP_STALLED_MS};
+use crate::{attachment_receive_control, AttachmentReceiveControl};
 use crate::{current_unix_ms, omni_app_trace_log};
 
 /// A failed pull is tried again after this, not on every 3-second tick.
@@ -88,6 +89,7 @@ pub(crate) fn receive_offer(
             offer.content_chunk_size_bytes,
             offer.created_at_unix_ms,
         )?;
+        storage.remember_received_attachment_album(&group.dialog_key, &offer)?;
         storage.insert_group_message_meta(
             group_id,
             &GroupMessageMeta {
@@ -115,8 +117,8 @@ pub(crate) fn receive_offer(
 
 /// A file's pull: whether it runs, when the last one ended (spaces out the retries of one that
 /// failed), and how many holders it is fetching from right now (the bubble's «источников»).
-#[derive(Clone, Copy, Default)]
 struct PullState {
+    transfer_id: String,
     running: bool,
     ended_at_ms: i64,
     sources: u32,
@@ -133,14 +135,17 @@ pub(crate) fn group_pull_sources(db_path: &str, message_id: &str) -> u32 {
     pulls()
         .lock()
         .ok()
-        .and_then(|pulls| pulls.get(&(db_path.to_string(), message_id.to_string())).copied())
-        .filter(|pull| pull.running)
-        .map_or(0, |pull| pull.sources)
+        .and_then(|pulls| pulls.get(&(db_path.to_string(), message_id.to_string()))
+            .filter(|pull| pull.running)
+            .map(|pull| pull.sources))
+        .unwrap_or(0)
 }
 
-fn set_pull_sources(db_path: &str, message_id: &str, sources: usize) {
+fn set_pull_sources(db_path: &str, message_id: &str, transfer_id: &str, sources: usize) {
     if let Ok(mut pulls) = pulls().lock() {
-        if let Some(pull) = pulls.get_mut(&(db_path.to_string(), message_id.to_string())) {
+        if let Some(pull) = pulls.get_mut(&(db_path.to_string(), message_id.to_string()))
+            .filter(|pull| pull.transfer_id == transfer_id)
+        {
             pull.sources = sources as u32;
         }
     }
@@ -211,7 +216,7 @@ fn seed(
 }
 
 /// A block map as a note carries it: block `i` is bit `i % 8` of byte `i / 8`.
-fn pack_blocks(have: &[bool]) -> Vec<u8> {
+pub(crate) fn pack_blocks(have: &[bool]) -> Vec<u8> {
     let mut bits = vec![0_u8; have.len().div_ceil(8)];
     for (block, here) in have.iter().enumerate() {
         if *here {
@@ -231,7 +236,7 @@ fn unpack_blocks(bits: &[u8], blocks: usize) -> Vec<bool> {
 /// (blind audit 2026-11-11, pass 13).
 const GROUP_PULLS_AT_ONCE: usize = 4;
 
-fn begin_pull(db_path: &str, message_id: &str, now: i64) -> bool {
+fn begin_pull(db_path: &str, message_id: &str, transfer_id: &str, now: i64) -> bool {
     let Ok(mut pulls) = pulls().lock() else {
         return false;
     };
@@ -239,23 +244,28 @@ fn begin_pull(db_path: &str, message_id: &str, now: i64) -> bool {
     // entries of files never fetched stayed until the profile stopped.
     pulls.retain(|_, pull| pull.running || now - pull.ended_at_ms < PULL_RETRY_AFTER_MS);
     let key = (db_path.to_string(), message_id.to_string());
-    if pulls.contains_key(&key) {
-        return false; // runs, or failed moments ago
+    if pulls.get(&key).is_some_and(|pull| pull.running || pull.transfer_id == transfer_id) {
+        return false; // runs, or this request failed moments ago
     }
     if pulls.iter().filter(|((db, _), pull)| db == db_path && pull.running).count() >= GROUP_PULLS_AT_ONCE {
         return false;
     }
-    pulls.insert(key, PullState { running: true, ended_at_ms: 0, sources: 0 });
+    pulls.insert(key, PullState { transfer_id: transfer_id.to_string(), running: true, ended_at_ms: 0, sources: 0 });
     true
 }
 
-fn end_pull(db_path: &str, message_id: &str, succeeded: bool) {
+fn end_pull(db_path: &str, message_id: &str, transfer_id: &str, succeeded: bool) {
     if let Ok(mut pulls) = pulls().lock() {
         let key = (db_path.to_string(), message_id.to_string());
+        let Some(pull) = pulls.get_mut(&key).filter(|pull| pull.transfer_id == transfer_id) else {
+            return;
+        };
         if succeeded {
             pulls.remove(&key);
         } else {
-            pulls.insert(key, PullState { running: false, ended_at_ms: current_unix_ms(), sources: 0 });
+            pull.running = false;
+            pull.ended_at_ms = current_unix_ms();
+            pull.sources = 0;
         }
     }
 }
@@ -297,43 +307,57 @@ pub(crate) fn pull_requested_group_attachments(storage: &Storage, mesh: &Arc<Mes
         };
         for item in pending {
             let message_id = item.attachment.message_id.clone();
+            let Some(transfer_id) = item.active_transfer_id else { continue };
             if linked_holders(storage, mesh, &group, &message_id).is_empty() {
                 continue;
             }
-            if !begin_pull(&db_path, &message_id, current_unix_ms()) {
+            if !begin_pull(&db_path, &message_id, &transfer_id, current_unix_ms()) {
                 continue;
             }
             let mesh = Arc::clone(mesh);
             let db = db_path.clone();
             let group = group.clone();
+            let worker_transfer_id = transfer_id.clone();
             let spawned = std::thread::Builder::new()
                 .name("omni-group-attachment-pull".to_string())
                 .spawn(move || {
                     let open_mesh = Arc::clone(&mesh);
-                    let outcome = pull_from_holders(
+                    let outcome = pull_from_holders_for_transfer(
                         &db,
                         &group.group_id,
                         &message_id,
+                        Some(&worker_transfer_id),
                         |storage| linked_holders(storage, &mesh, &group, &message_id),
-                        move |node| {
+                        move |node, tag| {
                             open_mesh
-                                .open_bulk_stream(node)
+                                .open_bulk_stream(node, tag)
                                 .map_err(|e| OmniError::Transport(format!("group attachment pull stream: {e}")))
+                                .map(omni_mesh_runtime::OpenedBulkStream::into_stream)
                         },
                     );
                     if let Err(error) = &outcome {
+                        match Storage::open(&db) {
+                            // Paused, cancelled or no longer wanted: the pull just ends, no back-off.
+                            Ok(storage) if !requeue(&storage, &worker_transfer_id) => {
+                                end_pull(&db, &message_id, &worker_transfer_id, true);
+                                return;
+                            }
+                            Ok(_) => {}
+                            // A real failure: the back-off holds the next pull, and the log says why.
+                            Err(open_error) => omni_app_trace_log(
+                                "group/attachment-pull",
+                                &format!("group={} message={message_id} requeue skipped: {open_error}", group.group_id),
+                            ),
+                        }
                         omni_app_trace_log(
                             "group/attachment-pull",
                             &format!("group={} message={message_id} failed: {error}", group.group_id),
                         );
-                        if let Ok(storage) = Storage::open(&db) {
-                            requeue(&storage, &message_id);
-                        }
                     }
-                    end_pull(&db, &message_id, outcome.is_ok());
+                    end_pull(&db, &message_id, &worker_transfer_id, outcome.is_ok());
                 });
             if spawned.is_err() {
-                end_pull(&db_path, &item.attachment.message_id, false);
+                end_pull(&db_path, &item.attachment.message_id, &transfer_id, false);
             }
         }
     }
@@ -351,23 +375,27 @@ pub(crate) fn group_downloads_to_pull(storage: &Storage, group: &GroupRecord) ->
 }
 
 /// Back to `requested`, so the next tick after the pause tries again (from what is on disk).
-fn requeue(storage: &Storage, message_id: &str) {
-    let Ok(Some(runtime)) = storage.get_attachment_runtime_info(message_id) else {
-        return;
+fn requeue(storage: &Storage, transfer_id: &str) -> bool {
+    let control = attachment_receive_control(&storage.db_path().to_string_lossy(), transfer_id);
+    let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Ok(Some(runtime)) = storage.get_attachment_runtime_info_by_active_transfer_id(transfer_id) else {
+        return false;
     };
-    crate::settle_live_attachment_receive_writer(storage, &runtime);
-    if let (Some(save_path), Some(transfer_id)) =
-        (runtime.requested_save_path.as_ref(), runtime.active_transfer_id.as_ref())
-    {
-        let _ = storage.mark_attachment_download_requested(message_id, save_path, transfer_id, current_unix_ms());
+    if *control.stop.borrow() || !runtime.attachment.state.is_active_download() {
+        return false;
     }
+    crate::settle_live_attachment_receive_writer(storage, &runtime);
+    if let Some(save_path) = &runtime.requested_save_path {
+        let _ = storage.mark_attachment_download_requested(&runtime.attachment.message_id, save_path, transfer_id, current_unix_ms());
+    }
+    true
 }
 
 /// How long the end of a pull waits for its asks still running to stop before moving the file.
 const PULL_ASKS_STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// One ask's end: who was asked, for which blocks, its note, how it went.
-type AskDone = (MeshNodeAddress, Range<u64>, Option<GroupAttachmentHolderNoteV1>, OmniResult<()>);
+/// One ask's end: which ask, who was asked, for which blocks, its note, how it went.
+type AskDone = (u64, MeshNodeAddress, Range<u64>, Option<GroupAttachmentHolderNoteV1>, OmniResult<()>);
 
 /// Fetch a group file from several holders at once (docs/decisions/attachment-content-tree.md,
 /// stage 3): `holders` names the ones to ask (looked up again every round — links come and go),
@@ -375,6 +403,7 @@ type AskDone = (MeshNodeAddress, Range<u64>, Option<GroupAttachmentHolderNoteV1>
 /// blocks. Every stream writes through the transfer's one writer; the file is moved into place once
 /// its map holds every block. `Ok` also when the download stopped being wanted meanwhile
 /// (cancelled, saved elsewhere).
+#[cfg(test)]
 pub(crate) fn pull_from_holders<O>(
     db_path: &str,
     group_id: &str,
@@ -383,38 +412,69 @@ pub(crate) fn pull_from_holders<O>(
     open: O,
 ) -> OmniResult<()>
 where
-    O: Fn(MeshNodeAddress) -> OmniResult<omni_mesh_runtime::BulkStream> + Clone + Send + 'static,
+    O: Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<omni_mesh_runtime::BulkStream> + Clone + Send + 'static,
+{
+    pull_from_holders_for_transfer(db_path, group_id, message_id, None, holders, open)
+}
+
+fn pull_from_holders_for_transfer<O>(
+    db_path: &str,
+    group_id: &str,
+    message_id: &str,
+    expected_transfer_id: Option<&str>,
+    holders: impl Fn(&Storage) -> Vec<MeshNodeAddress>,
+    open: O,
+) -> OmniResult<()>
+where
+    O: Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<omni_mesh_runtime::BulkStream> + Clone + Send + 'static,
 {
     let storage = Storage::open(db_path)?;
-    if let Some(runtime) = storage.get_attachment_runtime_info(message_id)? {
-        crate::settle_live_attachment_receive_writer(&storage, &runtime);
+    let Some(transfer_id) = storage.get_attachment_runtime_info(message_id)?
+        .and_then(|runtime| runtime.active_transfer_id)
+    else {
+        return Ok(());
+    };
+    if expected_transfer_id.is_some_and(|expected| expected != transfer_id) {
+        return Ok(());
     }
-    let (runtime, _) = storage.attachment_download_resume(message_id, current_unix_ms())?;
-    let transfer_id = runtime
-        .active_transfer_id
-        .clone()
-        .ok_or_else(|| OmniError::Storage("group attachment download has no transfer id".into()))?;
-    storage.mark_attachment_downloading(message_id, runtime.attachment.bytes_transferred, current_unix_ms())?;
+    let control = attachment_receive_control(db_path, &transfer_id);
+    let bytes = {
+        let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(runtime) = storage.get_attachment_runtime_info_by_active_transfer_id(&transfer_id)? else {
+            return Ok(());
+        };
+        if *control.stop.borrow() || !runtime.attachment.state.is_active_download() || !storage.is_profile_signed_in()? {
+            return Ok(());
+        }
+        crate::settle_live_attachment_receive_writer(&storage, &runtime);
+        let (runtime, _) = storage.attachment_download_resume(message_id, current_unix_ms())?;
+        let bytes = runtime.attachment.bytes_transferred;
+        storage.mark_attachment_downloading(message_id, bytes, current_unix_ms())?;
+        bytes
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let (done_tx, done_rx) = mpsc::channel::<AskDone>();
     let mut plan = PullPlan::new();
+    // Asks started; those of them let go when a player jumped (they end by themselves); the last word
+    // heard from a player (docs/decisions/media-messages.md §7).
+    let mut asks_started = 0_u64;
+    let mut let_go: HashSet<u64> = HashSet::new();
+    let mut running: HashSet<u64> = HashSet::new();
+    let mut heard_word = 0_u64;
+    let mut play_from: Option<u64> = None;
     // When bytes last came: a pull that gets none for long gives up.
-    let mut progress = (runtime.attachment.bytes_transferred, current_unix_ms());
+    let mut progress = (bytes, current_unix_ms());
     let wanted = |storage: &Storage| -> OmniResult<bool> {
         // Still ours to fetch: we are in the group (removed, left or dissolved — the pull ends, A08,
         // audit 2026-11-09 #6) and the profile is signed in.
-        if !storage.is_profile_signed_in()? || !storage.get_group(group_id)?.is_some_and(|g| g.my_status == "member") {
+        if *control.stop.borrow() || !storage.is_profile_signed_in()? || !storage.get_group(group_id)?.is_some_and(|g| g.my_status == "member") {
             return Ok(false);
         }
         let row = storage.get_attachment_runtime_info(message_id)?;
         Ok(row.is_some_and(|row| {
-            matches!(
-                row.attachment.state,
-                AttachmentTransferState::Requested
-                    | AttachmentTransferState::Downloading
-                    | AttachmentTransferState::WaitingForReconnect
-            ) && row.active_transfer_id.as_deref() == Some(transfer_id.as_str())
+            row.attachment.state.is_active_download()
+                && row.active_transfer_id.as_deref() == Some(transfer_id.as_str())
         }))
     };
     let outcome: OmniResult<bool> = 'pull: loop {
@@ -433,7 +493,16 @@ where
             break Err(OmniError::Transport("no holder sent anything for a while".into()));
         }
         let holders_now = holders(&storage);
-        for Ask { holder: node, blocks: range, insist } in plan.assign(&have, &holders_now, current_unix_ms()) {
+        let mut jumped = false;
+        if let Some((word, byte)) = crate::app_media_stream::wanted_by_player(db_path, message_id).filter(|(word, _)| *word != heard_word) {
+            heard_word = word;
+            play_from = Some(byte);
+            jumped = true;
+            plan.let_go();
+            let_go.extend(running.iter().copied());
+        }
+        let play_block = play_from.map(|byte| byte / omni_crypto::CONTENT_TREE_BLOCK_BYTES);
+        for Ask { holder: node, blocks: range, insist } in plan.assign(&have, &holders_now, play_block, current_unix_ms()) {
             omni_app_trace_log(
                 "group/attachment-pull",
                 &format!(
@@ -446,21 +515,29 @@ where
             let (db, group, message, transfer) =
                 (db_path.to_string(), group_id.to_string(), message_id.to_string(), transfer_id.clone());
             let (open, stop, done) = (open.clone(), Arc::clone(&stop), done_tx.clone());
+            let control = Arc::clone(&control);
             let asked = range.clone();
+            // The place goes with the ask of its blocks; one that follows a jump also ends what the
+            // holder still sends of the asks let go.
+            let play = play_from.filter(|byte| jumped || range.contains(&(byte / omni_crypto::CONTENT_TREE_BLOCK_BYTES)));
+            asks_started += 1;
+            let ask_id = asks_started;
+            running.insert(ask_id);
             let spawned = std::thread::Builder::new().name("omni-group-attachment-ask".to_string()).spawn(move || {
                 let mut note = None;
-                let result = open(node).and_then(|bulk| {
-                    let ask = AskOf { group_id: &group, message_id: &message, transfer_id: &transfer, blocks: asked.clone(), insist };
-                    pull_range(&db, bulk, &ask, &stop, &mut note)
+                let result = open(node, GROUP_ATTACHMENT_PULL_MAGIC).and_then(|bulk| {
+                    let ask = AskOf { group_id: &group, message_id: &message, transfer_id: &transfer, blocks: asked.clone(), insist, play_from: play };
+                    pull_range(&db, bulk, &ask, &stop, &control, &mut note)
                 });
-                let _ = done.send((node, asked, note, result));
+                let _ = done.send((ask_id, node, asked, note, result));
             });
             if let Err(error) = spawned {
+                running.remove(&ask_id);
                 plan.finished(node, range, &have, AskOutcome::Failed, current_unix_ms());
                 break 'pull Err(OmniError::Internal(format!("group attachment ask: {error}")));
             }
         }
-        set_pull_sources(db_path, message_id, plan.sources());
+        set_pull_sources(db_path, message_id, &transfer_id, plan.sources());
         if plan.asked() == 0 {
             // No one to ask right now. With no holder at all, give up (the next tick starts again);
             // else a named member is still getting its blocks, or a holder rests — wait a moment
@@ -471,8 +548,16 @@ where
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        match done_rx.recv_timeout(Duration::from_millis(500)) {
-            Ok((node, range, note, result)) => {
+        // A player waits for its word to be heard.
+        let wait = Duration::from_millis(if play_from.is_some() { 100 } else { 500 });
+        match done_rx.recv_timeout(wait) {
+            Ok((ask_id, _, _, _, _)) if let_go.remove(&ask_id) => {
+                running.remove(&ask_id);
+                let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+                crate::checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, &transfer_id);
+            }
+            Ok((ask_id, node, range, note, result)) => {
+                running.remove(&ask_id);
                 // What the holder said it has, and whom it named, before how the ask went.
                 if let Some(note) = note {
                     let have = match &note.have_hex {
@@ -489,7 +574,14 @@ where
                     }
                 }
                 // What the ask brought is counted before the plan hears how it went.
-                crate::checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, &transfer_id);
+                {
+                    let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+                    if !wanted(&storage)? {
+                        plan.finished(node, range, &have, AskOutcome::Answered, current_unix_ms());
+                        break Ok(false);
+                    }
+                    crate::checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, &transfer_id);
+                }
                 let have = storage.attachment_received_blocks(message_id)?.have;
                 let outcome = ask_outcome(&result);
                 if let Err(error) = &result {
@@ -509,13 +601,18 @@ where
 
     // The asks still running stop at their next frame; the file moves only once none writes it.
     stop.store(true, Ordering::SeqCst);
-    set_pull_sources(db_path, message_id, 0);
+    set_pull_sources(db_path, message_id, &transfer_id, 0);
     let deadline = std::time::Instant::now() + PULL_ASKS_STOP_WAIT;
-    while plan.asked() > 0 {
+    while !running.is_empty() {
         match done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-            Ok((node, range, _, result)) => plan.finished(node, range, &[], ask_outcome(&result), current_unix_ms()),
+            Ok((ask_id, node, range, _, result)) if running.remove(&ask_id) => plan.finished(node, range, &[], ask_outcome(&result), current_unix_ms()),
+            Ok(_) => {}
             Err(_) => break,
         }
+    }
+    let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !wanted(&storage)? {
+        return Ok(());
     }
     crate::checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, &transfer_id);
     if !outcome? {
@@ -567,7 +664,7 @@ pub(crate) fn pull_over(
 ) -> OmniResult<()> {
     let only = MeshNodeAddress::from_bytes([0; 20]);
     let bulk = Arc::new(Mutex::new(Some(bulk)));
-    pull_from_holders(db_path, group_id, message_id, |_| vec![only], move |_| {
+    pull_from_holders(db_path, group_id, message_id, |_| vec![only], move |_, _| {
         bulk.lock()
             .ok()
             .and_then(|mut bulk| bulk.take())
@@ -582,6 +679,7 @@ struct AskOf<'a> {
     transfer_id: &'a str,
     blocks: Range<u64>,
     insist: bool,
+    play_from: Option<u64>,
 }
 
 /// One ask: the blocks of the file from the holder at the other end of `bulk`, written through the
@@ -592,6 +690,7 @@ fn pull_range(
     bulk: omni_mesh_runtime::BulkStream,
     ask: &AskOf<'_>,
     stop: &AtomicBool,
+    control: &AttachmentReceiveControl,
     note: &mut Option<GroupAttachmentHolderNoteV1>,
 ) -> OmniResult<()> {
     let AskOf { group_id, message_id, transfer_id, .. } = *ask;
@@ -607,20 +706,36 @@ fn pull_range(
         from_block: ask.blocks.start,
         to_block: ask.blocks.end,
         insist: ask.insist,
+        play_from_bytes: ask.play_from,
     };
     let mut send = bulk.send;
-    write_pull_preamble(&mut send, &request)?;
+    let mut receive_stop = control.stop.subscribe();
+    if *receive_stop.borrow() {
+        return Ok(());
+    }
     let mut recv = bulk.recv;
-    *note = Some(read_holder_note(&mut recv)?);
+    *note = block_on(async {
+        tokio::select! {
+            biased;
+            _ = receive_stop.wait_for(|stopped| *stopped) => Ok(None),
+            note = async {
+                write_pull_preamble(&mut send, &request).await?;
+                read_holder_note_within(&mut recv, HOLDER_ANSWERS_WITHIN).await.map(Some)
+            } => note,
+        }
+    })??;
+    if note.is_none() {
+        return Ok(());
+    }
     let mut stream = AttachmentTransferStream::from_halves(send, recv)?;
     let mut answering = false;
     loop {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let Some(frame) = stream.read_frame_within(HOLDER_ANSWERS_WITHIN)? else {
+        let Some(frame) = stream.read_frame_until_stopped(&mut receive_stop, Some(HOLDER_ANSWERS_WITHIN))? else {
             // Its note was all of it: nothing of the file there yet.
-            if !answering {
+            if !answering || *receive_stop.borrow() {
                 return Ok(());
             }
             return Err(OmniError::Transport("the holder closed the stream before the end".into()));
@@ -630,12 +745,13 @@ fn pull_range(
         if crate::attachment_transfer_frame_transfer_id(&frame) != Some(transfer_id) {
             return Err(OmniError::Transport("a frame of another transfer on a group pull".into()));
         }
+        let _gate = control.gate.lock().unwrap_or_else(|poison| poison.into_inner());
+        if *receive_stop.borrow() || stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         match frame {
             AttachmentTransferFrameV2::Start(start) => crate::persist_attachment_transfer_start_frame(&storage, start)?,
             AttachmentTransferFrameV2::Chunk(chunk) => {
-                if stop.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
                 crate::persist_attachment_transfer_chunk_frame(&storage, chunk, &dialog_key)?;
             }
             // The holder sent what it has of the range.
@@ -658,14 +774,10 @@ fn block_on<F: std::future::Future>(future: F) -> OmniResult<F::Output> {
 const HOLDER_ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// A holder's note, read off the head of its answer (the four bytes, a u32 length, JSON).
-fn read_holder_note(recv: &mut Box<dyn tokio::io::AsyncRead + Send + Unpin>) -> OmniResult<GroupAttachmentHolderNoteV1> {
-    read_holder_note_within(recv, HOLDER_ANSWERS_WITHIN)
-}
-
-fn read_holder_note_within(recv: &mut Box<dyn tokio::io::AsyncRead + Send + Unpin>, wait: std::time::Duration) -> OmniResult<GroupAttachmentHolderNoteV1> {
+async fn read_holder_note_within(recv: &mut Box<dyn tokio::io::AsyncRead + Send + Unpin>, wait: std::time::Duration) -> OmniResult<GroupAttachmentHolderNoteV1> {
     use tokio::io::AsyncReadExt as _;
     let mut head = [0_u8; 8];
-    block_on(async { tokio::time::timeout(wait, recv.read_exact(&mut head)).await })?
+    tokio::time::timeout(wait, recv.read_exact(&mut head)).await
         .map_err(|_| OmniError::Transport("the holder sent no note in time".into()))?
         .map_err(|e| OmniError::Transport(format!("the holder closed the stream before its note: {e}")))?;
     if head[..4] != GROUP_ATTACHMENT_NOTE_MAGIC {
@@ -676,7 +788,7 @@ fn read_holder_note_within(recv: &mut Box<dyn tokio::io::AsyncRead + Send + Unpi
         return Err(OmniError::InvalidInput("group attachment note size is invalid".into()));
     }
     let mut json = vec![0_u8; len];
-    block_on(async { tokio::time::timeout(wait, recv.read_exact(&mut json)).await })?
+    tokio::time::timeout(wait, recv.read_exact(&mut json)).await
         .map_err(|_| OmniError::Transport("the holder's note did not come in time".into()))?
         .map_err(|e| OmniError::Transport(format!("group attachment note: {e}")))?;
     let note: GroupAttachmentHolderNoteV1 =
@@ -693,75 +805,64 @@ fn write_holder_note(send: &mut Box<dyn tokio::io::AsyncWrite + Send + Unpin>, n
     head.extend_from_slice(&(json.len() as u32).to_le_bytes());
     head.extend_from_slice(&json);
     block_on(async { send.write_all(&head).await })?
-        .map_err(|e| OmniError::Transport(format!("group attachment note: {e}")))
+        .map_err(|e| omni_transport::attachment_stream_write_error("group attachment note", e))
 }
 
-fn write_pull_preamble(
+async fn write_pull_preamble(
     send: &mut Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     request: &GroupAttachmentPullV1,
 ) -> OmniResult<()> {
     use tokio::io::AsyncWriteExt as _;
     let json = serde_json::to_vec(request).map_err(|e| OmniError::Internal(e.to_string()))?;
-    let mut preamble = Vec::with_capacity(8 + json.len());
-    preamble.extend_from_slice(&GROUP_ATTACHMENT_PULL_MAGIC);
+    let mut preamble = Vec::with_capacity(4 + json.len());
     preamble.extend_from_slice(&(json.len() as u32).to_le_bytes());
     preamble.extend_from_slice(&json);
-    block_on(async { send.write_all(&preamble).await })?
+    send.write_all(&preamble).await
         .map_err(|e| OmniError::Transport(format!("group attachment pull request: {e}")))
 }
 
 // --- serve what a member asks for ------------------------------------------------------------------
 
-/// What an inbound bulk stream turned out to be.
-pub(crate) enum InboundBulk {
-    /// A member pulling a group file from us.
-    GroupPull(GroupAttachmentPullV1, omni_mesh_runtime::BulkStream),
-    /// A 1:1 transfer pushed to us; its first bytes are given back to the reader.
-    Transfer(omni_mesh_runtime::BulkStream),
-    /// A member fetching a workspace repository (`app_git_bridge`); the magic is consumed.
-    Git(omni_mesh_runtime::BulkStream),
-    /// A member fetching an object of a files project whole (`app_workspace_content`); the magic is consumed.
-    Content(omni_mesh_runtime::BulkStream),
-    /// The same by blocks (`app_workspace_content::blocks`); the magic is consumed.
-    Blocks(omni_mesh_runtime::BulkStream),
-}
-
-/// Read the first four bytes of an inbound bulk stream to tell a group pull, a git fetch, a files
-/// project's content and a 1:1 transfer apart.
-pub(crate) fn classify_inbound_bulk(bulk: omni_mesh_runtime::BulkStream) -> OmniResult<InboundBulk> {
+/// Read a group pull request off an inbound stream whose service tag (`GPL1`) the mesh has already
+/// consumed: the request's length and JSON.
+pub(crate) fn read_group_pull_request(bulk: &mut omni_mesh_runtime::BulkStream) -> OmniResult<GroupAttachmentPullV1> {
     use tokio::io::AsyncReadExt as _;
-    let omni_mesh_runtime::BulkStream { send, mut recv } = bulk;
-    let mut head = [0_u8; 4];
-    block_on(async { recv.read_exact(&mut head).await })?
-        .map_err(|e| OmniError::Transport(format!("bulk stream head: {e}")))?;
-    if head == crate::app_git_bridge::GIT_BRIDGE_MAGIC {
-        return Ok(InboundBulk::Git(omni_mesh_runtime::BulkStream { send, recv }));
-    }
-    if head == crate::app_workspace::content::CONTENT_MAGIC {
-        return Ok(InboundBulk::Content(omni_mesh_runtime::BulkStream { send, recv }));
-    }
-    if head == crate::app_workspace::content::blocks::BLOCKS_MAGIC {
-        return Ok(InboundBulk::Blocks(omni_mesh_runtime::BulkStream { send, recv }));
-    }
-    if head != GROUP_ATTACHMENT_PULL_MAGIC {
-        let recv: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-            Box::new(std::io::Cursor::new(head.to_vec()).chain(recv));
-        return Ok(InboundBulk::Transfer(omni_mesh_runtime::BulkStream { send, recv }));
-    }
     let mut len = [0_u8; 4];
-    block_on(async { recv.read_exact(&mut len).await })?
+    block_on(async { bulk.recv.read_exact(&mut len).await })?
         .map_err(|e| OmniError::Transport(format!("group attachment pull length: {e}")))?;
     let len = u32::from_le_bytes(len) as usize;
     if len == 0 || len > GROUP_ATTACHMENT_PULL_MAX_BYTES {
         return Err(OmniError::InvalidInput("group attachment pull request size is invalid".into()));
     }
     let mut json = vec![0_u8; len];
-    block_on(async { recv.read_exact(&mut json).await })?
+    block_on(async { bulk.recv.read_exact(&mut json).await })?
         .map_err(|e| OmniError::Transport(format!("group attachment pull request: {e}")))?;
     let request: GroupAttachmentPullV1 = serde_json::from_slice(&json)
         .map_err(|e| OmniError::InvalidInput(format!("group attachment pull request: {e}")))?;
     omni_protocol::validate_group_attachment_pull_v1(&request)?;
-    Ok(InboundBulk::GroupPull(request, omni_mesh_runtime::BulkStream { send, recv }))
+    Ok(request)
+}
+
+/// An inbound group pull (`GPL1`, the tag already consumed): read the request and answer it.
+pub(crate) fn serve_group_pull_stream(
+    db_path: &str,
+    peer: MeshNodeAddress,
+    mut bulk: omni_mesh_runtime::BulkStream,
+    linked: &dyn Fn(&MeshNodeAddress) -> bool,
+    establishment: Option<&BulkEstablishment>,
+) {
+    match read_group_pull_request(&mut bulk) {
+        Ok(request) => {
+            if let Some(establishment) = establishment {
+                establishment.established();
+            }
+            serve_group_pull(db_path, peer, request, bulk, linked)
+        }
+        Err(error) => omni_app_trace_log(
+            "group/attachment-serve",
+            &format!("peer={peer:?} refused reason={error}"),
+        ),
+    }
 }
 
 /// May `peer` have this file? A member of the group in our view (its node is a member's, the link
@@ -819,13 +920,24 @@ pub(crate) fn serve_group_pull(
                 Some((_, have)) => Some(have),
                 None => {
                     // Nothing of it here (yet): said so — a member just starting is no failure to
-                    // rest from, its copy will grow.
+                    // rest from, its copy will grow. Finish the send half so both transports deliver
+                    // the note as a clean end-of-stream, not as a discarded buffer.
+                    use tokio::io::AsyncWriteExt as _;
                     let mut send = bulk.send;
-                    return write_holder_note(&mut send, &GroupAttachmentHolderNoteV1 { have_hex: Some(String::new()), elsewhere: Vec::new() });
+                    write_holder_note(&mut send, &GroupAttachmentHolderNoteV1 { have_hex: Some(String::new()), elsewhere: Vec::new() })?;
+                    block_on(send.shutdown())
+                        .map_err(|e| OmniError::Transport(format!("group attachment note finish: {e}")))?
+                        .map_err(|e| OmniError::Transport(format!("group attachment note finish: {e}")))?;
+                    return Ok(());
                 }
             }
         };
-        let Some(worker) = crate::reserve_attachment_send_worker(db_path, &request.transfer_id, &format!("node:{peer}")) else {
+        let Some(worker) = crate::reserve_attachment_send_worker_over(
+            db_path,
+            &request.transfer_id,
+            &format!("node:{peer}"),
+            request.play_from_bytes.is_some(),
+        ) else {
             return Err(OmniError::Transport("this transfer is already being served".into()));
         };
         let elsewhere = if whole { seed(db_path, &request, peer, linked, blocks) } else { Vec::new() };
@@ -863,16 +975,20 @@ pub(crate) fn serve_group_pull(
                     to_block: Some(request.to_block),
                     partial_allowed: true,
                     skip,
+                    play_from_bytes: request.play_from_bytes,
                 },
                 None,
                 Some(&worker),
                 &mut || serve_allowed(&storage, &peer, &request),
-                || Ok(crate::AttachmentChunkSink::Single(stream)),
+                || Ok(crate::AttachmentChunkSink::Single { stream, expect_accept: false }),
             )
         });
         crate::release_attachment_send_worker(db_path, &request.transfer_id, &worker);
         sent
     })();
+    if outcome.as_ref().is_err_and(omni_transport::attachment_receiver_stopped) {
+        return;
+    }
     omni_app_trace_log(
         "group/attachment-serve",
         &match &outcome {
@@ -895,7 +1011,7 @@ mod seeding_tests {
     fn an_ask_does_not_wait_for_a_silent_holder_for_good() {
         let (near, _far_kept_open) = tokio::io::duplex(64);
         let mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin> = Box::new(near);
-        assert!(read_holder_note_within(&mut recv, std::time::Duration::from_millis(300)).is_err(), "no note: given up");
+        assert!(block_on(read_holder_note_within(&mut recv, Duration::from_millis(300))).unwrap().is_err(), "no note: given up");
         let mut stream = AttachmentTransferStream::from_halves(Box::new(tokio::io::sink()), recv).unwrap();
         assert!(stream.read_frame_within(std::time::Duration::from_millis(200)).is_err(), "nor a frame");
     }
@@ -906,19 +1022,21 @@ mod seeding_tests {
     fn a_few_files_are_pulled_at_once_and_a_failed_pull_is_forgotten_in_time() {
         let db = "test-db-pulls-at-once";
         for i in 0..GROUP_PULLS_AT_ONCE {
-            assert!(begin_pull(db, &format!("m{i}"), 1_000));
+            assert!(begin_pull(db, &format!("m{i}"), "request", 1_000));
         }
-        assert!(!begin_pull(db, "one-more", 1_000), "waits for the next tick");
-        assert!(begin_pull("test-db-pulls-other", "m0", 1_000), "another profile has its own count");
-        end_pull("test-db-pulls-other", "m0", true);
-        end_pull(db, "m0", true);
-        assert!(begin_pull(db, "one-more", 1_000), "a place came free");
-        end_pull(db, "one-more", false);
+        assert!(!begin_pull(db, "one-more", "request", 1_000), "waits for the next tick");
+        assert!(begin_pull("test-db-pulls-other", "m0", "request", 1_000), "another profile has its own count");
+        end_pull("test-db-pulls-other", "m0", "request", true);
+        end_pull(db, "m0", "request", true);
+        assert!(begin_pull(db, "one-more", "request", 1_000), "a place came free");
+        end_pull(db, "one-more", "request", false);
         let failed_at = current_unix_ms();
-        assert!(!begin_pull(db, "one-more", failed_at + 1), "not again at once");
+        assert!(!begin_pull(db, "one-more", "request", failed_at + 1), "not again at once");
+        assert!(begin_pull(db, "one-more", "resumed", failed_at + 1), "a new request starts at once");
+        end_pull(db, "one-more", "resumed", false);
         let known = |id: &str| pulls().lock().unwrap().contains_key(&(db.to_string(), id.to_string()));
         assert!(known("one-more"));
-        assert!(begin_pull(db, "m0", failed_at + PULL_RETRY_AFTER_MS + 1));
+        assert!(begin_pull(db, "m0", "request", current_unix_ms() + PULL_RETRY_AFTER_MS + 1));
         assert!(!known("one-more"), "its time is past: forgotten");
         clear_group_attachment_pulls_for_db(db);
     }
@@ -937,6 +1055,7 @@ mod seeding_tests {
             from_block: 0,
             to_block: omni_protocol::GROUP_ATTACHMENT_PULL_BLOCKS_MAX,
             insist: true,
+            play_from_bytes: None,
         };
         given_out().lock().unwrap().insert(
             (db.to_string(), "old".to_string()),

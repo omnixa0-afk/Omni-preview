@@ -17,21 +17,34 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use omni_network::{
     DurableDataFrame, Interface, Link, MulticastConfig, MulticastInterface, Network,
-    QuicOverUdpInterface,
+    QuicOverUdpInterface, TcpHopInterface,
 };
 use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
+mod adapter_choice;
+pub use adapter_choice::{AdapterChoice, AdapterStatus};
+pub use omni_net_primitives::adapters::{list_network_adapters, NetworkAdapter};
+mod dial;
+pub use dial::{DirectDialRace, DirectDialTargets};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use dial::UdpUpgradeEvent;
+
 /// Re-export so omni-app maps contacts ↔ addresses without depending on
 /// omni-network directly.
 pub use omni_network::NodeAddress as MeshNodeAddress;
-pub use omni_network::{pack_ipv4_peers, DhtProxyOp as MeshDhtProxyOp};
+pub use omni_network::path_liveness::set_idle_sampling;
+/// Where media packets fall out of order (`media/order` trace), see `omni_network::media_order`.
+pub use omni_network::media_order;
+/// The largest data frame a mesh link carries; a bigger one is dropped by the receiver.
+pub use omni_network::MAX_DATA_PAYLOAD as MESH_DATA_FRAME_MAX_BYTES;
+pub use omni_network::{is_local_dial_address, pack_ipv4_peers, DhtProxyOp as MeshDhtProxyOp};
 /// Re-export the public connectivity-state types so omni-app builds the honest
 /// connection-state DTO without depending on omni-network directly.
 pub use omni_network::{
-    BulkStream, InterfaceKind as MeshInterfaceKind, LinkQuality as MeshLinkQuality,
+    BulkStream, FriendExitAdmission, NatFacts as MeshNatFacts, NatMapping as MeshNatMapping, PunchNat as MeshPunchNat, InterfaceKind as MeshInterfaceKind, LinkQuality as MeshLinkQuality,
     PeerLinkFacts as MeshPeerLinkFacts, ReachabilityState as MeshReachabilityState,
 };
 
@@ -210,15 +223,6 @@ pub type MeshDhtProxyCallback = Arc<dyn Fn(MeshDhtProxyRequest) -> MeshDhtProxyR
 /// asks — the gate is "am I sharing", not "who". See docs/decisions/dht-bootstrap-mesh-propagation.md.
 pub type MeshDhtBootstrapCallback = Arc<dyn Fn() -> Vec<std::net::SocketAddr> + Send + Sync>;
 
-/// Called when a verified peer opens a BULK stream (attachment transfer) on its link. The app owns
-/// the stream from here: it reads/writes the transfer protocol on its own worker and drops the
-/// stream to close it.
-///
-/// Runs on a dedicated OS thread, NOT a tokio worker — the app reads a multi-gigabyte transfer
-/// synchronously off this stream, which must never occupy a runtime worker (the same reason
-/// `on_wire` is moved off the workers; see `MeshRuntime::start`).
-pub type MeshBulkStreamCallback = Arc<dyn Fn(MeshNodeAddress, BulkStream) + Send + Sync>;
-
 /// Inbound callbacks for the two planes multiplexed on one verified mesh Link
 /// (one QUIC session per peer): reliable wire frames + unreliable media, plus
 /// an optional app-handshake hello sent on link-up.
@@ -244,10 +248,8 @@ pub struct MeshCallbacks {
     /// Optional: fired when a direct neighbour asks for our DHT bootstrap seeds (step B). `None` = we
     /// don't share. See docs/decisions/dht-bootstrap-mesh-propagation.md.
     pub on_dht_bootstrap_request: Option<MeshDhtBootstrapCallback>,
-    /// Optional: fired when a peer opens a BULK stream (attachment transfer) on its verified link.
-    /// `None` = we don't accept bulk transfers over the mesh (the stream is dropped, which closes
-    /// it). See [`MeshBulkStreamCallback`].
-    pub on_bulk_stream: Option<MeshBulkStreamCallback>,
+    #[cfg(test)]
+    after_inbound: Option<InboundObserver>,
 }
 
 /// Default cadence for re-broadcasting our announce so peers' soft-state
@@ -281,29 +283,29 @@ fn jittered(base: Duration) -> Duration {
 /// seed to join the swarm, so keep the fan-out small. See docs/decisions/dht-bootstrap-mesh-propagation.md.
 pub const DHT_BOOT_SEED_PEER_FANOUT: usize = 3;
 
-/// How many announce intervals to skip between re-confirmations of a TCP front door that is ALREADY
+/// How many announce intervals to skip between re-confirmations of a TCP listener that is ALREADY
 /// confirmed on the SAME candidate.
 ///
-/// The AutoNAT loop asked for a door confirmation every interval regardless of what it already knew,
-/// which on a live mobile link meant a verifier TCP-connecting to our door roughly every 25 s
+/// The AutoNAT loop asked for a TCP listener confirmation every interval regardless of what it already knew,
+/// which on a live mobile link meant a verifier TCP-connecting to our TCP listener roughly every 25 s
 /// forever, plus the radio wake that goes with it, to re-learn an unchanged answer. Byte-wise this is
 /// pennies; the objection is that it is repeated work with a known result, and on a phone every
 /// avoidable wake is battery (docs/bugs/uplink-goodput-retransmit.md §P3).
 ///
 /// Not skipped forever, because a UPnP lease can lapse and a NAT can remap: at eight intervals the
 /// re-check still lands every few minutes, far inside the hour-long UPnP lease. Never skipped while
-/// the answer is still UNKNOWN — that first confirmation gates advertising the door at all, and its
+/// the answer is still UNKNOWN — that first confirmation gates advertising the TCP listener at all, and its
 /// latency was already worth an explicit fix once.
 const TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS: u32 = 8;
 
-/// One cycle of the door re-confirmation budget: given whether the door is already confirmed on the
+/// One cycle of the TCP listener re-confirmation budget: given whether the TCP listener is already confirmed on the
 /// current candidate and how many cycles are still to be skipped, say whether to probe now and what
 /// the budget becomes. Split out of the AutoNAT loop so the policy can be tested without a network.
-fn next_door_reconfirm_step(already_confirmed: bool, skips_left: u32) -> (bool, u32) {
+fn next_tcp_listener_reconfirm_step(already_confirmed: bool, skips_left: u32) -> (bool, u32) {
     if already_confirmed && skips_left > 0 {
         return (false, skips_left - 1);
     }
-    // Confirmed → earn a fresh skip budget. Unknown → no budget at all: an unconfirmed door is
+    // Confirmed → earn a fresh skip budget. Unknown → no budget at all: an unconfirmed TCP listener is
     // probed every cycle until it answers, because nothing can be advertised until it does.
     let next = if already_confirmed {
         TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS
@@ -329,8 +331,9 @@ pub enum MeshRuntimeError {
     InvalidPubkey(String),
 }
 
-/// The carrier of our own hops (see `MeshConfig::carrier_policy`).
-pub use omni_network::CarrierPreference;
+/// The transport of our own hops (see `MeshConfig::transport_policy`).
+pub use omni_network::{TcpListenerStatus, TransportPreference};
+pub use omni_network::network::TcpListenerHints as MeshTcpListenerHints;
 
 /// Configuration for starting the mesh.
 pub struct MeshConfig {
@@ -358,12 +361,20 @@ pub struct MeshConfig {
     pub advertise_ipv6: Option<Ipv6Addr>,
     /// How often to re-broadcast our announce.
     pub announce_interval: Duration,
-    /// The carrier of our own hops — which carrier(s) `start()` binds and how they are used
-    /// (`select_carriers`, `omni_network::CarrierPreference`). See docs/decisions/connection-quality-ladder.md.
-    pub carrier_policy: omni_types::CarrierPolicy,
-    /// The relay's TLS-over-TCP bridge address (rung-0 carrier target), from the
-    /// `network_nodes` registry — the relay hop in `Tcp` and `Auto`; `None` → no TCP relay carrier.
+    /// The transport of our own hops — which transport(s) `start()` binds and how they are used
+    /// (`select_transports`, `omni_network::TransportPreference`). See docs/decisions/connection-quality-ladder.md.
+    pub transport_policy: omni_types::TransportPolicy,
+    /// The relay's TCP listener address (the rung-0 anchor target), from the `network_nodes`
+    /// registry — dialed over the `Tcp` hop in `Tcp` and `Auto`; `None` → no relay TCP anchor.
     pub relay_tcp_endpoint: Option<SocketAddr>,
+    /// A relay SERVER's own TCP listener (its TCP listener), set programmatically. `None` → the
+    /// `OMNI_TCP_LISTEN` environment variable supplies it. A relay serves this address with its TCP
+    /// hop as its TCP listener and announces its bound port; a bind failure leaves it with no TCP listener, exactly
+    /// like a normal node whose TCP listener bind fails.
+    pub relay_tcp_listen: Option<SocketAddr>,
+    /// Discover external listener addresses using port mapping and TCP hole-punch discovery.
+    /// Disable for isolated runtimes that only use local endpoints.
+    pub discover_nat_endpoints: bool,
     /// Opt in as a DHT proxy (DHT-as-a-service over the mesh, R7 Phase 2 mode b): advertise the
     /// `ANNOUNCE_CAP_DHT_PROXY` role so peers may delegate `dht_get/put_over_peer` to us, and serve
     /// those requests on our local `omni-dht-helper`. Default false (a plain client). The app sets it
@@ -373,12 +384,22 @@ pub struct MeshConfig {
     /// discover us as a willing carrier. *Whom* we actually carry is gated by per-friend consent
     /// (`consent_to_relay_for`), NOT this flag. Default false. See docs/decisions/friend-proxy-by-consent.md.
     pub friend_relay: bool,
-    /// Fixed port for the direct-TCP front door (`serve_tcp_bridge`), so a user WITH router access can
-    /// port-forward a KNOWN port and get a rock-solid relay-less inbound path — the ephemeral UPnP port
-    /// (`None`) proved unreliable live (mobile peer's `tcp/reconnect-fail` to a phantom-forwarded map).
-    /// `None` = ephemeral bind (rely on UPnP). `Some(p)` = bind that port; falls back to ephemeral if
-    /// the port is already taken (e.g. a second same-host instance). See tcp-direct-peer-fallback.md.
-    pub direct_tcp_bind_port: Option<u16>,
+    /// Opt in as a **friend-exit** (Axis 2, Phase D): advertise `ANNOUNCE_CAP_FRIEND_EXIT` so a friend
+    /// can see that we let friends' couriers out through our connection. *Whom* is gated by the
+    /// per-friend exit consent ([`MeshRuntime::set_exit_consents`]), NOT this flag. Default false.
+    /// See docs/decisions/friend-proxy-by-consent.md (Phase D2).
+    pub friend_exit: bool,
+    /// The server name sent on outgoing dials (QUIC ClientHello + the TCP hop's TLS). Safe to change
+    /// unilaterally (the far end ignores the name). Standard = the built-in placeholder.
+    /// See docs/decisions/tls-server-name.md.
+    pub tls_server_name: omni_types::TlsServerName,
+    /// Fixed port for the direct-TCP listener (the `TcpHopInterface` listener), so a user WITH
+    /// router access can port-forward a KNOWN port and get a rock-solid relay-less inbound path —
+    /// the ephemeral UPnP port (`None`) proved unreliable live (mobile peer's `tcp/reconnect-fail`
+    /// to a phantom-forwarded map). `None` = ephemeral bind (rely on UPnP). `Some(p)` = bind that
+    /// port; falls back to ephemeral if the port is already taken (e.g. a second same-host instance).
+    /// See tcp-direct-peer-fallback.md.
+    pub tcp_listen_port: Option<u16>,
     /// The QUIC port to try FIRST when `quic_bind` asks for any port (`:0`) — the app passes the
     /// port of the previous run. A peer that remembered our address (its peer book, a beacon still
     /// on a courier) then reaches us after a restart with no rendezvous at all; with a random port
@@ -387,14 +408,27 @@ pub struct MeshConfig {
     /// Taken (a second instance, another app) → falls back to `quic_bind` as given. Ignored when
     /// `quic_bind` names a port of its own.
     pub preferred_quic_port: Option<u16>,
-    /// The direct-TCP door port of the previous run, tried first when no FIXED door port is set
-    /// (`direct_tcp_bind_port`) — the same reason as `preferred_quic_port`: a peer that remembered our
-    /// door (its beacon copy, `PEER_DOOR_REGISTRY`) still reaches it after a restart, and UPnP asks the
+    /// The direct-TCP listener port of the previous run, tried first when no FIXED TCP listener port is set
+    /// (`tcp_listen_port`) — the same reason as `preferred_quic_port`: a peer that remembered our
+    /// TCP listener from a beacon can still reach it after a restart, and UPnP asks the
     /// router for external = internal, so the mapping stays the same too. Taken → any port.
-    pub preferred_direct_tcp_port: Option<u16>,
+    pub preferred_tcp_listen_port: Option<u16>,
+    /// Direct TCP listener hints retained for the lifetime of the active profile.
+    pub tcp_listener_hints: MeshTcpListenerHints,
+    /// The bulk services this mesh serves, registered before the interfaces start accepting streams
+    /// (see [`BulkServiceRegistration`] and docs/decisions/bulk-services.md).
+    pub bulk_services: Vec<BulkServiceRegistration>,
+    /// Test-only: allow publishing the bound loopback as the local endpoint (same-host integration
+    /// tests). Product nodes leave this false so a loopback-bound mesh (offline start /
+    /// `OMNI_MESH_QUIC_BIND`) publishes NO local endpoint.
+    pub local_loopback_for_test: bool,
+    /// Which network adapter the mesh uses («Сетевой адаптер»): `Fixed` keeps the start-time
+    /// addresses (tests, an explicit bind), `Auto` follows the route, `Adapter` pins one adapter.
+    /// See [`AdapterChoice`] and docs/bugs/quic-stays-bound-to-the-old-interface.md.
+    pub adapter_choice: AdapterChoice,
 }
 
-/// Whether the mesh may ask the router for port mappings (UPnP-IGD / NAT-PMP, both carriers).
+/// Whether the mesh may ask the router for port mappings (UPnP-IGD / NAT-PMP, both transports).
 /// `OMNI_PORTMAP=off` turns it off — a diagnostic switch that lets a two-machine stand model the
 /// common case of two NATs WITHOUT a forwarded port (the case a relay exists for) on routers that
 /// do speak UPnP. Default: on.
@@ -421,106 +455,232 @@ impl MeshConfig {
             advertise_ipv4: None,
             advertise_ipv6: None,
             announce_interval: DEFAULT_ANNOUNCE_INTERVAL,
-            carrier_policy: omni_types::CarrierPolicy::Auto,
+            transport_policy: omni_types::TransportPolicy::Auto,
             relay_tcp_endpoint: None,
+            relay_tcp_listen: None,
+            discover_nat_endpoints: true,
             dht_proxy: false,
             friend_relay: false,
-            direct_tcp_bind_port: None,
+            friend_exit: false,
+            tls_server_name: omni_types::TlsServerName::default(),
+            tcp_listen_port: None,
             preferred_quic_port: None,
-            preferred_direct_tcp_port: None,
+            preferred_tcp_listen_port: None,
+            adapter_choice: AdapterChoice::Fixed,
+            tcp_listener_hints: MeshTcpListenerHints::default(),
+            bulk_services: Vec::new(),
+            local_loopback_for_test: false,
         }
     }
 }
 
-/// How long a carrier switch waits for the relay's TCP endpoint before deciding a mesh restart
-/// would not bind its carrier either (`MeshRuntime::switch_carrier_policy`).
-const RELAY_TCP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// R1a connection-quality ladder — pick the QUIC carrier interface(s) `start()` binds for `policy`:
-///  - `Quic` → the native UDP carrier alone (`bind_udp`), no TCP fallback.
-///  - `Tcp` → the same two carriers as `Auto` (the native socket is what routes a peer over its TCP
-///    door), but the network keeps every hop of ours on TCP (`Network::set_carrier_preference`): no
-///    raw UDP dial, no punch, no climb, no additive UDP link to the relay. No relay TCP endpoint → the
-///    native socket alone, for doors.
-///  - `Auto` + a known relay TCP endpoint → BOTH carriers (dual-carrier coexistence, STEP 2b-2),
-///    ordered `[TCP-relay, UDP]`. The relay autoconnect dials EACH carrier at its OWN endpoint
-///    (`MeshRuntime::dial_relay_dual_carrier`), so the two A↔R links land DISTINCT neighbours and the
-///    climber (`Network::upgrade_relay_carriers`) can climb relayed peers TCP→UDP and fail back.
-///  - `Auto` with no relay TCP endpoint → today's env-compatible single `bind()` (honours
-///    `OMNI_RELAY_TCP`), byte-identical to the proven path.
-///
-/// Extracted as a free fn so the dispatch is unit-testable. The `Auto+Some` dual case is the ONLY
-/// branch that yields two carriers; `dual_carrier_relay_tcp` in `start()` mirrors this condition to
-/// know whether to drive the dual-carrier autoconnect. See docs/decisions/connection-quality-ladder.md.
-///
-/// `is_relay_server` (we run the `OMNI_TCP_BRIDGE` listener) SHORT-CIRCUITS to the native UDP server
-/// carrier alone: a relay must NOT bind a TCP-CLIENT carrier to a relay endpoint, because for the
-/// base-relay-points-at-self config that means dialing our OWN bridge — which `start()` only stands up
-/// AFTER carrier setup, so the connect is refused and (via `?`) would fail the WHOLE mesh-start (the
-/// headless-relay `Auto` regression: `bind QUIC: ECONNREFUSED`). A relay reaches the mesh on its native
-/// UDP server carrier and serves throttled clients via the bridge; it is not a TCP client of itself.
-/// This makes the old `carrier-policy quic_forced` relay workaround unnecessary. See
-/// docs/bugs/relay-presence-false-online-dead-peer.md §"Relay-start REGRESSION".
-fn carrier_preference_of(policy: omni_types::CarrierPolicy) -> CarrierPreference {
+fn transport_preference_of(policy: omni_types::TransportPolicy) -> TransportPreference {
     match policy {
-        omni_types::CarrierPolicy::Auto => CarrierPreference::Auto,
-        omni_types::CarrierPolicy::Tcp => CarrierPreference::Tcp,
-        omni_types::CarrierPolicy::Quic => CarrierPreference::Quic,
+        omni_types::TransportPolicy::Auto => TransportPreference::Auto,
+        omni_types::TransportPolicy::Tcp => TransportPreference::Tcp,
+        omni_types::TransportPolicy::Quic => TransportPreference::Quic,
     }
 }
 
-fn select_carriers(
-    policy: omni_types::CarrierPolicy,
+/// Map the persisted server-name choice to the network-layer policy (decoupled types).
+fn server_name_policy_of(name: &omni_types::TlsServerName) -> omni_network::ServerNamePolicy {
+    match name {
+        omni_types::TlsServerName::Standard => omni_network::ServerNamePolicy::Standard,
+        omni_types::TlsServerName::Custom(host) => omni_network::ServerNamePolicy::Custom(host.clone()),
+        omni_types::TlsServerName::Random => omni_network::ServerNamePolicy::Random,
+    }
+}
+
+/// Bind the single UDP QUIC transport `start()` runs on. The TCP hop is a separate interface
+/// ([`TcpHopInterface`]) created unconditionally after this, so the policy only decides which hops we
+/// PREFER — the transport set itself is the same for `Auto`, `Tcp` and `Quic`. A relay server is our own
+/// infra, so it presents the standard server name on its outgoing dials. Extracted as a free fn so it
+/// is unit-testable. See docs/decisions/connection-quality-ladder.md.
+fn select_transports(
     quic_bind: SocketAddr,
-    relay_tcp_endpoint: Option<SocketAddr>,
     is_relay_server: bool,
+    server_name: omni_network::ServerNamePolicy,
     signing: &SigningKey,
 ) -> std::io::Result<Vec<Arc<QuicOverUdpInterface>>> {
-    use omni_types::CarrierPolicy;
-    if is_relay_server {
-        return Ok(vec![QuicOverUdpInterface::bind_udp(quic_bind, signing)?]);
-    }
-    let carriers = match policy {
-        CarrierPolicy::Quic => {
-            vec![QuicOverUdpInterface::bind_udp(quic_bind, signing)?]
-        }
-        CarrierPolicy::Tcp if relay_tcp_endpoint.is_none() => {
-            vec![QuicOverUdpInterface::bind_udp(quic_bind, signing)?]
-        }
-        CarrierPolicy::Auto | CarrierPolicy::Tcp => match relay_tcp_endpoint {
-            Some(relay) => {
-                // The UDP carrier (LAN + direct hole-punch + rendezvous) MUST come up regardless — bind
-                // it first, unconditionally.
-                let udp = QuicOverUdpInterface::bind_udp(quic_bind, signing)?;
-                // The relay TCP carrier is a BEST-EFFORT rung-0 anchor. Its bind does a BLOCKING
-                // `connect_timeout` (tcp_transport.rs), so an unreachable relay used to fail the WHOLE
-                // mesh start via `?` — a single dead relay killed ALL connectivity (the "failed to bind
-                // QUIC interface: connection timed out" freeze; see docs/bugs/mesh-start-dead-relay-fatal.md).
-                // Treat its failure as NON-FATAL: run UDP-only; the relay is reached over UDP, and its TCP
-                // carrier only comes with the next mesh start (interfaces are bound at start only — a
-                // carrier switch restarts the mesh for it when the relay answers on TCP again,
-                // `MeshRuntime::switch_carrier_policy`). Preserves the invariant "works with an empty
-                // bootstrap".
-                match QuicOverUdpInterface::bind_tcp_relay(relay, signing) {
-                    Ok(tcp_relay) => vec![tcp_relay, udp], // relay reachable → dual carrier, relay rung-0 first
-                    Err(error) => {
-                        eprintln!(
-                            "mesh: relay TCP carrier bind failed ({error}); starting UDP-only (relay {relay} unreachable)"
-                        );
-                        vec![udp]
-                    }
-                }
-            }
-            None => vec![QuicOverUdpInterface::bind(quic_bind, signing)?],
-        },
+    let udp = if is_relay_server {
+        QuicOverUdpInterface::bind_udp(quic_bind, signing)?
+    } else {
+        QuicOverUdpInterface::bind_udp_with_server_name(quic_bind, server_name, signing)?
     };
-    Ok(carriers)
+    Ok(vec![udp])
 }
 
 type LinkMap = Arc<Mutex<HashMap<MeshNodeAddress, Arc<Link>>>>;
 
+// --- tunnels inside a link (friend-exit stage 2, docs/architecture/friend-exit-proxy.md) ---------
+//
+// A tunnel's packets share the link with the app's frames and media: each starts with
+// [`TUNNEL_MAGIC`] and the session id, and the runtime hands them to that session's queue before the
+// app sees anything. A packet of a session that is not open here is dropped: an unknown id creates no
+// task and no state. The magic is no RTP v2 first byte (0x80–0xBF), no ASCII and no UTF-8 lead byte,
+// so it is not the start of anything the app sends.
+
+/// The first bytes of a tunnel packet on a link.
+pub const TUNNEL_MAGIC: [u8; 4] = [0xF5, b'O', b'T', b'N'];
+/// A tunnel session's id on one link (random, chosen by the two ends over their secure session).
+pub type TunnelSessionId = [u8; 8];
+const TUNNEL_PREFIX_LEN: usize = TUNNEL_MAGIC.len() + 8;
+pub use omni_network::link_tunnel::{quinn as tunnel_quinn, tunnel_endpoint, LinkTunnelSocket, TunnelCounters, TunnelIdentity, TUNNEL_MAX_BIDI_STREAMS, TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME};
+
+type TunnelRoutes = Arc<Mutex<HashMap<(MeshNodeAddress, TunnelSessionId), tokio::sync::mpsc::Sender<Vec<u8>>>>>;
+
+/// `bytes` is a tunnel packet: hand it to its session (if open here) and say so — it never reaches
+/// the app either way. Past the session's queue the packet is dropped, as on a full link.
+fn divert_tunnel_packet(routes: &TunnelRoutes, peer: MeshNodeAddress, bytes: &[u8]) -> bool {
+    if bytes.len() < TUNNEL_PREFIX_LEN || bytes[..TUNNEL_MAGIC.len()] != TUNNEL_MAGIC {
+        return false;
+    }
+    let mut session = [0_u8; 8];
+    session.copy_from_slice(&bytes[TUNNEL_MAGIC.len()..TUNNEL_PREFIX_LEN]);
+    if let Some(queue) = routes.lock().get(&(peer, session)) {
+        let _ = queue.try_send(bytes[TUNNEL_PREFIX_LEN..].to_vec());
+    }
+    true
+}
+
+#[cfg(test)]
+use omni_network::link_tunnel::TunnelPlane;
+#[cfg(test)]
+type InboundObserver = Arc<dyn Fn(TunnelPlane, MeshNodeAddress, &[u8]) + Send + Sync>;
+
+fn with_tunnel_diversion(
+    routes: &TunnelRoutes,
+    app_callback: MeshWireCallback,
+    #[cfg(test)] plane: TunnelPlane,
+    #[cfg(test)] after_inbound: Option<InboundObserver>,
+) -> MeshWireCallback {
+    let routes = Arc::clone(routes);
+    Arc::new(move |peer, bytes| {
+        #[cfg(test)]
+        let observed = after_inbound.as_ref().map(|_| bytes.clone());
+        if !divert_tunnel_packet(&routes, peer, &bytes) {
+            app_callback(peer, bytes);
+        }
+        #[cfg(test)]
+        if let (Some(observer), Some(bytes)) = (&after_inbound, observed) {
+            observer(plane, peer, &bytes);
+        }
+    })
+}
+
+/// Puts the adapter choice's current state on the mesh's sockets.
+struct AdapterApply {
+    addresses: Arc<adapter_choice::AddressSource>,
+    udp: Arc<QuicOverUdpInterface>,
+    tcp_hop: Option<Arc<TcpHopInterface>>,
+    tcp_punch: Arc<tcp_punch::TcpPunchState>,
+    /// LAN multicast, when it came up: it follows the LAN address.
+    multicast: Option<Arc<MulticastInterface>>,
+    /// What is on the sockets now. One lock around read-and-apply: the refresh loop and a choice
+    /// change never put their states on in the wrong order.
+    applied: Mutex<Applied>,
+}
+
+#[derive(Default)]
+struct Applied {
+    /// The pin on the holders (`None`: nothing applied yet).
+    pin: Option<omni_net_primitives::egress_pin::PinState>,
+    /// The QUIC socket's own option failed: retried on every read until it takes.
+    socket_retry: bool,
+    status: Option<AdapterStatus>,
+    /// The LAN address multicast failed to move to (logged once, retried every read).
+    multicast_failed_on: Option<Ipv4Addr>,
+}
+
+impl AdapterApply {
+    /// Re-read the system and put any change on the sockets.
+    fn refresh(&self) {
+        let mut applied = self.applied.lock();
+        let now = self.addresses.refresh(false);
+        self.put(&mut applied, &now);
+    }
+
+    /// A new choice: resolved and put on at once.
+    fn choose(&self, choice: AdapterChoice) {
+        let mut applied = self.applied.lock();
+        self.addresses.set_choice(choice);
+        let now = self.addresses.current();
+        self.put(&mut applied, &now);
+    }
+
+    /// The state now, without a read (the start).
+    fn apply_current(&self) {
+        let mut applied = self.applied.lock();
+        let now = self.addresses.current();
+        self.put(&mut applied, &now);
+    }
+
+    fn put(&self, applied: &mut Applied, now: &adapter_choice::Resolved) {
+        use omni_net_primitives::egress_pin::PinState;
+        if applied.pin.as_ref() != Some(&now.pin) {
+            applied.socket_retry = self.pin_quic_socket(&now.pin).is_err();
+            if let Some(hop) = &self.tcp_hop {
+                hop.apply_egress(now.pin.clone());
+            }
+            self.tcp_punch.egress.set(now.pin.clone());
+            if let Some(multicast) = &self.multicast {
+                multicast.set_blocked(now.pin == PinState::Missing);
+            }
+            // A link made through another adapter (or none) is redialed through this one. Only when
+            // the route itself changed: an address added or renewed on the same adapter keeps them.
+            if let Some(before) = &applied.pin {
+                if pin_route(before) != pin_route(&now.pin) {
+                    self.udp.close_all_neighbors();
+                    if let Some(hop) = &self.tcp_hop {
+                        hop.close_all_neighbors();
+                    }
+                }
+            }
+            applied.pin = Some(now.pin.clone());
+        } else if applied.socket_retry {
+            applied.socket_retry = self.pin_quic_socket(&now.pin).is_err();
+        }
+        if now.status != AdapterStatus::Fixed {
+            if let (Some(multicast), Some(v4)) = (&self.multicast, now.lan_v4) {
+                match multicast.move_to(v4) {
+                    Ok(()) => applied.multicast_failed_on = None,
+                    Err(error) => {
+                        if applied.multicast_failed_on != Some(v4) {
+                            omni_network::diag_trace("net/adapter", &format!("LAN multicast to {v4}: {error}"));
+                            applied.multicast_failed_on = Some(v4);
+                        }
+                    }
+                }
+            }
+        }
+        if applied.status.as_ref() != Some(&now.status) {
+            if let Some(before) = &applied.status {
+                omni_network::diag_trace("net/adapter", &format!("{before:?} -> {:?}", now.status));
+            }
+            applied.status = Some(now.status.clone());
+        }
+    }
+
+    fn pin_quic_socket(&self, pin: &omni_net_primitives::egress_pin::PinState) -> std::io::Result<()> {
+        self.udp.apply_egress(pin.clone()).inspect_err(|error| {
+            omni_network::diag_trace("net/adapter", &format!("pin the QUIC socket: {error}"));
+        })
+    }
+}
+
+/// The part of a pin that decides where traffic goes (its addresses may change under it).
+fn pin_route(pin: &omni_net_primitives::egress_pin::PinState) -> (u8, u32, u32) {
+    use omni_net_primitives::egress_pin::PinState;
+    match pin {
+        PinState::Any => (0, 0, 0),
+        PinState::Adapter { index_v4, index_v6, .. } => (1, *index_v4, *index_v6),
+        PinState::Missing => (2, 0, 0),
+    }
+}
+
 /// Running mesh service. Drop tears down the runtime (and all loops).
 pub struct MeshRuntime {
+    dialer: dial::Dialer,
     /// `ManuallyDrop` so `Drop` can `shutdown_background()` it instead of letting the tokio `Runtime`'s
     /// own Drop BLOCK on in-flight `spawn_blocking` tasks (a relay reconnect's blocking `connect_timeout`
     /// to a dead relay) — which froze app close. See docs/bugs/mesh-start-dead-relay-fatal.md.
@@ -528,8 +688,20 @@ pub struct MeshRuntime {
     network: Arc<Network>,
     local_address: MeshNodeAddress,
     quic_addr: SocketAddr,
+    /// The adapter choice and the addresses it gives now — the one source for the announce loop,
+    /// the beacon's local endpoints, UPnP and LAN multicast.
+    addresses: Arc<adapter_choice::AddressSource>,
+    /// Puts a change of the choice's state on the sockets.
+    adapter_apply: Arc<AdapterApply>,
+    /// Test-only: a loopback-bound mesh may publish the bound loopback as its local endpoint. Product
+    /// nodes leave it false, so an offline start / `OMNI_MESH_QUIC_BIND` publishes nothing.
+    local_loopback_for_test: bool,
     links: LinkMap,
+    /// Open tunnel sessions by peer and id; see `TUNNEL_MAGIC`.
+    tunnel_routes: TunnelRoutes,
     callbacks: MeshCallbacks,
+    /// The bulk services registered by tag; inbound streams are routed to them and their rules apply.
+    bulk_services: Arc<bulk_guard::BulkServices>,
     background: Mutex<Vec<JoinHandle<()>>>,
     /// The public external endpoint of our router port mapping — via UPnP-IGD or, if the
     /// router speaks that instead, NAT-PMP — once established (None if not mapped / CGNAT).
@@ -537,47 +709,45 @@ pub struct MeshRuntime {
     /// rendezvous beacon advertises it (the mesh announce is LAN-local). See
     /// docs/decisions/serverless-bootstrap-rendezvous.md.
     mapped_external: Arc<Mutex<Option<SocketAddr>>>,
-    /// The RAW (unconfirmed) UPnP/NAT-PMP-mapped TCP front-door endpoint — the TCP analogue of
-    /// `mapped_external`. Distinct from `confirmed_tcp_address` (AutoNAT-validated): this is what
-    /// the router claims it forwards, BEFORE a verifier proved it. Exposed so the beacon can
-    /// advertise the TCP front door OPTIMISTICALLY on first contact (no verifier exists yet — the
-    /// chicken-and-egg the UDP side already solves in `upnp_beacon_candidate`), which is the only
-    /// relay-less path for a peer on a UDP-hostile carrier (a mobile carrier that drops UDP). See
-    /// docs/decisions/tcp-direct-peer-fallback.md + relay-less-first-contact-validate-before-advertise.md.
-    mapped_tcp_external: Arc<Mutex<Option<SocketAddr>>>,
-    /// The user-configured FIXED direct-TCP front-door port (`MeshConfig::direct_tcp_bind_port`), or
-    /// `None` for the ephemeral/UPnP default. When set, the user has manually port-forwarded this TCP
-    /// port on their router, so the beacon advertises `reflexive_ip:port` DIRECTLY — no UPnP mapping
-    /// needed (the whole point: UPnP forwarding proved unreliable live). See tcp-direct-peer-fallback.md.
-    configured_direct_tcp_port: Option<u16>,
-    /// The port the direct-TCP door actually listens on this run (`None` = no door).
-    direct_tcp_port: Option<u16>,
-    /// The TCP hole punch: our door's external address and the running windows.
+    /// The port the direct-TCP listener actually listens on this run (`None` = no TCP listener).
+    tcp_listen_port: Option<u16>,
+    /// Our TCP hop, when one came up. Kept so `set_server_name_policy` can change its name on the
+    /// running mesh.
+    tcp_hop: Option<Arc<TcpHopInterface>>,
+    /// Our UDP QUIC transport. Kept so `set_server_name_policy` can change the name its next dial
+    /// presents (quinn takes the name per connection; the endpoint is not rebuilt).
+    udp_transport: Option<Arc<QuicOverUdpInterface>>,
+    /// The server-name policy currently applied to outgoing dials. A change (not a re-save of the
+    /// same choice) is what closes our outbound TLS hops; `Random` is one policy, not a new one per
+    /// draw. See [`set_server_name_policy`](Self::set_server_name_policy).
+    server_name_policy: Mutex<omni_network::ServerNamePolicy>,
+    /// The TCP hole punch: our TCP listener's external address and the running windows.
     /// See docs/decisions/tcp-hole-punch.md.
     tcp_punch: Arc<tcp_punch::TcpPunchState>,
-    /// R1a connection-quality ladder — the relay TLS-over-TCP bridge endpoint we bound a dual TCP
-    /// carrier for (`Some` only in dual-carrier Auto). The autoconnect dials THIS relay over both
-    /// carriers (`dial_relay_dual_carrier`); other registry relays stay single-carrier UDP. See
-    /// docs/decisions/connection-quality-ladder.md.
-    dual_carrier_relay_tcp: Option<SocketAddr>,
-    /// The relay's TCP bridge endpoint from the config (`None` on a relay server, which is no TCP
-    /// client of a relay): a live switch to TCP or Auto needs the TCP carrier bound to it.
-    relay_tcp_endpoint: Option<SocketAddr>,
+    /// The relay whose TCP listener is our rung-0 anchor (`Some` only in dual-transport Auto/Tcp).
+    /// The autoconnect dials THIS relay over both transports (`dial_relay_dual_transport`); other registry
+    /// relays stay single-transport UDP. See docs/decisions/connection-quality-ladder.md.
+    dual_transport_relay_tcp: Option<SocketAddr>,
+    /// Whether this runtime is a relay SERVER (it serves `relay_tcp_listen`/`OMNI_TCP_LISTEN`).
+    /// A relay deliberately dials with the standard server name, so `set_server_name_policy`
+    /// ignores changes for it.
+    is_relay_server: bool,
     /// The two roles we advertise, kept so either setter recomputes the whole capabilities bitfield
     /// without clobbering the other bit. The DHT-proxy role follows our own Mainline: the app turns it
     /// off while our engine sees no swarm, so a friend does not pick a proxy that cannot serve
     /// ([`set_dht_proxy_advertised`](Self::set_dht_proxy_advertised)).
     dht_proxy_advertised: std::sync::atomic::AtomicBool,
     friend_relay_advertised: std::sync::atomic::AtomicBool,
-    /// When our carrier was last switched on this mesh (`switch_carrier_policy`): the links it closed
-    /// are redialed over the new carrier in seconds, and a rendezvous for them meanwhile only costs
-    /// the free providers (`carrier_switch_settling`).
-    carrier_switched_at: Mutex<Option<std::time::Instant>>,
+    friend_exit_advertised: std::sync::atomic::AtomicBool,
+    /// When our transport was last switched on this mesh (`switch_transport_policy`): the links it closed
+    /// are redialed over the new transport in seconds, and a rendezvous for them meanwhile only costs
+    /// the free providers (`transport_switch_settling`).
+    transport_switched_at: Mutex<Option<std::time::Instant>>,
 }
 
-/// How long after a carrier switch the links it closed are left to the redial before a rendezvous
-/// looks for them: the door redial takes ~2-3 s on the stand.
-pub const CARRIER_SWITCH_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long after a transport switch the links it closed are left to the redial before a rendezvous
+/// looks for them: the TCP listener redial takes ~2-3 s on the stand.
+pub const TRANSPORT_SWITCH_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Durable store-and-forward TTL for a 1:1 message: held this long for an offline
 /// recipient before GC, counted from the send. Generous so non-overlapping online windows still
@@ -592,6 +762,13 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Milliseconds on a monotonic clock (a fixed process start): the friend-exit windows and the speed
+/// bucket must not jump when the wall clock is changed.
+fn monotonic_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
 /// Upper bound on one reliable send (`send_wire` / `send_durable`). A QUIC uni-stream open can
 /// park INDEFINITELY when the peer's MAX_STREAMS credit updates can't reach us (asymmetric mobile
 /// flow-throttle eats peer→us packets while our sends keep opening streams) — and a blocking send
@@ -604,7 +781,7 @@ const RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const MESH_UPNP_LEASE_SECS: u32 = 60 * 60;
 
 /// Why the router did or did not give us a port: stderr for the headless harness, `trace.log`
-/// (`net/port-map`) for the app, which has no stderr. Stand 2026-11-08: neither side got a TCP door,
+/// (`net/port-map`) for the app, which has no stderr. Stand 2026-11-08: neither side got a TCP listener,
 /// the trace said only `mapped_tcp=None`, and the reason — no gateway, a refused mapping, a non-public
 /// external address — was lost. See docs/bugs/contact-request-said-sent-without-a-link.md.
 fn port_map_trace(message: &str) {
@@ -612,11 +789,11 @@ fn port_map_trace(message: &str) {
     omni_net_primitives::trace_line("net/port-map", message);
 }
 
-/// The TCP front door's own listener (bind, adopt, end): same two sinks as [`port_map_trace`],
-/// `net/tcp-door` in the trace. A door that never bound has no port for the router to map.
-fn tcp_door_trace(message: &str) {
+/// The TCP listener's own listener (bind, adopt, end): same two sinks as [`port_map_trace`],
+/// `net/tcp-listener` in the trace. A TCP listener that never bound has no port for the router to map.
+fn tcp_listener_trace(message: &str) {
     eprintln!("[omni-mesh] {message}");
-    omni_net_primitives::trace_line("net/tcp-door", message);
+    omni_net_primitives::trace_line("net/tcp-listener", message);
 }
 
 /// Best-effort: ask the local router (UPnP-IGD) to forward a UDP port to our mesh QUIC
@@ -635,7 +812,7 @@ async fn map_upnp(
         timeout: Some(Duration::from_secs(4)),
         ..Default::default()
     };
-    // Instrumented (silent `.ok()?` swallowed the reason live): the automatic UPnP door is the
+    // Instrumented (silent `.ok()?` swallowed the reason live): the automatic UPnP TCP listener is the
     // relay-less target path, so each failure point must be visible in the harness (daemon stderr).
     let gateway = match igd_next::aio::tokio::search_gateway(options).await {
         Ok(gateway) => gateway,
@@ -647,9 +824,9 @@ async fn map_upnp(
     let local = SocketAddr::new(IpAddr::V4(lan_ip), internal_port);
     // Request a STABLE external port EQUAL to the internal one (AddPortMapping) rather than letting
     // the router pick (AddAnyPortMapping): some routers hand out a NEW external port on every
-    // refresh, so the door we advertised goes stale within one announce cycle and the peer's dial
+    // refresh, so the TCP listener we advertised goes stale within one announce cycle and the peer's dial
     // times out (live harness finding: router rotated 57169→54046→46919→… every cycle). A fixed
-    // external port keeps the advertised door valid across refreshes. Fall back to any-port only if
+    // external port keeps the advertised TCP listener valid across refreshes. Fall back to any-port only if
     // the specific port is rejected (already mapped / router policy).
     let external = match gateway
         .add_port(protocol, internal_port, local, MESH_UPNP_LEASE_SECS, "Omni mesh")
@@ -696,6 +873,26 @@ async fn map_upnp(
 /// the same "any reachable path" approach a torrent client takes. The UDP exchange +
 /// gateway discovery are in `map_nat_pmp_udp`. Encoding is fixed-width + big-endian.
 mod bulk_guard;
+pub use bulk_guard::{
+    is_bulk_busy, is_bulk_unknown_service, AsyncBulkServiceHandler, AsyncBulkStream,
+    BlockingBulkServiceHandler, BlockingBulkStream, BulkAcceptedWaiter, BulkBudgetClass, BulkBusy,
+    BulkEstablishment, BulkServiceFuture, BulkServiceHandler, BulkServiceRules, BulkUnknownService,
+    OpenedBulkStream,
+    DEFAULT_BULK_BLOCKING_THREADS, DEFAULT_BULK_IDLE_LIMIT, DEFAULT_BULK_MAX_PER_PEER,
+    DEFAULT_BULK_MAX_TOTAL, DEFAULT_BULK_OPEN_TIMEOUT,
+};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use bulk_guard::{clear_bulk_budget_overrides_for_tests, override_bulk_budget_for_tests};
+
+/// One bulk service handed to [`MeshRuntime::start`]: its tag, its rules and its handler. Services
+/// are registered before the interfaces start accepting streams, so no early stream meets an
+/// unregistered tag, and there is no registration after start.
+#[derive(Clone)]
+pub struct BulkServiceRegistration {
+    pub tag: [u8; 4],
+    pub rules: BulkServiceRules,
+    pub handler: BulkServiceHandler,
+}
 mod tcp_punch;
 pub use tcp_punch::{tcp_punch_epoch, tcp_punch_role, TcpPunchRole, TcpPunchStart, TCP_PUNCH_EPOCH_SECS};
 
@@ -747,7 +944,7 @@ mod nat_pmp {
         map_request(OP_MAP_UDP, internal_port, suggested_external, lifetime_secs)
     }
 
-    /// Map a TCP port (op 2) — the direct-TCP front door (task 3 NAT-PMP fallback).
+    /// Map a TCP port (op 2) — the direct-TCP listener (task 3 NAT-PMP fallback).
     pub fn map_tcp_request(internal_port: u16, suggested_external: u16, lifetime_secs: u32) -> [u8; 12] {
         map_request(OP_MAP_TCP, internal_port, suggested_external, lifetime_secs)
     }
@@ -819,7 +1016,7 @@ fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
 
 /// Best-effort NAT-PMP port-map fallback (when UPnP-IGD didn't answer): ask the default
 /// `gateway` to forward our `internal_port` for `protocol` (UDP = the QUIC endpoint, TCP = the
-/// direct-TCP front door), returning the **public** external endpoint to advertise. `None` if
+/// direct-TCP listener), returning the **public** external endpoint to advertise. `None` if
 /// the gateway doesn't speak NAT-PMP, the request times out, or the external IP isn't
 /// internet-public (CGNAT — inbound still blocked upstream). Mirrors `map_upnp`.
 /// See docs/decisions/mesh-network-binding.md.
@@ -913,16 +1110,12 @@ pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
-/// Whether an IPv6 address is NATIVE globally-routable unicast (directly internet-reachable, no NAT).
-/// Global unicast `2000::/3`, excluding documentation `2001:db8::/32` and the v6-over-v4 tunnels Teredo
-/// (`2001:0::/32`) and 6to4 (`2002::/16`) — globally-routable on paper but ride flaky v4 relays, not the
-/// directly-dialable native endpoint to advertise. See docs/decisions/mesh-network-binding.md.
-pub fn is_global_ipv6(ip: Ipv6Addr) -> bool {
-    let s = ip.segments();
-    (s[0] & 0xe000) == 0x2000
-        && !(s[0] == 0x2001 && s[1] == 0x0db8)
-        && !(s[0] == 0x2001 && s[1] == 0x0000)
-        && s[0] != 0x2002
+pub use omni_net_primitives::is_global_ipv6;
+
+/// The IPv4 and native IPv6 the adapter `choice` gives right now (what a starting mesh names first).
+pub fn adapter_addresses_now(choice: &AdapterChoice) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+    adapter_choice::resolve(choice, None, None, &list_network_adapters)
+        .map_or((None, None), |resolved| (resolved.lan_v4, resolved.global_v6))
 }
 
 /// This host's primary global IPv6 source address (or `None`). Re-evaluated each announce cycle (same
@@ -938,17 +1131,21 @@ pub fn detect_global_ipv6() -> Option<Ipv6Addr> {
     }
 }
 
-/// Where a TCP bridge (relay or direct-TCP door) forwards decapsulated QUIC to OUR OWN quinn. quinn
-/// bound to a SPECIFIC interface (e.g. the real LAN IP, forced so UPnP maps the right interface) does
-/// NOT also listen on loopback, so forwarding to `127.0.0.1` black-holes the handshake. Forward to the
-/// bind address itself in that case; only an unspecified/loopback bind (which DOES cover loopback) uses
-/// `127.0.0.1`. Pure → unit-tested. See docs/decisions/tcp-direct-peer-fallback.md.
-fn local_quic_target(quic_addr: SocketAddr) -> SocketAddr {
-    if quic_addr.ip().is_unspecified() || quic_addr.ip().is_loopback() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), quic_addr.port())
-    } else {
-        quic_addr
-    }
+/// Test helper: bind a relay's TCP listener at `addr` and serve a [`TcpHopInterface`] on it. The
+/// product path binds the relay TCP listener inside `start` (before announcing it); tests use this to stand
+/// up a relay listener directly. Returns the accept-loop handle; a bind failure is returned so the
+/// caller can decide.
+#[cfg(test)]
+async fn serve_relay_tcp_listener(
+    hop: Arc<TcpHopInterface>,
+    addr: SocketAddr,
+) -> std::io::Result<JoinHandle<()>> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    Ok(tokio::spawn(async move {
+        if let Err(e) = hop.serve(listener).await {
+            eprintln!("[omni-mesh] relay TCP listener ended: {e}");
+        }
+    }))
 }
 
 /// Assemble the QUIC addresses to ADVERTISE (announce) from the resolved advertise config +
@@ -978,7 +1175,9 @@ fn build_advertised_addresses(
     if let Some(v6) = advertise_ipv6 {
         addrs.push(SocketAddr::new(IpAddr::V6(v6), port));
     }
-    if addrs.is_empty() {
+    // An explicit bind names its own address; a socket on all addresses (`0.0.0.0` / `[::]`) has
+    // none to name, and with no route there is none to give — never the unspecified one.
+    if addrs.is_empty() && !quic_addr.ip().is_unspecified() {
         addrs.push(quic_addr);
     }
     if let Some(ext) = mapped_external {
@@ -987,10 +1186,51 @@ fn build_advertised_addresses(
     addrs
 }
 
+/// The local endpoints from already-resolved inputs: the bound loopback for a same-host mesh, else
+/// the primary PRIVATE LAN IPv4 at the QUIC port; the TCP listener at that same address when it is
+/// on. A loopback-bound mesh publishes nothing unless `loopback_allowed` (tests only). Pure →
+/// unit-tested. `lan_v4` is the adapter choice's address now (`AddressSource::lan_v4`).
+fn local_endpoints_from(
+    quic_addr: SocketAddr,
+    lan_v4: Option<Ipv4Addr>,
+    tcp_port: Option<u16>,
+    tcp_on: bool,
+    loopback_allowed: bool,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    // A socket bound to loopback is reached at loopback only (the same rule as
+    // `build_advertised_addresses`): the LAN address the route names is nobody's there. A product
+    // mesh (offline start / `OMNI_MESH_QUIC_BIND`) publishes nothing at all; only a test asks for
+    // the loopback endpoint.
+    let loopback_bound = quic_addr.ip().is_loopback();
+    if loopback_bound && !loopback_allowed {
+        return (Vec::new(), Vec::new());
+    }
+    let local_ip = if loopback_bound {
+        Some(quic_addr.ip())
+    } else {
+        // RFC1918 private only: this excludes loopback, link-local 169.254/16, CGNAT 100.64/10 and
+        // any WAN address, so a peer on another network never gets an undialable hint.
+        lan_v4.filter(Ipv4Addr::is_private).map(IpAddr::V4)
+    };
+    let udp = if loopback_bound {
+        vec![quic_addr]
+    } else {
+        local_ip
+            .map(|ip| SocketAddr::new(ip, quic_addr.port()))
+            .into_iter()
+            .collect()
+    };
+    let tcp = match (tcp_on, tcp_port, local_ip) {
+        (true, Some(port), Some(ip)) => vec![SocketAddr::new(ip, port)],
+        _ => Vec::new(),
+    };
+    (udp, tcp)
+}
+
 impl MeshRuntime {
     /// Start the mesh: bind interfaces, start the dispatcher, and spawn the
     /// announce + accept loops. Blocks until setup completes.
-    pub fn start(config: MeshConfig, mut callbacks: MeshCallbacks) -> Result<Self, MeshRuntimeError> {
+    pub fn start(mut config: MeshConfig, mut callbacks: MeshCallbacks) -> Result<Self, MeshRuntimeError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1013,6 +1253,26 @@ impl MeshRuntime {
         // and a holder that drops what our high-water covers would lose it on a crash or a sign-out.
         // The app's `on_durable_wire` may queue the frame further (its own receive dispatcher) and
         // answer from there; without one, `on_wire` returning is the answer.
+        // Tunnel packets leave both planes here, before the app's handlers (see `TUNNEL_MAGIC`).
+        let tunnel_routes: TunnelRoutes = Arc::new(Mutex::new(HashMap::new()));
+        if let Some(app_on_wire) = callbacks.on_wire.take() {
+            callbacks.on_wire = Some(with_tunnel_diversion(
+                &tunnel_routes,
+                app_on_wire,
+                #[cfg(test)]
+                TunnelPlane::Frames,
+                #[cfg(test)]
+                callbacks.after_inbound.clone(),
+            ));
+        }
+        callbacks.on_media = with_tunnel_diversion(
+            &tunnel_routes,
+            callbacks.on_media,
+            #[cfg(test)]
+            TunnelPlane::Datagrams,
+            #[cfg(test)]
+            callbacks.after_inbound.take(),
+        );
         let mut durable_on_wire: Option<MeshDurableWireCallback> = None;
         if let Some(real_on_wire) = callbacks.on_wire.take() {
             let real_on_durable_wire = callbacks.on_durable_wire.take();
@@ -1059,12 +1319,21 @@ impl MeshRuntime {
         let multicast_iface = config.multicast_iface;
         let advertise_ipv4 = config.advertise_ipv4;
         let advertise_ipv6 = config.advertise_ipv6;
-        let carrier_policy = config.carrier_policy;
+        let addresses = Arc::new(adapter_choice::AddressSource::new(
+            config.adapter_choice.clone(),
+            advertise_ipv4,
+            advertise_ipv6,
+        ));
+        let local_loopback_for_test = config.local_loopback_for_test;
+        let transport_policy = config.transport_policy;
         let relay_tcp_endpoint = config.relay_tcp_endpoint;
         let preferred_quic_bind = config
             .preferred_quic_port
             .filter(|port| *port != 0 && quic_bind.port() == 0)
             .map(|port| SocketAddr::new(quic_bind.ip(), port));
+        // Map the per-profile server-name choice to the network-layer policy (decoupled types).
+        let server_name_policy = server_name_policy_of(&config.tls_server_name);
+        let initial_server_name_policy = server_name_policy.clone();
         // Roles we advertise in our announce (R7 2e-4 + friend-proxy Axis 2), OR'd together.
         let dht_proxy_advertised = config.dht_proxy;
         let advertised_capabilities = (if config.dht_proxy {
@@ -1075,42 +1344,56 @@ impl MeshRuntime {
             omni_network::ANNOUNCE_CAP_FRIEND_RELAY
         } else {
             0
+        }) | (if config.friend_exit {
+            omni_network::ANNOUNCE_CAP_FRIEND_EXIT
+        } else {
+            0
         });
-        // A relay server runs the `OMNI_TCP_BRIDGE` listener (stood up below). It must not act as a
-        // TCP-CLIENT carrier of a relay (for a base-relay-points-at-self config that means dialing its
-        // OWN not-yet-listening bridge → ECONNREFUSED → whole-mesh-start failure — the headless-relay
-        // `Auto` regression). So it binds the native UDP server carrier alone and drives no dual-carrier
-        // autoconnect. See `select_carriers` + docs/bugs/relay-presence-false-online-dead-peer.md.
-        let is_relay_server = std::env::var("OMNI_TCP_BRIDGE").is_ok();
-
-        // R1a — the relay TCP endpoint we bind a dual TCP carrier for (Auto + a known endpoint).
-        // `Some` ONLY in the dual-carrier case; mirrors `select_carriers`' `Auto+Some` branch. The
-        // autoconnect uses it to know which registry relay is the rung-0 TCP anchor. Never for a relay
-        // server (it doesn't dual-carrier-dial itself).
-        let dual_carrier_relay_tcp = match carrier_policy {
-            omni_types::CarrierPolicy::Auto | omni_types::CarrierPolicy::Tcp if !is_relay_server => {
-                relay_tcp_endpoint
+        // The relay's own TCP listener (`OMNI_TCP_LISTEN=host:port`, or `MeshConfig::relay_tcp_listen`).
+        // A relay server serves clients on that listener as its TCP listener and never acts as a TCP
+        // CLIENT of a relay itself — hence no server-name choice and no dual-transport autoconnect to
+        // itself. A bad address is logged and the node starts as a normal client with its own TCP listener.
+        let relay_listen: Option<SocketAddr> = config.relay_tcp_listen.or_else(|| {
+            match std::env::var("OMNI_TCP_LISTEN") {
+                Ok(raw) => match raw.parse() {
+                    Ok(addr) => Some(addr),
+                    Err(e) => {
+                        eprintln!("[omni-mesh] bad OMNI_TCP_LISTEN '{raw}': {e}");
+                        None
+                    }
+                },
+                Err(_) => None,
             }
-            _ => None,
+        });
+        let is_relay_server = relay_listen.is_some();
+
+        // The relay whose TCP listener is our rung-0 anchor. It does NOT depend on the start policy:
+        // a mesh started under Quic and later switched to Tcp/Auto must still dial this relay at its
+        // TCP endpoint (`autoconnect_network_node` ignores the anchor under a Quic preference). Never
+        // for a relay server (it does not dual-transport-dial itself).
+        let dual_transport_relay_tcp = if is_relay_server {
+            None
+        } else {
+            relay_tcp_endpoint
         };
+
+        // Prefer the configured fixed port, else the previous run's TCP listener port, else any port.
+        let wanted_tcp_listen_port = config
+            .tcp_listen_port
+            .or(config.preferred_tcp_listen_port)
+            .filter(|port| *port != 0);
+        // Bound for port reuse: the TCP hole punch sends from this same port (tcp-hole-punch.md).
+        let bind_tcp_listener = omni_net_primitives::tcp_punch::bind_tcp_listener;
 
         // All interface binds + spawns must happen inside the runtime context.
         let setup = runtime.block_on(async move {
-            // R1a connection-quality ladder — pick the carrier(s) per policy (see `select_carriers`).
-            // `is_relay_server` (computed above from `OMNI_TCP_BRIDGE`) forces the native UDP server
-            // carrier alone — a relay must not bind a TCP-client carrier to its own not-yet-up bridge.
+            // Bind the single UDP QUIC transport; the TCP hop is created unconditionally below.
             let bind_at = |bind: SocketAddr| {
-                select_carriers(
-                    carrier_policy,
-                    bind,
-                    relay_tcp_endpoint,
-                    is_relay_server,
-                    &signing,
-                )
+                select_transports(bind, is_relay_server, server_name_policy.clone(), &signing)
             };
             // The previous run's port first (see `MeshConfig::preferred_quic_port`), any port if
             // it is taken — start never fails on it.
-            let carriers = match preferred_quic_bind {
+            let transports = match preferred_quic_bind {
                 Some(preferred) => bind_at(preferred).or_else(|error| {
                     omni_network::diag_trace(
                         "mesh/bind",
@@ -1122,20 +1405,23 @@ impl MeshRuntime {
             }
             .map_err(|e| MeshRuntimeError::QuicBind(e.to_string()))?;
             // Announce the native UDP socket (what peers dial for a direct rung-2 path); fall back to
-            // the sole carrier when there is no native UDP socket.
-            let announce_carrier = carriers
+            // the sole transport when there is no native UDP socket.
+            let announce_transport = transports
                 .iter()
                 .find(|c| c.kind() == MeshInterfaceKind::QuicOverUdp)
-                .or_else(|| carriers.first())
+                .or_else(|| transports.first())
                 .cloned()
-                .expect("select_carriers yields at least one carrier");
-            let quic_addr = announce_carrier
+                .expect("select_transports yields at least one transport");
+            let quic_addr = announce_transport
                 .local_addr()
                 .map_err(|e| MeshRuntimeError::QuicBind(e.to_string()))?;
+            // Kept for a live server-name change (`set_server_name_policy`); the interface is also
+            // one of `interfaces` below.
+            let udp_transport = Arc::clone(&announce_transport);
 
             // LAN neighbours are a bonus, not the way in. A network that refuses the multicast socket
             // (live 2026-10-13: a hotspot answering WSAEHOSTUNREACH, 10065) used to fail the WHOLE start
-            // — no mesh, no contacts, no calls — while QUIC, the TCP front door and the couriers would
+            // — no mesh, no contacts, no calls — while QUIC, the TCP listener and the couriers would
             // all have worked. Now the mesh starts without the LAN interface and says why.
             let multicast = match MulticastInterface::bind(MulticastConfig {
                 loopback: multicast_loopback,
@@ -1149,116 +1435,150 @@ impl MeshRuntime {
                 }
             };
 
-            let interfaces: Vec<Arc<dyn Interface>> = carriers
+            // The TCP hop interface exists regardless of whether our own listener binds: a node must
+            // still be able to DIAL a relay or a peer over TCP. A relay server's `OMNI_TCP_LISTEN`
+            // listener IS its TCP listener, so both roles bind their TCP listener HERE — before anything is
+            // announced — and a failed bind leaves the node with no TCP listener at all.
+            let (tcp_listener, wanted_port) = if is_relay_server {
+                let addr = relay_listen.expect("a relay server has a listener address");
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => {
+                        let port = listener.local_addr().ok().map(|a| a.port());
+                        (Some(listener), port)
+                    }
+                    Err(e) => {
+                        tcp_listener_trace(&format!("relay TCP listener bind {addr} failed: {e}"));
+                        (None, None)
+                    }
+                }
+            } else {
+                let direct_tcp_listener = match wanted_tcp_listen_port {
+                    Some(port) => bind_tcp_listener(port).or_else(|e| {
+                        tcp_listener_trace(&format!("direct-tcp port {port} unavailable ({e}); using ephemeral"));
+                        bind_tcp_listener(0)
+                    }),
+                    None => bind_tcp_listener(0),
+                };
+                match direct_tcp_listener {
+                    Ok(std_listener) => {
+                        let port = std_listener.local_addr().ok().map(|a| a.port());
+                        let listener = if port.is_some() {
+                            std_listener.set_nonblocking(true).ok();
+                            match tokio::net::TcpListener::from_std(std_listener) {
+                                Ok(listener) => Some(listener),
+                                Err(e) => {
+                                    tcp_listener_trace(&format!("direct-tcp listener adopt failed: {e}"));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        (listener, port)
+                    }
+                    Err(e) => {
+                        tcp_listener_trace(&format!("direct-tcp bind failed: {e}"));
+                        (None, None)
+                    }
+                }
+            };
+            let label = tcp_listener
+                .as_ref()
+                .and_then(|listener| listener.local_addr().ok())
+                .map(|addr| addr.to_string())
+                .or_else(|| relay_listen.map(|addr| addr.to_string()))
+                .unwrap_or_else(|| "dial".into());
+            // Non-fatal: a node without a TCP hop still reaches the mesh over UDP.
+            let tcp_hop = if is_relay_server {
+                TcpHopInterface::new(&signing, format!("hop-{label}"))
+            } else {
+                TcpHopInterface::new_with_server_name(&signing, format!("hop-{label}"), server_name_policy.clone())
+            }
+            .map_err(|e| tcp_listener_trace(&format!("tcp hop init failed ({e}); running without a TCP hop")))
+            .ok();
+            let tcp_listen_internal = if tcp_hop.is_some() && tcp_listener.is_some() {
+                wanted_port
+            } else {
+                None
+            };
+            let tcp_serve = match (tcp_hop.as_ref(), tcp_listener) {
+                (Some(hop), Some(listener)) => {
+                    let serve = Arc::clone(hop);
+                    Some(tokio::spawn(async move {
+                        let _ = serve.serve(listener).await;
+                    }))
+                }
+                _ => None,
+            };
+
+            let interfaces: Vec<Arc<dyn Interface>> = transports
                 .into_iter()
                 .map(|c| c as Arc<dyn Interface>)
-                .chain(multicast.map(|m| m as Arc<dyn Interface>))
+                .chain(tcp_hop.clone().map(|i| i as Arc<dyn Interface>))
+                .chain(multicast.clone().map(|m| m as Arc<dyn Interface>))
                 .collect();
-            let network = Arc::new(Network::new(signing, interfaces));
+            let network = Arc::new(Network::new(signing, interfaces).with_tcp_listener_hints(config.tcp_listener_hints));
             network.set_capabilities(advertised_capabilities);
-            network.set_carrier_preference(carrier_preference_of(carrier_policy));
+            network.set_transport_preference(transport_preference_of(transport_policy));
             let local_address = network.local_address();
             network.start();
 
-            Ok::<_, MeshRuntimeError>((network, local_address, quic_addr))
+            Ok::<_, MeshRuntimeError>((
+                network,
+                local_address,
+                quic_addr,
+                tcp_listen_internal,
+                tcp_serve,
+                tcp_hop,
+                udp_transport,
+                multicast,
+            ))
         })?;
-        let (network, local_address, quic_addr) = setup;
+        let (network, local_address, quic_addr, tcp_listen_internal, tcp_serve, tcp_hop, udp_transport, multicast) =
+            setup;
+        let dialer = dial::Dialer::new(runtime.handle().clone(), Arc::clone(&network), links.clone(), callbacks.clone());
 
         let mut background = Vec::new();
 
-        // TCP relay-fallback bridge (relay role): when `OMNI_TCP_BRIDGE=host:port` is set, accept
-        // TCP and pipe each connection's framed datagrams to/from our local QUIC UDP port, so
-        // clients on UDP-throttling carriers reach us over TCP (the carrier leaves TCP alone). The
-        // quinn endpoint is untouched — each bridged conn looks like a loopback UDP peer. See
-        // docs/decisions/tcp-relay-fallback.md.
-        if let Ok(bridge_listen) = std::env::var("OMNI_TCP_BRIDGE") {
-            match bridge_listen.parse::<SocketAddr>() {
-                Ok(listen_addr) => {
-                    let quic_local = local_quic_target(quic_addr);
-                    background.push(runtime.spawn(async move {
-                        if let Err(e) =
-                            omni_network::tcp_transport::run_tcp_bridge(listen_addr, quic_local).await
-                        {
-                            eprintln!("[omni-mesh] tcp relay bridge ended: {e}");
-                        }
-                    }));
-                }
-                Err(e) => eprintln!("[omni-mesh] bad OMNI_TCP_BRIDGE '{bridge_listen}': {e}"),
-            }
+        // The TCP listener listener (a normal node's own, or a relay's `OMNI_TCP_LISTEN`) was bound in
+        // setup and is served by the `TcpHopInterface` created there; keep its accept-loop handle for
+        // shutdown. A relay whose listener failed to bind has no handle and no TCP listener.
+        if let Some(handle) = tcp_serve {
+            background.push(handle);
         }
-
-        // Direct-TCP front door (task 3): stand up `serve_tcp_bridge` in front of OUR OWN quinn so a
-        // peer on a UDP-hostile carrier can reach us over TCP-direct — the SAME bridge the
-        // relay runs, run by a peer. Bind ephemeral on 0.0.0.0 so a UPnP-forwarded port lands here;
-        // learn the port so the UPnP loop below can map + advertise it. Best-effort: a failure just
-        // means no TCP front door (UDP-direct / relay still apply). See tcp-direct-peer-fallback.md.
-        // Prefer the configured fixed port (so the user can port-forward a KNOWN port on their router
-        // for a reliable relay-less inbound path); if it is already taken (e.g. a second same-host
-        // instance) fall back to an ephemeral port so start never fails on the front door.
-        // Without a fixed port, the previous run's door port first (`preferred_direct_tcp_port`).
-        let wanted_door_port = config
-            .direct_tcp_bind_port
-            .or(config.preferred_direct_tcp_port)
-            .filter(|port| *port != 0);
-        // Bound for port reuse: the TCP hole punch sends from this same port (tcp-hole-punch.md).
-        let bind_door = omni_net_primitives::tcp_punch::bind_door_listener;
-        let direct_tcp_listener = match wanted_door_port {
-            Some(port) => bind_door(port).or_else(|e| {
-                tcp_door_trace(&format!("direct-tcp port {port} unavailable ({e}); using ephemeral"));
-                bind_door(0)
-            }),
-            None => bind_door(0),
-        };
-        let direct_tcp_internal: Option<u16> =
-            match direct_tcp_listener {
-                Ok(std_listener) => {
-                    let port = std_listener.local_addr().ok().map(|a| a.port());
-                    if port.is_some() {
-                        std_listener.set_nonblocking(true).ok();
-                        // Forward bridged QUIC to the address quinn is ACTUALLY bound to. A
-                        // specific-interface bind (e.g. forced to the real LAN IP so UPnP picks the
-                        // right interface) does NOT listen on loopback, so the old hardcoded
-                        // 127.0.0.1 black-holed the handshake (live harness: `bridge-accept` fired but
-                        // quinn `connect: timed out`). Unspecified/loopback bind covers loopback →
-                        // 127.0.0.1 stays correct there. See tcp-direct-peer-fallback.md.
-                        let quic_local = local_quic_target(quic_addr);
-                        background.push(runtime.spawn(async move {
-                            match tokio::net::TcpListener::from_std(std_listener) {
-                                Ok(listener) => {
-                                    if let Err(e) = omni_network::tcp_transport::run_tcp_bridge_on(
-                                        listener, quic_local,
-                                    )
-                                    .await
-                                    {
-                                        tcp_door_trace(&format!("direct-tcp front door ended: {e}"));
-                                    }
-                                }
-                                Err(e) => {
-                                    tcp_door_trace(&format!("direct-tcp listener adopt failed: {e}"))
-                                }
-                            }
-                        }));
-                    }
-                    port
-                }
-                Err(e) => {
-                    tcp_door_trace(&format!("direct-tcp bind failed: {e}"));
-                    None
-                }
-            };
-        // The TCP hole punch learns the door's external address (STUN over TCP from the door's port).
+        // The TCP hole punch learns the TCP listener's external address (STUN over TCP from the TCP listener's port).
         // A relay server is reachable already and punches nobody.
         let tcp_punch = Arc::new(tcp_punch::TcpPunchState::default());
-        if let (Some(door_port), false) = (direct_tcp_internal, is_relay_server) {
+        // The adapter choice onto the sockets: now, and on every change the refresh loop sees.
+        let adapter_apply = Arc::new(AdapterApply {
+            addresses: Arc::clone(&addresses),
+            udp: Arc::clone(&udp_transport),
+            tcp_hop: tcp_hop.clone(),
+            tcp_punch: Arc::clone(&tcp_punch),
+            multicast,
+            applied: Mutex::new(Applied::default()),
+        });
+        adapter_apply.apply_current();
+        {
+            let apply = Arc::clone(&adapter_apply);
+            background.push(runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(adapter_choice::REFRESH_EVERY).await;
+                    apply.refresh();
+                }
+            }));
+        }
+        if let (Some(tcp_listen_port), false, true) =
+            (tcp_listen_internal, is_relay_server, config.discover_nat_endpoints)
+        {
             background.push(runtime.spawn(tcp_punch::keep_own_address(
                 Arc::clone(&network),
                 Arc::clone(&tcp_punch),
-                door_port,
+                tcp_listen_port,
                 announce_interval,
             )));
         }
-        // Peers on our LAN learn the door from our announces: without UPnP it is in no beacon.
-        network.set_door_port(direct_tcp_internal.unwrap_or(0));
+        network.set_tcp_listen_port(tcp_listen_internal.unwrap_or(0));
 
         // UPnP-IGD reachability (networked binds only): ask the local router to forward our
         // QUIC UDP port and advertise the public external endpoint, so a peer can dial us
@@ -1275,19 +1595,13 @@ impl MeshRuntime {
             _ => None,
         };
         let mapped_external: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-        let mapped_tcp_external: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-        {
+        if config.discover_nat_endpoints && portmap_enabled() {
             let slot = Arc::clone(&mapped_external);
-            let tcp_slot = Arc::clone(&mapped_tcp_external);
-            let tcp_internal = direct_tcp_internal;
+            let net = Arc::clone(&network);
+            let tcp_internal = tcp_listen_internal;
             let internal_port = quic_addr.port();
-            if !portmap_enabled() {
-                omni_network::diag_trace("mesh/upnp", "OMNI_PORTMAP=off: no router port mapping");
-            }
+            let upnp_addresses = Arc::clone(&addresses);
             background.push(runtime.spawn(async move {
-                if !portmap_enabled() {
-                    return;
-                }
                 // Re-derive the LAN IPv4 EACH cycle so a network change (roaming) re-maps on the NEW
                 // interface and DROPS a stale mapping from the previous network — checked at the announce
                 // cadence, NOT the hour-long lease, so a roamed node stops advertising a dead endpoint
@@ -1301,17 +1615,23 @@ impl MeshRuntime {
                     // 8.8.8.8 route-trick guess: the UPnP mapping must forward to the socket's real
                     // interface, and the route trick is hijacked by a capturing VPN/proxy (live: a
                     // the VPN's tunnel adapter picked the tunnel's `172.19.0.1`, so SSDP went to a network with no
-                    // IGD → no door). When bound dual-stack `[::]`/unspecified (`bound_v4` = None) we
+                    // IGD → no TCP listener). When bound dual-stack `[::]`/unspecified (`bound_v4` = None) we
                     // still fall back to the route trick. See tcp-direct-peer-fallback.md.
-                    let lan = bound_v4.or_else(detect_primary_lan_ipv4);
+                    let lan = bound_v4.or_else(|| upnp_addresses.mapping_lan_v4());
                     let lease_due = last_mapped.elapsed()
                         >= Duration::from_secs(MESH_UPNP_LEASE_SECS as u64 * 4 / 5);
                     if lan != last_lan || lease_due {
+                        if lan != last_lan {
+                            // The old mapping forwards to an address that is no longer ours: never
+                            // advertise it while the new one is being asked for.
+                            net.set_mapped_tcp_address(None);
+                            *slot.lock() = None;
+                        }
                         if lan.is_none() {
                             port_map_trace("no LAN IPv4 (no route, or a mobile/CGNAT link) — nothing to map");
                         }
                         if tcp_internal.is_none() {
-                            port_map_trace("TCP: the front door has no listening port — nothing to map");
+                            port_map_trace("TCP: the TCP listener has no listening port — nothing to map");
                         }
                         let external = match lan {
                             // Prefer UPnP-IGD; fall back to NAT-PMP so a router with EITHER is reached.
@@ -1333,7 +1653,7 @@ impl MeshRuntime {
                             None => None,
                         };
                         *slot.lock() = external;
-                        // Task 3: map the direct-TCP front door's port too, so a peer can dial us
+                        // Task 3: map the direct-TCP listener's port too, so a peer can dial us
                         // over TCP-direct when UDP is throttled. Prefer UPnP-IGD; fall back to
                         // NAT-PMP-TCP so a router with EITHER is reached (mirrors the UDP path).
                         // Best-effort, same lease cadence as the UDP mapping.
@@ -1359,13 +1679,15 @@ impl MeshRuntime {
                             }
                             _ => None,
                         };
-                        *tcp_slot.lock() = tcp_external;
+                        net.set_mapped_tcp_address(tcp_external);
                         last_lan = lan;
                         last_mapped = std::time::Instant::now();
                     }
                     tokio::time::sleep(jittered(announce_interval)).await;
                 }
             }));
+        } else {
+            omni_network::diag_trace("mesh/upnp", "router port mapping disabled for this runtime");
         }
 
         // Announce loop: re-derive advertised v4/v6 EACH cycle (prefer the live route, fall back to the
@@ -1375,10 +1697,12 @@ impl MeshRuntime {
             let net = Arc::clone(&network);
             let upnp = Arc::clone(&mapped_external);
             let port = quic_addr.port();
+            let announce_addresses = Arc::clone(&addresses);
             background.push(runtime.spawn(async move {
                 loop {
-                    let v4 = detect_primary_lan_ipv4().or(advertise_ipv4);
-                    let v6 = detect_global_ipv6().or(advertise_ipv6);
+                    let v4 = announce_addresses.lan_v4();
+                    // Only a socket that listens on IPv6 can be reached there.
+                    let v6 = announce_addresses.global_v6().filter(|_| quic_addr.is_ipv6());
                     let addrs = build_advertised_addresses(v4, v6, port, quic_addr, *upnp.lock());
                     let _ = net.announce(addrs).await;
                     tokio::time::sleep(jittered(announce_interval)).await;
@@ -1398,10 +1722,10 @@ impl MeshRuntime {
                     tokio::time::sleep(jittered(announce_interval)).await;
                     net.reconcile_all_peers().await;
                     net.upgrade_relay_links_via_punch().await;
-                    // R1a connection-quality ladder — carrier climb: register a UDP relay path
-                    // alongside the TCP one when we hold both carrier links to a relay. No-op until
-                    // the dual-carrier autoconnect lands (STEP 2b wiring). See connection-quality-ladder.md.
-                    net.upgrade_relay_carriers();
+                    // R1a connection-quality ladder — transport climb: register a UDP relay path
+                    // alongside the TCP one when we hold both transport links to a relay. No-op until
+                    // the dual-transport autoconnect lands (STEP 2b wiring). See connection-quality-ladder.md.
+                    net.upgrade_relay_transports();
                     // GC the soft-state path table (R3): expiry was only enforced lazily at lookup,
                     // so flood-learned (PathReply) + announce routes that went stale accumulated.
                     // Drive the periodic sweep here alongside the other maintenance.
@@ -1421,43 +1745,50 @@ impl MeshRuntime {
         {
             let net = Arc::clone(&network);
             let upnp = Arc::clone(&mapped_external);
-            let upnp_tcp = Arc::clone(&mapped_tcp_external);
+            let tcp_punch = Arc::clone(&tcp_punch);
+            let fixed_tcp_port = tcp_listen_internal.filter(|port| {
+                is_relay_server || config.tcp_listen_port == Some(*port)
+            });
+            let public_relay_ip = relay_listen.map(|addr| addr.ip()).filter(|ip| {
+                ip.is_ipv4() && omni_net_primitives::is_public_ip(*ip)
+            });
+            // Leave room for jitter and the reply window. A confirmation also expires if there
+            // is no verifier to run the usual recheck after nine announce intervals.
+            let tcp_confirmation_lifetime = announce_interval
+                .saturating_mul(2 * (TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS + 1))
+                .saturating_add(Duration::from_secs(10));
             background.push(runtime.spawn(async move {
-                // Intervals still to skip before re-confirming an already-confirmed door.
+                // Intervals still to skip before re-confirming an already-confirmed TCP listener.
                 // See TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS.
-                let mut door_reconfirm_skips_left: u32 = 0;
+                let mut tcp_listener_reconfirm_skips_left: u32 = 0;
                 loop {
-                    // Only the UPnP-mapped WAN candidate needs external confirmation; LAN/loopback are
-                    // dialable by definition, and a global-IPv6 candidate is validated separately.
                     let candidate = *upnp.lock();
                     if let (Some(candidate), Some(verifier)) = (candidate, net.verified_wan_peer()) {
                         let _ = net.request_dial_back(&verifier, candidate).await;
                     }
-                    // Task 3 — confirm the direct-TCP front door the SAME way (the verifier TCP-
-                    // connects back) BEFORE we advertise it, so we never publish a phantom TCP
-                    // mapping (the live finding: a router that accepts a TCP map but doesn't forward).
-                    // Reuses the same WAN verifier. `direct_tcp_endpoint` exposes only the confirmed one.
-                    let tcp_candidate = *upnp_tcp.lock();
-                    if let (Some(tcp_candidate), Some(verifier)) =
-                        (tcp_candidate, net.verified_wan_peer())
-                    {
-                        // A door already confirmed on THIS candidate has nothing new to tell us, so
-                        // most cycles skip the probe. A candidate that changed (UPnP remapped, NAT
-                        // moved us) does not match the confirmed one and is therefore probed at once,
-                        // and so is a door that has never been confirmed. P3.
+                    let verifier = net.verified_tcp_wan_peer();
+                    // A fixed listener can have a manual forward. Prefer the verifier's observation
+                    // because that peer checks the source IP on the request.
+                    net.set_manual_tcp_address(fixed_tcp_port.and_then(|port| {
+                        public_relay_ip
+                            .or_else(|| verifier.and_then(|peer| net.tcp_verifier_observed_ip(&peer)))
+                            .or_else(|| tcp_punch.address_to_publish().map(|addr| addr.ip()))
+                            .or_else(|| candidate.map(|addr| addr.ip()))
+                            .map(|ip| SocketAddr::new(ip, port))
+                    }));
+                    if let (Some(tcp_candidate), Some(verifier)) = (net.tcp_reachability_candidate(), verifier) {
                         let already_confirmed = net.confirmed_tcp_address() == Some(tcp_candidate);
                         let (probe_now, skips_left) =
-                            next_door_reconfirm_step(already_confirmed, door_reconfirm_skips_left);
-                        door_reconfirm_skips_left = skips_left;
+                            next_tcp_listener_reconfirm_step(already_confirmed, tcp_listener_reconfirm_skips_left);
+                        tcp_listener_reconfirm_skips_left = skips_left;
                         if probe_now {
-                            let _ = net.request_tcp_reachability(&verifier, tcp_candidate).await;
+                            if let Err(err) = net.request_tcp_reachability(&verifier, tcp_candidate, tcp_confirmation_lifetime).await {
+                                tcp_listener_trace(&format!("reachability request to {verifier:?} failed: {err}"));
+                            }
                         }
                     }
-                    // Event-driven: re-confirm the INSTANT a neighbour is verified (a fresh WAN UDP
-                    // verifier — the relay's UDP carrier — may have just come up), not a full interval
-                    // later. The interval is the backstop/retry (UPnP that maps later, NAT remap,
-                    // responder-role verifier). Removes the up-to-one-interval first-confirm latency the
-                    // live Phase B run showed (~36 s). См. network.rs `autonat_triggered`.
+                    // A newly verified neighbor or changed TCP mapping wakes this loop. The interval
+                    // is the backstop for retries and periodic rechecks.
                     tokio::select! {
                         _ = net.autonat_triggered() => {}
                         _ = tokio::time::sleep(jittered(announce_interval)) => {}
@@ -1479,16 +1810,17 @@ impl MeshRuntime {
             }));
         }
 
-        // Accept loop: register inbound (peer-dialed) Links + pump both planes.
+        // Accept loop: register inbound Links and pump both planes.
         {
-            let net = Arc::clone(&network);
-            let links = Arc::clone(&links);
-            let callbacks = callbacks.clone();
-            background.push(runtime.spawn(async move {
-                while let Some(link) = net.accept().await {
-                    register_link(link, &links, &callbacks, false);
+            let owner = dialer.clone();
+            dialer.tasks.spawn(None, async move {
+                while let Some(link) = owner.network.accept().await {
+                    if owner.stopped() {
+                        break;
+                    }
+                    register_link(link, &owner.links, &owner.callbacks, &owner.tasks, false);
                 }
-            }));
+            });
         }
 
         // Durable inbound loop: drain store-and-forward frames addressed to us
@@ -1500,36 +1832,51 @@ impl MeshRuntime {
         // docs/decisions/mesh-durable-delivery.md, variant (b).)
         let on_wire = callbacks.on_wire.clone();
         let on_peer_down = callbacks.on_peer_down.clone();
-        // Bulk plane pump (attachment transfer): hand each inbound stream to the app on its OWN OS
-        // thread. Per-stream (not a serial executor like on_wire) because a transfer is read to
-        // completion — serializing them would make a second file wait out the first — and off the
-        // tokio workers because that read is synchronous and can run for gigabytes.
-        if let Some(on_bulk_stream) = callbacks.on_bulk_stream.clone() {
+        // Bulk plane pump: each inbound stream is routed by its 4-byte service tag and handled as a
+        // tracked task under that service's own rules and the common budget
+        // (docs/decisions/bulk-services.md). A blocking handler runs on the bulk plane's own bounded
+        // pool; no OS thread per stream here. Registered before the pump accepts the first stream.
+        let bulk_services: Arc<bulk_guard::BulkServices> = Arc::new(bulk_guard::BulkServices::default());
+        for service in config.bulk_services.drain(..) {
+            bulk_services.register(service.tag, service.rules, service.handler);
+        }
+        {
+            // Relayed streams: our key for the receiver's end of their TLS, and how we open onward as
+            // a relay — direct, or through a relay of ours with relays left — only where this node
+            // forwards for others at all, the same gate as relayed frames and media.
+            let links = Arc::clone(&links);
             let net = Arc::clone(&network);
-            let workers = Arc::new(bulk_guard::BulkWorkers::default());
+            bulk_services.set_relaying(SigningKey::from_bytes(&config.signing_key_bytes), Arc::new(move |to, relays_left| {
+                let link = links.lock().get(&to).cloned();
+                let relaying = net.relay_enabled();
+                Box::pin(async move {
+                    if !relaying {
+                        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "this node does not relay"));
+                    }
+                    let Some(link) = link else {
+                        return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "no link to the receiver"));
+                    };
+                    bulk_guard::open_toward(link.open_bulk_stream(), || link.open_relay_bulk_stream(), to, relays_left).await
+                })
+            }));
+        }
+        {
+            let net = Arc::clone(&network);
+            let services = Arc::clone(&bulk_services);
             let timers = runtime.handle().clone();
             background.push(runtime.spawn(async move {
                 while let Ok((peer, stream)) = net.recv_bulk_stream().await {
-                    // Capped, and every read bounded: see `bulk_guard`. Over the cap the stream is
-                    // dropped (closed) — the sender retries.
-                    let Some(slot) = workers.take(peer) else {
-                        omni_network::diag_trace("bulk-pump/over-cap", &format!("peer={peer:?} stream dropped"));
-                        continue;
-                    };
-                    let stream = bulk_guard::bound_bulk_stream(stream, &timers);
-                    let on_bulk_stream = Arc::clone(&on_bulk_stream);
-                    if let Err(error) = std::thread::Builder::new()
-                        .name("omni-bulk-in".to_string())
-                        .spawn(move || {
-                            let _slot = slot;
-                            on_bulk_stream(peer, stream)
-                        })
-                    {
-                        omni_network::diag_trace(
-                            "bulk-pump/spawn-fail",
-                            &format!("peer={peer:?} err={error}"),
-                        );
-                    }
+                    services.spawn_inbound(peer, stream, timers.clone());
+                }
+            }));
+        }
+        // Reap finished inbound tasks so a handler's panic is traced instead of quietly kept.
+        {
+            let services = Arc::clone(&bulk_services);
+            background.push(runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    services.reap();
                 }
             }));
         }
@@ -1582,7 +1929,7 @@ impl MeshRuntime {
                                 ciphertext,
                                 Box::new(move |outcome| match outcome {
                                     MeshDurableOutcome::Handled => {
-                                        handled_net.note_durable_handled(frame.feed_id, frame.seq);
+                                        handled_net.note_durable_frame_handled(&frame);
                                         // Its group moved on: what waited for that goes in again.
                                         handled_net.redeliver_given_up_to(&frame.to);
                                     }
@@ -1592,7 +1939,8 @@ impl MeshRuntime {
                                             && handled_net.holds_durable_frame(&frame.feed_id, frame.seq),
                                     ) {
                                         Some(delay) => {
-                                            retries.lock().push((std::time::Instant::now() + delay, attempts.saturating_add(1), frame, in_flight))
+                                            retries.lock().push((std::time::Instant::now() + delay, attempts.saturating_add(1), frame, in_flight));
+                                            handled_net.notify_app_retry();
                                         }
                                         None => {
                                             if outcome == MeshDurableOutcome::RetryAWhile {
@@ -1661,29 +2009,45 @@ impl MeshRuntime {
                             net.send_dht_boot_response(from, req_id, nodes).await;
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let next = durable_retries.lock().iter().map(|retry| retry.0).min();
+                    if let Some(deadline) = next {
+                        tokio::select! {
+                            _ = net.wait_for_app_work() => {}
+                            _ = tokio::time::sleep_until(deadline.into()) => {}
+                        }
+                    } else {
+                        net.wait_for_app_work().await;
+                    }
                 }
             }));
         }
 
         Ok(Self {
+            dialer,
             runtime: std::mem::ManuallyDrop::new(runtime),
             network,
             local_address,
             quic_addr,
+            addresses,
+            adapter_apply,
+            local_loopback_for_test,
             links,
+            tunnel_routes,
             callbacks,
+            bulk_services,
             background: Mutex::new(background),
             mapped_external,
-            mapped_tcp_external,
-            configured_direct_tcp_port: config.direct_tcp_bind_port,
-            direct_tcp_port: direct_tcp_internal,
+            tcp_listen_port: tcp_listen_internal,
+            tcp_hop,
+            udp_transport: Some(udp_transport),
+            server_name_policy: Mutex::new(initial_server_name_policy),
             tcp_punch,
-            dual_carrier_relay_tcp,
-            relay_tcp_endpoint: if is_relay_server { None } else { config.relay_tcp_endpoint },
+            dual_transport_relay_tcp,
+            is_relay_server,
             dht_proxy_advertised: std::sync::atomic::AtomicBool::new(dht_proxy_advertised),
             friend_relay_advertised: std::sync::atomic::AtomicBool::new(config.friend_relay),
-            carrier_switched_at: Mutex::new(None),
+            friend_exit_advertised: std::sync::atomic::AtomicBool::new(config.friend_exit),
+            transport_switched_at: Mutex::new(None),
         })
     }
 
@@ -1694,6 +2058,14 @@ impl MeshRuntime {
     /// DHT-proxy bit. See docs/decisions/friend-proxy-by-consent.md.
     pub fn set_friend_relay_advertised(&self, advertised: bool) {
         self.friend_relay_advertised.store(advertised, std::sync::atomic::Ordering::Relaxed);
+        self.apply_advertised_capabilities();
+    }
+
+    /// Friend-exit (Axis 2, Phase D2) — turn the advertised `ANNOUNCE_CAP_FRIEND_EXIT` role on/off on
+    /// a RUNNING mesh, the same way as [`set_friend_relay_advertised`](Self::set_friend_relay_advertised):
+    /// the app derives it from its persisted per-contact exit consents (any → advertise).
+    pub fn set_friend_exit_advertised(&self, advertised: bool) {
+        self.friend_exit_advertised.store(advertised, std::sync::atomic::Ordering::Relaxed);
         self.apply_advertised_capabilities();
     }
 
@@ -1716,6 +2088,10 @@ impl MeshRuntime {
             omni_network::ANNOUNCE_CAP_FRIEND_RELAY
         } else {
             0
+        }) | (if self.friend_exit_advertised.load(Relaxed) {
+            omni_network::ANNOUNCE_CAP_FRIEND_EXIT
+        } else {
+            0
         });
         self.network.set_capabilities(capabilities);
     }
@@ -1727,30 +2103,19 @@ impl MeshRuntime {
         *self.mapped_external.lock()
     }
 
-    /// Task 3 — our direct-TCP front door endpoint to advertise in the beacon `tcp_direct`, returned
-    /// ONLY once a verifier has TCP-connected back and confirmed it (validate-before-advertise, the
-    /// TCP analog of `confirmed_reachable_endpoint`) — so we never publish a phantom TCP mapping (the
-    /// live finding: a router that accepts a TCP UPnP map but doesn't forward it). `None` until the
-    /// UPnP map is up AND confirmed. The raw (unconfirmed) map lives in `mapped_tcp_external`, which
-    /// the AutoNAT loop feeds to `request_tcp_reachability`. See docs/decisions/tcp-direct-peer-fallback.md.
-    pub fn direct_tcp_endpoint(&self) -> Option<SocketAddr> {
+    /// Our currently confirmed external TCP listener for beacon publication.
+    pub fn tcp_listen_endpoint(&self) -> Option<SocketAddr> {
         self.network.confirmed_tcp_address()
     }
 
-    /// The RAW (unconfirmed) UPnP/NAT-PMP-mapped TCP front-door endpoint — the TCP analogue of
-    /// [`mapped_external_endpoint`](Self::mapped_external_endpoint). Used for the OPTIMISTIC
-    /// first-contact TCP advertise (`tcp_beacon_candidate`), gated on the egress-IP match so a
-    /// phantom router mapping is still withheld — the relay-less path for a UDP-hostile peer that
-    /// has no verifier yet to confirm the mapping. See relay-less-first-contact-validate-before-advertise.md.
-    pub fn mapped_tcp_external_endpoint(&self) -> Option<SocketAddr> {
-        *self.mapped_tcp_external.lock()
+    /// External reachability of the current TCP listener candidate.
+    pub fn tcp_listener_status(&self) -> TcpListenerStatus {
+        self.network.tcp_listener_status()
     }
 
-    /// The user-configured FIXED direct-TCP front-door port, or `None` for the ephemeral/UPnP default.
-    /// When set the user has manually port-forwarded this TCP port, so the beacon advertises
-    /// `reflexive_ip:port` directly (no UPnP dependency). See docs/decisions/tcp-direct-peer-fallback.md.
-    pub fn configured_direct_tcp_port(&self) -> Option<u16> {
-        self.configured_direct_tcp_port
+    /// The router-reported TCP mapping for diagnostics.
+    pub fn mapped_tcp_external_endpoint(&self) -> Option<SocketAddr> {
+        self.network.mapped_tcp_address()
     }
 
     /// Master relay→direct **upgrade** gate (the `ConnectionPrivacyMode::RelayOnly` privacy choice).
@@ -1760,6 +2125,18 @@ impl MeshRuntime {
     /// worker reads `allows_direct_punch` below). See docs/decisions/connection-quality-ladder.md.
     pub fn set_allow_direct_punch(&self, allow: bool) {
         self.network.set_allow_direct_punch(allow);
+    }
+
+    /// Where the hole punch reads our NAT mapping and a peer's (the app's NAT registry). See
+    /// omni-network `Network::set_nat_facts`.
+    pub fn set_nat_facts(&self, facts: Option<omni_network::NatFacts>) {
+        self.network.set_nat_facts(facts);
+    }
+
+    /// Let our traffic go through other nodes, or not («Без посредников»). See omni-network
+    /// `Network::set_allow_routes`.
+    pub fn set_allow_routes(&self, allow: bool) {
+        self.network.set_allow_routes(allow);
     }
 
     /// Hold direct links only with `allowed` (the relays), or with anyone (`None`): the rest are
@@ -1790,67 +2167,107 @@ impl MeshRuntime {
 
     /// Whether the relay→direct upgrade is currently permitted. The rendezvous dial worker reads this
     /// live so a `RelayOnly` profile skips the direct-dial leg (UDP-direct + TCP-direct), keeping the
-    /// "one setting gates both carriers" invariant of follow-up d. See tcp-direct-peer-fallback.md.
-    pub fn carrier_preference(&self) -> CarrierPreference {
-        self.network.carrier_preference()
+    /// "one setting gates both transports" invariant of follow-up d. See tcp-direct-peer-fallback.md.
+    pub fn transport_preference(&self) -> TransportPreference {
+        self.network.transport_preference()
     }
 
-    /// Change the carrier of our hops on this running mesh, at once (`Network::switch_carrier_preference`:
-    /// a connection the new carrier refuses closes and is redialed on it; `doors` — the doors we
-    /// know of our peers, for that redial in TCP mode). `false` — not on this mesh, it needs a restart: a TCP or Auto hop to the
-    /// relay rides the relay's TCP carrier, bound only at mesh start, and this mesh started without it
-    /// while the relay answers on TCP now. A relay that does not answer (`RELAY_TCP_PROBE_TIMEOUT`)
-    /// would fail the bind again on the restart — that only tore every link down for a mesh just like
-    /// this one (stand, 2026-10-17: the PC's relay is gone) — so the switch is made here, without it.
-    pub fn switch_carrier_policy(
+    /// Remember the peer's advertised TCP listener for transport-owned recovery.
+    pub fn remember_tcp_listener(&self, peer: MeshNodeAddress, listener: SocketAddr) {
+        self.network.remember_tcp_listener(peer, listener);
+    }
+
+    /// The last advertised TCP listener for this peer.
+    pub fn known_tcp_listener(&self, peer: &MeshNodeAddress) -> Option<SocketAddr> {
+        self.network.known_tcp_listener(peer)
+    }
+
+    /// Change the transport of our hops on this running mesh, at once (`Network::switch_transport_preference`:
+    /// a connection the new transport refuses closes and is redialed on it; `TCP listeners` — the TCP listeners we
+    /// know of our peers, for that redial in TCP mode). The TCP hop is always present (it is dialed,
+    /// not bound at start), so the switch is always made in place — no mesh restart.
+    pub fn switch_transport_policy(
         &self,
-        policy: omni_types::CarrierPolicy,
-        doors: std::collections::HashMap<MeshNodeAddress, SocketAddr>,
-    ) -> bool {
-        if policy != omni_types::CarrierPolicy::Quic
-            && !self.network.has_interface(MeshInterfaceKind::QuicOverTcp)
-        {
-            if let Some(relay) = self.relay_tcp_endpoint {
-                if std::net::TcpStream::connect_timeout(&relay, RELAY_TCP_PROBE_TIMEOUT).is_ok() {
-                    return false;
-                }
-                omni_network::diag_trace(
-                    "mesh/carrier-switch",
-                    &format!("relay TCP {relay} does not answer — switching without its carrier, no restart"),
-                );
-            }
-        }
-        let preference = carrier_preference_of(policy);
+        policy: omni_types::TransportPolicy,
+        tcp_listeners: std::collections::HashMap<MeshNodeAddress, SocketAddr>,
+    ) {
+        let preference = transport_preference_of(policy);
         let net = Arc::clone(&self.network);
-        let closed = self.run_blocking(async move { net.switch_carrier_preference(preference, &doors).await });
-        omni_network::diag_trace("mesh/carrier-switch", &format!("preference={preference:?} closed={closed}"));
-        *self.carrier_switched_at.lock() = Some(std::time::Instant::now());
-        true
+        let closed = self.run_blocking(async move { net.switch_transport_preference(preference, &tcp_listeners).await });
+        omni_network::diag_trace("mesh/transport-switch", &format!("preference={preference:?} closed={closed}"));
+        *self.transport_switched_at.lock() = Some(std::time::Instant::now());
     }
 
-    /// Whether the carrier was switched less than `CARRIER_SWITCH_SETTLE` ago: the links it closed
-    /// are still being redialed over the new carrier, so a rendezvous for them waits. Stand
+    /// Change the server-name policy on the running mesh, at once. Both TLS carriers resolve it per
+    /// dial — the `Tcp` hop and the UDP QUIC transport (quinn takes the name per connection) — so the
+    /// next dial uses the new name. Every direct hop WE opened over TLS under the old policy is closed
+    /// (`Network::close_stale_server_name_paths`) and the autoconnect / warm rejoin makes it again
+    /// with the new name; an inbound hop is left (its name was the peer's choice). A relay SERVER
+    /// ignores this: it deliberately dials with the standard server name.
+    /// See docs/decisions/tls-server-name.md.
+    pub fn set_server_name_policy(&self, name: &omni_types::TlsServerName) {
+        if self.is_relay_server {
+            // A relay server deliberately dials with the standard server name; do not let a
+            // client-side choice reach its outgoing dials.
+            omni_network::diag_trace(
+                "mesh/server-name",
+                "relay server keeps the standard server name on outgoing dials",
+            );
+            return;
+        }
+        let policy = server_name_policy_of(name);
+        {
+            let mut current = self.server_name_policy.lock();
+            if *current == policy {
+                // Re-saving the same choice is not a change: no hop is stale, and `Random` must not
+                // churn every connection just because it draws a fresh name per dial.
+                return;
+            }
+            *current = policy.clone();
+        }
+        if let Some(hop) = &self.tcp_hop {
+            hop.set_server_name(policy.clone());
+        }
+        if let Some(udp) = &self.udp_transport {
+            udp.set_server_name(policy.clone());
+        }
+        let closed = self.network.close_stale_server_name_paths();
+        omni_network::diag_trace(
+            "mesh/server-name",
+            &format!("policy={policy:?} closed={closed}"),
+        );
+    }
+
+    /// Whether the transport was switched less than `TRANSPORT_SWITCH_SETTLE` ago: the links it closed
+    /// are still being redialed over the new transport, so a rendezvous for them waits. Stand
     /// 2026-10-17: every switch set off a sweep of each contact, twice in one tick, 4 couriers a fetch.
-    pub fn carrier_switch_settling(&self) -> bool {
-        self.carrier_switched_at
+    pub fn transport_switch_settling(&self) -> bool {
+        self.transport_switched_at
             .lock()
-            .is_some_and(|at| at.elapsed() < CARRIER_SWITCH_SETTLE)
+            .is_some_and(|at| at.elapsed() < TRANSPORT_SWITCH_SETTLE)
     }
 
     pub fn allows_direct_punch(&self) -> bool {
         self.network.allows_direct_punch()
     }
 
-    /// Our door's external TCP address for the TCP hole punch — to publish in the beacon's
-    /// `tcp_punch` — when two STUN servers saw exactly the same public address from the door's port.
-    /// `None` without a door, on a QUIC-only carrier, or when direct links are off. Outside a punch
+    /// Whether this mesh may treat a peer's loopback `local` endpoint as dialable: only the
+    /// same-host test configuration (`MeshConfig::local_loopback_for_test`), the same flag that lets
+    /// [`local_endpoints`](Self::local_endpoints) publish the bound loopback. Product nodes never.
+    pub fn local_loopback_allowed(&self) -> bool {
+        self.local_loopback_for_test
+    }
+
+    /// Our TCP listener's external TCP address for the TCP hole punch — to publish in the beacon's
+    /// `tcp_punch` — when two STUN servers saw exactly the same public address from the TCP listener's port.
+    /// `None` without a TCP listener, on a QUIC-only transport, or when direct links are off. Outside a punch
     /// window a remapped port of the same IP is not given out (`TcpPunchState::address_to_publish`:
     /// it would make every sweep a courier publication). See docs/decisions/tcp-hole-punch.md.
     pub fn tcp_punch_endpoint(&self) -> Option<SocketAddr> {
-        if !self.network.allows_direct_punch() || self.network.carrier_preference() == CarrierPreference::Quic {
+        if !self.network.allows_direct_punch() || self.network.transport_preference() == TransportPreference::Quic {
             return None;
         }
-        self.direct_tcp_port.and(self.tcp_punch.address_to_publish())
+        self.tcp_listen_port.and(self.tcp_punch.address_to_publish())
     }
 
     /// How many times our punch address has been asked so far — a caller that just started a window
@@ -1869,10 +2286,10 @@ impl MeshRuntime {
     /// by itself (`on_link_up`). Both sides call this when they open each other's beacon; the roles
     /// come out opposite without an exchange (`tcp_punch_role`). See docs/decisions/tcp-hole-punch.md.
     pub fn start_tcp_punch(&self, peer: MeshNodeAddress, punch: SocketAddr) -> TcpPunchStart {
-        let Some(door_port) = self.direct_tcp_port else {
-            return TcpPunchStart::NoDoor;
+        let Some(tcp_listen_port) = self.tcp_listen_port else {
+            return TcpPunchStart::NoTcpListener;
         };
-        if !self.network.allows_direct_punch() || self.network.carrier_preference() == CarrierPreference::Quic {
+        if !self.network.allows_direct_punch() || self.network.transport_preference() == TransportPreference::Quic {
             return TcpPunchStart::NotAllowed;
         }
         if self.tcp_punch.own_address.lock().is_none() {
@@ -1891,12 +2308,17 @@ impl MeshRuntime {
             links: Arc::clone(&self.links),
             callbacks: self.callbacks.clone(),
             state: Arc::clone(&self.tcp_punch),
-            door_port,
+            tasks: Arc::clone(&self.dialer.tasks),
+            tcp_listen_port,
             local: self.local_address,
             peer,
         };
-        self.runtime.spawn(window.run());
-        TcpPunchStart::Started
+        if self.dialer.tasks.spawn(None, window.run()).is_some() {
+            TcpPunchStart::Started
+        } else {
+            self.tcp_punch.close_window(&peer);
+            TcpPunchStart::NotAllowed
+        }
     }
 
     /// Our advertised native-global-IPv6 endpoint (else None). Directly dialable with no NAT — carried
@@ -1904,7 +2326,17 @@ impl MeshRuntime {
     /// Re-detected LIVE each call (cheap UDP-connect route trick) so it FOLLOWS a network change rather
     /// than returning a stale global v6 from a previous network. See `detect_global_ipv6`.
     pub fn advertised_ipv6_endpoint(&self) -> Option<SocketAddr> {
-        detect_global_ipv6().map(|v6| SocketAddr::new(IpAddr::V6(v6), self.quic_addr.port()))
+        // Only a socket that listens on IPv6 can be reached there.
+        if !self.quic_addr.is_ipv6() {
+            return None;
+        }
+        self.addresses.global_v6().map(|v6| SocketAddr::new(IpAddr::V6(v6), self.quic_addr.port()))
+    }
+
+    /// Our IPv4 on the network now (the adapter choice's address) at the QUIC port; `None` with no
+    /// route or while the chosen adapter is gone.
+    pub fn lan_ipv4_endpoint(&self) -> Option<SocketAddr> {
+        self.addresses.lan_v4().map(|v4| SocketAddr::new(IpAddr::V4(v4), self.quic_addr.port()))
     }
 
     /// Our NodeAddress (blake3 of the account Ed25519 public key).
@@ -1912,15 +2344,76 @@ impl MeshRuntime {
         self.local_address
     }
 
+    /// Whether the peer's canonical inbound inbox has a live receiver. A black-holed inbox (one whose
+    /// pump exited while its sender stayed installed) answers `false`; diagnostics/tests use it.
+    pub fn canonical_inbox_is_live(&self, peer: &MeshNodeAddress) -> bool {
+        self.network.canonical_inbox_is_live(peer)
+    }
+
+    /// Outbound identity challenges still awaiting an answer. A dial that completed (or a dropped
+    /// future whose guard ran) leaves none behind; diagnostics/tests use it.
+    pub fn pending_outbound_challenges(&self) -> usize {
+        self.network.pending_outbound_challenges()
+    }
+
+    /// This node's endpoints inside its OWN network: the UDP QUIC endpoint at its primary private LAN
+    /// IPv4, and its TCP listener at that same address when it is BOUND and direct-TCP is
+    /// policy-allowed (direct punch on, transport not Quic-only). Publishes nothing when direct is
+    /// disallowed (RelayOnly), and nothing when loopback-bound unless the test-only
+    /// `local_loopback_for_test` flag is set (a product offline start / `OMNI_MESH_QUIC_BIND` must
+    /// not leak 127.0.0.1). It does NOT wait for an external address to be confirmed: a peer on this
+    /// LAN dials the listener at the private address, which needs no reachability check from outside
+    /// (same reasoning as `Network::announced_tcp_listen_port`). The SAME address source the announce
+    /// loop uses (`AddressSource::lan_v4`: under a tunnel, the card that carries it).
+    /// Published in the rendezvous beacon so a peer that can route into this network dials it
+    /// directly when the public endpoints fail (same public IP, no hairpin NAT). Private-only: no WAN, loopback (except a test same-host mesh), link-local or
+    /// CGNAT address. See docs/decisions/invite-bootstrap-rendezvous.md «Local endpoints».
+    pub fn local_endpoints(&self) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+        // A RelayOnly mesh advertises no local endpoint at all: the source withholds them so no
+        // caller can publish one by mistake.
+        if !self.allows_direct_punch() {
+            return (Vec::new(), Vec::new());
+        }
+        // "On" is the listener actually bound plus the policy that enables direct TCP — the same
+        // `tcp_listener_enabled()` condition in omni-network, and NOT an externally confirmed address
+        // (which stays absent on a strict-router LAN and would drop the local TCP endpoint entirely).
+        let tcp_on = self.tcp_listen_port.is_some()
+            && self.allows_direct_punch()
+            && self.transport_preference() != TransportPreference::Quic;
+        local_endpoints_from(
+            self.quic_addr,
+            self.addresses.lan_v4(),
+            self.tcp_listen_port,
+            tcp_on,
+            self.local_loopback_for_test,
+        )
+    }
+
+    /// Change the network-adapter choice on the running mesh: re-read at once and put on the
+    /// sockets (links made through another adapter are redialed). No restart.
+    pub fn set_adapter_choice(&self, choice: AdapterChoice) {
+        self.adapter_apply.choose(choice);
+    }
+
+    /// The adapter choice this mesh runs with.
+    pub fn adapter_choice(&self) -> AdapterChoice {
+        self.addresses.choice()
+    }
+
+    /// Where the adapter choice stands now (what «Связь» shows).
+    pub fn adapter_status(&self) -> AdapterStatus {
+        self.addresses.current().status
+    }
+
     /// The QUIC address we advertise (what peers dial).
     pub fn quic_addr(&self) -> SocketAddr {
         self.quic_addr
     }
 
-    /// The local port the direct-TCP door listens on this run (`None` = no door) — what the app
-    /// remembers for the next run's `MeshConfig::preferred_direct_tcp_port`.
-    pub fn direct_tcp_port(&self) -> Option<u16> {
-        self.direct_tcp_port
+    /// The local port the direct-TCP listener listens on this run (`None` = no TCP listener) — what the app
+    /// remembers for the next run's `MeshConfig::preferred_tcp_listen_port`.
+    pub fn tcp_listen_port(&self) -> Option<u16> {
+        self.tcp_listen_port
     }
 
     /// DHT-over-peer (R7 Phase 2, mode b): read a BEP44 slot via `proxy`'s DHT over the mesh. Sync
@@ -2003,11 +2496,11 @@ impl MeshRuntime {
     /// stranger); the bare network connection idles out.
     pub fn probe_relay_at(&self, endpoint: SocketAddr, deadline: Duration) -> Option<(MeshNodeAddress, Vec<u8>)> {
         let net = Arc::clone(&self.network);
-        self.run_blocking(async move {
+        self.run_blocking(self.dialer.run(None, async move {
             let (peer, _link) = tokio::time::timeout(deadline, net.dial_unknown(endpoint)).await.ok()?.ok()?;
             let card = net.request_relay_card(peer, deadline).await?;
             Some((peer, card))
-        })
+        })).flatten()
     }
 
     pub fn request_dht_bootstrap(
@@ -2073,6 +2566,32 @@ impl MeshRuntime {
         self.network.consent_to_exit_for(peer);
     }
 
+    /// Name every node we egress for — the whole set, as the app's contacts stand now (mirrors
+    /// [`set_relay_consents`](Self::set_relay_consents)).
+    pub fn set_exit_consents(&self, peers: std::collections::HashSet<MeshNodeAddress>) {
+        self.network.set_exit_consents(peers);
+    }
+
+    /// The owner's per-exit speed cap as bytes per second (`exit_settings.limit_mbit`); `None` — no
+    /// cap (the default). See `Network::set_friend_exit_rate_limit`.
+    pub fn set_friend_exit_rate_limit(&self, bytes_per_second: Option<u64>) {
+        self.network.set_friend_exit_rate_limit(bytes_per_second);
+    }
+
+    /// Admit (or pace) egressing `bytes` more toward `destination` for `origin`: its exit consent
+    /// AND the per-origin new-destination rate and speed bucket (`Network::admit_friend_exit`). The
+    /// friend-exit leg (omni-app `app_exit_proxy`) asks once when a stream opens (0 bytes — the
+    /// destination cap) and again for every chunk it moves, either way. The clock is monotonic: the
+    /// windows must not jump when the wall clock does.
+    pub fn admit_friend_exit(&self, origin: &MeshNodeAddress, destination: &[u8], bytes: u64) -> FriendExitAdmission {
+        self.network.admit_friend_exit(origin, destination, bytes, monotonic_now_ms())
+    }
+
+    /// Whether `peer` advertised the friend-exit role in its verified announce.
+    pub fn peer_advertises_friend_exit(&self, peer: &MeshNodeAddress) -> bool {
+        self.network.peer_advertises_friend_exit(peer)
+    }
+
     /// Withdraw a prior [`consent_to_exit_for`](Self::consent_to_exit_for) — effective immediately.
     pub fn revoke_exit_consent(&self, peer: &MeshNodeAddress) {
         self.network.revoke_exit_consent(peer);
@@ -2104,24 +2623,22 @@ impl MeshRuntime {
         self.network.carry_via_friend(friend, to, payload).await
     }
 
-    /// Establish a verified Link to `peer` (must have been discovered via a
-    /// multicast announce already). Blocking. Idempotent: reuses an existing
-    /// Link if present.
+    /// Establish a verified Link to a peer discovered through an announce.
     pub fn dial(&self, peer: MeshNodeAddress) -> Result<(), MeshRuntimeError> {
-        if self.links.lock().contains_key(&peer) {
-            return Ok(());
-        }
-        let net = Arc::clone(&self.network);
-        let links = Arc::clone(&self.links);
-        let callbacks = self.callbacks.clone();
-        self.run_blocking(async move {
-            let link = net
-                .dial(peer)
-                .await
-                .map_err(|e| MeshRuntimeError::Dial(e.to_string()))?;
-            register_link(link, &links, &callbacks, true);
+        self.run_blocking(self.dial_async(peer))
+    }
+
+    /// Async entry point for a dial from Tokio.
+    pub async fn dial_async(&self, peer: MeshNodeAddress) -> Result<(), MeshRuntimeError> {
+        let dialer = self.dialer.clone();
+        self.dialer.run(None, async move {
+            if !dialer.links.lock().contains_key(&peer) {
+                let link = dialer.network.dial(peer).await
+                    .map_err(|error| MeshRuntimeError::Dial(error.to_string()))?;
+                register_link(link, &dialer.links, &dialer.callbacks, &dialer.tasks, true);
+            }
             Ok(())
-        })
+        }).await.ok_or_else(dial::stopped)?
     }
 
     /// Drop the runtime's registered Link to `peer`, so subsequent `dial` / `dial_at` calls
@@ -2135,33 +2652,42 @@ impl MeshRuntime {
     /// `reuse_live_direct_link` will happily reuse the warm connection on the next dial and
     /// then re-emit the app hello, which is the same self-healing path a coalesced re-dial
     /// takes. See `docs/bugs/relay-pairing-approval-gap.md` for the sibling case.
+    ///
+    /// The Link's inboxes go with it (`Network::release_link_channels`). Kept, the dropped Link's
+    /// pump went on reading the peer's frames while we had no Link to answer on, and the PEER's
+    /// dial made none (the inbox looked live): the side that forgot never dials, so a re-request
+    /// over the warm connection deadlocked (live 2026-12-11). Released, the peer's next frame opens
+    /// a fresh incoming Link, with our hello.
     pub fn drop_link(&self, peer: &MeshNodeAddress) -> bool {
-        self.links.lock().remove(peer).is_some()
+        let dropped = self.links.lock().remove(peer).is_some();
+        self.network.release_link_channels(peer);
+        dropped
     }
 
     /// R1a connection-quality-ladder FAIL-BACK: flag `peer`'s direct-UDP path as degraded so the mesh
-    /// sends over the reliable direct-TCP door instead, for a bounded window. Called when a message
+    /// sends over the reliable direct-TCP listener instead, for a bounded window. Called when a message
     /// stayed undelivered over the (phantom) UDP link — the asymmetric-mobile case where UDP inbound
     /// keeps the path alive-looking while outbound is dead. Unlike `drop_link` this KEEPS the link (and
-    /// its TCP carrier), just deprioritises UDP — no drop/re-dial churn. See tcp-direct-peer-fallback.md.
+    /// its TCP transport), just deprioritises UDP — no drop/re-dial churn. See tcp-direct-peer-fallback.md.
     pub fn demote_udp_direct(&self, peer: &MeshNodeAddress) -> bool {
         self.network.demote_udp_direct(peer)
     }
 
-    /// Meta-B fail-down: route `peer`'s single quinn connection over its direct-TCP door at `door` —
-    /// the connection MIGRATES onto the door (same connection id, no separate carrier, no re-dial).
+    /// Meta-B fail-down: route `peer`'s single quinn connection over its direct-TCP listener at `TCP listener` —
+    /// the connection MIGRATES onto the TCP listener (same connection id, no separate transport, no re-dial).
     /// `false` if the peer isn't dialed over UDP yet. See omni-network `mux_socket`.
-    pub fn route_peer_over_door(
+    pub fn route_peer_over_tcp(
         &self,
         peer: &MeshNodeAddress,
-        door: SocketAddr,
+        tcp_listener: SocketAddr,
     ) -> std::io::Result<bool> {
-        // Runs on the mesh runtime (not the caller's thread): establishing the door tunnel
-        // `TcpQuicSocket::connect`s, which `tokio::spawn`s its supervisor — that panics outside a
-        // runtime context. Same reason the sync dial facades use `run_blocking` (block_on-in-runtime fix).
+        // Runs on the mesh runtime (not the caller's thread): establishing the TCP listener connection
+        // handshakes and spawns on the runtime, which needs a runtime context. Same reason the sync
+        // dial facades use `run_blocking` (block_on-in-runtime fix).
         let net = Arc::clone(&self.network);
         let peer = *peer;
-        self.run_blocking(async move { net.route_peer_over_door(&peer, door).await })
+        self.run_blocking(self.dialer.run(None, async move { net.route_peer_over_tcp(&peer, tcp_listener).await }))
+            .unwrap_or_else(|| Err(std::io::Error::other(dial::stopped())))
     }
 
     /// What public STUN says about our address, asked from the mesh's own QUIC socket — the mapping a
@@ -2178,58 +2704,67 @@ impl MeshRuntime {
         })
     }
 
-    /// Meta-B optimistic upgrade: route `peer` back over the UDP base (migrates back, drops the door
-    /// tunnel). `false` if no direct-UDP path with a known quic address was found.
+    /// Close the peer's TCP hop path(s) — switch back to UDP.
     pub fn route_peer_over_udp(&self, peer: &MeshNodeAddress) -> bool {
-        self.network.route_peer_over_udp(peer)
+        let net = Arc::clone(&self.network);
+        let peer = *peer;
+        self.run_blocking(async move { net.route_peer_over_udp(&peer).await })
     }
 
-    /// Dial `peer` at endpoints learned out-of-band (serverless rendezvous), not from a
-    /// multicast announce — the cross-network entry point. Idempotent like `dial`.
-    /// Run `fut` to completion on the mesh runtime, SAFE from any thread — including a worker of this
-    /// very runtime, where a bare `block_on` panics "Cannot start a runtime from within a runtime"
-    /// (live: the rendezvous retry sweep, an async task, called `dial_peer_tcp_direct` → block_on →
-    /// panic). Off-runtime → `block_on`. On-runtime → spawn onto the runtime + block the caller on a
-    /// std channel; the multi-thread runtime keeps other workers free to drive the spawned task, so
-    /// there is no deadlock. This is why the sync dial facades can be invoked from BOTH the FFI thread
-    /// and the async sweeps. `fut` must be `'static` (spawn requires it) — dial closures already clone
-    /// the Arc handles they need.
+    // Sync entry points run from app threads. Compensate for a legacy sync call from a
+    // multi-thread Tokio runtime while async callers use the async dial entry points.
     fn run_blocking<F>(&self, fut: F) -> F::Output
     where
-        F: std::future::Future + Send + 'static,
-        F::Output: Send + 'static,
+        F: std::future::Future + Send,
+        F::Output: Send,
     {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            self.runtime.spawn(async move {
-                let _ = tx.send(fut.await);
-            });
-            rx.recv()
-                .expect("mesh runtime dropped the dial task before completion")
-        } else {
-            self.runtime.block_on(fut)
+        match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
+                tokio::task::block_in_place(|| self.runtime.block_on(fut))
+            }
+            Ok(_) => std::thread::scope(|scope| {
+                scope.spawn(|| self.runtime.block_on(fut)).join()
+                    .expect("mesh sync facade")
+            }),
+            Err(_) => self.runtime.block_on(fut),
         }
     }
 
-    /// See docs/decisions/serverless-bootstrap-rendezvous.md §Integration step 4.
+    /// Dial a peer using out-of-band endpoints and the live transport preference.
     pub fn dial_at(
         &self,
         peer: MeshNodeAddress,
         endpoints: Vec<SocketAddr>,
     ) -> Result<(), MeshRuntimeError> {
+        self.run_blocking(self.dial_at_async(peer, endpoints, None))
+    }
+
+    pub async fn dial_at_async(
+        &self,
+        peer: MeshNodeAddress,
+        endpoints: Vec<SocketAddr>,
+        limit: Option<Duration>,
+    ) -> Result<(), MeshRuntimeError> {
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
         let Some(over_a_route) = self.link_to_upgrade(&peer) else {
             return Ok(());
         };
-        let net = Arc::clone(&self.network);
-        let links = Arc::clone(&self.links);
-        let callbacks = self.callbacks.clone();
-        self.run_blocking(async move {
-            let link = net
-                .dial_at_endpoints(peer, endpoints)
-                .await
+        let owner = self.dialer.clone();
+        let work = async move {
+            let link = owner.network.dial_at_endpoints(peer, endpoints).await
                 .map_err(|e| MeshRuntimeError::Dial(e.to_string()))?;
-            register_dialed_link(link, over_a_route, &net, &links, &callbacks)
-        })
+            register_dialed_link(link, over_a_route, &owner)
+        };
+        let result = match deadline {
+            Some(at) => tokio::time::timeout_at(at, self.dialer.run(deadline, async move {
+                tokio::time::timeout_at(at, work).await
+            })).await.ok().flatten().and_then(Result::ok),
+            None => self.dialer.run(None, work).await,
+        };
+        result.ok_or_else(|| {
+            if self.dialer.stopped() { dial::stopped() }
+            else { MeshRuntimeError::Dial("dial deadline expired".to_string()) }
+        })?
     }
 
     /// Whether a dial at out-of-band endpoints has anything to do: `None` when the peer is already
@@ -2256,93 +2791,93 @@ impl MeshRuntime {
         endpoints: Vec<SocketAddr>,
         limit: std::time::Duration,
     ) -> Result<(), MeshRuntimeError> {
-        let Some(over_a_route) = self.link_to_upgrade(&peer) else {
-            return Ok(());
-        };
-        let net = Arc::clone(&self.network);
-        let links = Arc::clone(&self.links);
-        let callbacks = self.callbacks.clone();
-        self.run_blocking(async move {
-            let link = tokio::time::timeout(limit, net.dial_at_endpoints(peer, endpoints))
-                .await
-                .map_err(|_| MeshRuntimeError::Dial(format!("no answer within {limit:?}")))?
-                .map_err(|e| MeshRuntimeError::Dial(e.to_string()))?;
-            register_dialed_link(link, over_a_route, &net, &links, &callbacks)
-        })
+        self.run_blocking(self.dial_at_async(peer, endpoints, Some(limit)))
     }
 
-    /// TCP-direct fallback (task 3) — try to establish a DIRECT link to `peer` over one of its
-    /// advertised TCP front doors (`peer_tcp_endpoints`, from the peer's beacon `tcp_direct`), using
-    /// the same TLS-over-TCP wrapper as the relay fallback. The dialer-side counterpart of
-    /// [`dial_at`](Self::dial_at) (which dials UDP-direct); the rendezvous sweep calls BOTH, and
-    /// `path_rank` prefers the UDP-direct carrier when it comes up — TCP-direct only carries the link
-    /// on a UDP-hostile carrier. First-success across the advertised endpoints; idempotent
-    /// (skipped if a TCP-direct carrier path to the peer already exists). See
-    /// docs/decisions/tcp-direct-peer-fallback.md.
-    /// Returns whether the peer's connection was actually routed over a door: `true` = migrated,
-    /// `false` = there was nothing to migrate (no live connection to this peer yet, or no door
-    /// given). **`false` is NOT success** — nothing was dialed and the peer stays unreachable.
-    ///
-    /// This used to return `Result<()>` and threw the flag away with `.map(|_| ())`, so "migrated
-    /// nothing" was indistinguishable from "migrated". On a UDP-hostile carrier that is the NORMAL
-    /// case:
-    /// UDP never lands, so there is never a connection to migrate, and every caller — the rendezvous
-    /// sweep, find-by-Omni-ID, the `dial-tcp` harness command — reported success while zero
-    /// connections existed. See docs/bugs/door-first-contact.md.
+    /// Dial the peer's TCP listener when it has no direct path.
     pub fn dial_peer_tcp_direct(
         &self,
         peer: MeshNodeAddress,
-        peer_tcp_endpoints: Vec<SocketAddr>,
+        endpoints: Vec<SocketAddr>,
     ) -> Result<bool, MeshRuntimeError> {
-        // Meta-B: the direct-TCP door is NOT a separate carrier/connection any more — it is a route for
-        // the peer's ONE quinn connection. Migrate that connection onto the peer's (first) door; if the
-        // peer isn't dialed over UDP yet (`Ok(false)`), a later rendezvous sweep migrates it once
-        // `dial_at` has landed the UDP connection. See omni-network `mux_socket` + tcp-direct-peer-fallback.md.
-        let Some(door) = peer_tcp_endpoints.into_iter().next() else {
+        if endpoints.is_empty() {
             return Ok(false);
-        };
-        // Already linked → NOTHING to do. Do not move a healthy connection onto the door here.
-        //
-        // The rendezvous sweep calls this every pass, so re-routing on sight meant a link that had
-        // just come up over native UDP was dragged onto the TLS-over-TCP tunnel seconds later — a
-        // pure downgrade, and the reason transfers crawled (measured: 22-27 s per MiB over the door
-        // vs native UDP). A live GUI trace caught it exactly: `quic/incoming` from the peer's real
-        // address, challenge ok, then `quic/path-migrated old=<peer public> new=<local bridge>` one
-        // second on.
-        //
-        // The door is the FALLBACK carrier. Migrating onto it is the failover path's job
-        // (`drop_phantom_link` → `route_peer_over_door`), which fires on evidence that UDP stopped
-        // delivering — not on a timer.
-        //
-        // Linked means a live DIRECT path. A Link whose direct path a carrier switch closed stays in
-        // `links` while a relay path to the peer is still listed, and reading that as «linked» left
-        // the pinned relay undialed over its door for the whole TCP phase (stand 2026-10-17: 26 s
-        // without a link, the call's bitrate fell to the floor for want of feedback).
-        if self.links.lock().contains_key(&peer)
-            && matches!(self.network.peer_link_quality(&peer), Some(MeshLinkQuality::Direct))
-        {
+        }
+        if self.link_to_upgrade(&peer).is_none() {
             return Ok(true);
         }
-        // No connection to migrate: ORIGINATE over the door. This is the relay-less first contact —
-        // on a UDP-hostile carrier the door is the only address that is reachable at all, and
-        // waiting for a UDP connection to appear (so it could be migrated) waits forever.
-        let net = Arc::clone(&self.network);
-        let links = Arc::clone(&self.links);
-        let callbacks = self.callbacks.clone();
-        self.run_blocking(async move {
-            let link = net
-                .dial_over_door(peer, door)
-                .await
-                .map_err(|e| MeshRuntimeError::Dial(e.to_string()))?;
-            register_link(link, &links, &callbacks, true);
-            Ok(true)
-        })
+        self.dial_direct_race(peer, None, Some(endpoints), None).tcp
+            .unwrap_or_else(|| Err(dial::stopped()))
     }
 
-    /// R1a connection-quality ladder — establish the carrier link(s) to a registry relay. When this
-    /// relay is the bound rung-0 TCP anchor (dual-carrier Auto), hold BOTH carriers
-    /// (`dial_relay_dual_carrier`); otherwise today's single-carrier `dial_at` to the UDP endpoint.
-    /// The app's relay-dial sites call this in place of `dial_at` so the carrier choice lives in one
+    pub fn dial_direct_race(
+        &self,
+        peer: MeshNodeAddress,
+        udp: Option<Vec<SocketAddr>>,
+        tcp: Option<Vec<SocketAddr>>,
+        within: Option<Duration>,
+    ) -> DirectDialRace {
+        self.run_blocking(self.dial_direct_race_async(peer, udp, tcp, within))
+    }
+
+    /// Race the selected direct transports on this mesh executor. The budget bounds admission
+    /// and waiting here. An admitted leg has its own transport deadline and remains tracked.
+    pub async fn dial_direct_race_async(
+        &self,
+        peer: MeshNodeAddress,
+        udp: Option<Vec<SocketAddr>>,
+        tcp: Option<Vec<SocketAddr>>,
+        within: Option<Duration>,
+    ) -> DirectDialRace {
+        let deadline = within.map(|limit| tokio::time::Instant::now() + limit);
+        let selected = (udp.is_some(), tcp.is_some());
+        let race = self.dialer.run(deadline, self.dialer.clone().race(peer, udp, tcp, deadline, false));
+        let result = match deadline {
+            Some(at) => tokio::time::timeout_at(at, race).await.ok().flatten(),
+            None => race.await,
+        };
+        result.unwrap_or_else(|| dial::unavailable_race(selected, self.dialer.stopped()))
+    }
+
+    /// Try a relay path after the direct race.
+    pub fn dial_relay_fallback(&self, peer: MeshNodeAddress, within: Option<Duration>) -> bool {
+        let owner = self.dialer.clone();
+        let deadline = within.map(|limit| tokio::time::Instant::now() + limit);
+        self.run_blocking(self.dialer.run(deadline, async move {
+            owner.relay_fallback(peer, deadline).await
+        })).unwrap_or(false)
+    }
+
+    /// Queue cached peers for policy-aware direct dials in batches.
+    pub fn warm_rejoin(&self, targets: Vec<DirectDialTargets>, budget: Duration) {
+        self.dialer.warm_rejoin(targets, budget);
+    }
+
+    pub fn queue_redial(&self, target: DirectDialTargets, budget: Duration) -> bool {
+        self.dialer.queue_redial(target, budget)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn remember_udp_dial_hint_for_test(&self, peer: MeshNodeAddress, addr: SocketAddr) {
+        self.network.remember_udp_dial_hints(peer, vec![addr]);
+    }
+
+    /// The UDP endpoints the peer book holds for `peer` (test-only: lets a test assert that a link
+    /// formed over a local-class address left nothing position-dependent behind).
+    #[cfg(feature = "test-hooks")]
+    pub fn udp_dial_hints_for_test(&self, peer: &MeshNodeAddress) -> Vec<SocketAddr> {
+        self.network.udp_dial_hints(peer)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn udp_upgrade_events(&self) -> tokio::sync::broadcast::Receiver<(MeshNodeAddress, UdpUpgradeEvent)> {
+        self.dialer.upgrade_events()
+    }
+
+    /// R1a connection-quality ladder — establish the transport link(s) to a registry relay. When this
+    /// relay is the bound rung-0 TCP anchor (dual-transport Auto), hold BOTH transports
+    /// (`dial_relay_dual_transport`); otherwise today's single-transport `dial_at` to the UDP endpoint.
+    /// The app's relay-dial sites call this in place of `dial_at` so the transport choice lives in one
     /// place. Idempotent / a no-op when the relay's link(s) are already up.
     pub fn autoconnect_network_node(
         &self,
@@ -2350,16 +2885,16 @@ impl MeshRuntime {
         udp_endpoint: SocketAddr,
         node_tcp_endpoint: Option<SocketAddr>,
     ) -> Result<(), MeshRuntimeError> {
-        // QUIC for our hops: the relay over UDP only, whatever carrier was bound at start.
+        // QUIC for our hops: the relay over UDP only, whatever transport was bound at start.
         let tcp_anchor = self
-            .dual_carrier_relay_tcp
-            .filter(|_| self.network.carrier_preference() != CarrierPreference::Quic);
+            .dual_transport_relay_tcp
+            .filter(|_| self.network.transport_preference() != TransportPreference::Quic);
         match (tcp_anchor, node_tcp_endpoint) {
-            // This relay is the bound rung-0 TCP anchor → hold both A↔R carriers.
+            // This relay is the bound rung-0 TCP anchor → hold both A↔R transports.
             (Some(bound), Some(node_tcp)) if bound == node_tcp => {
-                self.dial_relay_dual_carrier(relay, udp_endpoint, node_tcp)
+                self.dial_relay_dual_transport(relay, udp_endpoint, node_tcp)
             }
-            // Single carrier (UDP-only Auto, Quic, or a non-anchor relay): today's
+            // Single transport (UDP-only Auto, Quic, or a non-anchor relay): today's
             // path. `dial_at` is a no-op when already linked.
             _ => {
                 if self.has_link(&relay) {
@@ -2370,19 +2905,19 @@ impl MeshRuntime {
         }
     }
 
-    /// R1a — hold BOTH A↔R carrier links to the rung-0 TCP anchor relay (STEP 2b-2 activation):
+    /// R1a — hold BOTH A↔R transport links to the rung-0 TCP anchor relay (STEP 2b-2 activation):
     ///  1. the **TCP base** (rung 0) synchronously — the relay's canonical Link (drives `has_link` /
-    ///     send). Fast (the TLS-over-TCP pipe is already up from bind), so the proven ~1.5 s rung-0
-    ///     connect is preserved. Skipped if the relay is already linked.
+    ///     send). The `Tcp` hop is dialed at the relay's TCP listener here. Skipped if the relay is
+    ///     already linked.
     ///  2. an **additive UDP A↔R link** (rung 1) in the BACKGROUND — a SECOND Direct path to the same
-    ///     relay at a DISTINCT neighbour (its `:443`), so `Network::upgrade_relay_carriers` can climb
+    ///     relay at a DISTINCT neighbour (its `:443`), so `Network::upgrade_relay_transports` can climb
     ///     relayed peers onto UDP and fail back to TCP. Background because on a UDP-hostile path
     ///     this dial just times out WITHOUT touching the already-up TCP base. Idempotent (skipped if
-    ///     the UDP carrier path already exists). The produced Link is discarded — only the Direct PATH
+    ///     the UDP transport path already exists). The produced Link is discarded — only the Direct PATH
     ///     it registers matters; the identity-keyed inbox is reused, never orphaned.
     ///
     /// See docs/decisions/connection-quality-ladder.md.
-    pub fn dial_relay_dual_carrier(
+    pub fn dial_relay_dual_transport(
         &self,
         relay: MeshNodeAddress,
         udp_endpoint: SocketAddr,
@@ -2392,15 +2927,16 @@ impl MeshRuntime {
             let net = Arc::clone(&self.network);
             let links = Arc::clone(&self.links);
             let callbacks = self.callbacks.clone();
-            let tcp_base = self.run_blocking(async move {
+            let tasks = Arc::clone(&self.dialer.tasks);
+            let tcp_base = self.run_blocking(self.dialer.run(None, async move {
                 let link = net
-                    .dial_over_carrier(relay, &tcp_endpoint.to_string(), MeshInterfaceKind::QuicOverTcp)
+                    .dial_over_transport(relay, &tcp_endpoint.to_string(), MeshInterfaceKind::Tcp)
                     .await
                     .map_err(|e| MeshRuntimeError::Dial(e.to_string()))?;
-                register_link(link, &links, &callbacks, true);
+                register_link(link, &links, &callbacks, &tasks, true);
                 Ok::<_, MeshRuntimeError>(())
-            });
-            // No TCP base → the relay over UDP, the single-carrier way. Returning the TCP error here
+            })).unwrap_or_else(|| Err(dial::stopped()));
+            // No TCP base → the relay over UDP, the single-transport way. Returning the TCP error here
             // left a relay whose TCP would not come up never dialed at all, UDP included (stand
             // 2026-10-14: the PC relay from a contact's bundle became the TCP anchor by being the
             // first row with a TCP address; its TCP failed at once every tick, so the profile never
@@ -2411,15 +2947,15 @@ impl MeshRuntime {
         }
         // Additive UDP A↔R link, off the calling thread (the mesh executor times it out on a UDP-hostile path
         // without blocking the autoconnect worker). One dial in flight per tick; the
-        // `has_carrier_path` guard stops re-dialing once it's up. Not when our hops are TCP.
-        if self.network.carrier_preference() == omni_network::CarrierPreference::Tcp {
+        // `has_transport_path` guard stops re-dialing once it's up. Not when our hops are TCP.
+        if self.network.transport_preference() == omni_network::TransportPreference::Tcp {
             return Ok(());
         }
         let net = Arc::clone(&self.network);
-        self.runtime.spawn(async move {
-            if !net.has_carrier_path(&relay, MeshInterfaceKind::QuicOverUdp) {
+        self.dialer.tasks.spawn(None, async move {
+            if !net.has_transport_path(&relay, MeshInterfaceKind::QuicOverUdp) {
                 let _ = net
-                    .dial_over_carrier(relay, &udp_endpoint.to_string(), MeshInterfaceKind::QuicOverUdp)
+                    .dial_over_transport(relay, &udp_endpoint.to_string(), MeshInterfaceKind::QuicOverUdp)
                     .await;
             }
         });
@@ -2456,9 +2992,41 @@ impl MeshRuntime {
                 result.map_err(|e| MeshRuntimeError::Send(e.to_string()))
             }
             std::task::Poll::Pending => {
+                omni_network::media_order::note_deferred();
                 let payload = payload.to_vec();
                 self.runtime.spawn(async move {
                     let _ = link.send_datagram(&payload).await;
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Send a small control datagram (remote input) to `peer` on two of its paths at once, so one
+    /// path's hole does not stop it (`Link::send_datagram_on_two_paths`). One poll inline, as in
+    /// [`Self::send_media`]; a send still pending is handed to the runtime and tried whole again
+    /// there — a second copy the receiver drops by its counter.
+    pub fn send_input(&self, peer: MeshNodeAddress, payload: &[u8]) -> Result<(), MeshRuntimeError> {
+        let link = self
+            .links
+            .lock()
+            .get(&peer)
+            .cloned()
+            .ok_or(MeshRuntimeError::NoLink)?;
+        use std::future::Future as _;
+        let _entered = self.runtime.enter();
+        let outcome = {
+            let mut send = std::pin::pin!(link.send_datagram_on_two_paths(payload));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            send.as_mut().poll(&mut cx)
+        };
+        match outcome {
+            std::task::Poll::Ready(result) => result.map_err(|e| MeshRuntimeError::Send(e.to_string())),
+            std::task::Poll::Pending => {
+                omni_network::media_order::note_deferred();
+                let payload = payload.to_vec();
+                self.runtime.spawn(async move {
+                    let _ = link.send_datagram_on_two_paths(&payload).await;
                 });
                 Ok(())
             }
@@ -2479,25 +3047,31 @@ impl MeshRuntime {
             match tokio::time::timeout(RELIABLE_SEND_TIMEOUT, link.send(&payload)).await {
                 Ok(result) => result.map_err(|e| MeshRuntimeError::Send(e.to_string())),
                 Err(_) => Err(MeshRuntimeError::Send(format!(
-                    "send_wire timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead carrier)"
+                    "send_wire timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead transport)"
                 ))),
             }
         })
     }
 
-    /// Open a BULK stream to `peer` over its verified mesh Link — the lane for attachment
-    /// transfer.
+    /// Open a BULK stream of the service `tag` to `peer` over its verified mesh Link — the lane for
+    /// file transfer, git, project content and the proxy.
     ///
     /// A dedicated ordered, flow-controlled stream on the peer's EXISTING connection: no second
-    /// dial, no extra handshake, and it inherits whatever carrier that connection currently rides
-    /// (including a TCP door it migrated onto). The transport supplies ordering and retransmission,
+    /// dial, no extra handshake, and it inherits whatever transport that connection currently rides
+    /// (including a TCP listener it migrated onto). The transport supplies ordering and retransmission,
     /// so the caller streams straight through at constant memory — which is what makes
     /// multi-gigabyte files possible, unlike frame-by-frame sending where the receiver must hold
     /// out-of-order gaps in RAM.
     ///
-    /// `NoLink` when the peer has no verified link; `Send` when no current path offers a bulk
-    /// plane. Callers treat both as "no mesh lane" and fall back.
-    pub fn open_bulk_stream(&self, peer: MeshNodeAddress) -> Result<BulkStream, MeshRuntimeError> {
+    /// The service's tag is written first; its idle rule is applied to both halves and its opening
+    /// deadline bounds the open. `NoLink` when the peer has no verified link; `Send` when no current
+    /// path offers a bulk plane or the service is not registered. Callers treat both as "no mesh
+    /// lane" and fall back.
+    pub fn open_bulk_stream(&self, peer: MeshNodeAddress, tag: [u8; 4]) -> Result<OpenedBulkStream, MeshRuntimeError> {
+        let service = self
+            .bulk_services
+            .get(&tag)
+            .ok_or_else(|| MeshRuntimeError::Send(format!("no bulk service for tag {tag:?}")))?;
         let link = self
             .links
             .lock()
@@ -2505,40 +3079,55 @@ impl MeshRuntime {
             .cloned()
             .ok_or(MeshRuntimeError::NoLink)?;
         let timers = self.runtime.handle().clone();
-        // Bounded as an inbound one is: a holder that kept the connection and never answered held
-        // the fetch — and every other source behind it — for good (blind audit 2026-11-12, pass 15).
+        let rules = service.rules;
+        let stop = self.bulk_services.stop_signal();
+        let identity = self.bulk_services.identity().cloned();
         // The opening too: a peer that gave no stream credit (or never took the preface) held it
-        // before the bounds above applied (pass 16).
+        // before the bounds applied. The service's open timeout is the caller's "no stream will come".
         self.run_blocking(async move {
-            match tokio::time::timeout(bulk_guard::BULK_READ_IDLE_LIMIT, link.open_bulk_stream()).await {
-                Ok(opened) => opened
-                    .map(|stream| bulk_guard::bound_bulk_stream(stream, &timers))
-                    .map_err(|e| MeshRuntimeError::Send(e.to_string())),
-                Err(_) => Err(MeshRuntimeError::Send(format!("the peer gave no bulk stream within {:?}", bulk_guard::BULK_READ_IDLE_LIMIT))),
+            let direct = bulk_guard::open_bounded(link.open_bulk_stream(), &tag, &rules, &timers, Arc::clone(&stop)).await;
+            match direct {
+                Ok(opened) => Ok(opened),
+                // No direct path at all: relays carry the stream, and the two ends run TLS over it
+                // with identity proofs; the tag and the answer byte travel inside
+                // (docs/decisions/bulk-services-through-relay.md). A direct path that failed or timed
+                // out is not a reason to wait the whole opening deadline again through relays.
+                Err(direct_error) if direct_error.kind() == std::io::ErrorKind::NotConnected => {
+                    let Some(key) = identity else {
+                        return Err(MeshRuntimeError::Send(direct_error.to_string()));
+                    };
+                    let opening = async {
+                        let carried = bulk_guard::open_through_relay(link.open_relay_bulk_stream(), peer, bulk_guard::MAX_RELAYS - 1).await?;
+                        omni_network::relayed_tls::secure_as_opener(carried, &key, &peer).await
+                    };
+                    bulk_guard::open_bounded(opening, &tag, &rules, &timers, stop)
+                        .await
+                        .inspect(|_| omni_network::diag_trace("bulk/relay-open", &format!("to={peer} tag={tag:?}")))
+                        .map_err(|relay_error| MeshRuntimeError::Send(format!("{direct_error}; through relays: {relay_error}")))
+                }
+                Err(direct_error) => Err(MeshRuntimeError::Send(direct_error.to_string())),
             }
         })
     }
 
-    /// Try to upgrade a door-carried peer onto direct UDP: "start reliable, then move to fast".
+    /// Try to upgrade a TCP listener-carried peer onto direct UDP: "start reliable, then move to fast".
     ///
-    /// Only meaningful while the peer is linked over its TCP door; a peer already on UDP, or with no
+    /// Only meaningful while the peer is linked over its TCP listener; a peer already on UDP, or with no
     /// link at all, answers `false` and nothing happens. The upgrade never risks the live link —
-    /// the UDP path is added only after a successful identity challenge over it, and the door stays
-    /// underneath as the fallback.
+    /// Add a verified UDP path to a peer currently using its TCP listener.
     pub fn upgrade_peer_to_udp(&self, peer: MeshNodeAddress, udp_endpoints: Vec<SocketAddr>) -> bool {
         if udp_endpoints.is_empty() || !self.links.lock().contains_key(&peer) {
             return false;
         }
         let net = Arc::clone(&self.network);
-        self.run_blocking(async move {
+        self.run_blocking(self.dialer.run(None, async move {
             for udp in udp_endpoints {
                 if net.upgrade_peer_to_udp(peer, udp).await {
-                    return Ok::<bool, MeshRuntimeError>(true);
+                    return true;
                 }
             }
-            Ok(false)
-        })
-        .unwrap_or(false)
+            false
+        })).unwrap_or(false)
     }
 
     /// Hold a 1:1 message for `to` in the durable store-and-forward layer and
@@ -2572,7 +3161,7 @@ impl MeshRuntime {
             match tokio::time::timeout(RELIABLE_SEND_TIMEOUT, network.send_durable(frame)).await {
                 Ok(result) => result.map_err(|e| MeshRuntimeError::Send(e.to_string())),
                 Err(_) => Err(MeshRuntimeError::Send(format!(
-                    "send_durable timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead carrier)"
+                    "send_durable timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead transport)"
                 ))),
             }
         })
@@ -2580,11 +3169,88 @@ impl MeshRuntime {
 
     /// True if a verified Link to `peer` exists AND is reachable (call before routing media). The
     /// `links` map membership alone is not enough: a relay-only peer's path can be re-added (autoconnect
-    /// re-dial / carrier upgrade) after the peer died, so we also require `peer_link_quality` to report
+    /// re-dial / transport upgrade) after the peer died, so we also require `peer_link_quality` to report
     /// a path — which, for a Relay best-path, is gated on proven-fresh end-to-end liveness. So a dead
     /// relay-reachable peer reads `has_link == false` (the honest connection-state invariant; the
     /// relay-presence-false-online fix). A Direct link is unaffected (always reachable while present).
     /// See docs/bugs/relay-presence-false-online-dead-peer.md.
+    /// Open tunnel session `session` to `peer` over our link to it (direct or routed): its packets go
+    /// as the link's datagrams (frames where a hop's datagram cannot hold them), and the packets of
+    /// that session arriving from `peer` come to it. `client` — this end dials the inner connection.
+    /// Replaces a session of the same id. Closed by [`close_tunnel`](Self::close_tunnel) (the inner
+    /// connection then fails at once) or with the mesh.
+    pub fn open_tunnel(
+        &self,
+        peer: MeshNodeAddress,
+        session: TunnelSessionId,
+        client: bool,
+    ) -> Result<Arc<LinkTunnelSocket>, MeshRuntimeError> {
+        let link = self
+            .links
+            .lock()
+            .get(&peer)
+            .cloned()
+            .ok_or_else(|| MeshRuntimeError::Dial(format!("no link to {peer:?}")))?;
+        let (queue, inbound) = tokio::sync::mpsc::channel(omni_network::link_tunnel::INBOUND_QUEUE_PACKETS);
+        self.tunnel_routes.lock().insert((peer, session), queue);
+        let mut prefix = TUNNEL_MAGIC.to_vec();
+        prefix.extend_from_slice(&session);
+        let _inside = self.runtime.enter();
+        Ok(LinkTunnelSocket::start(
+            link,
+            prefix,
+            inbound,
+            omni_network::link_tunnel::TunnelPlane::Datagrams,
+            client,
+            omni_network::link_tunnel::TunnelImpairment::default(),
+        ))
+    }
+
+    /// Close tunnel session `session` to `peer`: its packets are dropped from now on.
+    pub fn close_tunnel(&self, peer: MeshNodeAddress, session: TunnelSessionId) {
+        self.tunnel_routes.lock().remove(&(peer, session));
+    }
+
+    /// How many tunnel sessions are open (the trace, the tests).
+    pub fn open_tunnel_count(&self) -> usize {
+        self.tunnel_routes.lock().len()
+    }
+
+    /// The inner QUIC endpoint over a tunnel socket, on this mesh's runtime: mutual TLS with `own` and
+    /// only the peer certificate of `peer_fingerprint` (`server` — the exit's end). See
+    /// `omni_network::link_tunnel::tunnel_endpoint`.
+    pub fn tunnel_endpoint(
+        &self,
+        socket: Arc<LinkTunnelSocket>,
+        own: &TunnelIdentity,
+        peer_fingerprint: [u8; 32],
+        server: bool,
+        idle: Duration,
+    ) -> Result<tunnel_quinn::Endpoint, MeshRuntimeError> {
+        let _inside = self.runtime.enter();
+        tunnel_endpoint(socket, own, peer_fingerprint, server, idle).map_err(|e| MeshRuntimeError::Runtime(format!("tunnel endpoint: {e}")))
+    }
+
+    /// Run `future` on this mesh's runtime (the tunnel's streams live there).
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime.spawn(future)
+    }
+
+    /// See [`omni_network::Network::take_direct_upgrade_turn`].
+    pub fn take_direct_upgrade_turn(&self, peer: &MeshNodeAddress) -> bool {
+        self.network.take_direct_upgrade_turn(peer)
+    }
+
+    /// Whether we still hold `peer`'s link. It is let go before `on_peer_down` is called, so a frame
+    /// of it handled later (it waited in the queue) can tell that the link it came on is gone.
+    pub fn holds_link(&self, peer: &MeshNodeAddress) -> bool {
+        self.links.lock().contains_key(peer)
+    }
+
     pub fn has_link(&self, peer: &MeshNodeAddress) -> bool {
         self.links.lock().contains_key(peer) && self.network.peer_link_quality(peer).is_some()
     }
@@ -2597,6 +3263,12 @@ impl MeshRuntime {
         self.network.peer_link_quality(peer)
     }
 
+    /// Whether some path to `peer` answers right now (`None` — no path): a call's «network
+    /// up / down» (docs/decisions/media-on-a-flaky-path.md).
+    pub fn peer_path_answering(&self, peer: &MeshNodeAddress) -> Option<bool> {
+        self.network.peer_path_answering(peer)
+    }
+
     /// Применить смену контроллера перегрузки на живом меше: пересобрать конфиги интерфейсов и
     /// закрыть соединения, которые едут на прежнем. Возвращает число закрытых соединений.
     ///
@@ -2606,10 +3278,16 @@ impl MeshRuntime {
         self.network.refresh_congestion_control()
     }
 
-    /// The carrier of the best path to `peer` (R1a) — distinguishes a TCP-relay (rung 0) from a
+    /// The node the best path to `peer` goes through (`None` when direct or unlinked). See omni-network
+    /// `Network::peer_relay_node`.
+    pub fn peer_relay_node(&self, peer: &MeshNodeAddress) -> Option<MeshNodeAddress> {
+        self.network.peer_relay_node(peer)
+    }
+
+    /// The transport of the best path to `peer` (R1a) — distinguishes a TCP-relay (rung 0) from a
     /// UDP-relay (rung 1), which `peer_link_quality` collapses to the same `Relay { hops }`.
-    pub fn peer_best_carrier(&self, peer: &MeshNodeAddress) -> Option<MeshInterfaceKind> {
-        self.network.peer_best_carrier(peer)
+    pub fn peer_best_transport(&self, peer: &MeshNodeAddress) -> Option<MeshInterfaceKind> {
+        self.network.peer_best_transport(peer)
     }
 
     /// Факты живого линка: адрес соединения и ИЗМЕРЕННЫЙ транспортом RTT.
@@ -2618,17 +3296,17 @@ impl MeshRuntime {
         self.network.peer_link_facts(peer)
     }
 
-    /// Whether `peer`'s direct connection is riding its TCP door (Meta-B mux migration) rather than
-    /// native UDP — the distinction `peer_best_carrier` hides (it reports the `QuicOverUdp` interface
-    /// even on the door). Lets the honest readout say `direct:door` instead of a lying `direct:udp`.
-    pub fn peer_on_door(&self, peer: &MeshNodeAddress) -> bool {
-        self.network.peer_on_door(peer)
+    /// Whether `peer`'s best path is the native `Tcp` hop rather than UDP — the honest
+    /// `direct:tcp`/`relay:tcp` distinction from `direct:udp`. A `Tcp` hop and a UDP path can sit
+    /// side by side; the BEST path decides.
+    pub fn peer_on_tcp_listener(&self, peer: &MeshNodeAddress) -> bool {
+        self.network.peer_on_tcp_listener(peer)
     }
 
-    /// Whether `peer`'s best path rides a TCP door either way — our tunnel into its door, or its
-    /// connection into ours. The honest carrier label for both ends (`Network::peer_through_a_door`).
-    pub fn peer_through_a_door(&self, peer: &MeshNodeAddress) -> bool {
-        self.network.peer_through_a_door(peer)
+    /// Whether `peer`'s best path rides the `Tcp` hop either way — our dial or its. The honest
+    /// transport label for both ends (`Network::peer_through_tcp_listener`).
+    pub fn peer_through_tcp_listener(&self, peer: &MeshNodeAddress) -> bool {
+        self.network.peer_through_tcp_listener(peer)
     }
 
     /// This node's AutoNAT reachability verdict (Unknown / Reachable / Unreachable):
@@ -2649,7 +3327,7 @@ impl MeshRuntime {
     /// endpoint)` pairs the app persists (omni-storage `mesh_peer_book`) and, on the next start,
     /// re-dials via `dial_at` before LAN/UPnP/rendezvous discovery completes. Relay-only peers are
     /// skipped. See docs/decisions/omni-network-model.md (D7).
-    pub fn snapshot_peer_book(&self) -> Vec<(MeshNodeAddress, String)> {
+    pub fn snapshot_peer_book(&self) -> Vec<(MeshNodeAddress, String, MeshInterfaceKind)> {
         self.network.snapshot_peer_book()
     }
 
@@ -2716,7 +3394,7 @@ impl MeshRuntime {
             match tokio::time::timeout(RELIABLE_SEND_TIMEOUT, network.send_durable(frame)).await {
                 Ok(result) => result.map_err(|e| MeshRuntimeError::Send(e.to_string())),
                 Err(_) => Err(MeshRuntimeError::Send(format!(
-                    "send_group_durable timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead carrier)"
+                    "send_group_durable timed out after {RELIABLE_SEND_TIMEOUT:?} (no stream credit / dead transport)"
                 ))),
             }
         })
@@ -2738,6 +3416,23 @@ impl MeshRuntime {
                 (feed_id, seq, wire, handled)
             })
             .collect()
+    }
+
+    /// The frames the app has handled and the store no longer holds, as `(feed_id, seq, expires_at)`:
+    /// persisted with `export_durable_rows`.
+    pub fn export_durable_done_rows(&self) -> Vec<(Vec<u8>, i64, i64)> {
+        self.network
+            .export_durable_done()
+            .into_iter()
+            .map(|(feed, seq, expires_at)| (feed.to_vec(), seq as i64, expires_at as i64))
+            .collect()
+    }
+
+    /// Put `export_durable_done_rows` back at startup.
+    pub fn import_durable_done_rows(&self, rows: Vec<(Vec<u8>, i64, i64)>) {
+        self.network.restore_durable_done(
+            rows.into_iter().filter_map(|(feed, seq, expires_at)| Some((feed.try_into().ok()?, seq as u64, expires_at as u64))),
+        );
     }
 
     /// Changes when `export_durable_rows` would give something else; costs no copy of a frame.
@@ -2765,16 +3460,22 @@ impl MeshRuntime {
 
     /// Stop the dispatcher + background loops. Drop completes teardown.
     pub fn shutdown(&self) {
-        // Say goodbye on the wire first, while the runtime still drives the connections. Skipped
-        // when called from inside a runtime (block_on would panic there); peers then fall back to
-        // their liveness prune.
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.runtime.block_on(self.network.close_interfaces());
-        }
+        self.dialer.stop();
+        self.network.set_tcp_listen_port(0);
+        // Adopted connections close when the cancelled futures drop. Drain those tasks
+        // before taking down the dispatchers and the registered connections.
+        self.run_blocking(async {
+            self.dialer.drained().await;
+            self.network.close_interfaces().await;
+        });
+        self.links.lock().clear();
         self.network.shutdown();
         for handle in self.background.lock().drain(..) {
             handle.abort();
         }
+        // Abort the inbound bulk streams too: one still waiting for its tag, or one whose handler is
+        // queued for the blocking pool, must not start against a stopped profile's database.
+        self.bulk_services.shutdown();
     }
 }
 
@@ -2800,10 +3501,6 @@ pub fn node_address_from_ed25519_pubkey(
     Ok(MeshNodeAddress::from_pubkey(&verifying))
 }
 
-/// Register a verified Link + spawn its inbound pumps (reliable wire plane +
-/// unreliable media plane). Must run inside the tokio runtime context. The two
-/// pumps share an `Arc<Link>` but lock independent inboxes, so they run
-/// concurrently.
 /// Register the Link a dial at endpoints produced. Over an existing ROUTED link only a direct path
 /// counts: the dial falls back to the route when the endpoints do not answer, and re-registering that
 /// would report a dial that reached nothing. A direct one is registered — its hello goes down the
@@ -2811,24 +3508,28 @@ pub fn node_address_from_ed25519_pubkey(
 fn register_dialed_link(
     link: Link,
     over_a_route: bool,
-    net: &Network,
-    links: &LinkMap,
-    callbacks: &MeshCallbacks,
+    owner: &dial::Dialer,
 ) -> Result<(), MeshRuntimeError> {
     let peer = link.destination();
-    if over_a_route && !matches!(net.peer_link_quality(&peer), Some(MeshLinkQuality::Direct)) {
+    if over_a_route && !matches!(owner.network.peer_link_quality(&peer), Some(MeshLinkQuality::Direct)) {
         return Err(MeshRuntimeError::Dial(
             "the endpoints did not answer; the peer stays on its route".to_string(),
         ));
     }
-    register_link(link, links, callbacks, true);
+    register_link(link, &owner.links, &owner.callbacks, &owner.tasks, true);
     Ok(())
 }
 
-fn register_link(link: Link, links: &LinkMap, callbacks: &MeshCallbacks, dialed_by_us: bool) {
+fn register_link(
+    link: Link, links: &LinkMap, callbacks: &MeshCallbacks, tasks: &dial::DialTasks, dialed_by_us: bool,
+) {
     let link = Arc::new(link);
     let peer = link.destination();
-    links.lock().insert(peer, Arc::clone(&link));
+    if !tasks.while_running(|| {
+        links.lock().insert(peer, Arc::clone(&link));
+    }) {
+        return;
+    }
 
     // App handshake: on link-up, send the app-provided hello as the first
     // reliable frame (the peer reads it as the first `on_wire` frame). Done in
@@ -2837,7 +3538,7 @@ fn register_link(link: Link, links: &LinkMap, callbacks: &MeshCallbacks, dialed_
         let hello = make_hello(peer, dialed_by_us);
         if !hello.is_empty() {
             let hello_link = Arc::clone(&link);
-            tokio::spawn(async move {
+            tasks.spawn(None, async move {
                 let _ = hello_link.send(&hello).await;
             });
         }
@@ -2847,7 +3548,7 @@ fn register_link(link: Link, links: &LinkMap, callbacks: &MeshCallbacks, dialed_
     // is installed; otherwise reliable frames are left unread (no silent drop).
     if let Some(on_wire) = callbacks.on_wire.clone() {
         let wire_link = Arc::clone(&link);
-        tokio::spawn(async move {
+        tasks.spawn(None, async move {
             while let Ok(bytes) = wire_link.recv().await {
                 // Diagnostic bracket (OMNI_TRACE_FILE): a `pump/frame` with no matching
                 // `pump/frame-done` = the app callback HUNG on this frame (the live stand's
@@ -2869,7 +3570,7 @@ fn register_link(link: Link, links: &LinkMap, callbacks: &MeshCallbacks, dialed_
 
     // Unreliable media plane.
     let on_media = Arc::clone(&callbacks.on_media);
-    tokio::spawn(async move {
+    tasks.spawn(None, async move {
         while let Ok(bytes) = link.recv_datagram().await {
             on_media(peer, bytes);
         }
@@ -2920,12 +3621,12 @@ mod tests {
         SigningKey::generate(&mut OsRng).to_bytes()
     }
 
-    /// Runs the door budget over `cycles` AutoNAT cycles and returns which ones probed.
-    fn door_probe_pattern(already_confirmed: impl Fn(usize) -> bool, cycles: usize) -> Vec<bool> {
+    /// Runs the TCP listener budget over `cycles` AutoNAT cycles and returns which ones probed.
+    fn tcp_listener_probe_pattern(already_confirmed: impl Fn(usize) -> bool, cycles: usize) -> Vec<bool> {
         let mut skips_left = 0;
         (0..cycles)
             .map(|cycle| {
-                let (probe, next) = next_door_reconfirm_step(already_confirmed(cycle), skips_left);
+                let (probe, next) = next_tcp_listener_reconfirm_step(already_confirmed(cycle), skips_left);
                 skips_left = next;
                 probe
             })
@@ -2933,21 +3634,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_door_is_probed_every_single_cycle() {
-        // Nothing can be advertised until the door answers, so this is the one case where the full
+    fn an_unconfirmed_tcp_listener_is_probed_every_single_cycle() {
+        // Nothing can be advertised until the TCP listener answers, so this is the one case where the full
         // cadence is the point. A backoff here would only delay the first confirmation.
-        assert_eq!(door_probe_pattern(|_| false, 5), vec![true; 5]);
+        assert_eq!(tcp_listener_probe_pattern(|_| false, 5), vec![true; 5]);
     }
 
     #[test]
-    fn a_confirmed_door_is_rechecked_only_once_every_few_cycles() {
-        let pattern = door_probe_pattern(|_| true, 2 + 2 * TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS as usize);
+    fn a_confirmed_tcp_listener_is_rechecked_only_once_every_few_cycles() {
+        let pattern = tcp_listener_probe_pattern(|_| true, 2 + 2 * TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS as usize);
 
         assert!(pattern[0], "the first cycle has no budget yet and must probe");
         let skipped = TCP_DOOR_RECONFIRM_SKIPPED_INTERVALS as usize;
         assert!(
             pattern[1..=skipped].iter().all(|probe| !probe),
-            "a confirmed, unchanged door must not be re-probed for {skipped} cycles: {pattern:?}"
+            "a confirmed, unchanged TCP listener must not be re-probed for {skipped} cycles: {pattern:?}"
         );
         assert!(pattern[skipped + 1], "and then re-checked: {pattern:?}");
         // Never off for good: a UPnP lease can lapse and a NAT can remap.
@@ -2958,10 +3659,10 @@ mod tests {
     }
 
     #[test]
-    fn a_door_candidate_that_changed_is_probed_immediately_mid_budget() {
+    fn a_tcp_listener_candidate_that_changed_is_probed_immediately_mid_budget() {
         // `already_confirmed` compares the CONFIRMED address with the CURRENT candidate, so a UPnP
         // remap reads as false here — and must cut the skip budget short rather than wait it out.
-        let pattern = door_probe_pattern(|cycle| cycle != 3, 6);
+        let pattern = tcp_listener_probe_pattern(|cycle| cycle != 3, 6);
 
         assert!(pattern[0], "{pattern:?}");
         assert!(!pattern[1], "still inside the budget: {pattern:?}");
@@ -2996,107 +3697,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn select_carriers_binds_the_policy_carriers() {
+    async fn select_transports_binds_one_udp_carrier() {
         use omni_network::InterfaceKind;
         let key = SigningKey::from_bytes(&fresh_key_bytes());
         let udp_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
-        // Quic → native UDP only.
-        let forced =
-            select_carriers(
-                omni_types::CarrierPolicy::Quic,
-                udp_bind,
-                None,
-                false,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(forced.len(), 1);
-        assert_eq!(forced[0].kind(), InterfaceKind::QuicOverUdp);
+        // A client binds the single native UDP transport; the TCP hop is a separate interface created in
+        // `start()`, so the policy only picks which hop is preferred, never the transport set.
+        let client = select_transports(udp_bind, false, omni_network::ServerNamePolicy::Standard, &key).unwrap();
+        assert_eq!(client.len(), 1);
+        assert_eq!(client[0].kind(), InterfaceKind::QuicOverUdp);
 
-        // Auto, no relay TCP endpoint → env-compatible single bind() = native UDP.
-        let auto =
-            select_carriers(
-                omni_types::CarrierPolicy::Auto,
-                udp_bind,
-                None,
-                false,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(auto.len(), 1);
-        assert_eq!(auto[0].kind(), InterfaceKind::QuicOverUdp);
-
-        // A passive std TCP listener stands in for the relay bridge (the connect only needs the TCP
-        // accept for kind()).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay = listener.local_addr().unwrap();
-
-        // Tcp + a relay TCP endpoint → the relay's TCP carrier and the native socket (for doors);
-        // the network keeps our hops on TCP.
-        let tcp =
-            select_carriers(
-                omni_types::CarrierPolicy::Tcp,
-                udp_bind,
-                Some(relay),
-                false,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(tcp.len(), 2);
-        assert_eq!(tcp[0].kind(), InterfaceKind::QuicOverTcp);
-        assert_eq!(tcp[1].kind(), InterfaceKind::QuicOverUdp);
-
-        // Tcp with NO relay endpoint → the native socket alone (doors only).
-        let fallback =
-            select_carriers(
-                omni_types::CarrierPolicy::Tcp,
-                udp_bind,
-                None,
-                false,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(fallback.len(), 1);
-        assert_eq!(fallback[0].kind(), InterfaceKind::QuicOverUdp);
-
-        // Auto + a relay TCP endpoint → BOTH carriers (dual-carrier coexistence, STEP 2b-2). Each is
-        // dialed at its OWN endpoint by the autoconnect, so the two A↔R links stay distinct.
-        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay2 = listener2.local_addr().unwrap();
-        let dual =
-            select_carriers(
-                omni_types::CarrierPolicy::Auto,
-                udp_bind,
-                Some(relay2),
-                false,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(dual.len(), 2, "Auto + relay TCP endpoint → both carriers");
-        let kinds: Vec<_> = dual.iter().map(|c| c.kind()).collect();
-        assert!(kinds.contains(&InterfaceKind::QuicOverUdp), "native UDP carrier present");
-        assert!(kinds.contains(&InterfaceKind::QuicOverTcp), "TLS-over-TCP rung-0 carrier present");
-
-        // Regression (headless-relay `Auto` ECONNREFUSED): a RELAY SERVER must bind ONLY the native UDP
-        // server carrier — never a TCP-CLIENT carrier to a relay endpoint, even on Auto with a known
-        // (self) endpoint, because its own bridge listener is not up yet at carrier-setup time. So the
-        // self-directed TCP connect that used to fail the whole mesh-start is simply not attempted.
+        // A relay server (our own infra, standard server name) binds the same single UDP transport.
         let relay_server =
-            select_carriers(
-                omni_types::CarrierPolicy::Auto,
-                udp_bind,
-                Some(relay2),
-                true,
-                &key,
-            )
-            .unwrap();
-        assert_eq!(relay_server.len(), 1, "relay server binds a single carrier");
-        assert_eq!(
-            relay_server[0].kind(),
-            InterfaceKind::QuicOverUdp,
-            "relay server binds the native UDP server carrier, not a TCP-client carrier to itself"
-        );
+            select_transports(udp_bind, true, omni_network::ServerNamePolicy::Standard, &key).unwrap();
+        assert_eq!(relay_server.len(), 1, "relay server binds a single transport");
+        assert_eq!(relay_server[0].kind(), InterfaceKind::QuicOverUdp);
     }
 
     #[test]
@@ -3125,11 +3741,14 @@ mod tests {
                 upnp,
             ],
         );
-        // Nothing to advertise: fall back to the bound addr, unchanged.
-        assert_eq!(
-            build_advertised_addresses(None, None, 4444, bind, None),
-            vec![bind],
-        );
+        // No route: a socket on all addresses has nothing to name — never `0.0.0.0` (this test
+        // used to lock that in; docs/bugs/quic-stays-bound-to-the-old-interface.md).
+        assert!(build_advertised_addresses(None, None, 4444, bind, None).is_empty());
+        let unspecified_v6: SocketAddr = "[::]:5000".parse().unwrap();
+        assert!(build_advertised_addresses(None, None, 4444, unspecified_v6, None).is_empty());
+        // An explicit bind names its own address.
+        let explicit: SocketAddr = "192.168.0.40:5000".parse().unwrap();
+        assert_eq!(build_advertised_addresses(None, None, 4444, explicit, None), vec![explicit]);
         // Same-host (bound to loopback): only loopback reaches it — never the LAN address the route
         // names, nor a mapping.
         let loopback: SocketAddr = "127.0.0.1:5000".parse().unwrap();
@@ -3137,6 +3756,71 @@ mod tests {
             build_advertised_addresses(Some(lan), Some(v6), 4444, loopback, Some(upnp)),
             vec![loopback],
         );
+    }
+
+    #[test]
+    fn local_endpoints_publish_only_a_private_lan_address() {
+        // A non-loopback QUIC socket: only a private LAN address may become the published endpoint.
+        let quic: SocketAddr = "203.0.113.1:5000".parse().unwrap();
+        let at = |ip: &str| SocketAddr::new(ip.parse::<Ipv4Addr>().unwrap().into(), 5000);
+        assert_eq!(
+            local_endpoints_from(quic, Some("10.0.0.5".parse().unwrap()), None, false, false).0,
+            vec![at("10.0.0.5")],
+        );
+        assert_eq!(
+            local_endpoints_from(quic, Some("192.168.1.5".parse().unwrap()), None, false, false).0,
+            vec![at("192.168.1.5")],
+        );
+        // WAN, loopback, link-local and CGNAT are not this network's LAN address: publish nothing.
+        for rejected in ["8.8.8.8", "127.0.0.1", "169.254.1.1", "100.64.0.1"] {
+            assert!(
+                local_endpoints_from(quic, Some(rejected.parse().unwrap()), None, false, false)
+                    .0
+                    .is_empty(),
+                "{rejected} is not a private LAN address",
+            );
+        }
+        assert!(local_endpoints_from(quic, None, None, false, false).0.is_empty());
+
+        // TCP follows the same local address, and only when the listener is on and has a port.
+        let lan: Ipv4Addr = "192.168.1.5".parse().unwrap();
+        let (_, tcp) = local_endpoints_from(quic, Some(lan), Some(8443), true, false);
+        assert_eq!(
+            tcp,
+            vec![SocketAddr::new(lan.into(), 8443)],
+        );
+        assert!(local_endpoints_from(quic, Some(lan), Some(8443), false, false).1.is_empty());
+        assert!(local_endpoints_from(quic, Some(lan), None, true, false).1.is_empty());
+    }
+
+    #[test]
+    fn local_endpoints_from_loopback_bound_uses_loopback_for_tcp() {
+        // The LAN hint is ignored: a loopback-bound socket is reached at loopback only.
+        let quic: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let (udp, tcp) = local_endpoints_from(
+            quic,
+            Some("8.8.8.8".parse().unwrap()),
+            Some(8443),
+            true,
+            true,
+        );
+        assert_eq!(udp, vec![quic]);
+        assert_eq!(tcp, vec!["127.0.0.1:8443".parse().unwrap()]);
+    }
+
+    #[test]
+    fn local_endpoints_from_loopback_bound_needs_the_test_flag() {
+        // A product mesh (flag false) bound to loopback publishes nothing, whatever the LAN hint.
+        let quic: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let private: Ipv4Addr = "192.168.1.5".parse().unwrap();
+        assert_eq!(
+            local_endpoints_from(quic, Some(private), Some(8443), true, false),
+            (Vec::new(), Vec::new()),
+        );
+        // The test flag (true) gives the bound loopback as before.
+        let (udp, tcp) = local_endpoints_from(quic, Some(private), Some(8443), true, true);
+        assert_eq!(udp, vec!["127.0.0.1:5000".parse().unwrap()]);
+        assert_eq!(tcp, vec!["127.0.0.1:8443".parse().unwrap()]);
     }
 
     #[test]
@@ -3160,7 +3844,7 @@ mod tests {
             nat_pmp::map_udp_request(0x1234, 0x5678, 3600),
             [0, 1, 0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x0E, 0x10]
         );
-        // The TCP map request is identical but op = 2 (the direct-TCP door's NAT-PMP fallback).
+        // The TCP map request is identical but op = 2 (the direct-TCP listener's NAT-PMP fallback).
         assert_eq!(
             nat_pmp::map_tcp_request(0x1234, 0x5678, 3600),
             [0, 2, 0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x0E, 0x10]
@@ -3202,7 +3886,7 @@ mod tests {
             on_peer_down: None,
             on_dht_proxy_request: None,
             on_dht_bootstrap_request: None,
-            on_bulk_stream: None,
+            after_inbound: None,
         };
         (callbacks, wire_rx, media_rx)
     }
@@ -3231,11 +3915,10 @@ mod tests {
         mesh.shutdown();
     }
 
-    /// A mesh that started without the relay's TCP carrier switches to TCP in place while the relay
-    /// does not answer on TCP — a restart would bind no carrier either, only tear the links down —
-    /// and asks for the restart once it answers.
+    /// The TCP hop is dialed, not bound at start, so a transport switch is always made in place — it
+    /// never asks for a mesh restart, whether or not the relay's TCP anchor answers.
     #[test]
-    fn a_carrier_switch_restarts_for_the_relays_tcp_carrier_only_when_the_relay_answers() {
+    fn a_transport_switch_is_made_in_place_and_the_tcp_hop_is_always_present() {
         let dead = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap()
@@ -3244,40 +3927,232 @@ mod tests {
         config.relay_tcp_endpoint = Some(dead);
         let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
         let mesh = MeshRuntime::start(config, callbacks).expect("a dead relay is not fatal");
-        assert!(!mesh.network.has_interface(MeshInterfaceKind::QuicOverTcp), "started UDP-only");
-
         assert!(
-            mesh.switch_carrier_policy(omni_types::CarrierPolicy::Tcp, HashMap::new()),
-            "the relay does not answer: switched in place, no restart"
+            mesh.network.has_interface(MeshInterfaceKind::Tcp),
+            "the Tcp hop exists to dial with, whatever the relay answers"
         );
-        assert_eq!(mesh.carrier_preference(), CarrierPreference::Tcp);
 
-        let _answering = std::net::TcpListener::bind(dead).expect("the same port, now listening");
+        mesh.switch_transport_policy(omni_types::TransportPolicy::Tcp, Default::default());
+        assert_eq!(mesh.transport_preference(), TransportPreference::Tcp);
+        mesh.switch_transport_policy(omni_types::TransportPolicy::Auto, Default::default());
+        assert_eq!(mesh.transport_preference(), TransportPreference::Auto);
+        mesh.shutdown();
+    }
+
+    /// A relay's TCP listener (the `OMNI_TCP_LISTEN` address) serves the mesh's `TcpHopInterface` to
+    /// a client that dials it, so a UDP-throttled client reaches the relay over TCP.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_tcp_listener_accepts_a_clients_tcp_hop() {
+        let relay_hop = TcpHopInterface::new(
+            &SigningKey::from_bytes(&fresh_key_bytes()),
+            "relay-hop",
+        )
+        .expect("relay hop");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+
+        let _serve = serve_relay_tcp_listener(Arc::clone(&relay_hop), addr)
+            .await
+            .expect("the relay listener binds");
+
+        let client_hop =
+            TcpHopInterface::new(&SigningKey::from_bytes(&fresh_key_bytes()), "client-hop")
+                .expect("client hop");
+        let neighbor = tokio::time::timeout(
+            Duration::from_secs(10),
+            client_hop.connect_endpoint(&addr.to_string()),
+        )
+        .await
+        .expect("connect within time")
+        .expect("client dials the relay's TCP hop");
+        client_hop
+            .send_frame(&neighbor, b"over-the-relay-tcp-listener")
+            .await
+            .expect("send");
+        let (_, got) = tokio::time::timeout(Duration::from_secs(10), relay_hop.recv_frame())
+            .await
+            .expect("frame within time")
+            .expect("relay receives");
+        assert_eq!(got, b"over-the-relay-tcp-listener");
+    }
+
+    /// A node whose preferred TCP listener port is taken still has a `Tcp` interface to dial a relay or a
+    /// peer with — the hop is created regardless of whether its own listener binds.
+    #[test]
+    fn a_node_whose_tcp_listen_port_is_taken_still_has_a_tcp_hop() {
+        let held = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.tcp_listen_port = Some(taken);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let mesh = MeshRuntime::start(config, callbacks).expect("a taken TCP listener port is not fatal");
         assert!(
-            !mesh.switch_carrier_policy(omni_types::CarrierPolicy::Auto, HashMap::new()),
-            "the relay answers now: a restart binds its carrier"
+            mesh.network.has_interface(MeshInterfaceKind::Tcp),
+            "the Tcp hop exists to dial with even after the preferred TCP listener bind failed"
         );
         mesh.shutdown();
     }
 
-    /// The door comes back on the previous run's port when it is free, and on any port when it is
-    /// taken — the TCP twin of the QUIC test above.
+    /// The transport switch no longer recomputes (and the deleted restart no longer remakes) the TCP
+    /// anchor: a mesh started under `Quic` must still dial the relay at its TCP ENDPOINT after a
+    /// switch to `Tcp`, not fall back to `dial_at` against the relay's UDP port.
     #[test]
-    fn the_door_takes_the_preferred_port_when_free_and_any_port_when_taken() {
-        let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+    fn a_quic_start_switched_to_tcp_dials_the_relay_at_its_tcp_endpoint() {
+        let relay_key = SigningKey::from_bytes(&fresh_key_bytes());
+        let relay_addr = node_address_from_ed25519_pubkey(relay_key.verifying_key().to_bytes())
+            .expect("relay address");
+        // A free loopback port for the relay's TCP listener (bound by `serve_relay_tcp_listener`).
+        let tcp_addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let relay_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (relay_hop, _relay_network) = {
+            let _guard = relay_rt.enter();
+            let hop = TcpHopInterface::new(&relay_key, "relay-tcp").expect("relay hop");
+            let network = Arc::new(Network::new(
+                relay_key,
+                vec![Arc::clone(&hop) as Arc<dyn Interface>],
+            ));
+            network.start();
+            (hop, network)
+        };
+        relay_rt
+            .block_on(serve_relay_tcp_listener(Arc::clone(&relay_hop), tcp_addr))
+            .expect("the relay's TCP listener binds");
+
         let mut config = MeshConfig::same_host(fresh_key_bytes());
-        config.preferred_direct_tcp_port = Some(free);
+        config.transport_policy = omni_types::TransportPolicy::Quic;
+        config.relay_tcp_endpoint = Some(tcp_addr);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts under Quic");
+
+        mesh.switch_transport_policy(omni_types::TransportPolicy::Tcp, Default::default());
+        // Under Tcp preference `dial_at(udp_endpoint)` would dial TCP to the UDP port; the anchor dial
+        // must instead use the relay's TCP endpoint.
+        mesh.autoconnect_network_node(
+            relay_addr,
+            "127.0.0.1:9".parse().unwrap(),
+            Some(tcp_addr),
+        )
+        .expect("the relay dials over the Tcp hop");
+        assert!(
+            mesh.has_link(&relay_addr),
+            "the switched mesh linked to the relay over its TCP listener"
+        );
+        mesh.shutdown();
+    }
+
+    /// A relay SERVER whose `OMNI_TCP_LISTEN` address is already taken must not announce or map a
+    /// dead TCP listener: the relay listener is bound before anything is announced, so a failed bind leaves
+    /// the relay with no TCP listener port exactly like a normal node whose TCP listener bind failed.
+    #[test]
+    fn a_relay_whose_bridge_address_is_taken_has_no_tcp_listener() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.relay_tcp_listen = Some(taken);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let mesh = MeshRuntime::start(config, callbacks).expect("a taken listener port is not fatal");
+        assert_eq!(
+            mesh.tcp_listen_port(),
+            None,
+            "a relay whose listener port could not be bound has no TCP listener to announce"
+        );
+        assert!(
+            mesh.network.has_interface(MeshInterfaceKind::Tcp),
+            "the relay still has a Tcp hop to dial with"
+        );
+        assert!(
+            mesh.mapped_tcp_external_endpoint().is_none(),
+            "no TCP listener port means nothing for UPnP to map"
+        );
+        mesh.shutdown();
+    }
+
+    /// A relay server deliberately dials with the standard server name, so a client-side change must
+    /// not reach its TCP hop.
+    #[test]
+    fn a_relay_server_ignores_set_server_name_policy() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.relay_tcp_listen = Some(relay_addr);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let mesh = MeshRuntime::start(config, callbacks).expect("relay starts");
+        assert_eq!(
+            mesh.tcp_listen_port(),
+            Some(relay_addr.port()),
+            "the relay serves its listener as its TCP listener"
+        );
+
+        mesh.set_server_name_policy(&omni_types::TlsServerName::Random);
+        let hop = mesh.tcp_hop.as_ref().expect("the relay has a TCP hop");
+        assert!(
+            matches!(hop.server_name_policy(), omni_network::ServerNamePolicy::Standard),
+            "a relay server keeps the standard server name whatever the client asks for"
+        );
+        mesh.shutdown();
+    }
+
+    /// A client's server-name change reaches BOTH TLS carriers live: the TCP hop and the UDP QUIC
+    /// transport resolve the policy per dial, so no restart is needed.
+    #[test]
+    fn a_client_applies_the_server_name_to_both_tls_carriers() {
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.tls_server_name =
+            omni_types::TlsServerName::Custom("first.example.com".into());
         let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
         let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts");
-        assert_eq!(mesh.direct_tcp_port(), Some(free), "the preferred door port, not a random one");
+        let first = omni_network::ServerNamePolicy::Custom("first.example.com".into());
+        assert_eq!(
+            mesh.tcp_hop.as_ref().expect("client has a TCP hop").server_name_policy(),
+            first
+        );
+        assert_eq!(
+            mesh.udp_transport.as_ref().expect("client has a UDP transport").server_name_policy(),
+            first
+        );
 
-        // Negative half: held by the first mesh, so the second one's door lands elsewhere.
-        let mut second = MeshConfig::same_host(fresh_key_bytes());
-        second.preferred_direct_tcp_port = Some(free);
+        mesh.set_server_name_policy(&omni_types::TlsServerName::Custom(
+            "second.example.com".into(),
+        ));
+        let second = omni_network::ServerNamePolicy::Custom("second.example.com".into());
+        assert_eq!(
+            mesh.tcp_hop.as_ref().expect("client has a TCP hop").server_name_policy(),
+            second
+        );
+        assert_eq!(
+            mesh.udp_transport.as_ref().expect("client has a UDP transport").server_name_policy(),
+            second
+        );
+        mesh.shutdown();
+    }
+
+    /// The TCP listener comes back on the previous run's port when it is free, and on any port when it is
+    /// taken — the TCP twin of the QUIC test above.
+    #[test]
+    fn the_tcp_listener_takes_the_preferred_port_when_free_and_any_port_when_taken() {
+        let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.preferred_tcp_listen_port = Some(free);
         let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
-        let other = MeshRuntime::start(second, callbacks).expect("a taken door port is not fatal");
-        let other_port = other.direct_tcp_port().expect("a door on some port");
-        assert_ne!(other_port, free, "a held door port is never shared");
+        let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts");
+        assert_eq!(mesh.tcp_listen_port(), Some(free), "the preferred TCP listener port, not a random one");
+
+        // Negative half: held by the first mesh, so the second one's TCP listener lands elsewhere.
+        let mut second = MeshConfig::same_host(fresh_key_bytes());
+        second.preferred_tcp_listen_port = Some(free);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let other = MeshRuntime::start(second, callbacks).expect("a taken TCP listener port is not fatal");
+        let other_port = other.tcp_listen_port().expect("a TCP listener on some port");
+        assert_ne!(other_port, free, "a held TCP listener port is never shared");
 
         other.shutdown();
         mesh.shutdown();
@@ -3385,6 +4260,339 @@ mod tests {
         assert_eq!(wire_from, alice.node_address());
         assert_eq!(wire_got, chat);
 
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    #[test]
+    fn the_detached_udp_leg_keeps_frame_delivery_live_after_the_tcp_winner_returns() {
+        let (alice_cb, alice_wire, _alice_media) = recording_callbacks(Vec::new());
+        let (bob_cb, bob_wire, _bob_media) = recording_callbacks(Vec::new());
+        let alice = Arc::new(MeshRuntime::start(MeshConfig::same_host(fresh_key_bytes()), alice_cb).unwrap());
+        let bob = MeshRuntime::start(MeshConfig::same_host(fresh_key_bytes()), bob_cb).unwrap();
+        let (alice_node, bob_node) = (alice.node_address(), bob.node_address());
+        let bob_tcp = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), bob.tcp_listen_port().unwrap());
+
+        let (entered, udp_entered) = tokio::sync::oneshot::channel();
+        let (release, proceed) = tokio::sync::oneshot::channel();
+        let (registered, udp_registered) = tokio::sync::oneshot::channel();
+        *alice.dialer.udp_gate.lock() = Some(dial::UdpLegGate { entered, proceed, registered });
+
+        let bob_udp = bob.quic_addr();
+        let mesh_worker = Arc::clone(&alice);
+        let race = alice.spawn(async move {
+            mesh_worker.dial_direct_race_async(
+                bob_node, Some(vec![bob_udp]), Some(vec![bob_tcp]), Some(Duration::from_secs(8)),
+            ).await
+        });
+        let race = alice.runtime.block_on(race).unwrap();
+        let mut udp_entered = udp_entered;
+        assert_eq!(udp_entered.try_recv(), Ok(()));
+        assert!(matches!(race.tcp, Some(Ok(true))));
+        assert!(matches!(race.udp, Some(Err(_))));
+        assert_eq!(alice.peer_best_transport(&bob_node), Some(MeshInterfaceKind::Tcp));
+
+        alice.send_wire(bob_node, b"via TCP").unwrap();
+        assert_eq!(bob_wire.recv_timeout(Duration::from_secs(10)).unwrap(), (alice_node, b"via TCP".to_vec()));
+        bob.send_wire(alice_node, b"TCP reply").unwrap();
+        assert_eq!(alice_wire.recv_timeout(Duration::from_secs(10)).unwrap(), (bob_node, b"TCP reply".to_vec()));
+
+        release.send(()).unwrap();
+        alice.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), udp_registered).await
+                .expect("the detached UDP dial completes").expect("the UDP path was verified");
+        });
+        assert!(alice.route_peer_over_udp(&bob_node), "close the TCP hop to force a UDP send");
+        assert_eq!(alice.peer_best_transport(&bob_node), Some(MeshInterfaceKind::QuicOverUdp));
+        alice.send_wire(bob_node, b"via UDP").unwrap();
+        assert_eq!(bob_wire.recv_timeout(Duration::from_secs(10)).unwrap(), (alice_node, b"via UDP".to_vec()));
+        bob.send_wire(alice_node, b"UDP reply").unwrap();
+        assert_eq!(alice_wire.recv_timeout(Duration::from_secs(10)).unwrap(), (bob_node, b"UDP reply".to_vec()));
+        assert!(alice.canonical_inbox_is_live(&bob_node));
+        assert_eq!(alice.pending_outbound_challenges(), 0);
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    #[test]
+    fn local_endpoints_are_the_bound_loopback_for_a_same_host_mesh() {
+        let (callbacks, _wire, _media) = recording_callbacks(Vec::new());
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.local_loopback_for_test = true;
+        let runtime = MeshRuntime::start(config, callbacks)
+            .expect("same-host mesh starts");
+        assert!(runtime.quic_addr().ip().is_loopback());
+        // A bound listener with direct-TCP policy on is enough; no external candidate is needed.
+        let tcp_port = runtime.tcp_listen_port().expect("a same-host mesh has a TCP listener");
+        let (udp, tcp) = runtime.local_endpoints();
+        assert_eq!(udp, vec![runtime.quic_addr()]);
+        assert_eq!(
+            tcp,
+            vec![SocketAddr::new(Ipv4Addr::LOCALHOST.into(), tcp_port)],
+        );
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn a_loopback_bound_product_mesh_publishes_no_local_endpoint() {
+        let (callbacks, _wire, _media) = recording_callbacks(Vec::new());
+        // The product default: same_host leaves local_loopback_for_test false.
+        let config = MeshConfig::same_host(fresh_key_bytes());
+        let runtime = MeshRuntime::start(config, callbacks)
+            .expect("same-host mesh starts");
+        assert!(runtime.quic_addr().ip().is_loopback());
+        assert_eq!(runtime.local_endpoints(), (Vec::new(), Vec::new()));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn local_endpoints_is_empty_when_direct_is_disallowed() {
+        let (callbacks, _wire, _media) = recording_callbacks(Vec::new());
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        config.local_loopback_for_test = true;
+        let runtime = MeshRuntime::start(config, callbacks)
+            .expect("same-host mesh starts");
+        assert!(!runtime.local_endpoints().0.is_empty(), "the flag yields a local endpoint");
+        runtime.set_allow_direct_punch(false);
+        assert_eq!(runtime.local_endpoints(), (Vec::new(), Vec::new()));
+        runtime.shutdown();
+    }
+
+    /// Friend-exit stage 2: a tunnel session rides an ordinary link beside the app's traffic. The inner
+    /// QUIC carries a stream both ways intact while the app's frames still reach its handler; a packet
+    /// of a session not open here reaches neither the app's frame nor its media handler (and opens
+    /// nothing); a closed session takes no more packets. Dialed by address — no multicast needed.
+    #[test]
+    fn a_tunnel_session_rides_a_link_beside_the_app_and_strange_sessions_are_dropped() {
+        const PROBE: &[u8] = b"tunnel session probe";
+        let (alice_cb, _alice_wire, _alice_media) = recording_callbacks(b"hello-a".to_vec());
+        let (mut bob_cb, bob_wire, bob_media) = recording_callbacks(b"hello-b".to_vec());
+        let (wire_processed, wire_probe) = mpsc::channel();
+        let (media_processed, media_probe) = mpsc::channel();
+        bob_cb.after_inbound = Some(Arc::new(move |plane, peer, bytes| {
+            if bytes.starts_with(&TUNNEL_MAGIC) && bytes.get(TUNNEL_PREFIX_LEN..) == Some(PROBE) {
+                let processed = match plane {
+                    TunnelPlane::Frames => &wire_processed,
+                    TunnelPlane::Datagrams => &media_processed,
+                };
+                processed.send((peer, bytes.to_vec())).expect("report the processed probe");
+            }
+        }));
+        // This pair dials by address, independently of the crate's multicast tests.
+        let mut alice_config = MeshConfig::same_host(fresh_key_bytes());
+        let mut bob_config = MeshConfig::same_host(fresh_key_bytes());
+        alice_config.multicast_loopback = false;
+        bob_config.multicast_loopback = false;
+        let alice = MeshRuntime::start(alice_config, alice_cb).expect("alice mesh starts");
+        let bob = MeshRuntime::start(bob_config, bob_cb).expect("bob mesh starts");
+        let (alice_node, bob_node) = (alice.node_address(), bob.node_address());
+        let bob_at = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), bob.quic_addr().port());
+        alice.dial_at(bob_node, vec![bob_at]).expect("alice dials bob by address");
+        let (from, hello) = bob_wire.recv_timeout(Duration::from_secs(5)).expect("bob's app gets the hello");
+        assert_eq!((from, hello.as_slice()), (alice_node, &b"hello-a"[..]));
+
+        let session = [7_u8; 8];
+        let alice_end = alice.open_tunnel(bob_node, session, true).expect("alice opens the session");
+        let bob_end = bob.open_tunnel(alice_node, session, false).expect("bob opens the session");
+        let (alice_id, bob_id) = (TunnelIdentity::generate().unwrap(), TunnelIdentity::generate().unwrap());
+        let client = alice.tunnel_endpoint(alice_end, &alice_id, bob_id.fingerprint(), false, Duration::from_secs(10)).unwrap();
+        let server = bob.tunnel_endpoint(bob_end, &bob_id, alice_id.fingerprint(), true, Duration::from_secs(10)).unwrap();
+        let (release_echo, echo_released) = tokio::sync::oneshot::channel();
+        let echo = bob.spawn(async move {
+            let connection = server.accept().await.expect("incoming").await.expect("handshake on bob");
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            let got = recv.read_to_end(1 << 20).await.unwrap();
+            send.write_all(&got).await.unwrap();
+            send.finish().unwrap();
+            // Keep the server connection alive until Alice has read the reply.
+            echo_released.await.expect("Alice releases the echo server");
+        });
+        let payload: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+        let sent = payload.clone();
+        let asking = alice.spawn(async move {
+            let connection = client.connect(TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME).unwrap().await.expect("handshake on alice");
+            let (mut send, mut recv) = connection.open_bi().await.unwrap();
+            send.write_all(&sent).await.unwrap();
+            send.finish().unwrap();
+            recv.read_to_end(1 << 20).await.unwrap()
+        });
+        let waiter = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let back = waiter.block_on(async { tokio::time::timeout(Duration::from_secs(10), asking).await }).expect("in time").unwrap();
+        assert_eq!(back, payload, "the stream came back intact through the tunnel");
+
+        alice.send_wire(bob_node, b"chat beside the tunnel").expect("an app frame");
+        let (from, chat) = bob_wire.recv_timeout(Duration::from_secs(5)).expect("the app frame reaches the app");
+        assert_eq!((from, chat.as_slice()), (alice_node, &b"chat beside the tunnel"[..]));
+        release_echo.send(()).expect("the echo server is waiting");
+        waiter.block_on(echo).expect("the echo server finishes");
+
+        let probe = |id: TunnelSessionId| [TUNNEL_MAGIC.as_slice(), &id, PROBE].concat();
+        let stranger = probe([9; 8]);
+        let stranger_frame = (alice_node, stranger);
+        alice.send_wire(bob_node, &stranger_frame.1).expect("send an unknown session frame");
+        assert_eq!(wire_probe.recv_timeout(Duration::from_secs(5)).expect("Bob processes the frame"), stranger_frame);
+        // Media is unreliable. Resend only while waiting for the receiver to process a probe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            alice.send_media(bob_node, &stranger_frame.1).expect("send an unknown session datagram");
+            match media_probe.recv_timeout(Duration::from_millis(100)) {
+                Ok(processed) => {
+                    assert_eq!(processed, stranger_frame);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(error) => panic!("Bob processes the unknown session datagram: {error}"),
+            }
+        }
+        assert_eq!(bob_wire.try_recv(), Err(mpsc::TryRecvError::Empty), "the app gets no unknown session frame");
+        assert_eq!(bob_media.try_recv(), Err(mpsc::TryRecvError::Empty), "the app gets no unknown session datagram");
+        assert_eq!(bob.open_tunnel_count(), 1, "and it opened nothing");
+
+        bob.close_tunnel(alice_node, session);
+        assert_eq!(bob.open_tunnel_count(), 0);
+        let closed = probe(session);
+        alice.send_wire(bob_node, &closed).expect("send a closed session frame");
+        assert_eq!(wire_probe.recv_timeout(Duration::from_secs(5)).expect("Bob processes the closed session frame"), (alice_node, closed));
+        assert_eq!(bob_wire.try_recv(), Err(mpsc::TryRecvError::Empty), "the app gets no closed session frame");
+        assert_eq!(bob.open_tunnel_count(), 0);
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// A bulk service handed to `start` is pumping and reachable at once: an opened stream of its
+    /// tag reaches the registered handler over a real loopback pair, and the handler's answer comes
+    /// back on the same stream.
+    #[test]
+    fn an_inbound_bulk_stream_reaches_the_registered_service_handler() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const TAG: [u8; 4] = *b"TST1";
+        let (alice_cb, _alice_wire, _alice_media) = recording_callbacks(b"hello-a".to_vec());
+        let (bob_cb, bob_wire, _bob_media) = recording_callbacks(b"hello-b".to_vec());
+        let seen = Arc::new(parking_lot::Mutex::new(None::<(MeshNodeAddress, Vec<u8>)>));
+        let seen_handler = Arc::clone(&seen);
+        let registration = BulkServiceRegistration {
+            tag: TAG,
+            rules: BulkServiceRules { idle: None, ..BulkServiceRules::default() },
+            handler: BulkServiceHandler::Async(Arc::new(move |peer, mut stream| {
+                let seen = Arc::clone(&seen_handler);
+                Box::pin(async move {
+                    let mut got = [0_u8; 5];
+                    stream.recv.read_exact(&mut got).await.expect("the handler reads the request");
+                    stream.send.write_all(&got).await.expect("the handler answers");
+                    stream.send.flush().await.expect("the answer goes out");
+                    *seen.lock() = Some((peer, got.to_vec()));
+                })
+            })),
+        };
+        // The opener needs the service's rules too, so both ends register it; only bob's handler runs.
+        let mut alice_config = MeshConfig::same_host(fresh_key_bytes());
+        alice_config.bulk_services = vec![registration.clone()];
+        let mut bob_config = MeshConfig::same_host(fresh_key_bytes());
+        bob_config.bulk_services = vec![registration];
+        let alice = MeshRuntime::start(alice_config, alice_cb).expect("alice mesh starts");
+        let bob = MeshRuntime::start(bob_config, bob_cb).expect("bob mesh starts");
+        let (alice_node, bob_node) = (alice.node_address(), bob.node_address());
+        let bob_at = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), bob.quic_addr().port());
+        alice.dial_at(bob_node, vec![bob_at]).expect("alice dials bob by address");
+        // Bob's link is up once his app receives alice's hello; only then can his pump route a stream.
+        bob_wire.recv_timeout(Duration::from_secs(5)).expect("bob's link is up");
+
+        let mut opened = alice.open_bulk_stream(bob_node, TAG).expect("a bulk stream of the registered service");
+        let waiter = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        waiter.block_on(async {
+            opened.send.write_all(b"hello").await.expect("the request goes out");
+            opened.send.flush().await.expect("the request flushes");
+            let mut back = [0_u8; 5];
+            tokio::time::timeout(Duration::from_secs(10), opened.recv.read_exact(&mut back))
+                .await
+                .expect("the handler answers in time")
+                .expect("the answer arrives");
+            assert_eq!(&back, b"hello");
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.lock().is_none() {
+            assert!(Instant::now() < deadline, "the registered handler ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (from, got) = seen.lock().clone().expect("the handler reported");
+        assert_eq!(from, alice_node);
+        assert_eq!(got, b"hello");
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// A refused inbound bulk stream reaches the opener as the in-band `Busy` answer over a real
+    /// loopback QUIC pair, not as a reset: the send half is finished before it is dropped.
+    #[test]
+    fn a_busy_bulk_answer_reaches_the_opener_over_a_loopback_pair() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt as _;
+        const TAG: [u8; 4] = *b"BUSY";
+        struct ClearBudget;
+        impl Drop for ClearBudget {
+            fn drop(&mut self) {
+                super::clear_bulk_budget_overrides_for_tests();
+            }
+        }
+        let _lock = super::bulk_guard::budget_test_lock_blocking();
+        // One proxy place, so the second stream is refused without opening 32 of them.
+        super::override_bulk_budget_for_tests(BulkBudgetClass::Proxy, 1, 1, 0);
+        let _budget = ClearBudget;
+        let (alice_cb, _alice_wire, _alice_media) = recording_callbacks(b"hello-a".to_vec());
+        let (bob_cb, bob_wire, _bob_media) = recording_callbacks(b"hello-b".to_vec());
+        let started = Arc::new(AtomicUsize::new(0));
+        let handler_started = Arc::clone(&started);
+        let registration = BulkServiceRegistration {
+            tag: TAG,
+            rules: BulkServiceRules {
+                idle: None,
+                budget: BulkBudgetClass::Proxy,
+                first_request: Duration::from_secs(60),
+                ..BulkServiceRules::default()
+            },
+            handler: BulkServiceHandler::Async(Arc::new(move |_peer, _stream| {
+                let started = Arc::clone(&handler_started);
+                Box::pin(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // Hold the place until the mesh stops.
+                    std::future::pending::<()>().await;
+                })
+            })),
+        };
+        // The opener needs the service's rules too; only bob's handler runs. Discovery is off: the
+        // pair is dialed by address, and the crate's other loopback tests must not meet these nodes
+        // through multicast while they run in parallel.
+        let mut alice_config = MeshConfig::same_host(fresh_key_bytes());
+        alice_config.multicast_loopback = false;
+        alice_config.bulk_services = vec![registration.clone()];
+        let mut bob_config = MeshConfig::same_host(fresh_key_bytes());
+        bob_config.multicast_loopback = false;
+        bob_config.bulk_services = vec![registration];
+        let alice = MeshRuntime::start(alice_config, alice_cb).expect("alice mesh starts");
+        let bob = MeshRuntime::start(bob_config, bob_cb).expect("bob mesh starts");
+        let bob_node = bob.node_address();
+        let bob_at = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), bob.quic_addr().port());
+        alice.dial_at(bob_node, vec![bob_at]).expect("alice dials bob by address");
+        bob_wire.recv_timeout(Duration::from_secs(5)).expect("bob's link is up");
+
+        let held = alice.open_bulk_stream(bob_node, TAG).expect("the one bulk place");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) < 1 {
+            assert!(Instant::now() < deadline, "the place is taken by a running handler");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut refused = alice.open_bulk_stream(bob_node, TAG).expect("the stream opens; the service answers Busy");
+        let waiter = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        waiter.block_on(async {
+            let mut byte = [0_u8; 1];
+            let error = tokio::time::timeout(Duration::from_secs(10), refused.recv.read(&mut byte))
+                .await
+                .expect("the refusal is answered instead of hanging")
+                .expect_err("the stream is refused");
+            assert!(is_bulk_busy(&error), "the opener sees Busy over the loopback pair, not a reset: {error}");
+        });
+        drop(held);
         alice.shutdown();
         bob.shutdown();
     }

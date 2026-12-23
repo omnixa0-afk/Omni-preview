@@ -9,7 +9,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::Storage;
+    use super::{AutoVacuumSwitch, Storage};
     use super::{
         account_device_scoped_tables, device_scoped_tables,
         global_install_scoped_tables, ownership_category_for_table, profile_delete_tables,
@@ -31,6 +31,18 @@ mod tests {
     };
 
     static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    /// A power cut takes back nothing that was committed: a ratchet that went back would seal the next
+    /// message with a used key, and the contact could open nothing more.
+    #[test]
+    fn a_commit_waits_for_the_disk() {
+        let path = std::env::temp_dir().join(format!("omni-durable-{}", std::process::id())).join("omni.db");
+        let storage = Storage::open(&path).unwrap();
+        let mode: i64 = storage.connection.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap();
+        assert_eq!(mode, 2, "FULL");
+        drop(storage);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 
     #[test]
     fn open_migrate_and_healthcheck_create_database() {
@@ -135,12 +147,15 @@ mod tests {
             1
         );
         assert_eq!(storage.load_durable_frames().unwrap(), vec![(vec![99u8], true)]);
+        storage.replace_durable_done(&[(vec![1u8; 16], 1, 5)]).unwrap();
+        storage.replace_durable_done(&[(vec![3u8; 16], 8, 77)]).unwrap();
 
         // Survives a reopen (the point of persistence).
         drop(storage);
         let reopened = Storage::open(&db_path).expect("storage should reopen");
         reopened.migrate().expect("migrations should succeed");
         assert_eq!(reopened.load_durable_frames().unwrap(), vec![(vec![99u8], true)]);
+        assert_eq!(reopened.load_durable_done().unwrap(), vec![(vec![3u8; 16], 8, 77)]);
     }
 
     #[test]
@@ -200,28 +215,53 @@ mod tests {
 
         assert!(storage.load_mesh_peer_book(now).unwrap().is_empty(), "empty before any upsert");
 
-        // Two live direct peers.
-        storage.upsert_mesh_peer_endpoint(&node_a, "203.0.113.7:5000", now).unwrap();
-        storage.upsert_mesh_peer_endpoint(&node_b, "198.51.100.9:7000", now).unwrap();
+        // Two live direct peers, reached over different transports.
+        storage
+            .upsert_mesh_peer_endpoint(&node_a, "203.0.113.7:5000", crate::PeerBookTransport::Udp, now)
+            .unwrap();
+        storage
+            .upsert_mesh_peer_endpoint(&node_b, "198.51.100.9:7000", crate::PeerBookTransport::Tcp, now)
+            .unwrap();
         let mut loaded = storage.load_mesh_peer_book(now).unwrap();
         loaded.sort();
         assert_eq!(
             loaded,
             vec![
-                (node_a.clone(), "203.0.113.7:5000".to_string()),
-                (node_b.clone(), "198.51.100.9:7000".to_string()),
-            ]
+                (node_a.clone(), "203.0.113.7:5000".to_string(), crate::PeerBookTransport::Udp),
+                (node_b.clone(), "198.51.100.9:7000".to_string(), crate::PeerBookTransport::Tcp),
+            ],
+            "each cached address keeps the transport it was reached over"
         );
 
-        // Refreshing the SAME endpoint is idempotent (no duplicate row) — just bumps observed/expires.
-        storage.upsert_mesh_peer_endpoint(&node_a, "203.0.113.7:5000", now + 1_000).unwrap();
-        assert_eq!(storage.load_mesh_peer_book(now).unwrap().len(), 2, "no duplicate on refresh");
+        // The same socket saved as UDP and as TCP keeps BOTH rows: it can be a hole-punch target and a
+        // listener at once, and one transport must not overwrite the other.
+        storage
+            .upsert_mesh_peer_endpoint(&node_a, "203.0.113.7:5000", crate::PeerBookTransport::Tcp, now + 1_000)
+            .unwrap();
+        let both = storage.load_mesh_peer_book(now).unwrap();
+        assert_eq!(both.len(), 3, "the same address under two transports is two rows");
+        let node_a_transports: Vec<crate::PeerBookTransport> = both
+            .iter()
+            .filter(|(node, addr, _)| {
+                node == &node_a && addr == "203.0.113.7:5000"
+            })
+            .map(|(_, _, transport)| *transport)
+            .collect();
+        assert_eq!(
+            {
+                let mut sorted = node_a_transports;
+                sorted.sort();
+                sorted
+            },
+            vec![crate::PeerBookTransport::Udp, crate::PeerBookTransport::Tcp],
+            "both transport rows survive save/load"
+        );
 
         // Upserting only A does NOT remove B — an offline peer keeps its cached endpoint (the point
         // of warm rejoin is to remember peers across disconnects, not just the currently-live ones).
         let mut after = storage.load_mesh_peer_book(now).unwrap();
         after.sort();
-        assert!(after.iter().any(|(n, _)| n == &node_b), "offline peer B is not wiped");
+        assert!(after.iter().any(|(n, _, _)| n == &node_b), "offline peer B is not wiped");
 
         // Expired entries are filtered at load (a query past observed_at + TTL).
         let past_ttl = now + 1_000 + crate::MESH_PEER_BOOK_TTL_MS + 1;
@@ -234,11 +274,93 @@ mod tests {
         drop(storage);
         let reopened = Storage::open(&db_path).expect("storage should reopen");
         reopened.migrate().expect("migrations should succeed");
-        assert_eq!(reopened.load_mesh_peer_book(now).unwrap().len(), 2, "cache outlives restart");
+        assert_eq!(reopened.load_mesh_peer_book(now).unwrap().len(), 3, "cache outlives restart");
 
         // Clear empties it (sign-out / delete cleanup).
         reopened.clear_mesh_peer_book().unwrap();
         assert!(reopened.load_mesh_peer_book(now).unwrap().is_empty());
+    }
+
+    /// A pre-1.0 cache keyed without the transport is dropped and recreated empty: this is a 48 h
+    /// cache, so no row conversion is attempted, and the old table must not stop the migration.
+    #[test]
+    fn peer_book_migration_recreates_the_table_empty() {
+        verify_old_peer_book_migration(false);
+        verify_old_peer_book_migration(true);
+    }
+
+    fn verify_old_peer_book_migration(has_transport_column: bool) {
+        let storage = Storage {
+            connection: rusqlite::Connection::open_in_memory().unwrap(),
+            db_path: ":memory:".into(),
+            after_commit: Default::default(),
+            after_rollback: Default::default(),
+        };
+        // The pre-1.0 schema, before `transport` was part of the primary key.
+        storage
+            .connection
+            .execute_batch(
+                "CREATE TABLE mesh_peer_book (
+                    node_address BLOB NOT NULL,
+                    dial_addr TEXT NOT NULL,
+                    observed_at_unix_ms INTEGER NOT NULL,
+                    expires_at_unix_ms INTEGER NOT NULL,
+                    PRIMARY KEY (node_address, dial_addr)
+                );",
+            )
+            .unwrap();
+        if has_transport_column {
+            storage.connection.execute_batch(
+                "ALTER TABLE mesh_peer_book ADD COLUMN transport TEXT NOT NULL DEFAULT 'tcp';",
+            ).unwrap();
+        }
+        let node = vec![0xCCu8; 20];
+        let now = 2_000_000i64;
+        storage
+            .connection
+            .execute(
+                "INSERT INTO mesh_peer_book \
+                    (node_address, dial_addr, observed_at_unix_ms, expires_at_unix_ms) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    node,
+                    "203.0.113.7:5000",
+                    now,
+                    now + crate::MESH_PEER_BOOK_TTL_MS
+                ],
+            )
+            .unwrap();
+
+        storage.migrate().expect("migrations should recreate the peer book");
+
+        assert!(
+            storage.load_mesh_peer_book(now).unwrap().is_empty(),
+            "the old cache is dropped, not converted"
+        );
+        // The recreated table accepts the same socket under both transports.
+        storage
+            .upsert_mesh_peer_endpoint(
+                &node,
+                "203.0.113.7:5000",
+                crate::PeerBookTransport::Udp,
+                now,
+            )
+            .unwrap();
+        storage
+            .upsert_mesh_peer_endpoint(
+                &node,
+                "203.0.113.7:5000",
+                crate::PeerBookTransport::Tcp,
+                now,
+            )
+            .unwrap();
+        assert_eq!(storage.load_mesh_peer_book(now).unwrap().len(), 2);
+        storage.migrate().unwrap();
+        assert_eq!(storage.load_mesh_peer_book(now).unwrap().len(), 2, "the new key survives a repeat migration");
+        let version: String = storage.connection.query_row(
+            "SELECT value FROM app_meta WHERE key = 'schema_version'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(version, crate::SCHEMA_VERSION.to_string());
     }
 
     #[test]
@@ -261,18 +383,25 @@ mod tests {
         let restarted = vec![9u8; 20];
         for i in 0..5i64 {
             storage
-                .upsert_mesh_peer_endpoint(&restarted, &format!("203.0.113.7:{}", 5000 + i), now + i)
+                .upsert_mesh_peer_endpoint(
+                    &restarted,
+                    &format!("203.0.113.7:{}", 5000 + i),
+                    crate::PeerBookTransport::Udp,
+                    now + i,
+                )
                 .unwrap();
         }
         // Спокойный пир с одним адресом.
         let steady = vec![1u8; 20];
-        storage.upsert_mesh_peer_endpoint(&steady, "198.51.100.9:7000", now).unwrap();
+        storage
+            .upsert_mesh_peer_endpoint(&steady, "198.51.100.9:7000", crate::PeerBookTransport::Udp, now)
+            .unwrap();
 
         let loaded = storage.load_mesh_peer_book(now + 10).unwrap();
         let from_restarted: Vec<&String> = loaded
             .iter()
-            .filter(|(node, _)| node == &restarted)
-            .map(|(_, addr)| addr)
+            .filter(|(node, _, _)| node == &restarted)
+            .map(|(_, addr, _)| addr)
             .collect();
         assert_eq!(
             from_restarted.len(),
@@ -285,14 +414,43 @@ mod tests {
             "и это именно СВЕЖАЙШИЕ: живой адрес у перезапустившегося пира — последний"
         );
         assert!(
-            loaded.iter().any(|(node, _)| node == &steady),
+            loaded.iter().any(|(node, _, _)| node == &steady),
             "шумный пир не вытесняет спокойного — ради этого предел и на пира тоже"
+        );
+
+        // TCP has its own per-peer budget: one listener survives even beside three UDP addresses.
+        for i in 0..3i64 {
+            storage
+                .upsert_mesh_peer_endpoint(
+                    &restarted,
+                    &format!("198.51.100.40:{}", 8443 + i),
+                    crate::PeerBookTransport::Tcp,
+                    now + i,
+                )
+                .unwrap();
+        }
+        let loaded = storage.load_mesh_peer_book(now + 10).unwrap();
+        let tcp: Vec<_> = loaded
+            .iter()
+            .filter(|(node, _, transport)| {
+                node == &restarted && *transport == crate::PeerBookTransport::Tcp
+            })
+            .collect();
+        assert_eq!(tcp.len(), 1, "у пира берём только один TCP-listener");
+        assert_eq!(
+            tcp[0].1, "198.51.100.40:8445",
+            "и это самый свежий из TCP-адресов"
         );
 
         // Общий предел: сорок пиров по одному адресу не превращают старт в марафон.
         for i in 0..40u8 {
             storage
-                .upsert_mesh_peer_endpoint(&[100 + i; 20], "192.0.2.1:6000", now + 100)
+                .upsert_mesh_peer_endpoint(
+                    &[100 + i; 20],
+                    "192.0.2.1:6000",
+                    crate::PeerBookTransport::Udp,
+                    now + 100,
+                )
                 .unwrap();
         }
         assert!(
@@ -314,7 +472,7 @@ mod tests {
 
         assert!(storage.list_network_nodes().unwrap().is_empty(), "empty after clear");
 
-        // One seeded base node (with a TCP-carrier endpoint + SPKI pin) + two manual relays (one by
+        // One seeded base node (with a TCP listener endpoint + SPKI pin) + two manual relays (one by
         // endpoint, one by node address).
         let spki_pin = vec![0xABu8; 32];
         let base_id = storage
@@ -886,7 +1044,8 @@ mod tests {
             "dht-nodes-cache.json",
             "dht-rendezvous.json",
             "discoverability-mode.json",
-            "carrier-policy.json",
+            "transport-policy.json",
+            "tls-server-name.json",
             "connection-privacy-mode.json",
         ] {
             fs::write(
@@ -927,7 +1086,8 @@ mod tests {
             app_directory.join(format!("{db_file_name}.dht-nodes-cache.json")),
             app_directory.join(format!("{db_file_name}.dht-rendezvous.json")),
             app_directory.join(format!("{db_file_name}.discoverability-mode.json")),
-            app_directory.join(format!("{db_file_name}.carrier-policy.json")),
+            app_directory.join(format!("{db_file_name}.transport-policy.json")),
+            app_directory.join(format!("{db_file_name}.tls-server-name.json")),
             app_directory.join(format!("{db_file_name}.connection-privacy-mode.json")),
         ] {
             assert!(
@@ -1260,6 +1420,47 @@ mod tests {
     }
 
     #[test]
+    fn message_paging_merges_calls_and_text_across_equal_timestamps() {
+        use omni_types::{CallDirection, CallOutcome, CallState, CallSummary};
+        let path = std::env::temp_dir().join("omni-stage-1-storage-tests")
+            .join(format!("mixed-page-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&path).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Phone", 1_000).unwrap();
+        let key = dialog_key_from_instance_id("peer-page");
+        for (id, at) in [("first", 99), ("a", 100), ("z", 100), ("last", 101)] {
+            storage.insert_outgoing_message(id, &key, id, MessageStatus::Queued, at).unwrap();
+        }
+        for id in ["1", "2", "3"] {
+            storage.upsert_call_session(&CallSummary {
+                call_id: id.into(), dialog_key: key.clone(), contact_id: None,
+                direction: CallDirection::Incoming, state: CallState::Ended,
+                outcome: Some(CallOutcome::Missed), decline_reason: None,
+                participants: Vec::new(), local_mic_muted: false, network_quality: None,
+                started_at_unix_ms: 90, ringing_started_at_unix_ms: None, connected_at_unix_ms: None,
+                ended_at_unix_ms: (id != "2").then_some(100), reconnect_deadline_unix_ms: None,
+                updated_at_unix_ms: 100, remote_control: None,
+            }).unwrap();
+        }
+        let full = storage.list_messages_for_dialog(&key).unwrap();
+        assert_eq!(full.len(), 7);
+        for size in [1, 2, 3, 7, 8] {
+            let mut remaining = full.as_slice();
+            let mut before = None;
+            let mut id = None;
+            while !remaining.is_empty() {
+                let page = storage.list_messages_page_for_dialog(&key, before, id.as_deref(), size).unwrap();
+                let split = remaining.len().saturating_sub(size);
+                assert_eq!(page.messages, remaining[split..]);
+                assert_eq!(page.has_older, split > 0);
+                remaining = &remaining[..split];
+                before = page.oldest_loaded_created_at_unix_ms;
+                id = page.oldest_loaded_message_id;
+            }
+        }
+    }
+
+    #[test]
     fn message_paging_uses_exclusive_cursor_and_returns_ascending_pages() {
         let db_path = std::env::temp_dir()
             .join("omni-stage-1-storage-tests")
@@ -1406,10 +1607,30 @@ mod tests {
             )
             .expect("message security metadata should be inserted");
 
+        // What hangs on the chat's lines: a reaction, a pin, a deleted line's tombstone.
+        storage
+            .set_message_reaction("forget-incoming-1", &dialog_key, "me", true, "👍", 1_150, false, 1_150)
+            .expect("reaction");
+        storage
+            .set_message_pin("forget-incoming-1", &dialog_key, true, 1_151, false, 1_151)
+            .expect("pin");
+        storage
+            .record_message_deletion("forget-gone-1", &dialog_key, 1_152, false)
+            .expect("tombstone");
+        storage
+            .record_message_device_receipt("forget-outgoing-1", &DeviceId("dev-x".into()), 1_153)
+            .expect("device receipt");
+        for table in ["message_reactions", "message_pins", "message_deletions", "message_device_receipts"] {
+            assert_eq!(storage.count_profile_rows(table, &profile_id).unwrap(), 1, "{table} before");
+        }
+
         let removed = storage
             .forget_contact(&contact.contact_id, 1_200)
             .expect("contact should be forgotten");
         assert_eq!(removed.contact_id, contact.contact_id);
+        for table in ["message_reactions", "message_pins", "message_deletions", "message_device_receipts"] {
+            assert_eq!(storage.count_profile_rows(table, &profile_id).unwrap(), 0, "{table}");
+        }
 
         assert_eq!(
             storage.count_profile_rows("messages", &profile_id).unwrap(),
@@ -1418,12 +1639,6 @@ mod tests {
         assert_eq!(
             storage
                 .count_profile_rows("outbound_queue", &profile_id)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            storage
-                .count_profile_rows("inbound_dedup", &profile_id)
                 .unwrap(),
             0
         );
@@ -1759,6 +1974,9 @@ mod tests {
             .clone()
             .expect("managed blob path should exist for outgoing attachment");
         assert!(managed_blob_path.exists());
+        assert!(prepared.attachment.local_saved_path.is_none());
+        assert!(prepared.requested_save_path.is_none());
+        assert_eq!(prepared.local_source_path.as_deref(), Some(source_path.as_path()));
 
         let first_saved = storage
             .save_attachment_copy_to_path("attachment-message-1", &first_export_path, 1_020)
@@ -1795,54 +2013,118 @@ mod tests {
         );
     }
 
+    fn sent_large(storage: &Storage, id: &str, source: &std::path::Path) -> crate::AttachmentRuntimeInfo {
+        storage.insert_outgoing_message(id, "dialog:a", "", omni_types::MessageStatus::Sent, 1_000).unwrap();
+        storage
+            .prepare_outgoing_attachment(id, "dialog:a", source.to_str().unwrap(), None, omni_types::AttachmentMediaProtectionMode::E2eeMedia, 1_000)
+            .unwrap()
+    }
+
+    /// A large sent file is a link to the original: no room of its own, never written into, and still
+    /// served when the original is deleted. Then it takes room, and is counted.
     #[test]
-    fn large_outgoing_attachment_uses_original_file_without_managed_copy() {
-        let db_path = std::env::temp_dir()
-            .join("omni-stage-1-storage-tests")
-            .join(format!("large-attachment-copy-{}", unique_suffix())).join("omni.db");
-        let source_path = std::env::temp_dir()
-            .join("omni-stage-1-storage-tests")
-            .join(format!("large-source-{}.bin", unique_suffix()));
+    fn a_large_sent_file_is_a_link_that_outlives_the_original() {
+        let (dir, storage) = storage_for_received_photos("linked");
+        let outside = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("linked-out-{}", unique_suffix()));
+        fs::create_dir_all(&outside).unwrap();
+        let source = outside.join("big.bin");
+        fs::write(&source, vec![0xA5_u8; 4096]).unwrap();
+        let sent = sent_large(&storage, "s-1", &source);
+        let blob = sent.local_blob_path.clone().unwrap();
+        assert!(sent.local_blob_managed && blob.starts_with(&dir) && !omni_crypto::is_file_at_rest(&blob));
+        assert_eq!(crate::file_on_disk(&blob).unwrap().id, crate::file_on_disk(&source).unwrap().id);
 
-        fs::create_dir_all(
-            source_path
-                .parent()
-                .expect("source path should have a parent"),
-        )
-        .unwrap();
-        fs::write(&source_path, vec![0xA5_u8; 2048]).unwrap();
+        let folder = |storage: &Storage| storage.storage_summary().unwrap().folders.iter().find(|(name, _)| *name == "attachments").unwrap().1;
+        assert_eq!((folder(&storage), storage.chat_storage_usage().unwrap()[0].total_bytes()), (0, 0));
+        assert_eq!(storage.chat_files_summary("dialog:a", Default::default()).unwrap().files, 0, "nothing to free");
+        assert_eq!(storage.seal_plain_attachment_files().unwrap(), 0);
+        assert_eq!(fs::read(&source).unwrap(), vec![0xA5_u8; 4096]);
 
-        let storage = Storage::open(&db_path).expect("storage should open");
-        storage.migrate().expect("migrations should succeed");
-        storage
-            .create_local_account("Alice", "Office PC", 1_000)
-            .expect("account should be created");
+        // The same content from another file: the link moves there, and the first message is served on.
+        let twin = outside.join("twin.bin");
+        fs::write(&twin, vec![0xA5_u8; 4096]).unwrap();
+        fs::File::options().write(true).open(&twin).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000)).unwrap();
+        assert_eq!(sent_large(&storage, "s-2", &twin).local_blob_path.unwrap(), blob);
+        assert!(storage.attachment_serving_blob_path("s-1").is_ok_and(|path| path.is_some()));
 
-        let prepared = storage
-            .prepare_outgoing_attachment(
-                "large-attachment-message-1",
-                &dialog_key_from_instance_id("inst-bob"),
-                source_path
-                    .to_str()
-                    .expect("source path should be valid UTF-8"),
-                None,
-                omni_types::AttachmentMediaProtectionMode::E2eeMedia,
-                1_010,
-            )
-            .expect("attachment should be prepared");
-        assert!(!prepared.local_blob_managed);
-        assert_eq!(
-            prepared.local_blob_path.as_deref(),
-            Some(source_path.as_path())
-        );
+        fs::remove_file(&source).unwrap();
+        fs::remove_file(&twin).unwrap();
+        assert_eq!(storage.check_linked_files().unwrap(), 0);
+        assert_eq!(storage.read_media_file(&storage.attachment_serving_blob_path("s-1").unwrap().unwrap()).unwrap(), vec![0xA5_u8; 4096]);
+        assert_eq!((folder(&storage), storage.chat_storage_usage().unwrap()[0].total_bytes()), (4096, 4096));
+        assert_eq!(storage.chat_files_summary("dialog:a", Default::default()).unwrap().lost_files, 1);
+        let _ = fs::remove_dir_all(outside);
+    }
 
-        storage
-            .revoke_local_attachment_access("large-attachment-message-1", 1_020)
-            .expect("external source serving should be revoked");
-        assert!(
-            source_path.exists(),
-            "revoking access must not delete the user's original file"
-        );
+    /// Taking the file back, or the chat's history, removes the link and never the original.
+    #[test]
+    fn removing_a_linked_sent_file_leaves_the_original() {
+        let (_dir, storage) = storage_for_received_photos("linked-gone");
+        let outside = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("linked-gone-out-{}", unique_suffix()));
+        fs::create_dir_all(&outside).unwrap();
+        for (id, revoke) in [("s-1", true), ("s-2", false)] {
+            let source = outside.join(format!("{id}.bin"));
+            fs::write(&source, id.repeat(2_000)).unwrap();
+            let blob = sent_large(&storage, id, &source).local_blob_path.unwrap();
+            if revoke {
+                storage.revoke_local_attachment_access(id, 1_020).unwrap();
+            } else {
+                storage.delete_dialog_history("dialog:a").unwrap();
+            }
+            assert!(!blob.exists());
+            assert_eq!(fs::read_to_string(&source).unwrap(), id.repeat(2_000));
+        }
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    /// A linked file edited in place is not what was sent: not offered any more, the original left as
+    /// edited. One only touched is read again and served on.
+    #[test]
+    fn a_linked_file_edited_in_place_is_withdrawn_and_a_touched_one_is_not() {
+        let (_dir, storage) = storage_for_received_photos("linked-edited");
+        let outside = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("linked-edited-out-{}", unique_suffix()));
+        fs::create_dir_all(&outside).unwrap();
+        let (edited, touched) = (outside.join("edited.bin"), outside.join("touched.bin"));
+        fs::write(&edited, vec![1_u8; 4096]).unwrap();
+        fs::write(&touched, vec![2_u8; 4096]).unwrap();
+        let blob = sent_large(&storage, "s-edited", &edited).local_blob_path.unwrap();
+        sent_large(&storage, "s-touched", &touched);
+
+        fs::write(&edited, vec![3_u8; 4096]).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        for file in [&edited, &touched] {
+            fs::File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+        }
+        assert_eq!(storage.check_linked_files().unwrap(), 1);
+        assert!(!blob.exists());
+        assert_eq!(fs::read(&edited).unwrap(), vec![3_u8; 4096]);
+        let error = storage.attachment_serving_blob_path("s-edited").unwrap_err();
+        assert!(error.to_string().contains("changed after it was offered"), "{error}");
+        let shown = storage.get_attachment_runtime_info("s-edited").unwrap().unwrap().attachment;
+        assert_eq!(shown.state, omni_types::AttachmentTransferState::Unavailable);
+        assert_eq!(shown.last_error.as_deref(), Some(crate::ATTACHMENT_SOURCE_CHANGED));
+        assert!(storage.attachment_serving_blob_path("s-touched").unwrap().is_some());
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    /// The files' term takes a delivered large sent file once its original is gone, not before.
+    #[test]
+    fn the_files_term_takes_large_sent_files_that_lost_their_original() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let (_dir, storage) = storage_for_received_photos("linked-term");
+        let source = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("linked-term-{}.bin", unique_suffix()));
+        fs::write(&source, vec![7_u8; 4096]).unwrap();
+        let blob = sent_large(&storage, "s-1", &source).local_blob_path.unwrap();
+        let now = 1_000 * DAY;
+        let cutoff = 970 * DAY;
+        let moved = source.with_extension("moved");
+        storage.mark_attachment_downloaded_by_remote("s-1", now).unwrap();
+        assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 0);
+        fs::rename(&source, &moved).unwrap();
+        assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 0, "renamed, not deleted");
+        fs::remove_file(&moved).unwrap();
+        assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 1);
+        assert!(!blob.exists() && storage.message_exists("s-1").unwrap());
     }
 
     #[test]
@@ -2169,7 +2451,8 @@ mod tests {
                 1_010,
             )
             .expect("incoming attachment should be stored");
-        storage
+        fs::write(&requested_save_path, "existing file at the target").unwrap();
+        let requested = storage
             .mark_attachment_download_requested(
                 "attachment-message-incoming-1",
                 &requested_save_path,
@@ -2177,6 +2460,11 @@ mod tests {
                 1_020,
             )
             .expect("download should be requested");
+        assert_eq!(requested.requested_save_path.as_deref(), Some(requested_save_path.as_path()));
+        assert!(requested.attachment.local_saved_path.is_none());
+        assert!(!requested.attachment.local_blob_available);
+        assert!(requested.attachment.local_copy_path.is_none());
+        assert!(serde_json::to_value(&requested.attachment).unwrap().get("local_saved_path").is_none());
 
         let temp_download_path = storage
             .attachment_download_temp_path("attachment-message-incoming-1")
@@ -2189,6 +2477,7 @@ mod tests {
             .complete_attachment_download_from_temp("attachment-message-incoming-1", 1_030)
             .expect("download should complete");
         assert!(!temp_download_path.exists());
+        assert!(downloaded.requested_save_path.is_none());
         assert!(downloaded.attachment.local_blob_available);
         assert!(!downloaded.attachment.local_serving_enabled);
         assert_eq!(
@@ -2227,6 +2516,507 @@ mod tests {
             fs::read_to_string(&second_export_path).unwrap(),
             "omni attachment incoming copy"
         );
+
+        let id = "attachment-message-incoming-1";
+        let previous = second_saved.attachment.local_saved_path;
+        let redownload = |transfer| {
+            storage.mark_attachment_download_requested(id, &requested_save_path, transfer, 1_050).unwrap()
+        };
+        assert_eq!(redownload("retry").attachment.local_saved_path, previous);
+        storage.pause_attachment_download(id, 1_060).unwrap();
+        let resumed = storage.resume_attachment_download(id, "resume", 1_070).unwrap();
+        assert_eq!(resumed.requested_save_path.as_deref(), Some(requested_save_path.as_path()));
+        assert_eq!(resumed.attachment.local_saved_path, previous);
+        storage.cancel_attachment_download(id, 1_080).unwrap();
+        let cancelled = storage.get_attachment_runtime_info(id).unwrap().unwrap();
+        assert!(cancelled.requested_save_path.is_none());
+        assert_eq!(cancelled.attachment.local_saved_path, previous);
+
+        let retry = redownload("last");
+        fs::write(retry.temp_download_path.unwrap(), "omni attachment incoming copy").unwrap();
+        let completed = storage.complete_attachment_download_from_temp(id, 1_090).unwrap();
+        assert!(completed.requested_save_path.is_none());
+        assert_eq!(completed.attachment.local_saved_path.as_deref(), requested_save_path.to_str());
+        assert_eq!(fs::read_to_string(&second_export_path).unwrap(), "omni attachment incoming copy");
+    }
+
+    /// A database with `auto_vacuum` off is turned to INCREMENTAL once; after that deleted rows' pages
+    /// go back to the file system in portions and the file shrinks (storage-growth.md, §3.7).
+    #[test]
+    fn free_pages_go_back_to_the_disk_once_auto_vacuum_is_incremental() {
+        let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("vacuum-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.connection.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;").unwrap();
+        assert_eq!(storage.release_free_pages(1_000).unwrap(), 0, "nothing is released while auto_vacuum is off");
+
+        assert!(matches!(storage.ensure_incremental_auto_vacuum().unwrap(), AutoVacuumSwitch::Switched { .. }));
+        assert_eq!(storage.ensure_incremental_auto_vacuum().unwrap(), AutoVacuumSwitch::AlreadyOn);
+
+        storage
+            .connection
+            .execute_batch(
+                "CREATE TABLE filler (blob BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+                 INSERT INTO filler SELECT randomblob(4000) FROM n;
+                 DELETE FROM filler;",
+            )
+            .unwrap();
+        let summary = storage.storage_summary().unwrap();
+        assert!(summary.free_bytes > 1_000_000, "the deleted rows left free pages: {}", summary.free_bytes);
+
+        let first = storage.release_free_pages(100).unwrap();
+        assert_eq!(first, 100, "one portion at a time");
+        let rest = storage.release_free_pages(100_000).unwrap();
+        assert!(rest > 0);
+        let after = storage.storage_summary().unwrap();
+        assert_eq!(after.free_bytes, 0);
+        assert!(after.database_bytes + 1_000_000 < summary.database_bytes, "the file shrank");
+    }
+
+    /// The housekeeper's summary (storage-growth.md, stage 0) names the database's size, every table
+    /// with its rows, and the folders that exist; a message and a file show up in it.
+    #[test]
+    fn the_storage_summary_counts_tables_and_the_profiles_folders() {
+        let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("summary-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        let attachments = crate::ProfileFolder::Attachments.path(storage.db_path()).unwrap();
+        fs::create_dir_all(attachments.join("inner")).unwrap();
+        fs::write(attachments.join("inner").join("file.bin"), vec![0u8; 4096]).unwrap();
+
+        let summary = storage.storage_summary().unwrap();
+        assert!(summary.database_bytes > 0 && summary.free_bytes <= summary.database_bytes);
+        assert!(summary.tables.iter().any(|table| table.table == "messages"), "every table is listed");
+        assert!(summary.tables.iter().all(|table| !table.table.starts_with("sqlite_")), "not SQLite's own");
+        assert!(summary.tables.windows(2).all(|pair| pair[0].rows >= pair[1].rows), "busiest first");
+        assert_eq!(summary.folders, vec![("attachments", 4096)], "only folders that exist, nested files counted");
+        let line = summary.trace_line(3);
+        assert!(line.starts_with("db=") && line.contains("attachments=4KiB") && line.contains("rows: "), "{line}");
+    }
+
+    /// What each chat holds (storage-growth.md §3.1): its lines' text, and the files we keep a copy of,
+    /// by kind; a file we hold no copy of counts nothing. The largest chat first.
+    #[test]
+    fn chat_storage_usage_counts_each_chats_text_and_the_files_kept_for_it() {
+        let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("chat-usage-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        storage.insert_incoming_message("a-1", "dialog:a", "hello", 1_100).unwrap();
+        storage.insert_incoming_message("a-2", "dialog:a", "привет", 1_101).unwrap();
+        storage.insert_incoming_message("b-1", "dialog:b", "x", 1_102).unwrap();
+        let profile = storage.require_active_profile_id().unwrap();
+        let file = |id: &str, mime: Option<&str>, size: i64, kept: bool| {
+            storage
+                .connection
+                .execute(
+                    "INSERT INTO message_attachments (message_id, dialog_key, file_name, file_size_bytes, mime_type,
+                         content_id_hex, state, local_blob_path, created_at_unix_ms, updated_at_unix_ms, profile_id)
+                     VALUES (?1, 'dialog:b', 'f', ?2, ?3, 'c', 'ready', ?4, 1, 1, ?5)",
+                    rusqlite::params![id, size, mime, kept.then(|| format!("blob-{id}")), profile.0],
+                )
+                .unwrap();
+        };
+        storage.insert_incoming_message("b-2", "dialog:b", "", 1_103).unwrap();
+        storage.insert_incoming_message("b-3", "dialog:b", "", 1_104).unwrap();
+        storage.insert_incoming_message("b-4", "dialog:b", "", 1_105).unwrap();
+        storage.insert_incoming_message("b-5", "dialog:b", "", 1_106).unwrap();
+        file("b-2", Some("image/jpeg"), 1_000, true);
+        file("b-3", Some("audio/ogg"), 300, true);
+        file("b-4", None, 50, true);
+        file("b-5", Some("video/mp4"), 9_999, false);
+
+        let chats = storage.chat_storage_usage().unwrap();
+        assert_eq!(
+            chats,
+            vec![
+                crate::ChatStorageUsage {
+                    dialog_key: "dialog:b".into(),
+                    lines: 5,
+                    text_bytes: 1,
+                    attachments: 3,
+                    media_bytes: 1_000,
+                    voice_bytes: 300,
+                    file_bytes: 50,
+                },
+                crate::ChatStorageUsage { dialog_key: "dialog:a".into(), lines: 2, text_bytes: 5 + 12, ..Default::default() },
+            ]
+        );
+    }
+
+    /// Two files under one name, the first already downloaded: the second is refused at the request,
+    /// before a byte comes, not at the end after the whole file came (live 2026-12-21: a 75 MB build
+    /// came in full and failed there, its `.part` left in Downloads).
+    #[test]
+    fn a_download_into_another_messages_file_is_refused_before_it_starts() {
+        let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("same-name-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        let save_path = dir.join("Omni.exe");
+        for (id, content) in [("build-old", "old build"), ("build-new", "new build")] {
+            storage
+                .store_incoming_attachment_offer(
+                    id,
+                    &dialog_key_from_instance_id("inst-bob"),
+                    "Omni.exe",
+                    content.len() as i64,
+                    None,
+                    &content_id_hex_of(content.as_bytes()),
+                    Some("chacha20_poly1305_v1"),
+                    Some(TEST_MEDIA_KEY_HEX),
+                    Some(TEST_MEDIA_NONCE_SEED_HEX),
+                    Some(131_072),
+                    1_010,
+                )
+                .unwrap();
+        }
+        let first = storage.mark_attachment_download_requested("build-old", &save_path, "t-old", 1_020).unwrap();
+        fs::write(first.temp_download_path.unwrap(), "old build").unwrap();
+        storage.complete_attachment_download_from_temp("build-old", 1_030).unwrap();
+
+        let refused = storage.mark_attachment_download_requested("build-new", &save_path, "t-new", 1_040);
+        assert!(
+            matches!(&refused, Err(omni_types::OmniError::InvalidInput(reason)) if reason.contains("другому сообщению")),
+            "refused at the request: {refused:?}"
+        );
+        let untouched = storage.get_attachment_runtime_info("build-new").unwrap().unwrap();
+        assert_eq!(untouched.attachment.state, omni_types::AttachmentTransferState::Offered);
+        assert!(untouched.temp_download_path.is_none() && untouched.requested_save_path.is_none());
+        assert_eq!(fs::read_to_string(&save_path).unwrap(), "old build", "the other message's file stays");
+
+        // Under another name it goes as usual.
+        let other = storage.mark_attachment_download_requested("build-new", &dir.join("Omni (1).exe"), "t-new", 1_050).unwrap();
+        assert_eq!(other.attachment.state, omni_types::AttachmentTransferState::Requested);
+    }
+
+    /// A profile with one chat, to receive photos in ([`receive_photo`]).
+    fn storage_for_received_photos(name: &str) -> (std::path::PathBuf, Storage) {
+        let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("{name}-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = Storage::open(dir.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        (dir, storage)
+    }
+
+    /// A photo offered in `dialog` and downloaded by itself into the store; returns where it lies.
+    fn receive_photo(storage: &Storage, id: &str, dialog: &str, content: &str, at: i64) -> std::path::PathBuf {
+        storage.insert_incoming_message(id, dialog, "", at).unwrap();
+        storage
+            .store_incoming_attachment_offer(
+                id,
+                dialog,
+                "photo.jpg",
+                content.len() as i64,
+                Some("image/jpeg"),
+                &content_id_hex_of(content.as_bytes()),
+                Some("chacha20_poly1305_v1"),
+                Some(TEST_MEDIA_KEY_HEX),
+                Some(TEST_MEDIA_NONCE_SEED_HEX),
+                Some(131_072),
+                at,
+            )
+            .unwrap();
+        let path = storage.shown_file_download_path(id, omni_types::AttachmentPresentationKindV1::Photo).unwrap();
+        let asked = storage.mark_attachment_download_requested(id, &path, &format!("t-{id}"), at).unwrap();
+        storage.write_media_file(&asked.temp_download_path.unwrap(), content.as_bytes()).unwrap();
+        storage.complete_attachment_download_from_temp(id, at).unwrap();
+        assert!(path.is_file(), "the photo is here");
+        path
+    }
+
+    /// The file of a received photo outlived its message, a cleared chat and a deleted profile: only
+    /// `local_blob_path` was looked at, and a downloaded file is under `local_saved_path`.
+    #[test]
+    fn a_received_photo_goes_with_its_message_its_chat_and_its_profile() {
+        let (dir, storage) = storage_for_received_photos("photo-goes");
+        let one = receive_photo(&storage, "p-1", "dialog:a", "one", 1_100);
+        storage.delete_message_here("p-1").unwrap();
+        assert!(!one.exists(), "with its message");
+
+        // «Save as» names the person's copy: ours goes with the message, theirs stays.
+        let two = receive_photo(&storage, "p-2", "dialog:a", "two", 1_101);
+        let saved = dir.join("my photo.jpg");
+        storage.save_attachment_copy_to_path("p-2", &saved, 1_102).unwrap();
+        assert_eq!(storage.chat_storage_usage().unwrap()[0].media_bytes, 3, "counted for its chat");
+        storage.clear_chat_history_here("dialog:a", 1_200).unwrap();
+        assert!(!two.exists(), "with its chat");
+        assert!(saved.is_file(), "the person's own copy stays");
+
+        let three = receive_photo(&storage, "p-3", "dialog:b", "three", 1_300);
+        let profile = storage.require_active_profile_id().unwrap();
+        storage.delete_local_profile(&profile).unwrap();
+        assert!(!three.exists(), "with its profile");
+    }
+
+    /// Deleting a chat's files: a received one can be asked for again and does not come by itself; one
+    /// we sent is served on from the file it was sent from, and is said to be lost without it.
+    #[test]
+    fn deleting_a_chats_files_keeps_the_messages_and_says_what_is_lost() {
+        let (dir, storage) = storage_for_received_photos("chat-files");
+        let photo = receive_photo(&storage, "p-old", "dialog:a", "old photo", 1_100);
+        let recent = receive_photo(&storage, "p-new", "dialog:a", "new photo", 5_000);
+        let elsewhere = receive_photo(&storage, "p-other", "dialog:b", "other", 1_100);
+        let mut blobs = Vec::new();
+        for (id, content) in [("s-kept", "sent, still on the disk"), ("s-lost", "sent, its original is gone")] {
+            let source = dir.join(format!("{id}.txt"));
+            fs::write(&source, content).unwrap();
+            storage.insert_outgoing_message(id, "dialog:a", "", omni_types::MessageStatus::Sent, 1_200).unwrap();
+            let sent = storage
+                .prepare_outgoing_attachment(id, "dialog:a", source.to_str().unwrap(), None, omni_types::AttachmentMediaProtectionMode::E2eeMedia, 1_200)
+                .unwrap();
+            blobs.push(sent.local_blob_path.unwrap());
+        }
+        fs::remove_file(dir.join("s-lost.txt")).unwrap();
+        // The other side has it, and does not serve it back (live 2026-12-21: asked for, it was refused).
+        storage.mark_attachment_downloaded_by_remote("s-lost", 1_300).unwrap();
+
+        let old = crate::ChatFilesFilter { up_to_unix_ms: Some(2_000), at_least_bytes: None };
+        let told = storage.chat_files_summary("dialog:a", old).unwrap();
+        assert_eq!((told.files, told.again_files, told.lost_files), (3, 1, 1));
+        assert_eq!(told.lost_bytes, "sent, its original is gone".len() as i64);
+        let big = crate::ChatFilesFilter { up_to_unix_ms: None, at_least_bytes: Some(20) };
+        assert_eq!(storage.chat_files_summary("dialog:a", big).unwrap().files, 2, "by size");
+
+        assert_eq!(storage.delete_chat_files_here("dialog:a", old, 6_000).unwrap(), 3);
+        assert!(!photo.exists() && blobs.iter().all(|blob| !blob.exists()));
+        assert!(recent.is_file() && elsewhere.is_file(), "newer files and other chats are left");
+        assert!(dir.join("s-kept.txt").is_file(), "the person's own file is never touched");
+        let state = |id: &str| storage.get_attachment_runtime_info(id).unwrap().unwrap().attachment;
+        assert_eq!(state("p-old").state, omni_types::AttachmentTransferState::Offered);
+        assert!(!state("p-old").local_blob_available);
+        assert_eq!(state("s-lost").state, omni_types::AttachmentTransferState::Unavailable);
+        assert_eq!(storage.attachment_serving_blob_path("s-kept").unwrap(), Some(dir.join("s-kept.txt")), "served on from its original");
+        for id in ["p-old", "s-kept", "s-lost"] {
+            assert!(storage.message_exists(id).unwrap(), "the message stays");
+        }
+        // Not by itself, only when asked for.
+        storage.mark_attachment_auto_download_requested("p-old", &photo, "t-auto", 6_100).unwrap();
+        assert_eq!(state("p-old").state, omni_types::AttachmentTransferState::Offered);
+        storage.mark_attachment_download_requested("p-old", &photo, "t-asked", 6_200).unwrap();
+        assert_eq!(state("p-old").state, omni_types::AttachmentTransferState::Requested);
+        assert_eq!(storage.chat_files_summary("dialog:a", old).unwrap().files, 0, "nothing left to delete");
+    }
+
+    /// Received files past their term go and can be asked for again; a pinned message's, one that came
+    /// lately (downloaded again, though its message is old) and one sent from here stay.
+    #[test]
+    fn received_files_past_their_term_go_and_only_those() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let (dir, storage) = storage_for_received_photos("files-term");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let photo = |id: &str, days: u64| {
+            let path = receive_photo(&storage, id, "dialog:a", id, now - 60 * DAY);
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            path
+        };
+        let (old, pinned, again) = (photo("p-old", 60), photo("p-pinned", 60), photo("p-again", 1));
+        storage.pin_message_here("p-pinned", "dialog:a", true, now, false).unwrap();
+        let source = dir.join("sent.txt");
+        fs::write(&source, "sent").unwrap();
+        storage.insert_outgoing_message("s-1", "dialog:a", "", omni_types::MessageStatus::Sent, now - 60 * DAY).unwrap();
+        let sent = storage
+            .prepare_outgoing_attachment("s-1", "dialog:a", source.to_str().unwrap(), None, omni_types::AttachmentMediaProtectionMode::E2eeMedia, now - 60 * DAY)
+            .unwrap()
+            .local_blob_path
+            .unwrap();
+
+        let settings = crate::RetentionSettings { files_days: 30, ..Default::default() };
+        let takes = storage.retention_takes(&settings, now).unwrap();
+        assert_eq!((takes.lines, takes.files.files, takes.files.lost_files), (0, 1, 0));
+        let cutoff = settings.files_cutoff(now).unwrap();
+        assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 1);
+        assert!(!old.exists());
+        assert!(pinned.is_file() && again.is_file() && sent.is_file());
+        assert!(storage.message_exists("p-old").unwrap());
+        assert_eq!(storage.get_attachment_runtime_info("p-old").unwrap().unwrap().attachment.state, omni_types::AttachmentTransferState::Offered);
+        assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 0);
+    }
+
+    /// The terms: kept as set, a chat's own beats the common one, goes with the chat to another key and
+    /// goes with a forgotten chat. A clock that jumped far ahead is believed only a day later.
+    #[test]
+    fn retention_terms_follow_the_chat_and_a_jumped_clock_waits() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let (_dir, storage) = storage_for_received_photos("terms");
+        let now = 1_000 * DAY + 5;
+        assert!(storage.retention_settings().unwrap().keeps_everything(), "off by default");
+        let mut settings = crate::RetentionSettings { history_days: 30, ..Default::default() };
+        settings.chats.insert("dialog:a".into(), 0);
+        settings.chats.insert("dialog:b".into(), 90);
+        storage.save_retention_settings(&settings, now).unwrap();
+        assert_eq!(storage.retention_settings().unwrap(), settings);
+        assert_eq!(settings.history_cutoff("dialog:a", now), None);
+        assert_eq!(settings.history_cutoff("dialog:b", now), Some(910 * DAY), "whole days");
+        assert_eq!(settings.history_cutoff("dialog:c", now), Some(970 * DAY));
+        assert!(storage.save_retention_settings(&crate::RetentionSettings { files_days: 100_000, ..Default::default() }, now).is_err());
+
+        storage.rebind_chat_actions("dialog:b", "dialog:c").unwrap();
+        assert_eq!(storage.retention_settings().unwrap().chats.get("dialog:c"), Some(&90));
+        storage.rebind_chat_actions("dialog:c", "dialog:a").unwrap();
+        assert_eq!(storage.retention_settings().unwrap().chats, [("dialog:a".to_string(), 0)].into(), "of two, the longer");
+        storage.delete_dialog_history("dialog:a").unwrap();
+        assert!(storage.retention_settings().unwrap().chats.is_empty());
+
+        let believed = |at: i64| storage.retention_clock_is_believed(at).unwrap();
+        assert!(believed(now + DAY));
+        let ahead = now + 400 * DAY;
+        assert!(!believed(ahead) && !believed(ahead + DAY / 2));
+        assert!(believed(now + 2 * DAY), "put right");
+        assert!(!believed(ahead) && believed(ahead + DAY), "a computer that was off for long");
+        assert!(believed(ahead + 2 * DAY));
+    }
+
+    /// Photos left by deletions that did not know of them go once a day; one a message has, one just
+    /// come and an unfinished download stay.
+    #[test]
+    fn orphaned_photos_go_and_every_other_file_stays() {
+        let (_dir, storage) = storage_for_received_photos("orphans");
+        let kept = receive_photo(&storage, "p-1", "dialog:a", "one", 1_100);
+        let file = |name: &str, days: u64| {
+            let path = kept.with_file_name(name);
+            fs::write(&path, "x").unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            path
+        };
+        fs::File::options().write(true).open(&kept).unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 24 * 60 * 60)).unwrap();
+        let (left, fresh, part) = (file("gone.jpg", 3), file("just-come.jpg", 0), file("p-9.jpg.aa.p-9.part", 3));
+        assert_eq!(storage.remove_orphaned_shown_files().unwrap(), 1);
+        assert!(!left.exists());
+        assert!(kept.is_file() && fresh.is_file() && part.is_file());
+    }
+
+    /// A file handed over as a stream lies in our store, encrypted, and is the message's own copy:
+    /// no second one is made, whatever its size, and it goes with the message.
+    #[test]
+    fn a_staged_file_is_the_messages_own_copy_and_goes_with_it() {
+        let (_dir, storage) = storage_for_received_photos("staged-out");
+        let content = vec![7_u8; 4096];
+        let (staged, size) = storage.stage_outgoing_file(content.as_slice()).unwrap();
+        assert_eq!(size, content.len() as u64);
+        assert!(omni_crypto::is_file_at_rest(&staged));
+        storage.insert_outgoing_message("m-1", "dialog:a", "", MessageStatus::Queued, 1_000).unwrap();
+        let sent = storage
+            .prepare_outgoing_attachment("m-1", "dialog:a", staged.to_str().unwrap(), Some("film.mkv"), omni_types::AttachmentMediaProtectionMode::E2eeMedia, 1_000)
+            .unwrap();
+        assert!(sent.local_blob_managed);
+        assert_eq!(sent.local_blob_path.as_deref(), Some(staged.as_path()));
+        assert_eq!(sent.attachment.file_size_bytes, content.len() as i64);
+        assert_eq!(storage.read_media_file(&staged).unwrap(), content);
+        assert_eq!(storage.check_linked_files().unwrap(), 0);
+        let summary = storage.chat_files_summary("dialog:a", crate::ChatFilesFilter::default()).unwrap();
+        assert_eq!((summary.files, summary.bytes), (1, content.len() as i64));
+
+        // One never sent goes with the orphans; the sent one, as old, stays.
+        let (unsent, _) = storage.stage_outgoing_file(&b"never sent"[..]).unwrap();
+        for file in [&staged, &unsent] {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+            fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+        assert_eq!(storage.remove_orphaned_shown_files().unwrap(), 1);
+        assert!(!unsent.exists() && staged.is_file());
+
+        // Forwarded, it is not copied: the file stays until the last message that names it goes.
+        storage.insert_outgoing_message("m-2", "dialog:b", "", MessageStatus::Queued, 1_500).unwrap();
+        let forwarded = storage
+            .prepare_outgoing_attachment("m-2", "dialog:b", staged.to_str().unwrap(), Some("film.mkv"), omni_types::AttachmentMediaProtectionMode::E2eeMedia, 1_500)
+            .unwrap();
+        assert_eq!(forwarded.local_blob_path.as_deref(), Some(staged.as_path()));
+        storage.delete_chat_files_here("dialog:a", crate::ChatFilesFilter::default(), 2_000).unwrap();
+        assert!(staged.is_file());
+        storage.delete_chat_files_here("dialog:b", crate::ChatFilesFilter::default(), 2_500).unwrap();
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn attachment_path_migration_separates_legacy_download_targets_and_sources() {
+        let root = std::env::temp_dir().join(format!("omni-attachment-paths-{}", unique_suffix()));
+        let storage = Storage::open(root.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Receiver", "Device", 1_000).unwrap();
+        storage.connection.execute_batch(
+            "ALTER TABLE message_attachments DROP COLUMN requested_save_path;
+             ALTER TABLE message_attachments DROP COLUMN local_source_path;
+             UPDATE app_meta SET value = '3' WHERE key = 'schema_version';",
+        ).unwrap();
+
+        let cases = [
+            ("requested", true),
+            ("downloading", true),
+            ("waiting_for_reconnect", true),
+            ("paused", true),
+            ("verifying", true),
+            ("failed", true),
+            ("downloaded", false),
+        ];
+        let profile = storage.resolve_transition_profile_id().unwrap();
+        // The direction is the message's: it, not the row's state, tells which meaning the one path had.
+        let insert = |id, state, path: &Path, temp: Option<&Path>, source_size: Option<i64>, direction: &str| {
+            storage.connection.execute(
+                "INSERT INTO messages (id, body, status, created_at_unix_ms, direction, dialog_key, profile_id)
+                 VALUES (?1, '', 'sent', 1010, ?2, 'dialog:sender', ?3)",
+                rusqlite::params![id, direction, profile.0],
+            ).unwrap();
+            storage.connection.execute(
+                "INSERT INTO message_attachments (
+                    message_id, dialog_key, file_name, file_size_bytes, content_id_hex, state,
+                    local_saved_path, temp_download_path, local_source_size_bytes,
+                    created_at_unix_ms, updated_at_unix_ms, profile_id
+                 ) VALUES (?1, 'dialog:sender', 'file.bin', 16, '', ?2, ?3, ?4, ?5, 1010, 1020, ?6)",
+                rusqlite::params![id, state, path.to_string_lossy(), temp.map(Path::to_string_lossy), source_size, profile.0],
+            ).unwrap();
+        };
+        for (state, downloading) in cases {
+            let path = root.join(format!("{state}.bin"));
+            let temp = root.join(format!("{state}.part"));
+            insert(state, state, &path, downloading.then_some(temp.as_path()), None, "incoming");
+        }
+        let source = root.join("outgoing.bin");
+        insert("outgoing", "preparing", &source, None, Some(16), "outgoing");
+        // A received file saved, served on from the saved copy, then revoked by its sender: by its
+        // state it looks like one of ours.
+        let kept = root.join("kept.bin");
+        insert("kept", "revoked", &kept, None, Some(16), "incoming");
+        storage.connection.execute(
+            "UPDATE message_attachments SET local_blob_path = local_saved_path, local_blob_managed = 0 WHERE message_id = 'kept'",
+            [],
+        ).unwrap();
+        storage.migrate().unwrap();
+
+        for (state, downloading) in cases {
+            let row = storage.get_attachment_runtime_info(state).unwrap().unwrap();
+            let path = root.join(format!("{state}.bin"));
+            let temp = root.join(format!("{state}.part"));
+            assert_eq!(row.requested_save_path.as_deref(), downloading.then_some(path.as_path()), "{state}");
+            assert_eq!(row.temp_download_path.as_deref(), downloading.then_some(temp.as_path()), "{state}");
+            assert_eq!(row.attachment.local_saved_path.as_deref(), if downloading { None } else { path.to_str() });
+        }
+        let outgoing = storage.get_attachment_runtime_info("outgoing").unwrap().unwrap();
+        assert_eq!(outgoing.local_source_path.as_deref(), Some(source.as_path()));
+        assert!(outgoing.attachment.local_saved_path.is_none() && outgoing.requested_save_path.is_none());
+        let kept_row = storage.get_attachment_runtime_info("kept").unwrap().unwrap();
+        assert_eq!(kept_row.attachment.local_saved_path.as_deref(), kept.to_str(), "the received copy stays a saved copy");
+        assert!(kept_row.local_source_path.is_none(), "a received file has no source of ours");
+
+        let previous = root.join("previous.bin");
+        storage.connection.execute(
+            "UPDATE message_attachments SET local_saved_path = ?1 WHERE message_id = 'paused'",
+            [previous.to_string_lossy()],
+        ).unwrap();
+        storage.migrate().unwrap();
+        let paused = storage.get_attachment_runtime_info("paused").unwrap().unwrap();
+        assert_eq!(paused.requested_save_path, Some(root.join("paused.bin")));
+        assert_eq!(paused.attachment.local_saved_path.as_deref(), previous.to_str());
     }
 
     /// A download is a map of 16 MiB blocks (stage 3, attachment-content-tree.md), not a prefix:
@@ -2292,6 +3082,94 @@ mod tests {
         let (runtime, at) = resume(1_060);
         assert_eq!((at, runtime.attachment.bytes_transferred), (0, 0));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn receiver_attachment_download_controls_enforce_transitions_and_clear_cancelled_data() {
+        use omni_types::{AttachmentTransferState::*, OmniError};
+
+        let root = std::env::temp_dir().join(format!("omni-download-control-{}", unique_suffix()));
+        fs::create_dir_all(&root).unwrap();
+        let storage = Storage::open(root.join("omni.db")).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Receiver", "Device", 1_000).unwrap();
+        let id = "download-control";
+        let dialog = dialog_key_from_instance_id("sender");
+        let save = root.join("file.bin");
+        let block = omni_crypto::CONTENT_TREE_BLOCK_BYTES;
+        let offer = || {
+            storage.store_incoming_attachment_offer(
+                id, &dialog, "file.bin", 2 * block as i64, None, &"ab".repeat(32),
+                Some("chacha20_poly1305_v1"), Some(TEST_MEDIA_KEY_HEX),
+                Some(TEST_MEDIA_NONCE_SEED_HEX), Some(1024 * 1024), 1_010,
+            ).unwrap()
+        };
+        let row = || storage.get_attachment_runtime_info(id).unwrap().unwrap();
+        let set_active_state = |state| match state {
+            Requested => {}
+            Downloading => { storage.mark_attachment_downloading(id, block as i64, 1_030).unwrap(); }
+            WaitingForReconnect => { storage.mark_attachment_waiting_for_reconnect(id, "offline", 1_030).unwrap(); }
+            _ => unreachable!(),
+        };
+        offer();
+        for state in [Requested, Downloading, WaitingForReconnect] {
+            assert!(matches!(storage.pause_attachment_download(id, 1_012), Err(OmniError::InvalidInput(_))));
+            assert!(matches!(storage.resume_attachment_download(id, "resume", 1_012), Err(OmniError::InvalidInput(_))));
+            assert!(matches!(storage.cancel_attachment_download(id, 1_012), Err(OmniError::InvalidInput(_))));
+            let partial = storage.mark_attachment_download_requested(id, &save, "first", 1_020)
+                .unwrap().temp_download_path.unwrap();
+            fs::write(&partial, vec![1_u8; block as usize]).unwrap();
+            storage.mark_attachment_blocks_received(id, &[(0, [1; 32])]).unwrap();
+            set_active_state(state);
+            storage.attachment_download_resume(id, 1_032).unwrap();
+            storage.pause_attachment_download(id, 1_040).unwrap();
+            let paused = row();
+            assert_eq!(paused.attachment.state, Paused);
+            assert_eq!(paused.attachment.bytes_transferred, block as i64);
+            assert_eq!(paused.requested_save_path.as_deref(), Some(save.as_path()));
+            assert_eq!(paused.temp_download_path.as_deref(), Some(partial.as_path()));
+            assert!(paused.active_transfer_id.is_none());
+            assert!(matches!(storage.pause_attachment_download(id, 1_041), Err(OmniError::InvalidInput(_))));
+            // A stream still writing when the pause landed does not move the row on.
+            assert!(matches!(storage.mark_attachment_downloading(id, 2 * block as i64, 1_042), Err(OmniError::InvalidInput(_))));
+            storage.mark_attachment_waiting_for_reconnect(id, "offline", 1_043).unwrap();
+            storage.mark_attachment_transfer_failed(id, Failed, "late", 1_044).unwrap();
+            assert_eq!(row().attachment.state, Paused);
+            assert_eq!(row().attachment.bytes_transferred, block as i64);
+            let resumed = storage.resume_attachment_download(id, "resume", 1_050).unwrap();
+            assert_eq!(resumed.attachment.state, Requested);
+            assert_eq!(resumed.attachment.bytes_transferred, block as i64);
+            set_active_state(state);
+            // The partial file is the caller's to delete once its stream let go of it.
+            let returned = storage.cancel_attachment_download(id, 1_060).unwrap();
+            assert_eq!(returned.as_deref(), Some(partial.as_path()));
+            assert!(partial.exists());
+            storage.remove_cancelled_attachment_download(&partial).unwrap();
+            let cancelled = row();
+            assert_eq!(cancelled.attachment.state, Offered);
+            assert_eq!(cancelled.attachment.bytes_transferred, 0);
+            assert!(cancelled.requested_save_path.is_none() && cancelled.temp_download_path.is_none());
+            assert!(cancelled.active_transfer_id.is_none());
+            assert!(!partial.exists());
+            assert_eq!(storage.attachment_download_resume_offset(id).unwrap(), 0);
+            offer();
+            storage.mark_attachment_auto_download_requested(id, &save, "auto", 1_070).unwrap();
+            assert_eq!(row().attachment.state, Offered);
+        }
+        storage.mark_attachment_download_requested(id, &save, "last", 1_080).unwrap();
+        storage.pause_attachment_download(id, 1_081).unwrap();
+        storage.cancel_attachment_download(id, 1_082).unwrap();
+        assert_eq!(row().attachment.state, Offered);
+        // The sender's file changed: nothing to continue, so the partial file goes and the reason stays.
+        let partial = storage.mark_attachment_download_requested(id, &save, "changed", 1_090).unwrap().temp_download_path.unwrap();
+        fs::write(&partial, [1_u8; 8]).unwrap();
+        storage.mark_attachment_transfer_failed(id, Failed, crate::ATTACHMENT_SOURCE_CHANGED, 1_091).unwrap();
+        assert_eq!(storage.forget_attachment_partial(id).unwrap().as_deref(), Some(partial.as_path()));
+        storage.remove_cancelled_attachment_download(&partial).unwrap();
+        assert!(!partial.exists() && row().temp_download_path.is_none());
+        assert_eq!(row().attachment.last_error.as_deref(), Some(crate::ATTACHMENT_SOURCE_CHANGED));
+        drop(storage);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2834,17 +3712,6 @@ mod tests {
             storage
                 .connection
                 .query_row(
-                    "SELECT dialog_key FROM inbound_dedup WHERE message_id = ?1 AND profile_id = ?2",
-                    rusqlite::params!["rebind-incoming-1", profile_id.0],
-                    |row| row.get::<_, String>(0),
-                )
-                .expect("inbound dedup row should exist"),
-            stable_dialog_key
-        );
-        assert_eq!(
-            storage
-                .connection
-                .query_row(
                     "SELECT dialog_key FROM delivery_receipts WHERE message_id = ?1 AND profile_id = ?2",
                     rusqlite::params!["rebind-outgoing-1", profile_id.0],
                     |row| row.get::<_, String>(0),
@@ -3099,7 +3966,9 @@ mod tests {
     }
 
     #[test]
-    fn inbound_dedup_foundation_tracks_message_id_once() {
+    /// A message that comes twice is kept once, as it first came: the message's own id stops the repeat
+    /// (the write-only `inbound_dedup` table that stood beside it is gone, storage-growth.md).
+    fn a_repeated_incoming_message_is_kept_once() {
         let db_path = std::env::temp_dir()
             .join("omni-stage-3-storage-tests")
             .join(format!("{}", unique_suffix())).join("omni.db");
@@ -3128,14 +3997,18 @@ mod tests {
             .unwrap();
 
         let connection = Storage::open_keyed_connection(&db_path).unwrap();
-        let dedup_count: i64 = connection
+        let (count, body): (i64, String) = connection
             .query_row(
-                "SELECT COUNT(*) FROM inbound_dedup WHERE message_id = 'incoming-dedup-1'",
+                "SELECT COUNT(*), MAX(body) FROM messages WHERE id = 'incoming-dedup-1'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(dedup_count, 1);
+        assert_eq!((count, body.as_str()), (1, "hello once"));
+        let table_left: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'inbound_dedup'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(table_left, 0, "the write-only table is dropped");
     }
 
     #[test]
@@ -3309,6 +4182,34 @@ mod tests {
         let message = storage.get_message("attempt-msg").unwrap();
         assert_eq!(message.status, MessageStatus::Delivered);
         assert_eq!(message.remote_delivered_at_unix_ms, Some(220));
+    }
+
+    /// A retry decided on a queue read from before the receipt must not undo the delivery: the
+    /// message stays delivered and out of the queue.
+    #[test]
+    fn a_retry_after_the_receipt_leaves_the_message_delivered() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-10-storage-tests")
+            .join(format!("retry-after-receipt-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        let dialog = dialog_key_from_instance_id("peer-late-receipt");
+        storage.insert_outgoing_message("late-msg", &dialog, "body", MessageStatus::Queued, 100).unwrap();
+        storage.mark_queue_attempt_started("late-msg", 110).unwrap();
+        storage.update_message_status("late-msg", MessageStatus::Sent, 111).unwrap();
+        storage.record_delivery_receipt("late-msg", &dialog, 120, 121).unwrap();
+
+        let after = storage
+            .mark_queue_retry("late-msg", omni_types::QueueFailureKind::AckTimeout, "stale read", 130, 130)
+            .unwrap();
+
+        assert_eq!(after.status, MessageStatus::Delivered);
+        assert_eq!(storage.get_message("late-msg").unwrap().status, MessageStatus::Delivered);
+        assert!(
+            storage.outbound_queue_snapshot().unwrap().items.iter().all(|item| item.message_id != "late-msg"),
+            "the delivered message is not put back in the queue"
+        );
     }
 
     #[test]
@@ -4486,6 +5387,31 @@ mod tests {
         assert_eq!(storage.take_message_delete_requests("asked-001").unwrap().len(), 1, "the profile's own request stays");
     }
 
+    /// A chat's key moves (its contact got a primary device): what was deleted, pinned or cleared in it
+    /// moves along. It stayed under the old key, and a deletion for both was never sent.
+    #[test]
+    fn a_chats_actions_follow_it_to_its_new_key() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-10-storage-tests")
+            .join(format!("actions-rebind-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        storage.record_message_deletion("gone", "dialog:old", 1_200, true).unwrap();
+        storage.ask_chat_clear("dialog:old", 1_300).unwrap();
+        assert_eq!(storage.dialogs_with_unsent_chat_actions().unwrap(), vec![("dialog:old".to_string(), 1_300)]);
+
+        storage.rebind_dialog_scope("dialog:old", "dialog:new", 2_000).unwrap();
+
+        assert_eq!(storage.dialogs_with_unsent_chat_actions().unwrap(), vec![("dialog:new".to_string(), 1_300)]);
+        assert_eq!(storage.unsent_message_deletions("dialog:new").unwrap().len(), 1);
+        assert_eq!(storage.recent_deletions_in_dialog("dialog:new").unwrap(), vec!["gone".to_string()]);
+        storage.mark_message_deletion_taken("gone").unwrap();
+        storage.mark_chat_clear_taken("dialog:new", 1_300).unwrap();
+        assert!(storage.dialogs_with_unsent_chat_actions().unwrap().is_empty());
+        assert!(storage.message_is_deleted("gone").unwrap(), "taken, the tombstone stays");
+    }
+
     #[test]
     fn delete_local_profile_keeps_other_profiles_and_active_context_intact() {
         let db_path = std::env::temp_dir()
@@ -4941,7 +5867,6 @@ mod tests {
             .unwrap()
             .expect("sign out preview should exist");
         assert_eq!(sign_out.action, DangerousActionKind::SignOutProfile);
-        assert!(sign_out.supported_now);
         assert!(sign_out.requires_confirmation);
         assert_eq!(sign_out.confirmation_token.as_deref(), Some("SIGN_OUT"));
 
@@ -4950,14 +5875,13 @@ mod tests {
             .unwrap()
             .expect("delete preview should exist");
         assert_eq!(delete_local.action, DangerousActionKind::DeleteLocalProfile);
-        assert!(delete_local.supported_now);
         assert!(delete_local.requires_confirmation);
-        assert!(delete_local.summary.contains("this local profile"));
-        assert!(delete_local.summary.contains("other profiles"));
+        assert!(omni_types::ui_text_russian(&delete_local.summary).contains("Профиль удаляется с этого устройства"));
+        assert!(omni_types::ui_text_russian(&delete_local.summary).contains("другие профили"));
         assert!(delete_local
             .consequences
             .iter()
-            .any(|value| value.contains("messages")));
+            .any(|value| omni_types::ui_text_russian(value).contains("сообщений")));
         // Alice is the ONLY profile here, so the honest preview is not "other local profiles stay
         // intact" (true, but silent about what actually happens): deleting her also takes this
         // device's mesh identity, and the user is entitled to know a new profile will be a new node.
@@ -4965,8 +5889,8 @@ mod tests {
             delete_local
                 .consequences
                 .iter()
-                .any(|value| value.contains("last local profile")
-                    && value.contains("mesh node identity")),
+                .any(|value| omni_types::ui_text_russian(value).contains("последний профиль")
+                    && omni_types::ui_text_russian(value).contains("узел сети")),
             "a last-profile delete must disclose that the device's mesh identity goes with it: {:?}",
             delete_local.consequences
         );
@@ -4984,7 +5908,7 @@ mod tests {
             with_sibling
                 .consequences
                 .iter()
-                .any(|value| value.contains("Other local profiles stay intact")),
+                .any(|value| omni_types::ui_text_russian(value).contains("Другие профили на устройстве остаются")),
             "a non-last delete must promise the shared device state survives: {:?}",
             with_sibling.consequences
         );
@@ -4992,19 +5916,6 @@ mod tests {
             delete_local.confirmation_token.as_deref(),
             Some("DELETE_LOCAL_PROFILE")
         );
-
-        let revoke_and_wipe = storage
-            .preview_revoke_current_device_and_wipe(&profile_id)
-            .unwrap()
-            .expect("revoke/wipe preview should exist");
-        assert_eq!(
-            revoke_and_wipe.action,
-            DangerousActionKind::RevokeCurrentDeviceAndWipe
-        );
-        assert!(!revoke_and_wipe.supported_now);
-        assert!(!revoke_and_wipe.requires_confirmation);
-        assert!(revoke_and_wipe.confirmation_token.is_none());
-        assert!(revoke_and_wipe.unsupported_reason.is_some());
     }
 
     #[test]
@@ -6856,6 +7767,16 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_receiving_folder_may_be_a_drive_root_but_not_a_system_folder() {
+        assert!(Storage::confine_receiving_folder(Path::new(r"C:\")).is_ok(), "a drop on a drive root is taken there");
+        for sample in [r"C:\Windows\System32", r"C:\Program Files"] {
+            assert!(Storage::confine_receiving_folder(Path::new(sample)).is_err(), "{sample} stays refused");
+        }
+        assert!(Storage::confine_receiving_folder(Path::new("relative")).is_err());
+    }
+
+    #[test]
     fn tm006_confine_rejects_relative_path() {
         // Destructive paths MUST be absolute. Anything relative —
         // `foo.db`, `..\..\Windows\evil`, etc. — is rejected before
@@ -7182,6 +8103,298 @@ mod tests {
         ]
     }
 
+    /// Exit grants (friend-exit-proxy.md): one per device of an account, with a mode; every change
+    /// of the row raises its revision, and a revocation keeps the row, so a grant given again after a
+    /// revocation never carries an old revision. Negative halves: nothing is granted until set,
+    /// revoking what was never granted does nothing, an empty id is refused, and the settings start
+    /// direct and not paused, with port 0 refused.
+    #[test]
+    fn exit_grants_are_per_device_and_a_regrant_never_reuses_a_revision() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("exit-grants-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+        let account = AccountId("acct-friend".to_string());
+        let (laptop, phone) = (DeviceId("dev-laptop".to_string()), DeviceId("dev-phone".to_string()));
+        let ask = Some(omni_types::ExitGrantMode::Ask);
+
+        assert!(storage.list_exit_grants().unwrap().is_empty(), "nothing granted by default");
+        assert_eq!(storage.set_exit_grant(&account, &laptop, None, 1_050).unwrap(), 0, "no row to revoke");
+        assert!(storage.list_exit_grants().unwrap().is_empty());
+
+        assert_eq!(storage.set_exit_grant(&account, &laptop, ask, 1_100).unwrap(), 1);
+        assert_eq!(storage.exit_grant(&account, &phone).unwrap(), None, "the other device of the account is not granted");
+        let unattended = storage
+            .set_exit_grant(&account, &laptop, Some(omni_types::ExitGrantMode::Unattended), 1_200)
+            .unwrap();
+        assert_eq!(unattended, 2);
+        let grant = storage.exit_grant(&account, &laptop).unwrap().expect("granted");
+        assert_eq!((grant.mode, grant.revision), (omni_types::ExitGrantMode::Unattended, 2));
+
+        assert_eq!(storage.set_exit_grant(&account, &laptop, None, 1_300).unwrap(), 3);
+        assert_eq!(storage.exit_grant(&account, &laptop).unwrap(), None, "revoked");
+        assert_eq!(storage.set_exit_grant(&account, &laptop, ask, 1_400).unwrap(), 4, "a regrant goes on from the revocation");
+        assert!(storage.set_exit_grant(&AccountId(" ".to_string()), &laptop, ask, 1_500).is_err());
+
+        assert_eq!(storage.exit_settings().unwrap(), crate::ExitSettings::default());
+        let socks = crate::ExitSettings {
+            way: crate::ExitWaySetting::LocalSocks5 { port: 2080 },
+            paused: true,
+            ..crate::ExitSettings::default()
+        };
+        storage.set_exit_settings(socks, 1_600).unwrap();
+        assert_eq!(storage.exit_settings().unwrap(), socks);
+        let zero = crate::ExitSettings {
+            way: crate::ExitWaySetting::LocalSocks5 { port: 0 },
+            paused: false,
+            ..crate::ExitSettings::default()
+        };
+        assert!(storage.set_exit_settings(zero, 1_700).is_err());
+
+        // What a device said of our exit through it: the newer word wins, an older one changes nothing.
+        assert!(storage.record_exit_offer(&account, &laptop, ask, 2_000).unwrap());
+        assert!(!storage.record_exit_offer(&account, &laptop, None, 1_900).unwrap(), "an older word is not kept");
+        assert_eq!(storage.list_exit_offers().unwrap()[0].mode, ask);
+        assert!(storage.record_exit_offer(&account, &laptop, None, 2_100).unwrap());
+        assert_eq!(storage.list_exit_offers().unwrap()[0].mode, None, "taken back");
+        assert_eq!(storage.exit_grant_state(&account, &laptop).unwrap(), Some((ask, 1_400)));
+        assert_eq!(storage.exit_grant_state(&account, &phone).unwrap(), None);
+
+        // The local proxy's port and both flags are kept across connects; the couriers flag is off by default.
+        let first = storage.exit_local_proxy().unwrap();
+        assert_eq!((first.port, first.system_proxy, first.couriers_via_exit), (0, false, false));
+        storage.set_exit_local_proxy(&crate::ExitLocalProxy { port: 2081, system_proxy: true, couriers_via_exit: false }).unwrap();
+        let kept = storage.exit_local_proxy().unwrap();
+        assert_eq!((kept.port, kept.system_proxy, kept.couriers_via_exit), (2081, true, false));
+        storage.set_exit_local_proxy(&crate::ExitLocalProxy { port: 2081, system_proxy: true, couriers_via_exit: true }).unwrap();
+        assert!(storage.exit_local_proxy().unwrap().couriers_via_exit, "the couriers flag is kept");
+
+        // Notifications: the owner's defaults, a round trip, a bad sound refused; a chat muted until a
+        // moment, its own sound, and back to nothing (its row is gone).
+        let defaults = storage.notification_settings().unwrap();
+        assert_eq!((defaults.message_sound.as_str(), defaults.incoming_call_sound.as_str(), defaults.outgoing_call_sound.as_str()), ("message-barkhat", "incoming-puls", "outgoing-fetr"));
+        assert_eq!(
+            (defaults.group_message_sound.as_str(), defaults.group_incoming_call_sound.as_str(), defaults.group_outgoing_call_sound.as_str()),
+            ("message-bambuk", "incoming-orbita", "outgoing-oreol")
+        );
+        assert!(defaults.popups && defaults.sounds);
+        let changed = crate::NotificationSettings { groups: false, popups: false, preview: crate::NotificationPreview::Nothing, message_sound: crate::NO_SOUND.into(), ..defaults };
+        storage.set_notification_settings(&changed).unwrap();
+        assert_eq!(storage.notification_settings().unwrap(), changed);
+        assert!(storage.set_notification_settings(&crate::NotificationSettings { message_sound: "../x".into(), ..changed }).is_err());
+        let chat = crate::ChatNotificationSettings { muted_until_unix_ms: Some(5_000), sound: Some("message-kaplya".into()) };
+        storage.set_chat_notification_settings("dialog-a", &chat).unwrap();
+        assert!(storage.chat_notification_settings("dialog-a").unwrap().muted_at(4_999));
+        assert!(!storage.chat_notification_settings("dialog-a").unwrap().muted_at(5_000));
+        assert_eq!(storage.muted_dialogs(1_000).unwrap().into_iter().collect::<Vec<_>>(), vec!["dialog-a".to_string()]);
+        assert!(storage.muted_dialogs(6_000).unwrap().is_empty());
+        storage.set_chat_notification_settings("dialog-a", &crate::ChatNotificationSettings::default()).unwrap();
+        assert_eq!(storage.chat_notification_settings("dialog-a").unwrap(), crate::ChatNotificationSettings::default());
+
+        // The proxy is off until turned on, and turning it on or off keeps the port and flags.
+        assert!(!storage.proxy_feature_enabled().unwrap());
+        storage.set_proxy_feature_enabled(true).unwrap();
+        assert!(storage.proxy_feature_enabled().unwrap());
+        assert_eq!(storage.exit_local_proxy().unwrap().port, 2081);
+        storage.set_exit_local_proxy(&crate::ExitLocalProxy { port: 2082, system_proxy: false, couriers_via_exit: false }).unwrap();
+        assert!(storage.proxy_feature_enabled().unwrap(), "saving the port keeps the proxy on");
+        storage.set_proxy_feature_enabled(false).unwrap();
+        assert!(!storage.proxy_feature_enabled().unwrap());
+    }
+
+    /// The local proxy's stored password went away with the passwordless proxy. A database written
+    /// by the password era is migrated in place, keeping the port and defaulting both flags to off.
+    #[test]
+    fn migration_drops_the_local_proxy_password_and_keeps_its_port() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("exit-local-proxy-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+        let profile = storage.resolve_transition_profile_id().unwrap();
+        storage.connection.execute_batch(
+            "DROP TABLE exit_local_proxy;
+             CREATE TABLE exit_local_proxy (profile_id TEXT PRIMARY KEY, port INTEGER NOT NULL, password TEXT NOT NULL);
+             UPDATE app_meta SET value = '4' WHERE key = 'schema_version';",
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO exit_local_proxy (profile_id, port, password) VALUES (?1, 2081, 'secret')",
+            [profile.0.as_str()],
+        ).unwrap();
+
+        storage.migrate().expect("the passwordless schema migrates");
+
+        assert_eq!(storage.exit_local_proxy().unwrap(), crate::ExitLocalProxy { port: 2081, system_proxy: false, couriers_via_exit: false });
+    }
+
+    /// A local-proxy table written before the couriers flag existed gets the column, off, and keeps
+    /// the port and the system-proxy flag it had.
+    #[test]
+    fn migration_adds_the_couriers_flag_off_to_the_local_proxy() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("exit-couriers-flag-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+        let profile = storage.resolve_transition_profile_id().unwrap();
+        storage.connection.execute_batch(
+            "DROP TABLE exit_local_proxy;
+             CREATE TABLE exit_local_proxy (profile_id TEXT PRIMARY KEY, port INTEGER NOT NULL, system_proxy INTEGER NOT NULL DEFAULT 0);",
+        ).unwrap();
+        storage.connection.execute(
+            "INSERT INTO exit_local_proxy (profile_id, port, system_proxy) VALUES (?1, 2081, 1)",
+            [profile.0.as_str()],
+        ).unwrap();
+
+        storage.migrate().expect("the table without the flag migrates");
+
+        assert_eq!(
+            storage.exit_local_proxy().unwrap(),
+            crate::ExitLocalProxy { port: 2081, system_proxy: true, couriers_via_exit: false }
+        );
+    }
+
+    /// The local proxy's rules (proxy-rules-on-the-client.md): none until saved, then kept in order
+    /// with «Всё остальное»; a save replaces the whole list, and the local proxy's flags and port stay.
+    #[test]
+    fn proxy_rules_are_none_until_saved_then_kept_whole_and_in_order() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("proxy-rules-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+        assert_eq!(storage.proxy_rules().unwrap(), None);
+
+        storage
+            .set_exit_local_proxy(&crate::ExitLocalProxy { port: 2081, system_proxy: true, couriers_via_exit: true })
+            .unwrap();
+        let rules = crate::ProxyRules {
+            rules: vec![
+                crate::ProxyRule {
+                    enabled: true,
+                    name: Some("Работа".to_string()),
+                    entries: vec![".work.example".to_string(), "10.0.0.0/8".to_string()],
+                    action: crate::ProxyRuleAction::ViaFriend,
+                },
+                crate::ProxyRule { enabled: false, name: None, entries: vec![], action: crate::ProxyRuleAction::Block },
+            ],
+            otherwise: crate::ProxyRuleAction::Direct,
+        };
+        storage.set_proxy_rules(&rules).unwrap();
+        assert_eq!(storage.proxy_rules().unwrap(), Some(rules.clone()));
+        assert_eq!(
+            storage.exit_local_proxy().unwrap(),
+            crate::ExitLocalProxy { port: 2081, system_proxy: true, couriers_via_exit: true },
+            "the rules leave the local proxy's settings alone"
+        );
+
+        let shorter = crate::ProxyRules { rules: vec![rules.rules[1].clone()], otherwise: crate::ProxyRuleAction::ViaFriend };
+        storage.set_proxy_rules(&shorter).unwrap();
+        assert_eq!(storage.proxy_rules().unwrap(), Some(shorter.clone()), "the whole list was replaced");
+
+        let broken = crate::ProxyRules {
+            rules: vec![crate::ProxyRule { enabled: true, name: None, entries: vec!["a
+b".to_string()], action: crate::ProxyRuleAction::Block }],
+            otherwise: crate::ProxyRuleAction::Block,
+        };
+        assert!(storage.set_proxy_rules(&broken).is_err());
+        assert_eq!(storage.proxy_rules().unwrap(), Some(shorter), "nothing of a refused save is kept");
+    }
+
+    /// A fresh profile's rules save before the local proxy ever bound keeps no port.
+    #[test]
+    fn saving_proxy_rules_before_the_proxy_bound_keeps_no_port() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("proxy-rules-fresh-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+        storage
+            .set_proxy_rules(&crate::ProxyRules { rules: vec![], otherwise: crate::ProxyRuleAction::ViaFriend })
+            .unwrap();
+        assert_eq!(storage.exit_local_proxy_port().unwrap(), None);
+        assert_eq!(storage.exit_local_proxy().unwrap(), crate::ExitLocalProxy::default());
+    }
+
+    /// The exit's speed cap (friend-exit-proxy.md, stage 3) is kept with the way; 0 Mbit/s is refused
+    /// and leaves the stored cap as it was. The loop guard reads the local proxy's kept port.
+    #[test]
+    fn the_exit_speed_cap_is_kept_and_zero_is_refused() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("exit-cap-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+
+        let settings = crate::ExitSettings {
+            way: crate::ExitWaySetting::LocalSocks5 { port: 1080 },
+            paused: false,
+            limit_mbit: Some(50),
+        };
+        storage.set_exit_settings(settings, 1_100).unwrap();
+        assert_eq!(storage.exit_settings().unwrap(), settings);
+
+        let zero_limit = crate::ExitSettings { limit_mbit: Some(0), ..settings };
+        assert!(storage.set_exit_settings(zero_limit, 1_300).is_err(), "0 Mbit/s is refused");
+        assert_eq!(storage.exit_settings().unwrap().limit_mbit, Some(50), "the old cap stayed");
+
+        assert_eq!(storage.exit_local_proxy_port().unwrap(), None);
+        storage.set_exit_local_proxy(&crate::ExitLocalProxy { port: 2081, ..Default::default() }).unwrap();
+        assert_eq!(storage.exit_local_proxy_port().unwrap(), Some(2081));
+    }
+
+    /// A schema-4 database (no speed cap column) keeps its way, port and pause through the migration
+    /// and has no cap.
+    #[test]
+    fn migration_from_schema_4_keeps_the_exit_way_and_port() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-storage-tests")
+            .join(format!("exit-migrate-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).expect("storage should open");
+        storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Owner", "Device", 1_000).expect("account");
+
+        // Put the old exit_settings back, as a schema-4 build left it.
+        storage
+            .connection
+            .execute_batch(
+                "
+                DROP TABLE exit_settings;
+                CREATE TABLE exit_settings (
+                    profile_id TEXT PRIMARY KEY,
+                    way TEXT NOT NULL CHECK (way IN ('direct', 'local_socks5')),
+                    socks_port INTEGER,
+                    paused INTEGER NOT NULL DEFAULT 0,
+                    changed_at_unix_ms INTEGER NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        let profile_id = storage.require_active_profile_id().unwrap();
+        storage
+            .connection
+            .execute(
+                "INSERT INTO exit_settings (profile_id, way, socks_port, paused, changed_at_unix_ms)
+                 VALUES (?1, 'local_socks5', 2080, 1, 900)",
+                rusqlite::params![profile_id.0],
+            )
+            .unwrap();
+
+        storage.migrate().expect("migrations should succeed on the older schema");
+        let settings = storage.exit_settings().unwrap();
+        assert_eq!(settings.way, crate::ExitWaySetting::LocalSocks5 { port: 2080 });
+        assert!(settings.paused, "the paused flag stayed");
+        assert_eq!(settings.limit_mbit, None);
+        storage.healthcheck().expect("healthcheck after the migration");
+    }
+
     /// Remote access per contact (remote-access-for-contacts.md): our grant and the contact's are
     /// separate, a revocation is a state of its own (the contact must still hear it), and an older
     /// message from the contact never undoes a newer one. Negative halves: an unknown contact has no
@@ -7210,33 +8423,60 @@ mod tests {
             .expect("contact");
 
         let none = storage.get_contact_remote_access(&bob.contact_id).unwrap();
-        assert_eq!((none.granted_mode, none.received_mode), (None, None), "nothing until granted");
+        assert_eq!(none.granted_mode, None, "nothing until granted");
 
         let granted = storage
             .set_contact_remote_access_granted(&bob.contact_id, Some(RemoteAccessMode::Ask), 2_000)
             .unwrap();
-        assert_eq!((granted.granted_mode, granted.received_mode), (Some(RemoteAccessMode::Ask), None));
+        assert_eq!(granted.granted_mode, Some(RemoteAccessMode::Ask));
+        assert!(storage.list_remote_access_offers(&bob.contact_id).unwrap().is_empty(), "our grant is not theirs");
         let revoked = storage.set_contact_remote_access_granted(&bob.contact_id, None, 3_000).unwrap();
         assert_eq!((revoked.granted_mode, revoked.granted_changed_at_unix_ms), (None, Some(3_000)), "a revocation is remembered");
+        assert!(
+            storage.set_contact_remote_access_level(&bob.contact_id, omni_types::RemoteAccessLevel::Full, 3_100).is_err(),
+            "no level without a grant"
+        );
+        storage.set_contact_remote_access_granted(&bob.contact_id, Some(RemoteAccessMode::Ask), 3_200).unwrap();
+        let fresh = storage.get_contact_remote_access(&bob.contact_id).unwrap();
+        assert_eq!(fresh.granted_level, omni_types::RemoteAccessLevel::Limited, "a new grant starts limited");
+        let full = storage.set_contact_remote_access_level(&bob.contact_id, omni_types::RemoteAccessLevel::Full, 3_300).unwrap();
+        assert_eq!(full.granted_level, omni_types::RemoteAccessLevel::Full);
+        let gone = storage.set_contact_remote_access_granted(&bob.contact_id, None, 3_400).unwrap();
+        assert_eq!(gone.granted_level, omni_types::RemoteAccessLevel::Limited, "a revocation forgets the level");
 
-        storage
-            .set_contact_remote_access_received(&bob.contact_id, None, 5_000)
-            .unwrap();
-        let stale = storage
-            .set_contact_remote_access_received(&bob.contact_id, Some(RemoteAccessMode::Unattended), 4_000)
-            .unwrap();
-        assert_eq!(stale.received_mode, None, "an older grant does not undo a newer revocation");
-        let newer = storage
-            .set_contact_remote_access_received(&bob.contact_id, Some(RemoteAccessMode::Unattended), 6_000)
-            .unwrap();
-        assert_eq!(newer.received_mode, Some(RemoteAccessMode::Unattended));
-        assert_eq!(newer.granted_mode, None, "the contact's grant does not touch ours");
+        // Each of the contact's devices speaks for itself.
+        let (desk, laptop) = (DeviceId("bob-desk".into()), DeviceId("bob-laptop".into()));
+        let say = |device: &DeviceId, mode, level, at| {
+            storage.record_remote_access_offer(&bob.contact_id, device, mode, level, at).unwrap()
+        };
+        let offered = || -> Vec<(DeviceId, RemoteAccessMode, omni_types::RemoteAccessLevel)> {
+            storage
+                .list_remote_access_offers(&bob.contact_id)
+                .unwrap()
+                .into_iter()
+                .map(|offer| (offer.remote_device_id, offer.mode, offer.level))
+                .collect()
+        };
+        use omni_types::RemoteAccessLevel::{Full, Limited};
+        say(&desk, None, Limited, 5_000);
+        say(&desk, Some(RemoteAccessMode::Unattended), Full, 4_000);
+        assert_eq!(offered(), vec![], "an older grant does not undo a newer revocation");
+        say(&desk, Some(RemoteAccessMode::Unattended), Full, 6_000);
+        say(&laptop, Some(RemoteAccessMode::Ask), Limited, 5_500);
+        assert_eq!(
+            offered(),
+            vec![(desk.clone(), RemoteAccessMode::Unattended, Full), (laptop.clone(), RemoteAccessMode::Ask, Limited)]
+        );
+        say(&laptop, None, Limited, 7_000);
+        assert_eq!(offered(), vec![(desk, RemoteAccessMode::Unattended, Full)], "one device's revocation is its own");
+        let ours = storage.get_contact_remote_access(&bob.contact_id).unwrap();
+        assert_eq!(ours.granted_mode, None, "the contact's grant does not touch ours");
 
         let listed = storage.list_contact_remote_access().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].contact_id, bob.contact_id);
         let stranger = storage.get_contact_remote_access(&ContactId("nobody".into())).unwrap();
-        assert_eq!((stranger.granted_mode, stranger.received_mode), (None, None));
+        assert_eq!(stranger.granted_mode, None);
     }
 
     // docs/decisions/multi-device-equal-nodes.md — the account key chain at rest.
@@ -7876,6 +9116,61 @@ mod tests {
 
         storage.remove_local_profile_password(&profile_id, "second secret").unwrap();
         assert!(matches!(stored_root(&storage, &profile_id, None), super::StoredProfileRoot::Open(_)));
+    }
+
+    // A password nobody here knows (an Android secret left in the old phone's Keystore): the phrase
+    // replaces it, and the root and the working key are sealed again — under a new one, or none.
+    #[test]
+    fn the_phrase_replaces_a_lost_profile_password() {
+        let storage = open_account_key_storage("password-reset-by-phrase");
+        let account = storage.create_local_account("Alice", "Phone", 1_000).unwrap();
+        storage.ensure_local_crypto_foundation(1_100).unwrap();
+        let phrase = account.recovery_phrase_v2.clone().unwrap();
+        let profile_id = storage.get_active_profile_id().unwrap().unwrap();
+        let account_id = account.descriptor.account_id.clone();
+        storage.set_local_profile_password(&profile_id, "lost secret").unwrap();
+        assert!(matches!(storage.read_working_key(&account_id, None).unwrap(), super::StoredWorkingKey::Locked));
+
+        storage.reset_local_profile_password_with_phrase(&profile_id, "abandon abandon", None).unwrap_err();
+        let summary = storage.reset_local_profile_password_with_phrase(&profile_id, &phrase.mnemonic, None).unwrap();
+        assert!(!summary.enabled);
+        assert!(matches!(storage.read_working_key(&account_id, None).unwrap(), super::StoredWorkingKey::Ready(..)));
+        assert_eq!(storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap(), phrase);
+        storage.reveal_profile_recovery_phrase_with_password(&profile_id, "lost secret").unwrap_err();
+
+        storage.set_local_profile_password(&profile_id, "lost again").unwrap();
+        let summary = storage
+            .reset_local_profile_password_with_phrase(&profile_id, &phrase.mnemonic, Some("new secret"))
+            .unwrap();
+        assert!(summary.enabled);
+        assert!(matches!(stored_root(&storage, &profile_id, None), super::StoredProfileRoot::NeedsPassword));
+        assert!(matches!(storage.read_working_key(&account_id, None).unwrap(), super::StoredWorkingKey::Locked));
+        assert_eq!(storage.reveal_profile_recovery_phrase_with_password(&profile_id, "new secret").unwrap(), phrase);
+        storage.reveal_profile_recovery_phrase_with_password(&profile_id, "lost again").unwrap_err();
+        storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap_err();
+        // The rendezvous secret stays readable without the password: background delivery needs it.
+        assert!(storage.get_account_rendezvous_secret().unwrap().is_some());
+    }
+
+    // Android: no password, the device guards the key; the app asks the screen lock first.
+    #[test]
+    fn the_phrase_opens_on_the_device_only_for_a_signed_in_profile_without_a_password() {
+        let storage = open_account_key_storage("phrase-on-device");
+        let account = storage.create_local_account("Alice", "Phone", 1_000).unwrap();
+        storage.ensure_local_crypto_foundation(1_100).unwrap();
+        let phrase = account.recovery_phrase_v2.clone().unwrap();
+        let profile_id = storage.get_active_profile_id().unwrap().unwrap();
+        assert_eq!(storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap(), phrase);
+
+        // A signed-out profile opens with the phrase: it never gives the phrase out.
+        storage.sign_out_profile(&profile_id).unwrap();
+        storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap_err();
+        storage.unlock_profile_with_mnemonic(&profile_id, &phrase.mnemonic).unwrap();
+        assert_eq!(storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap(), phrase);
+
+        // With a password, only the password opens it.
+        storage.set_local_profile_password(&profile_id, "secret").unwrap();
+        storage.reveal_profile_recovery_phrase_on_device(&profile_id).unwrap_err();
     }
 
     #[test]

@@ -95,19 +95,6 @@ DROP TABLE outbound_queue;
 ALTER TABLE outbound_queue_scoped RENAME TO outbound_queue;
 CREATE INDEX IF NOT EXISTS idx_outbound_queue_profile_created ON outbound_queue(profile_id, created_at_unix_ms, message_id);
 
-CREATE TABLE inbound_dedup_scoped (
-    message_id TEXT NOT NULL,
-    dialog_key TEXT NOT NULL,
-    first_seen_unix_ms INTEGER NOT NULL,
-    profile_id TEXT,
-    PRIMARY KEY (profile_id, message_id)
-);
-INSERT INTO inbound_dedup_scoped (message_id, dialog_key, first_seen_unix_ms, profile_id)
-SELECT message_id, dialog_key, first_seen_unix_ms, profile_id FROM inbound_dedup;
-DROP TABLE inbound_dedup;
-ALTER TABLE inbound_dedup_scoped RENAME TO inbound_dedup;
-CREATE INDEX IF NOT EXISTS idx_inbound_dedup_profile_dialog ON inbound_dedup(profile_id, dialog_key, first_seen_unix_ms);
-
 CREATE TABLE delivery_receipts_scoped (
     message_id TEXT NOT NULL,
     dialog_key TEXT NOT NULL,

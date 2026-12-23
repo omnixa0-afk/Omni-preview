@@ -286,7 +286,7 @@ pub struct Beacon {
     /// Split out of `reflexive` on 2026-09-24. They used to share one list, and the dialer's
     /// symmetric×symmetric rule — correct for a STUN address, which is a per-destination mapping —
     /// threw the whole list away, forwards included. Live: a laptop and a PC that had talked over
-    /// UDP three weeks earlier were pushed onto the TCP door the day the laptop's NAT started
+    /// UDP three weeks earlier were pushed onto the TCP listener the day the laptop's NAT started
     /// classifying as symmetric. See docs/bugs/a-forwarded-port-was-dropped-as-symmetric.md.
     ///
     /// Additive: skipped on the wire when empty, defaults to empty for an older beacon (whose
@@ -297,16 +297,27 @@ pub struct Beacon {
     /// symmetric NAT this mapping is valid only towards the STUN server, which is exactly why the
     /// dialer may skip it for a symmetric×symmetric pair — and why forwards live in `forwarded`.
     pub reflexive: Vec<String>,
-    /// TCP-direct front doors (`host:port`) the contact can dial when UDP-direct is throttled/blocked
-    /// (UDP-hostile carriers leave TCP alone). Each is a `serve_tcp_bridge` listening in front of the
-    /// publisher's quinn — the dialer wraps QUIC-over-TLS-over-TCP to it (same carrier as the relay
-    /// fallback, but DIRECT). Additive + back-compatible: empty/skipped on the wire for older beacons
-    /// and for publishers without a direct-TCP front door. See docs/decisions/tcp-direct-peer-fallback.md.
+    /// TCP-direct front TCP listeners (`host:port`) the contact can dial when UDP-direct is throttled/blocked
+    /// (UDP-hostile carriers leave TCP alone). Each is the publisher's `TcpHopInterface` listener
+    /// (TLS 1.3 over TCP with our own multiplexing), DIRECT — not a relay. Additive + back-compatible:
+    /// empty/skipped on the wire for older beacons and for publishers without a direct-TCP listener.
+    /// See docs/decisions/tcp-direct-peer-fallback.md.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tcp_direct: Vec<String>,
-    /// The publisher's door as its NAT shows it to everyone (`host:port`), for a TCP hole punch: no
-    /// port forward, but two STUN servers saw the door's port mapped to this same address, so the
-    /// contact can use it too. Published only without a `tcp_direct` door. See
+    /// UDP QUIC endpoints (`host:port`) at the publisher's PRIMARY address inside its OWN network
+    /// (a private LAN IPv4). A peer that can route into that network (e.g. behind a phone hotspot
+    /// whose phone is on the same home LAN) dials these directly when the public endpoints fail
+    /// (same public IP, no hairpin NAT). Additive: skipped on the wire when empty, default empty
+    /// for an older beacon. See docs/decisions/invite-bootstrap-rendezvous.md «Local endpoints».
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local: Vec<String>,
+    /// The publisher's TCP listener at that same local address (`host:port`), when the TCP listener
+    /// is on. Additive + back-compatible like `local`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_tcp: Vec<String>,
+    /// The publisher's TCP listener as its NAT shows it to everyone (`host:port`), for a TCP hole punch: no
+    /// port forward, but two STUN servers saw the TCP listener's port mapped to this same address, so the
+    /// contact can use it too. Published only without a `tcp_direct` TCP listener. See
     /// docs/decisions/tcp-hole-punch.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_punch: Option<String>,
@@ -515,7 +526,7 @@ pub struct IdentityBeacon {
     pub reflexive: Vec<String>,
     pub tcp_direct: Vec<String>,
     pub relay_bundle: Option<String>,
-    /// The device's door as its NAT shows it to everyone, for a TCP hole punch (tcp-hole-punch.md):
+    /// The device's TCP listener as its NAT shows it to everyone, for a TCP hole punch (tcp-hole-punch.md):
     /// a finder knocks — seals its own punch address to [`Self::knock_key`] on the
     /// [`knock_secret`] topics — and both sides punch.
     pub tcp_punch: Option<String>,
@@ -762,6 +773,8 @@ const BEACON_WIRE_VERSION: u8 = 1;
 const BEACON_HAS_RELAY_BUNDLE: u8 = 1;
 const BEACON_HAS_REVOCATION_MARK: u8 = 2;
 const BEACON_HAS_TCP_PUNCH: u8 = 4;
+const BEACON_HAS_LOCAL: u8 = 8;
+const BEACON_HAS_LOCAL_TCP: u8 = 16;
 /// The relay bundle as its raw bytes (`om3relay:` + base64url of them) …
 const RELAY_BUNDLE_RAW: u8 = 1;
 /// … or, if it is not such a token, as text.
@@ -807,6 +820,12 @@ pub fn encode_beacon(beacon: &Beacon) -> Option<Vec<u8>> {
     if beacon.tcp_punch.is_some() {
         flags |= BEACON_HAS_TCP_PUNCH;
     }
+    if !beacon.local.is_empty() {
+        flags |= BEACON_HAS_LOCAL;
+    }
+    if !beacon.local_tcp.is_empty() {
+        flags |= BEACON_HAS_LOCAL_TCP;
+    }
     out.push(flags);
     for list in [&beacon.forwarded, &beacon.reflexive, &beacon.tcp_direct] {
         out.push(u8::try_from(list.len()).ok()?);
@@ -833,6 +852,18 @@ pub fn encode_beacon(beacon: &Beacon) -> Option<Vec<u8>> {
         out.push(kind);
         out.extend_from_slice(&u16::try_from(bytes.len()).ok()?.to_be_bytes());
         out.extend_from_slice(bytes);
+    }
+    if !beacon.local.is_empty() {
+        out.push(u8::try_from(beacon.local.len()).ok()?);
+        for endpoint in &beacon.local {
+            wire::put_endpoint(&mut out, endpoint)?;
+        }
+    }
+    if !beacon.local_tcp.is_empty() {
+        out.push(u8::try_from(beacon.local_tcp.len()).ok()?);
+        for endpoint in &beacon.local_tcp {
+            wire::put_endpoint(&mut out, endpoint)?;
+        }
     }
     Some(out)
 }
@@ -873,6 +904,24 @@ pub fn decode_beacon(bytes: &[u8]) -> Option<Beacon> {
     } else {
         None
     };
+    let local = if flags & BEACON_HAS_LOCAL != 0 {
+        let mut list = Vec::new();
+        for _ in 0..reader.u8()? {
+            list.push(reader.endpoint()?);
+        }
+        list
+    } else {
+        Vec::new()
+    };
+    let local_tcp = if flags & BEACON_HAS_LOCAL_TCP != 0 {
+        let mut list = Vec::new();
+        for _ in 0..reader.u8()? {
+            list.push(reader.endpoint()?);
+        }
+        list
+    } else {
+        Vec::new()
+    };
     if !reader.is_empty() {
         return None;
     }
@@ -882,6 +931,8 @@ pub fn decode_beacon(bytes: &[u8]) -> Option<Beacon> {
         forwarded,
         reflexive,
         tcp_direct,
+        local,
+        local_tcp,
         tcp_punch,
         nat_type,
         ts_ms,
@@ -1564,7 +1615,9 @@ mod tests {
             node: [4u8; 20],
             forwarded: vec!["[2001:db8::1]:51820".into(), "203.0.113.9:6000".into()],
             reflexive: vec!["198.51.100.7:51820".into()],
-            tcp_direct: vec!["door.example:443".into()],
+            tcp_direct: vec!["tcp-listener.example:443".into()],
+            local: vec![],
+            local_tcp: vec![],
             tcp_punch: None,
             nat_type: NatType::Symmetric,
             ts_ms: 1_791_000_000_123,
@@ -1601,12 +1654,136 @@ mod tests {
         assert_eq!(with_bundle, bare, "one bucket: the length does not tell a bundle is aboard");
     }
 
+    /// Byte offset of the flags byte on the wire: version(1) + node(20) + nat(1) + ts_ms(8) +
+    /// ttl_secs(4).
+    const FLAGS_AT: usize = 1 + 20 + 1 + 8 + 4;
+
+    /// Local endpoints (the publisher's own LAN) survive the binary round-trip — both lists, only
+    /// `local`, and only `local_tcp` — and set exactly their own flag bits. See
+    /// docs/decisions/invite-bootstrap-rendezvous.md «Local endpoints».
+    #[test]
+    fn beacon_round_trips_local_endpoints() {
+        let both = Beacon {
+            node: [4u8; 20],
+            forwarded: vec!["203.0.113.9:6000".into()],
+            reflexive: vec!["198.51.100.7:51820".into()],
+            tcp_direct: vec![],
+            local: vec!["192.168.0.10:51820".into()],
+            local_tcp: vec!["192.168.0.10:8443".into()],
+            // All trailers set, so a decoder that reads local/local_tcp before relay_bundle or the
+            // earlier trailers mis-parses and fails the round-trip below.
+            tcp_punch: Some("198.51.100.7:40000".into()),
+            nat_type: NatType::Cone,
+            ts_ms: 1_791_000_000_000,
+            ttl_secs: 300,
+            relay_bundle: Some("om3relay:abc".into()),
+            revoked_through_ms: Some(1_791_000_000_000),
+        };
+        let encoded = encode_beacon(&both).unwrap();
+        assert_eq!(
+            encoded[FLAGS_AT] & (BEACON_HAS_LOCAL | BEACON_HAS_LOCAL_TCP),
+            BEACON_HAS_LOCAL | BEACON_HAS_LOCAL_TCP,
+            "both local bits are set"
+        );
+        assert_eq!(decode_beacon(&encoded), Some(both.clone()));
+
+        let only_local = Beacon { local_tcp: vec![], ..both.clone() };
+        let encoded = encode_beacon(&only_local).unwrap();
+        assert_eq!(encoded[FLAGS_AT] & BEACON_HAS_LOCAL_TCP, 0, "no local_tcp bit");
+        assert_eq!(decode_beacon(&encoded), Some(only_local));
+
+        let only_local_tcp = Beacon { local: vec![], ..both };
+        let encoded = encode_beacon(&only_local_tcp).unwrap();
+        assert_eq!(encoded[FLAGS_AT] & BEACON_HAS_LOCAL, 0, "no local bit");
+        assert_eq!(decode_beacon(&encoded), Some(only_local_tcp));
+    }
+
+    /// An OLD-format beacon (flags without the local bits, three fixed lists, no trailers) still
+    /// decodes, with both local lists empty — and the encoder writes exactly those old bytes when
+    /// the lists are empty (no trailing list bytes).
+    #[test]
+    fn an_old_beacon_decodes_with_empty_local() {
+        let mut old = vec![BEACON_WIRE_VERSION];
+        old.extend_from_slice(&[2u8; 20]);
+        old.push(nat_byte(NatType::Cone));
+        old.extend_from_slice(&1_700_000_000_000u64.to_be_bytes());
+        old.extend_from_slice(&300u32.to_be_bytes());
+        old.push(0); // flags: no local bits
+        old.push(0); // forwarded
+        old.push(1); // reflexive
+        wire::put_endpoint(&mut old, "198.51.100.7:51820").unwrap();
+        old.push(0); // tcp_direct
+        assert_eq!(old[FLAGS_AT], 0, "an old beacon has neither local bit");
+
+        let decoded = decode_beacon(&old).expect("an old-format blob decodes");
+        assert_eq!(decoded.node, [2u8; 20]);
+        assert_eq!(decoded.reflexive, vec!["198.51.100.7:51820".to_string()]);
+        assert!(decoded.local.is_empty(), "missing trailer defaults to empty");
+        assert!(decoded.local_tcp.is_empty(), "missing trailer defaults to empty");
+        assert_eq!(
+            encode_beacon(&decoded).unwrap(),
+            old,
+            "empty local lists write no trailing bytes"
+        );
+    }
+
+    /// The two local endpoints stay in the same 512-byte padding floor as a bare beacon: the sealed
+    /// wire length does not tell whether they are aboard. Measured plaintext: 45 B bare, 61 B with
+    /// `local` + `local_tcp`; both pad to 512 B. The large-bundle case is measured, not asserted.
+    #[test]
+    fn local_endpoints_stay_in_the_padding_bucket() {
+        let s = secret(17);
+        let now = 1_700_000_000_000;
+        let topic = rendezvous_topics(&s, now)[0];
+        let local = vec!["192.168.0.10:51820".to_string()];
+        let local_tcp = vec!["192.168.0.10:8443".to_string()];
+        let bare = Beacon {
+            node: [1u8; 20],
+            forwarded: vec![],
+            reflexive: vec!["198.51.100.7:51820".into()],
+            tcp_direct: vec![],
+            local: vec![],
+            local_tcp: vec![],
+            tcp_punch: None,
+            nat_type: NatType::Cone,
+            ts_ms: now,
+            ttl_secs: 300,
+            relay_bundle: None,
+            revoked_through_ms: None,
+        };
+        let with_local = Beacon {
+            local: local.clone(),
+            local_tcp: local_tcp.clone(),
+            ..bare.clone()
+        };
+        assert_eq!(encode_beacon(&bare).unwrap().len(), 45, "measured plaintext");
+        assert_eq!(encode_beacon(&with_local).unwrap().len(), 61, "measured plaintext");
+        let bare_wire = seal_beacon(&s, &topic, &bare).to_wire().len();
+        let local_wire = seal_beacon(&s, &topic, &with_local).to_wire().len();
+        assert_eq!(bare_wire, local_wire, "the local endpoints do not leave the bucket");
+        assert_eq!(bare_wire, 540, "512 B floor + nonce(12) + tag(16)");
+
+        // A large non-token bundle (~900 chars) is measured, not asserted: do not claim the local
+        // fields keep this case in the same small bucket.
+        let large = Beacon { relay_bundle: Some("x".repeat(900)), ..bare.clone() };
+        let large_local = Beacon { local, local_tcp, ..large.clone() };
+        let large_encoded = encode_beacon(&large).unwrap().len();
+        let large_local_encoded = encode_beacon(&large_local).unwrap().len();
+        let large_wire = seal_beacon(&s, &topic, &large).to_wire().len();
+        let large_local_wire = seal_beacon(&s, &topic, &large_local).to_wire().len();
+        eprintln!(
+            "large bundle: encoded {large_encoded} B, +local {large_local_encoded} B; sealed {large_wire} B, +local {large_local_wire} B"
+        );
+    }
+
     fn sample_beacon(now: u64) -> Beacon {
         Beacon {
             node: [1u8; 20],
             forwarded: vec!["[2001:db8::1]:51820".into()],
             reflexive: vec!["203.0.113.7:51820".into()],
             tcp_direct: vec![],
+            local: vec![],
+            local_tcp: vec![],
             tcp_punch: None,
             nat_type: NatType::Cone,
             ts_ms: now,
@@ -1720,7 +1897,7 @@ mod tests {
         assert_eq!(sa, sa2, "claimer stays sticky to its slot for the bucket");
     }
 
-    /// Task 3 — the `tcp_direct` front doors survive the seal→open round-trip, and a beacon WITHOUT
+    /// Task 3 — the `tcp_direct` front TCP listeners survive the seal→open round-trip, and a beacon WITHOUT
     /// the field (an older publisher) opens with an empty list (additive + back-compatible). See
     /// docs/decisions/tcp-direct-peer-fallback.md.
     #[test]
@@ -1728,7 +1905,7 @@ mod tests {
         let s = secret(11);
         let now = 1_700_000_000_000;
         let topic = rendezvous_topics(&s, now)[0];
-        // (1) the tcp_direct front doors survive seal → open.
+        // (1) the tcp_direct front TCP listeners survive seal → open.
         let beacon = Beacon {
             tcp_direct: vec!["198.51.100.4:8443".into()],
             ..sample_beacon(now)

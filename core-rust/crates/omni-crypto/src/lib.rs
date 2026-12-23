@@ -14,6 +14,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+#[cfg(windows)]
 use zeroize::Zeroize;
 /// Secrets in the clear are handed out in this: wiped from memory when dropped.
 pub use zeroize::Zeroizing;

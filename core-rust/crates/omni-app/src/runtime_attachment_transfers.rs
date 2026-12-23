@@ -27,7 +27,7 @@ fn stage_outgoing_photo_if_asked(
             let (path, presentation) = storage.stage_outgoing_video_note(message_id, Path::new(source_file_path))?;
             return Ok(Some(StagedOutgoingPhoto { path, file_name: VIDEO_NOTE_FILE_NAME.to_string(), presentation }));
         }
-        Some(omni_types::AttachmentPresentationKindV1::Photo) | None => {}
+        Some(omni_types::AttachmentPresentationKindV1::Photo | omni_types::AttachmentPresentationKindV1::Video) | None => {}
     }
     if !as_photo {
         return Ok(None);
@@ -52,6 +52,8 @@ fn register_outgoing_attachment(
     staged_photo: Option<StagedOutgoingPhoto>,
     media_protection_mode: omni_types::AttachmentMediaProtectionMode,
     created_at_unix_ms: i64,
+    album: Option<&omni_types::AttachmentAlbumV1>,
+    video: Option<&omni_types::AttachmentPresentationV1>,
 ) -> OmniResult<AttachmentRuntimeInfo> {
     let (source, file_name) = match staged_photo.as_ref() {
         Some(photo) => (photo.path.to_string_lossy().into_owned(), Some(photo.file_name.as_str())),
@@ -60,6 +62,7 @@ fn register_outgoing_attachment(
     // A big file is read in the background (`app_attachment_preparation`): the message shows
     // «Подготовка N%» at once and its offer leaves when the tree is read. A photo is small.
     let source_size = omni_crypto::file_at_rest_len(std::path::Path::new(&source)).map(|len| len as i64).unwrap_or(0);
+    let video = video.map(|said| omni_storage::video::outgoing_video_presentation(said, source_size)).transpose()?;
     if staged_photo.is_none() && source_size > crate::app_attachment_preparation::PREPARE_INLINE_MAX_BYTES {
         let begun = storage.begin_outgoing_attachment(
             message_id,
@@ -74,8 +77,10 @@ fn register_outgoing_attachment(
             choose_attachment_chunk_size_bytes(source_size, 0) as u32,
             created_at_unix_ms,
         )?;
+        // Before the preparation starts: the offer it sends when done carries these.
+        let runtime = describe_outgoing_attachment(storage, runtime, video.as_ref(), album)?;
         // The very file the row names (as stored): the key one reading of it is shared under.
-        let stored_source = begun.requested_save_path.map(|path| path.to_string_lossy().into_owned());
+        let stored_source = begun.local_source_path.map(|path| path.to_string_lossy().into_owned());
         crate::app_attachment_preparation::spawn_attachment_preparation(
             &storage.db_path().to_string_lossy(),
             message_id,
@@ -106,14 +111,31 @@ fn register_outgoing_attachment(
         if !matches!(&prepared, Ok(runtime) if !runtime.local_blob_managed) {
             let _ = std::fs::remove_file(&photo.path);
         }
-        if prepared.is_ok() {
-            storage.set_attachment_presentation(message_id, Some(&photo.presentation))?;
-            return storage
-                .get_attachment_runtime_info(message_id)?
-                .ok_or_else(|| OmniError::Storage(format!("attachment '{message_id}' was not found")));
-        }
     }
-    prepared
+    let shown = staged_photo.as_ref().map(|photo| &photo.presentation).or(video.as_ref());
+    describe_outgoing_attachment(storage, prepared?, shown, album)
+}
+
+/// What the offer of an outgoing file says beside the file: how the chat shows it, its album.
+fn describe_outgoing_attachment(
+    storage: &Storage,
+    runtime: AttachmentRuntimeInfo,
+    shown: Option<&omni_types::AttachmentPresentationV1>,
+    album: Option<&omni_types::AttachmentAlbumV1>,
+) -> OmniResult<AttachmentRuntimeInfo> {
+    if shown.is_none() && album.is_none() {
+        return Ok(runtime);
+    }
+    let message_id = &runtime.attachment.message_id;
+    if shown.is_some() {
+        storage.set_attachment_presentation(message_id, shown)?;
+    }
+    if let Some(album) = album {
+        storage.set_outgoing_attachment_album(message_id, album)?;
+    }
+    storage
+        .get_attachment_runtime_info(message_id)?
+        .ok_or_else(|| OmniError::Storage(format!("attachment '{message_id}' was not found")))
 }
 
 fn handle_incoming_attachment_transfer_stream(
@@ -122,6 +144,7 @@ fn handle_incoming_attachment_transfer_stream(
     session_lock: &Arc<Mutex<()>>,
     mut stream: AttachmentTransferStream,
     receive_context: ReceivedChatContext,
+    establishment: Option<omni_mesh_runtime::BulkEstablishment>,
 ) -> OmniResult<()> {
     let runtime_storage = Arc::clone(runtime_storage);
     let transport_handle = Arc::clone(transport_handle);
@@ -129,6 +152,7 @@ fn handle_incoming_attachment_transfer_stream(
     thread::Builder::new()
         .name("omni-attachment-transfer-in".to_string())
         .spawn(move || {
+            let _activity = crate::maintenance::transfer();
             // Stage accounting for the whole stream, emitted ONCE at the end. Tracing per chunk
             // fsyncs a line per megabyte, which perturbs exactly what it is trying to measure —
             // totals cost nothing and still say where the time went. `read` is time blocked on the
@@ -139,9 +163,13 @@ fn handle_incoming_attachment_transfer_stream(
             let mut persist_total = std::time::Duration::ZERO;
             let mut backpressure_total = std::time::Duration::ZERO;
             let stream_started = std::time::Instant::now();
+            let cpu_started = omni_net_primitives::cpu_time::thread_cpu_time();
             // Identified from the first frame; until then there is no transfer to hold back.
             let mut backpressure_key: Option<(String, String)> = None;
-            loop {
+            let mut control: Option<Arc<AttachmentReceiveControl>> = None;
+            let mut stop = None;
+            let mut established = false;
+            'receive: loop {
                 // Do not pull another frame while this transfer is already holding a lot of
                 // out-of-order data. NOT reading is the backpressure: the bytes stay in the QUIC
                 // receive buffer, the window stops opening, and the sender slows down on its own.
@@ -151,12 +179,19 @@ fn handle_incoming_attachment_transfer_stream(
                 if let Some((db_path, transfer_id)) = backpressure_key.as_ref() {
                     let waited = std::time::Instant::now();
                     while attachment_reorder_buffer_wants_backpressure(db_path, transfer_id) {
+                        if stop.as_ref().is_some_and(|stop: &tokio::sync::watch::Receiver<bool>| *stop.borrow()) {
+                            break 'receive;
+                        }
                         thread::sleep(std::time::Duration::from_millis(2));
                     }
                     backpressure_total += waited.elapsed();
                 }
                 let read_started = std::time::Instant::now();
-                let frame = match stream.read_frame() {
+                let read = match stop.as_mut() {
+                    Some(stop) => stream.read_frame_until_stopped(stop, None),
+                    None => stream.read_frame(),
+                };
+                let frame = match read {
                     Ok(Some(frame)) => frame,
                     // Clean end-of-stream: the sender finished (or cancelled) and closed.
                     Ok(None) => break,
@@ -174,15 +209,31 @@ fn handle_incoming_attachment_transfer_stream(
                     }
                 };
                 read_total += read_started.elapsed();
-                if backpressure_key.is_none() {
-                    if let Some(transfer_id) = attachment_transfer_frame_transfer_id(&frame) {
-                        if let Ok(storage) = runtime_storage.lock() {
-                            backpressure_key = Some((
-                                storage.db_path().to_string_lossy().into_owned(),
-                                transfer_id.to_string(),
-                            ));
-                        }
+                if !established {
+                    if let Some(establishment) = &establishment {
+                        establishment.established();
                     }
+                    established = true;
+                }
+                if backpressure_key.is_none() {
+                    let Some(transfer_id) = attachment_transfer_frame_transfer_id(&frame) else {
+                        break;
+                    };
+                    let Ok(_session_guard) = lock_session(&session_lock) else { break };
+                    let Ok(storage) = runtime_storage.lock() else { break };
+                    if !storage.get_attachment_runtime_info_by_active_transfer_id(transfer_id)
+                        .ok().flatten().is_some_and(|runtime| runtime.attachment.state.is_active_download())
+                    {
+                        break;
+                    }
+                    let db_path = storage.db_path().to_string_lossy().into_owned();
+                    let receive_control = attachment_receive_control(&db_path, transfer_id);
+                    stop = Some(receive_control.stop.subscribe());
+                    control = Some(receive_control);
+                    backpressure_key = Some((db_path, transfer_id.to_string()));
+                }
+                if attachment_transfer_frame_transfer_id(&frame) != backpressure_key.as_ref().map(|(_, id)| id.as_str()) {
+                    break;
                 }
                 // A Complete frame says "the sender has sent everything", not "you have received
                 // everything". With chunks on their own streams there is no order between the two,
@@ -202,7 +253,7 @@ fn handle_incoming_attachment_transfer_stream(
                             .is_some_and(|runtime| runtime.attachment.file_size_bytes == 0)
                     });
                     if !empty {
-                        wait_for_attachment_receive_completion(db_path, &complete.transfer_id);
+                        wait_for_attachment_receive_completion(db_path, &complete.transfer_id, control.as_deref());
                     }
                 }
                 let persist_started = std::time::Instant::now();
@@ -212,6 +263,7 @@ fn handle_incoming_attachment_transfer_stream(
                     &session_lock,
                     frame,
                     &receive_context,
+                    control.as_deref(),
                 ) {
                     omni_app_trace_log(
                         "attachment/stream-in",
@@ -225,10 +277,13 @@ fn handle_incoming_attachment_transfer_stream(
                 persist_total += persist_started.elapsed();
                 frames += 1;
             }
+            drop(stream);
             // However the stream ended, what it wrote is counted: the next request resumes after it.
             if let Some((db_path, transfer_id)) = backpressure_key.as_ref() {
-                if let Ok(storage) = runtime_storage.lock() {
-                    checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, transfer_id);
+                if let Ok(_session_guard) = lock_session(&session_lock) {
+                    if let Ok(storage) = runtime_storage.lock() {
+                        checkpoint_attachment_receive_writer_by_transfer(&storage, db_path, transfer_id);
+                    }
                 }
             }
             let wall_ms = stream_started.elapsed().as_millis();
@@ -237,10 +292,16 @@ fn handle_incoming_attachment_transfer_stream(
             // `backpressure` is time we deliberately did not read. It belongs in the breakdown or it
             // would show up as unexplained "other" and read like overhead.
             let backpressure_ms = backpressure_total.as_millis();
+            // CPU this thread used: next to `wall` it tells own work from waiting for a CPU.
+            let cpu = omni_net_primitives::cpu_time::format_cpu_ms(
+                omni_net_primitives::cpu_time::thread_cpu_time()
+                    .zip(cpu_started)
+                    .map(|(now, then)| now.saturating_sub(then)),
+            );
             omni_app_trace_log(
                 "attachment/stream-in",
                 &format!(
-                    "dialog_key={} done frames={frames} wall={wall_ms}ms read={read_ms}ms persist={persist_ms}ms backpressure={backpressure_ms}ms other={}ms",
+                    "dialog_key={} done frames={frames} wall={wall_ms}ms read={read_ms}ms persist={persist_ms}ms backpressure={backpressure_ms}ms other={}ms cpu={cpu}",
                     receive_context.dialog_key,
                     wall_ms.saturating_sub(read_ms + persist_ms + backpressure_ms),
                 ),
@@ -290,9 +351,14 @@ fn spawn_attachment_transfer_sender(
     let db_key = storage.db_path().to_string_lossy().to_string();
     let transfer_id = request.transfer_id.clone();
     let message_id = request.message_id.clone();
-    // Idempotency: a download request duplicated/replayed across carriers must NOT start a second
+    // Idempotency: a download request duplicated/replayed across transports must NOT start a second
     // sender for a transfer already streaming — that sends the whole file twice (2x data + CPU) and
     // starves the sender's UI thread. Reserve first; a live worker for this transfer drops the dup.
+    if let Some(play_from) = request.play_from_bytes {
+        if crate::steer_attachment_send_worker(&db_key, &transfer_id, &receive_context.dialog_key, play_from) {
+            return Ok(());
+        }
+    }
     let Some(worker) = reserve_attachment_send_worker(&db_key, &transfer_id, &receive_context.dialog_key) else {
         omni_app_trace_log(
             "attachment/send-worker",
@@ -313,6 +379,7 @@ fn spawn_attachment_transfer_sender(
     let spawned = thread::Builder::new()
         .name("omni-attachment-transfer-out".to_string())
         .spawn(move || {
+            let _activity = crate::maintenance::transfer();
             let result = (|| -> OmniResult<()> {
                 // The user waits from «Скачать» to the first byte: say where that time goes.
                 let opened = std::time::Instant::now();
@@ -330,13 +397,21 @@ fn spawn_attachment_transfer_sender(
                     &storage,
                     &request.message_id,
                     &request.transfer_id,
-                    AttachmentServeRange::from_offset(request.resume_offset_bytes),
+                    AttachmentServeRange::of_request(&request)?,
                     Some(&receive_context.dialog_key),
                     Some(&spawned_worker),
                     &mut || attachment_still_servable(&storage, &request.message_id, &requester),
                     || AttachmentChunkSink::open(&transport, &receive_context.dialog_key, &request.transfer_id),
                 ) {
                     Ok(()) => Ok(()),
+                    // The receiver stopped reading: paused, cancelled, or a failure of its own.
+                    // Each time it is the receiver that decides what follows (it asks again, or its
+                    // stall check does), so there is nothing to tell it — like a broken link below.
+                    Err(error) if omni_transport::attachment_receiver_stopped(&error) => {
+                        #[cfg(test)]
+                        crate::tests::observe_attachment_send(&db_path, crate::tests::AttachmentSendEvent::StoppedByReceiver);
+                        Ok(())
+                    }
                     // Only a failure the receiver cannot cure by asking again is told: the file is
                     // gone, changed or withdrawn. A broken link is not — it used to be, and the
                     // notice (durable, so it arrived the moment the link was back) marked the
@@ -345,6 +420,9 @@ fn spawn_attachment_transfer_sender(
                     Err(error) if attachment_transfer_failure_is_final(&error) => {
                         // Under the session lock every sender takes (B04, audit 2026-11-09 #6): the
                         // worker runs on its own thread, and a stale session lost the notice.
+                        if attachment_transfer_failure_reason(&error).0 == omni_storage::ATTACHMENT_SOURCE_CHANGED {
+                            let _ = storage.note_sent_file_changed(&request.message_id);
+                        }
                         let _session_guard = lock_session(&session_lock);
                         let _ = send_attachment_transfer_failure_notice(
                             &storage,
@@ -451,7 +529,7 @@ fn attachment_transfer_failure_reason(error: &OmniError) -> (&'static str, Strin
         || lower_message.contains("changed during transfer")
     {
         return (
-            "source_changed",
+            omni_storage::ATTACHMENT_SOURCE_CHANGED,
             "Исходный файл изменился после отправки. Отправьте файл заново.".to_string(),
         );
     }
@@ -490,14 +568,29 @@ pub(crate) struct AttachmentServeRange {
     /// A copy still being downloaded may serve the blocks in its map (a group pull); a 1:1 transfer
     /// is served only from a whole file.
     pub(crate) partial_allowed: bool,
-    /// Blocks of the range not sent: a seeding author named another member for them (stage 4).
+    /// Blocks of the range not sent: a seeding author named another member for them (stage 4), or the
+    /// asker has them.
     pub(crate) skip: Vec<u64>,
+    /// The receiver plays the file from this byte: that goes first (`app_attachment_send_order`). A
+    /// stream already running hears a new place through its worker.
+    pub(crate) play_from_bytes: Option<u64>,
 }
 
 impl AttachmentServeRange {
-    /// The rest of the file, from a 1:1 request's resume offset.
-    pub(crate) fn from_offset(resume_offset_bytes: i64) -> Self {
-        Self { from_offset_bytes: resume_offset_bytes, to_block: None, partial_allowed: false, skip: Vec::new() }
+    /// What a 1:1 request asks for: the file from its resume offset, without the blocks it has.
+    pub(crate) fn of_request(request: &omni_types::AttachmentDownloadRequestV1) -> OmniResult<Self> {
+        let have = match &request.have_blocks_hex {
+            Some(bits) => hex::decode(bits).map_err(|_| OmniError::InvalidInput("attachment request map is not hex".into()))?,
+            None => Vec::new(),
+        };
+        let skip = (0..have.len() as u64 * 8).filter(|block| have[(block / 8) as usize] & (1 << (block % 8)) != 0).collect();
+        Ok(Self {
+            from_offset_bytes: request.resume_offset_bytes,
+            to_block: None,
+            partial_allowed: false,
+            skip,
+            play_from_bytes: request.play_from_bytes.map(|byte| byte.max(0) as u64),
+        })
     }
 }
 
@@ -596,7 +689,6 @@ fn send_attachment_over_sink(
         },
     ))?;
 
-    let mut offset_bytes = resume as i64;
     // The asker's right and, for a whole file, ours to hand it on (a revoked file is not served —
     // a download in progress is not "served" by a flag: its map says what it may hand on).
     let whole = have.is_none();
@@ -615,7 +707,8 @@ fn send_attachment_over_sink(
     // `app_upload_slots`). The stream has started: a receiver in line sees a pause, not a refusal.
     let content_key = attachment.attachment.content_id_hex.clone();
     let send_started = std::time::Instant::now();
-    let mut upload_slot = crate::app_upload_slots::acquire_upload_slot(&content_key);
+    let cpu_started = omni_net_primitives::cpu_time::thread_cpu_time();
+    let mut upload_slot = crate::app_upload_slots::acquire_upload_slot(&content_key, &mut || chunk_sink.check_receiver())?;
     let mut waited_for_slot = send_started.elapsed();
     let mut chunks: u64 = 0;
     let mut read_total = std::time::Duration::ZERO;
@@ -629,25 +722,27 @@ fn send_attachment_over_sink(
     let mut yielded_to_call = std::time::Duration::ZERO;
     let block_bytes = omni_crypto::CONTENT_TREE_BLOCK_BYTES;
     let block_count = omni_crypto::content_block_count(file_size);
-    for block_index in resume / block_bytes..range.to_block.unwrap_or(block_count).min(block_count) {
+    let first_block = (resume / block_bytes).min(block_count);
+    let skip: std::collections::HashSet<u64> = range.skip.iter().copied().collect();
+    let mut order = crate::app_attachment_send_order::SendOrder::new(
+        if resume == file_size { 0 } else { file_size }, // a resume at the very end: nothing to send
+        first_block..range.to_block.unwrap_or(block_count).clamp(first_block, block_count),
+        // Not here yet, here at the asker, or another member was named for it.
+        |block| skip.contains(&block) || have.as_ref().is_some_and(|have| !have.get(block as usize).copied().unwrap_or(false)),
+    );
+    let mut current: Option<(u64, std::sync::Arc<crate::app_upload_slots::SharedBlock>)> = None;
+    while let Some(leaf) = order.next(worker.and_then(AttachmentSendWorker::play_from).or(range.play_from_bytes)) {
+        let offset_bytes = (leaf * leaf_bytes) as i64;
+        let block_index = leaf * leaf_bytes / block_bytes;
         let block_start = block_index * block_bytes;
         let block_end = (block_start + block_bytes).min(file_size);
-        if resume >= block_end {
-            continue; // an empty file, or a resume at its very end: nothing to send
-        }
-        if have.as_ref().is_some_and(|have| !have.get(block_index as usize).copied().unwrap_or(false))
-            || range.skip.contains(&block_index)
-        {
-            continue; // not here yet, or another member was named for it: the asker gets it there
-        }
-        offset_bytes = offset_bytes.max(block_start as i64);
+        if current.as_ref().is_none_or(|(index, _)| *index != block_index) {
         // Had its slice and others wait: their turn (this stream pauses meanwhile).
         let turn_wait = std::time::Instant::now();
-        upload_slot.take_turns(crate::app_upload_slots::UPLOAD_SLICE);
+        upload_slot.take_turns(crate::app_upload_slots::UPLOAD_SLICE, &mut || chunk_sink.check_receiver())?;
         waited_for_slot += turn_wait.elapsed();
-        // The whole block, even on a resume from its middle: its leaves prove it, and the proof
-        // must go out with the first chunk sent. Read and checked once for every stream of this
-        // file that wants it about now.
+        // The whole block: its leaves prove it. Read and checked once for every stream of this file
+        // that wants it about now.
         let read_started = std::time::Instant::now();
         let block = crate::app_upload_slots::shared_block(&content_key, block_index, || {
             let mut data = vec![0_u8; (block_end - block_start) as usize];
@@ -671,16 +766,26 @@ fn send_attachment_over_sink(
             Ok(crate::app_upload_slots::SharedBlock { data, leaves })
         })?;
         read_total += read_started.elapsed();
-        let hash_started = std::time::Instant::now();
+        current = Some((block_index, block));
+        }
+        let Some((_, block)) = current.as_ref() else { break };
         let block_buffer = &block.data;
-        let mut block_proof = Some(AttachmentBlockProofV2 {
-            leaves: block.leaves.clone(),
-            path: tree.block_proof(block_index).ok_or_else(|| {
-                OmniError::Internal(format!("attachment block {block_index} has no path in its tree"))
-            })?,
-        });
+        // A block's first chunk carries its proof.
+        let hash_started = std::time::Instant::now();
+        let block_proof = if leaf * leaf_bytes == block_start {
+            Some(AttachmentBlockProofV2 {
+                leaves: block.leaves.clone(),
+                path: tree.block_proof(block_index).ok_or_else(|| {
+                    OmniError::Internal(format!("attachment block {block_index} has no path in its tree"))
+                })?,
+            })
+        } else {
+            None
+        };
         hash_total += hash_started.elapsed();
-        while (offset_bytes as u64) < block_end {
+        {
+            #[cfg(test)]
+            crate::tests::observe_attachment_send(storage.db_path(), crate::tests::AttachmentSendEvent::Chunk(offset_bytes));
             let at = (offset_bytes as u64 - block_start) as usize;
             let read = (leaf_bytes as usize).min(block_buffer.len() - at);
             serve_right.before_sending(read as u64)?;
@@ -689,7 +794,7 @@ fn send_attachment_over_sink(
             let sent_at_unix_ms = current_unix_ms();
             let seal_started = std::time::Instant::now();
             let chunk_payload =
-                serialize_attachment_transfer_chunk_payload(offset_bytes, data, block_proof.take().as_ref())?;
+                serialize_attachment_transfer_chunk_payload(offset_bytes, data, block_proof.as_ref())?;
             let encrypted_chunk = seal_attachment_transfer_payload_owned(
                 &content_crypto,
                 transfer_id,
@@ -720,6 +825,9 @@ fn send_attachment_over_sink(
                 }
             }
             if let Err(error) = written {
+                if omni_transport::attachment_receiver_stopped(&error) {
+                    return Err(error);
+                }
                 omni_app_trace_log(
                     "attachment/chunk-out",
                     &format!(
@@ -747,7 +855,6 @@ fn send_attachment_over_sink(
                 }
             }
             chunks += 1;
-            offset_bytes += read as i64;
         }
     }
     // Every chunk is queued; now let the writers drain and surface the first failure among them. Do
@@ -762,6 +869,12 @@ fn send_attachment_over_sink(
     // back-pressure from the receiver (cwnd is huge and loss ~0 on a fast link), so comparing it
     // against read/hash/seal says whether this side is producing or waiting.
     let send_wall_ms = send_started.elapsed().as_millis();
+    // CPU this thread used: next to `wall` it tells own work from waiting for a CPU.
+    let send_cpu = omni_net_primitives::cpu_time::format_cpu_ms(
+        omni_net_primitives::cpu_time::thread_cpu_time()
+            .zip(cpu_started)
+            .map(|(now, then)| now.saturating_sub(then)),
+    );
     let (read_ms, hash_ms, seal_ms, write_ms, call_ms) = (
         read_total.as_millis(),
         hash_total.as_millis(),
@@ -774,7 +887,7 @@ fn send_attachment_over_sink(
     omni_app_trace_log(
         "attachment/stream-out",
         &format!(
-            "transfer={transfer_id} chunks={chunks} wall={send_wall_ms}ms read={read_ms}ms hash={hash_ms}ms seal={seal_ms}ms write={write_ms}ms yield_to_call={call_ms}ms slot_wait={slot_ms}ms other={}ms",
+            "transfer={transfer_id} chunks={chunks} wall={send_wall_ms}ms read={read_ms}ms hash={hash_ms}ms seal={seal_ms}ms write={write_ms}ms yield_to_call={call_ms}ms slot_wait={slot_ms}ms other={}ms cpu={send_cpu}",
             send_wall_ms.saturating_sub(read_ms + hash_ms + seal_ms + write_ms + call_ms + slot_ms),
         ),
     );
@@ -886,8 +999,13 @@ fn parse_attachment_chunk_stream_count(raw: Option<&str>) -> usize {
 /// per stream. The queue being bounded is the sender's own backpressure, mirroring the receiver's.
 enum AttachmentChunkSink {
     /// One stream carrying Start, every chunk and Complete. No threads, no queue, no extra copies --
-    /// the old path exactly, and still the default.
-    Single(AttachmentTransferStream),
+    /// the old path exactly, and still the default. `expect_accept` is set for a stream this node
+    /// opened (a one-way sender must learn busy/unknown before the send counts as done); the serving
+    /// side of an inbound pull reads the request itself, so it must not consume anything afterwards.
+    Single {
+        stream: AttachmentTransferStream,
+        expect_accept: bool,
+    },
     Fanned {
         /// Start and Complete only. Keeping them off the chunk streams is what lets `finish` order
         /// "every chunk is on the wire" strictly before "the transfer is complete".
@@ -895,10 +1013,18 @@ enum AttachmentChunkSink {
         /// `None` after `finish` has closed the queue.
         queue: Option<std::sync::mpsc::SyncSender<AttachmentTransferChunkV2>>,
         writers: Vec<std::thread::JoinHandle<OmniResult<()>>>,
+        receiver_stopped: Arc<std::sync::atomic::AtomicBool>,
     },
 }
 
 impl AttachmentChunkSink {
+    fn check_receiver(&mut self) -> OmniResult<()> {
+        match self {
+            Self::Single { stream, .. } => stream.check_send_half(),
+            Self::Fanned { control, .. } => control.check_send_half(),
+        }
+    }
+
     fn open(
         transport: &TransportManager,
         dialog_key: &str,
@@ -906,77 +1032,52 @@ impl AttachmentChunkSink {
     ) -> OmniResult<Self> {
         let streams = attachment_chunk_stream_count();
         if streams == 1 {
-            return Ok(Self::Single(
-                transport.open_attachment_transfer_stream_for_dialog_key(dialog_key)?,
-            ));
+            return Ok(Self::Single {
+                stream: transport.open_attachment_transfer_stream_for_dialog_key(dialog_key)?,
+                expect_accept: true,
+            });
         }
-        // Depth = one chunk per writer: enough that no writer idles waiting for the producer, small
-        // enough that the queue cannot become a megabyte-per-slot memory sink.
         let control = transport.open_attachment_transfer_stream_for_dialog_key(dialog_key)?;
-        let (queue, receiver) = std::sync::mpsc::sync_channel::<AttachmentTransferChunkV2>(streams);
-        let receiver = Arc::new(Mutex::new(receiver));
-        let mut writers = Vec::with_capacity(streams);
-        for index in 0..streams {
-            let mut stream = transport.open_attachment_transfer_stream_for_dialog_key(dialog_key)?;
-            let receiver = Arc::clone(&receiver);
-            let transfer_id = transfer_id.to_string();
-            let handle = thread::Builder::new()
-                .name(format!("omni-attachment-out-{index}"))
-                .spawn(move || -> OmniResult<()> {
-                    loop {
-                        // The lock is held only to take one chunk off the queue, never across the
-                        // write, so writers do not serialise on each other.
-                        let next = {
-                            let Ok(receiver) = receiver.lock() else {
-                                return Err(OmniError::Internal(
-                                    "attachment chunk queue is poisoned".to_string(),
-                                ));
-                            };
-                            receiver.recv()
-                        };
-                        let Ok(chunk) = next else {
-                            // Queue closed: the producer is done and every chunk has been taken.
-                            break;
-                        };
-                        stream.write_frame(&AttachmentTransferFrameV2::Chunk(chunk))?;
-                    }
-                    stream.close()?;
-                    Ok(())
-                })
-                .map_err(|error| {
-                    OmniError::Internal(format!(
-                        "failed to spawn attachment chunk writer for transfer '{transfer_id}': {error}"
-                    ))
-                })?;
-            writers.push(handle);
-        }
-        Ok(Self::Fanned {
-            control,
-            queue: Some(queue),
-            writers,
-        })
+        // Each chunk stream is opened on the first chunk it carries, not up front: an idle
+        // pre-opened stream would meet the receiver's 10 s first-request deadline while the first
+        // block is still being read and sealed.
+        let transport = (*transport).clone();
+        let dialog_key = dialog_key.to_string();
+        let opener: Arc<dyn Fn() -> OmniResult<AttachmentTransferStream> + Send + Sync> = Arc::new(move || {
+            transport.open_attachment_transfer_stream_for_dialog_key(&dialog_key)
+        });
+        open_fanned(streams, control, transfer_id, opener)
     }
 
     /// Start / Complete. In single-stream mode this is the same stream the chunks ride, which is
     /// what keeps the default path identical to what it always was.
     fn write_control(&mut self, frame: &AttachmentTransferFrameV2) -> OmniResult<()> {
         match self {
-            Self::Single(stream) => stream.write_frame(frame),
+            Self::Single { stream, .. } => stream.write_frame(frame),
             Self::Fanned { control, .. } => control.write_frame(frame),
         }
     }
 
     fn close(&mut self) -> OmniResult<()> {
         match self {
-            Self::Single(stream) => stream.close(),
-            Self::Fanned { control, .. } => control.close(),
+            Self::Single { stream, expect_accept } => {
+                stream.close()?;
+                if *expect_accept {
+                    stream.accepted()?;
+                }
+                Ok(())
+            }
+            Self::Fanned { control, .. } => {
+                control.close()?;
+                control.accepted()
+            }
         }
     }
 
     fn write_chunk(&mut self, chunk: AttachmentTransferChunkV2) -> OmniResult<()> {
         match self {
-            Self::Single(stream) => stream.write_frame(&AttachmentTransferFrameV2::Chunk(chunk)),
-            Self::Fanned { queue, .. } => {
+            Self::Single { stream, .. } => stream.write_frame(&AttachmentTransferFrameV2::Chunk(chunk)),
+            Self::Fanned { queue, receiver_stopped, .. } => {
                 let Some(queue) = queue.as_ref() else {
                     return Err(OmniError::Internal(
                         "attachment chunk queue was already closed".to_string(),
@@ -984,7 +1085,11 @@ impl AttachmentChunkSink {
                 };
                 // Blocks once the queue is full, which is the intended backpressure: the producer
                 // stops reading the file while the writers are behind.
-                queue.send(chunk).map_err(|_| {
+                let sent = queue.send(chunk);
+                if receiver_stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(omni_transport::attachment_receiver_stopped_error());
+                }
+                sent.map_err(|_| {
                     OmniError::Transport(
                         "attachment chunk writers stopped before the transfer finished".to_string(),
                     )
@@ -1009,7 +1114,7 @@ impl AttachmentChunkSink {
                 ))
             });
             if let Err(error) = outcome {
-                if first_error.is_none() {
+                if first_error.is_none() || omni_transport::attachment_receiver_stopped(&error) {
                     first_error = Some(error);
                 }
             }
@@ -1019,6 +1124,71 @@ impl AttachmentChunkSink {
             None => Ok(()),
         }
     }
+}
+
+/// The fanned sink: `control` carries Start/Complete, and each chunk writer opens its own stream the
+/// first time it has a chunk. Depth is one chunk per writer — enough that no writer waits behind the
+/// producer, small enough that the queue cannot become a megabyte-per-slot memory sink.
+fn open_fanned(
+    streams: usize,
+    control: AttachmentTransferStream,
+    transfer_id: &str,
+    opener: Arc<dyn Fn() -> OmniResult<AttachmentTransferStream> + Send + Sync>,
+) -> OmniResult<AttachmentChunkSink> {
+    let (queue, receiver) = std::sync::mpsc::sync_channel::<AttachmentTransferChunkV2>(streams);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let receiver_stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::with_capacity(streams);
+    for index in 0..streams {
+        let receiver = Arc::clone(&receiver);
+        let receiver_stopped = Arc::clone(&receiver_stopped);
+        let opener = Arc::clone(&opener);
+        let transfer_id = transfer_id.to_string();
+        let handle = thread::Builder::new()
+            .name(format!("omni-attachment-out-{index}"))
+            .spawn(move || {
+                let result = (|| -> OmniResult<()> {
+                    let mut stream: Option<AttachmentTransferStream> = None;
+                    loop {
+                        // The lock is held only to take one chunk off the queue, never across the
+                        // write, so writers do not serialise on each other.
+                        let next = {
+                            let Ok(receiver) = receiver.lock() else {
+                                return Err(OmniError::Internal(
+                                    "attachment chunk queue is poisoned".to_string(),
+                                ));
+                            };
+                            receiver.recv()
+                        };
+                        let Ok(chunk) = next else {
+                            // Queue closed: the producer is done and every chunk has been taken.
+                            break;
+                        };
+                        let stream = match &mut stream {
+                            Some(stream) => stream,
+                            None => stream.insert(opener()?),
+                        };
+                        stream.write_frame(&AttachmentTransferFrameV2::Chunk(chunk))?;
+                    }
+                    if let Some(mut stream) = stream {
+                        stream.close()?;
+                        stream.accepted()?;
+                    }
+                    Ok(())
+                })();
+                if result.as_ref().is_err_and(omni_transport::attachment_receiver_stopped) {
+                    receiver_stopped.store(true, std::sync::atomic::Ordering::Release);
+                }
+                result
+            })
+            .map_err(|error| {
+                OmniError::Internal(format!(
+                    "failed to spawn attachment chunk writer for transfer '{transfer_id}': {error}"
+                ))
+            })?;
+        writers.push(handle);
+    }
+    Ok(AttachmentChunkSink::Fanned { control, queue: Some(queue), writers, receiver_stopped })
 }
 
 #[cfg(test)]
@@ -1110,5 +1280,61 @@ mod chunk_stream_count_tests {
         // Each stream is a real QUIC stream plus a writer thread; an unbounded value would spawn
         // threads by the hundred for no gain the measurements ever showed.
         assert_eq!(parse_attachment_chunk_stream_count(Some("500")), 16);
+    }
+}
+
+#[cfg(test)]
+mod fanned_open_tests {
+    use super::{open_fanned, AttachmentTransferChunkV2};
+    use omni_transport::AttachmentTransferStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn sink_stream() -> AttachmentTransferStream {
+        AttachmentTransferStream::from_halves(
+            Box::new(tokio::io::sink()),
+            Box::new(tokio::io::empty()),
+        )
+        .expect("an in-memory transfer stream")
+    }
+
+    fn chunk(index: u64) -> AttachmentTransferChunkV2 {
+        AttachmentTransferChunkV2 {
+            transfer_id: "t".to_string(),
+            chunk_index: index,
+            payload: vec![1, 2, 3],
+            sent_at_unix_ms: 1,
+        }
+    }
+
+    /// A fanned sink opens no chunk stream while it has no chunk: an idle pre-opened stream would be
+    /// killed by the receiver's 10 s first-request deadline. A chunk that comes later than that
+    /// deadline opens a stream and the transfer still completes.
+    #[test]
+    fn fanned_chunk_streams_open_on_first_use_not_up_front() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opener = Arc::new({
+            let opened = Arc::clone(&opened);
+            move || {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Ok(sink_stream())
+            }
+        });
+        let mut sink = open_fanned(2, sink_stream(), "t", opener).expect("the fanned sink");
+
+        // Idle past the deadline (50 ms here stands in for the seconds a first block may take).
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(opened.load(Ordering::SeqCst), 0, "an idle fanned sink opens no chunk stream");
+
+        // The first chunk is late: its writer opens a stream then, and the transfer completes.
+        sink.write_chunk(chunk(0)).expect("the late first chunk is queued");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while opened.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "the first chunk opens its stream");
+        sink.finish().expect("the transfer completes after a late first chunk");
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "the writer with no chunk opened nothing");
     }
 }

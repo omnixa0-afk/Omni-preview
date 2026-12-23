@@ -20,7 +20,7 @@ public sealed partial class SettingsSectionControl
     {
         if (workspaceBridge is null) return;
         try { SettingsWorkspaceRootText.Text = await WorkspaceFolderPreferences.EnsureAsync(workspaceBridge); }
-        catch (Exception ex) { SettingsWorkspaceRootText.Text = $"Не удалось прочитать папку проектов: {ex.Message}"; }
+        catch (Exception ex) { SettingsWorkspaceRootText.Text = Loc.F("Не удалось прочитать папку проектов: {0}", ex.Message); }
     }
 
     private async void OnWorkspaceRootClicked(object sender, RoutedEventArgs e)
@@ -34,6 +34,6 @@ public sealed partial class SettingsSectionControl
             await Task.Run(() => core.WorkspaceFiles(new("root", "", Folder: folder)));
             await RefreshWorkspaceFoldersAsync();
         }
-        catch (Exception ex) { SettingsWorkspaceRootText.Text = $"Не удалось сменить папку проектов: {ex.Message}"; }
+        catch (Exception ex) { SettingsWorkspaceRootText.Text = Loc.F("Не удалось сменить папку проектов: {0}", ex.Message); }
     }
 }

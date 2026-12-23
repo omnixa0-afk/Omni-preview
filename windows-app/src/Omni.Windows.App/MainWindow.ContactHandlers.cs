@@ -18,7 +18,7 @@ public sealed partial class MainWindow
 
         if (string.IsNullOrWhiteSpace(payloadText) || string.IsNullOrWhiteSpace(petname))
         {
-            ContactsStatusTextBlock.Text = "Введите данные контакта и локальное имя.";
+            ContactsStatusTextBlock.Text = Loc.T("Введите данные контакта и локальное имя.");
             return;
         }
 
@@ -41,7 +41,7 @@ public sealed partial class MainWindow
             if (existingContact is not null)
             {
                 ContactSnapshot existingMatch = AttachCurrentDialogToContactIfAvailable(existingContact, out string? existingAttachStatus);
-                string existingStatusText = $"Контакт {existingMatch.Petname} уже есть в списке.";
+                string existingStatusText = Loc.F("Контакт {0} уже есть в списке.", MainWindowPresentation.ContactTitle(existingMatch));
                 if (!string.IsNullOrWhiteSpace(existingAttachStatus))
                 {
                     existingStatusText = $"{existingStatusText}\n{existingAttachStatus}";
@@ -61,7 +61,7 @@ public sealed partial class MainWindow
             }
 
             ContactSnapshot contact = rustBridge.AddContactFromPayload(payload, petname);
-            string statusText = $"Контакт {contact.Petname} импортирован в список контактов. Подтвердите его вручную, если хотите закрепить проверку.";
+            string statusText = Loc.F("Контакт {0} импортирован в список контактов. Подтвердите его вручную, если хотите закрепить проверку.", MainWindowPresentation.ContactTitle(contact));
 
             contact = AttachCurrentDialogToContactIfAvailable(contact, out string? attachStatus);
             if (!string.IsNullOrWhiteSpace(attachStatus))
@@ -95,9 +95,9 @@ public sealed partial class MainWindow
                 bundle,
                 OmniJsonSerializerContext.Default.PrekeyBundleV1);
             string remoteStatus = currentChatSecuritySummary?.HasRemotePrekeyBundle == true
-                ? "Статус: ключи уже согласованы."
-                : "Статус: обмен ключами выполняется автоматически.";
-            PrekeyBundleStatusTextBlock.Text = $"Ваш пакет готов к отправке. {remoteStatus}";
+                ? Loc.T("Статус: ключи уже согласованы.")
+                : Loc.T("Статус: обмен ключами выполняется автоматически.");
+            PrekeyBundleStatusTextBlock.Text = Loc.F("Ваш пакет готов к отправке. {0}", remoteStatus);
             UpdateControlStates();
         }
         catch (Exception ex)
@@ -114,7 +114,7 @@ public sealed partial class MainWindow
         string payloadText = RemotePrekeyBundleTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(payloadText))
         {
-            PrekeyBundleStatusTextBlock.Text = "Для передачи ключей используйте автоматический статус соединения.";
+            PrekeyBundleStatusTextBlock.Text = Loc.T("Для передачи ключей используйте автоматический статус соединения.");
             return;
         }
 
@@ -123,12 +123,12 @@ public sealed partial class MainWindow
             PrekeyBundleV1? bundle = JsonSerializer.Deserialize(payloadText, OmniJsonSerializerContext.Default.PrekeyBundleV1);
             if (bundle is null)
             {
-                PrekeyBundleStatusTextBlock.Text = "Не удалось разобрать пакет.";
+                PrekeyBundleStatusTextBlock.Text = Loc.T("Не удалось разобрать пакет.");
                 return;
             }
 
             rustBridge.StoreRemotePrekeyBundle(bundle);
-            PrekeyBundleStatusTextBlock.Text = "Защищённая связь готова — можно писать.";
+            PrekeyBundleStatusTextBlock.Text = Loc.T("Защищённая связь готова — можно писать.");
             RefreshChatHeaderSummary();
             UpdateControlStates();
         }
@@ -172,9 +172,15 @@ public sealed partial class MainWindow
     }
 
     private void OnContactsAddToggleClicked(object sender, RoutedEventArgs e)
-        => ApplyContactsWorkspaceMode(currentContactsWorkspaceMode == ContactsWorkspaceMode.Add
-            ? ContactsWorkspaceMode.Directory
-            : ContactsWorkspaceMode.Add);
+    {
+        bool opening = currentContactsWorkspaceMode != ContactsWorkspaceMode.Add;
+        ApplyContactsWorkspaceMode(opening ? ContactsWorkspaceMode.Add : ContactsWorkspaceMode.Directory);
+        // From the keys the page is where the next keys go: onto its first step, «Создать».
+        if (opening && sender is Button { FocusState: FocusState.Keyboard })
+        {
+            DispatcherQueue.TryEnqueue(() => GenerateMeshInviteButton.Focus(FocusState.Keyboard));
+        }
+    }
 
     private void OnContactsFilterModeClicked(object sender, RoutedEventArgs e)
     {
@@ -201,14 +207,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
         string petname = RenameContactTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(petname))
         {
-            ContactManagementStatusTextBlock.Text = "Введите новое имя.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Введите новое имя.");
             return;
         }
 
@@ -216,7 +222,7 @@ public sealed partial class MainWindow
         {
             ContactSnapshot contact = rustBridge.RenameContact(windowState.SelectedContactId, petname);
             windowState.SelectedContactRevision = null;
-            ContactManagementStatusTextBlock.Text = $"Контакт переименован: {contact.Petname}.";
+            ContactManagementStatusTextBlock.Text = Loc.F("Контакт переименован: {0}.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshChatsList(true, windowState.CurrentPeerKey);
         }
@@ -230,7 +236,7 @@ public sealed partial class MainWindow
     {
         if (selectedContactCard is null || sender is not FrameworkElement element)
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -241,14 +247,14 @@ public sealed partial class MainWindow
         bool isIncomingPendingRequest = relationshipState == "pending" && pendingRequestDirection == "incoming";
         if (relationshipState == "declined" || isIncomingPendingRequest)
         {
-            MenuFlyoutItem approveItem = CreateContactActionMenuItem("Принять", "ContactActionApproveMenuItem");
+            MenuFlyoutItem approveItem = CreateContactActionMenuItem(Loc.T("Принять"), "ContactActionApproveMenuItem");
             approveItem.Click += OnApproveContactClicked;
             contactActionsFlyout.Items.Add(approveItem);
         }
 
         if (relationshipState == "approved" || isIncomingPendingRequest)
         {
-            MenuFlyoutItem declineItem = CreateContactActionMenuItem("Отклонить", "ContactActionDeclineMenuItem");
+            MenuFlyoutItem declineItem = CreateContactActionMenuItem(Loc.T("Отклонить"), "ContactActionDeclineMenuItem");
             declineItem.Click += OnDeclineContactClicked;
             contactActionsFlyout.Items.Add(declineItem);
         }
@@ -259,8 +265,8 @@ public sealed partial class MainWindow
             // through our node. Off by default, revocable. See friend-proxy-by-consent.md.
             MenuFlyoutItem relayConsentItem = CreateContactActionMenuItem(
                 selectedContactCard.Contact.FriendRelayConsent
-                    ? "Запретить маршрут через меня"
-                    : "Разрешить маршрут через меня",
+                    ? Loc.T("Запретить маршрут через меня")
+                    : Loc.T("Разрешить маршрут через меня"),
                 selectedContactCard.Contact.FriendRelayConsent
                     ? "ContactActionRevokeFriendRelayMenuItem"
                     : "ContactActionAllowFriendRelayMenuItem");
@@ -268,9 +274,19 @@ public sealed partial class MainWindow
                 ? OnRevokeFriendRelayConsentClicked
                 : OnAllowFriendRelayConsentClicked;
             contactActionsFlyout.Items.Add(relayConsentItem);
+
+            // The proxy through a contact's device: both directions live in the «Прокси» section,
+            // opened on this contact's devices.
+            if (proxyFeatureEnabled)
+            {
+                string proxyContactId = selectedContactCard.Contact.ContactId;
+                MenuFlyoutItem proxyItem = CreateContactActionMenuItem(Loc.T("Прокси через устройство контакта…"), "ContactActionProxyMenuItem");
+                proxyItem.Click += (_, _) => OpenProxySection(proxyContactId);
+                contactActionsFlyout.Items.Add(proxyItem);
+            }
         }
 
-        MenuFlyoutItem forgetItem = CreateContactActionMenuItem("Забыть", "ContactActionForgetMenuItem");
+        MenuFlyoutItem forgetItem = CreateContactActionMenuItem(Loc.T("Забыть"), "ContactActionForgetMenuItem");
         forgetItem.Click += OnForgetContactClicked;
         contactActionsFlyout.Items.Add(forgetItem);
 
@@ -281,7 +297,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -299,7 +315,7 @@ public sealed partial class MainWindow
                 // Approval can race the transport projection; the contact refresh below will catch up.
             }
             windowState.SelectedContactRevision = null;
-            ContactManagementStatusTextBlock.Text = $"Контакт {contact.Petname} принят.";
+            ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} принят.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshSelectedContactCard();
             RefreshChatsList(true, chatTarget?.DialogKey ?? windowState.CurrentPeerKey);
@@ -331,7 +347,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -340,8 +356,8 @@ public sealed partial class MainWindow
             ContactSnapshot contact = rustBridge.SetContactFriendRelayConsent(windowState.SelectedContactId, consent);
             windowState.SelectedContactRevision = null;
             ContactManagementStatusTextBlock.Text = consent
-                ? $"Контакту {contact.Petname} разрешён маршрут через этот узел."
-                : $"Контакту {contact.Petname} запрещён маршрут через этот узел.";
+                ? Loc.F("Контакту {0} разрешён маршрут через этот узел.", MainWindowPresentation.ContactTitle(contact))
+                : Loc.F("Контакту {0} запрещён маршрут через этот узел.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshSelectedContactCard();
             UpdateControlStates();
@@ -356,7 +372,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -364,7 +380,7 @@ public sealed partial class MainWindow
         {
             ContactSnapshot contact = rustBridge.DeclineContact(windowState.SelectedContactId);
             windowState.SelectedContactRevision = null;
-            ContactManagementStatusTextBlock.Text = $"Контакт {contact.Petname} отклонён.";
+            ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} отклонён.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshSelectedContactCard();
             RefreshChatsList(true, windowState.CurrentPeerKey);
@@ -381,11 +397,11 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
-        if (!await ConfirmForgetContactAsync(selectedContactCard?.Contact.Petname))
+        if (!await ConfirmForgetContactAsync(selectedContactCard is { } card ? MainWindowPresentation.ContactTitle(card.Contact) : null))
         {
             return;
         }
@@ -402,7 +418,7 @@ public sealed partial class MainWindow
             windowState.SelectedContactRevision = null;
             windowState.SelectedContactId = null;
             selectedContactCard = null;
-            ContactManagementStatusTextBlock.Text = $"Контакт {contact.Petname} удалён из памяти.";
+            ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} удалён из памяти.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true);
             RefreshSelectedContactCard();
             RefreshChatHeaderSummary();
@@ -423,18 +439,18 @@ public sealed partial class MainWindow
     /// went at one click from the chat's «⋯» and from the card (seen 2026-10-11).
     private async Task<bool> ConfirmForgetContactAsync(string? name)
     {
-        string who = string.IsNullOrWhiteSpace(name) ? "контакт" : $"«{name}»";
+        string who = string.IsNullOrWhiteSpace(name) ? Loc.T("контакт") : $"«{name}»";
         ContentDialog dialog = new()
         {
-            Title = $"Забыть {who}?",
+            Title = Loc.F("Забыть {0}?", who),
             Content = new TextBlock
             {
-                Text = "Контакт и вся переписка с ним удалятся с этого устройства и с других ваших устройств. "
-                    + "Чтобы снова переписываться, нужно будет заново добавить друг друга.",
+                Text = Loc.T("Контакт и вся переписка с ним удалятся с этого устройства и с других ваших устройств. ")
+                    + Loc.T("Чтобы снова переписываться, нужно будет заново добавить друг друга."),
                 TextWrapping = TextWrapping.WrapWholeWords,
             },
-            PrimaryButtonText = "Забыть и удалить переписку",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Забыть и удалить переписку"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -454,7 +470,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -462,7 +478,7 @@ public sealed partial class MainWindow
         {
             ContactSnapshot contact = rustBridge.BlockContact(windowState.SelectedContactId);
             windowState.SelectedContactRevision = null;
-            ContactManagementStatusTextBlock.Text = $"Контакт {contact.Petname} заблокирован.";
+            ContactManagementStatusTextBlock.Text = Loc.F("Контакт {0} заблокирован.", MainWindowPresentation.ContactTitle(contact));
             RefreshContactsList(true, contact.ContactId);
             RefreshChatsList(true, windowState.CurrentPeerKey);
         }
@@ -476,7 +492,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -513,12 +529,12 @@ public sealed partial class MainWindow
                     ContactsSectionRoot.Visibility = Visibility.Collapsed;
                     SettingsSectionRoot.Visibility = Visibility.Collapsed;
                     DiagnosticsSectionRoot.Visibility = Visibility.Collapsed;
-                    SetActionStatus($"Диалог для контакта {target.Title} привязан и открыт.");
+                    SetActionStatus(Loc.F("Диалог для контакта {0} привязан и открыт.", target.Title));
                     return;
                 }
                 catch (Exception attachEx)
                 {
-                    ContactManagementStatusTextBlock.Text = $"Не удалось привязать диалог к контакту: {NormalizeUserError(attachEx)}";
+                    ContactManagementStatusTextBlock.Text = Loc.F("Не удалось привязать диалог к контакту: {0}", NormalizeUserError(attachEx));
                     return;
                 }
             }
@@ -531,14 +547,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
         string payloadText = VerifyContactPayloadTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(payloadText))
         {
-            ContactManagementStatusTextBlock.Text = "Вставьте данные для проверки контакта.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Вставьте данные для проверки контакта.");
             return;
         }
 
@@ -552,7 +568,7 @@ public sealed partial class MainWindow
 
             selectedContactCard = rustBridge.ConfirmContactVerification(windowState.SelectedContactId, payload!, "manual_compare");
             windowState.SelectedContactRevision = null;
-            ContactManagementStatusTextBlock.Text = "Ключи совпали — контакт сверен.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Ключи совпали — контакт сверен.");
             VerifyContactPayloadTextBox.Text = string.Empty;
             ManualVerificationPanel.Visibility = Visibility.Collapsed;
             RenderSelectedContactCard();
@@ -594,18 +610,18 @@ public sealed partial class MainWindow
                         ContactsSectionRoot.Visibility = Visibility.Collapsed;
                         SettingsSectionRoot.Visibility = Visibility.Collapsed;
                         DiagnosticsSectionRoot.Visibility = Visibility.Collapsed;
-                        SetActionStatus($"Диалог для контакта {target.Title} привязан и открыт.");
+                        SetActionStatus(Loc.F("Диалог для контакта {0} привязан и открыт.", target.Title));
                         return;
                     }
                     catch (Exception retryEx)
                     {
                         ContactManagementStatusTextBlock.Text =
-                            $"Не удалось привязать диалог к контакту: {NormalizeUserError(retryEx)}";
+                            Loc.F("Не удалось привязать диалог к контакту: {0}", NormalizeUserError(retryEx));
                         return;
                     }
                 }
 
-                ContactManagementStatusTextBlock.Text = $"Не удалось открыть чат после проверки: {errorText}";
+                ContactManagementStatusTextBlock.Text = Loc.F("Не удалось открыть чат после проверки: {0}", errorText);
             }
         }
         catch (Exception ex)
@@ -619,14 +635,14 @@ public sealed partial class MainWindow
         string? currentDialogKey = GetAttachableCurrentDialogKey();
         if (string.IsNullOrWhiteSpace(currentDialogKey))
         {
-            ContactsStatusTextBlock.Text = "Сначала подключитесь к узлу или выберите диалог.";
+            ContactsStatusTextBlock.Text = Loc.T("Сначала подключитесь к узлу или выберите диалог.");
             return;
         }
 
         string petname = QuickAddContactPetnameTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(petname))
         {
-            ContactsStatusTextBlock.Text = "Как назвать контакт?";
+            ContactsStatusTextBlock.Text = Loc.T("Как назвать контакт?");
             return;
         }
 
@@ -634,7 +650,7 @@ public sealed partial class MainWindow
         {
             ContactSnapshot contact = rustBridge.QuickAddContactFromDialog(currentDialogKey, petname);
             QuickAddContactPetnameTextBox.Text = string.Empty;
-            ContactsStatusTextBlock.Text = $"Контакт {contact.Petname} сохранён в списке контактов.";
+            ContactsStatusTextBlock.Text = Loc.F("Контакт {0} сохранён в списке контактов.", MainWindowPresentation.ContactTitle(contact));
             windowState.SelectedContactRevision = null;
             windowState.SelectedContactId = contact.ContactId;
             ApplyContactsWorkspaceMode(ContactsWorkspaceMode.Directory);

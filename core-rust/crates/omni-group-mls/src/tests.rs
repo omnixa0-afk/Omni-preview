@@ -604,3 +604,44 @@ fn a_member_from_before_chains_puts_its_chain_in() {
     assert!(laptop.checked().refresh_own_card(GID).unwrap().is_none(), "once is enough");
     assert!(phone.checked().remove_members(GID, std::slice::from_ref(&laptop.card.member_pub)).is_ok(), "proven now");
 }
+
+/// A member that was away gets the backlog at once, over several connections: in any order. What came
+/// more than five places late was dropped for good («Generation is too old»; stand, 2026-12-22).
+#[test]
+fn a_backlog_opens_in_any_order() {
+    let g = group_of(&["alice", "bob"]);
+    let mut backlog: Vec<(String, Vec<u8>)> =
+        (0..100).map(|i| (format!("line {i}"), g[0].engine().encrypt(GID, format!("line {i}").as_bytes()).unwrap().1)).collect();
+    backlog.reverse();
+    for (said, bytes) in &backlog {
+        assert_eq!(text(g[1].engine().receive(GID, bytes).unwrap()).1, *said);
+    }
+    // Negative half: the same line again does not open twice.
+    assert!(matches!(g[1].engine().receive(GID, &backlog[0].1).unwrap(), Inbound::Ignored(_)));
+}
+
+/// Most of what was said while a member was away may be gone (kept lines are limited): the first one that
+/// does come opens, however far ahead it is, and so does the reply.
+#[test]
+fn a_line_far_past_the_last_heard_one_opens() {
+    let g = group_of(&["alice", "bob"]);
+    for _ in 0..1_500 {
+        g[0].engine().encrypt(GID, b"lost").unwrap();
+    }
+    let (_, line) = g[0].engine().encrypt(GID, b"still here?").unwrap();
+    assert_eq!(text(g[1].engine().receive(GID, &line).unwrap()).1, "still here?");
+}
+
+/// A group made before the wider window gets it on its next step.
+#[test]
+fn an_old_group_takes_the_wider_window() {
+    let g = group_of(&["alice", "bob"]);
+    {
+        let engine = g[1].engine();
+        let mut group = engine.load(GID).unwrap();
+        group.set_configuration(engine.provider.storage(), &MlsGroupJoinConfig::builder().max_past_epochs(MAX_PAST_EPOCHS).build()).unwrap();
+    }
+    let lines: Vec<Vec<u8>> = (0..20).map(|_| g[0].engine().encrypt(GID, b"hi").unwrap().1).collect();
+    assert_eq!(text(g[1].engine().receive(GID, &lines[19]).unwrap()).1, "hi");
+    assert_eq!(text(g[1].engine().receive(GID, &lines[0]).unwrap()).1, "hi");
+}

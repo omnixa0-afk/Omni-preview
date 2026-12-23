@@ -1,8 +1,10 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Omni.Windows.App.Presentation;
 
 namespace Omni.Windows.App;
 
@@ -18,6 +20,64 @@ public sealed partial class MainWindow
 
     private const string RemoteAccessModeAsk = "ask";
     private const string RemoteAccessModeUnattended = "unattended";
+    private const string RemoteAccessLevelLimited = "limited";
+    private const string RemoteAccessLevelFull = "full";
+
+    /// Under the level choice: what the chosen level lets the contact do here.
+    internal static string BuildRemoteAccessLevelHint(bool full) => full
+        ? Loc.T("Как будто вы сами за компьютером: и Omni на этом компьютере, и окна администратора — после подтверждения в начале сеанса.")
+        : Loc.T("Без окон администратора и без Omni на этом компьютере: через него нельзя выдать себе больше прав.");
+
+    private void OnContactRemoteAccessLevelChanged(object sender, RoutedEventArgs e)
+    {
+        if (suppressRemoteAccessEvents || selectedContactCard is null || !ContactRemoteAccessToggle.IsOn)
+        {
+            return;
+        }
+
+        if (ContactRemoteAccessFullRadio.IsChecked == true)
+        {
+            _ = RaiseRemoteAccessToFullAsync(selectedContactCard.Contact.ContactId);
+            return;
+        }
+
+        ApplyRemoteAccessLevel(selectedContactCard.Contact.ContactId, RemoteAccessLevelLimited);
+    }
+
+    /// Full access is for the owner at this computer: the system's elevation prompt confirms it
+    /// (docs/decisions/remote-control-v2.md §1). Declined or failed, nothing changes.
+    private async Task RaiseRemoteAccessToFullAsync(string contactId)
+    {
+        ContactManagementStatusTextBlock.Text = Loc.T("Подтвердите полный доступ в окне Windows.");
+        Core.ElevationConsent.Answer answer = await Core.ElevationConsent.AskAsync();
+        if (answer == Core.ElevationConsent.Answer.Confirmed && selectedContactCard?.Contact.ContactId == contactId)
+        {
+            ApplyRemoteAccessLevel(contactId, RemoteAccessLevelFull);
+            return;
+        }
+
+        ContactManagementStatusTextBlock.Text = answer == Core.ElevationConsent.Answer.Declined
+            ? Loc.T("Полный доступ не включён: подтверждение отменено.")
+            : Loc.T("Полный доступ не включён: Windows не подтвердила права администратора.");
+        RenderSelectedContactRemoteAccess();
+    }
+
+    private void ApplyRemoteAccessLevel(string contactId, string level)
+    {
+        try
+        {
+            rustBridge.SetContactRemoteAccessLevel(contactId, level);
+            ContactManagementStatusTextBlock.Text = level == RemoteAccessLevelFull
+                ? Loc.T("Полный доступ включён.")
+                : Loc.T("Доступ ограничен.");
+        }
+        catch (Exception ex)
+        {
+            ContactManagementStatusTextBlock.Text = Loc.F("Не удалось изменить доступ: {0}", NormalizeUserError(ex));
+        }
+
+        RenderSelectedContactRemoteAccess();
+    }
 
     private void RenderSelectedContactRemoteAccess()
     {
@@ -28,7 +88,7 @@ public sealed partial class MainWindow
 
         bool verified = string.Equals(selectedContactCard.TrustState, "verified", StringComparison.OrdinalIgnoreCase);
         string contactId = selectedContactCard.Contact.ContactId;
-        string name = selectedContactCard.Contact.Petname ?? "контакт";
+        string name = MainWindowPresentation.ContactTitle(selectedContactCard.Contact);
 
         Core.ContactRemoteAccessRecord? access = null;
         try
@@ -47,7 +107,7 @@ public sealed partial class MainWindow
         try
         {
             // The row names the setting; the switch and the hint under it say its state.
-            ContactRemoteAccessTitleTextBlock.Text = "Удалённый доступ к этому компьютеру";
+            ContactRemoteAccessTitleTextBlock.Text = Loc.T("Удалённый доступ к этому компьютеру");
             // An unverified contact cannot be granted — an unverified key could be an impostor's. A
             // grant already in place stays visible so it can be turned off.
             ContactRemoteAccessToggle.IsEnabled = verified || granted;
@@ -55,9 +115,12 @@ public sealed partial class MainWindow
             ContactRemoteAccessModePanel.Visibility = granted ? Visibility.Visible : Visibility.Collapsed;
             ContactRemoteAccessAskRadio.IsChecked = grantedMode != RemoteAccessModeUnattended;
             ContactRemoteAccessUnattendedRadio.IsChecked = grantedMode == RemoteAccessModeUnattended;
+            bool full = access?.GrantedLevel == RemoteAccessLevelFull;
+            ContactRemoteAccessLimitedRadio.IsChecked = !full;
+            ContactRemoteAccessFullRadio.IsChecked = full;
+            ContactRemoteAccessLevelHintTextBlock.Text = BuildRemoteAccessLevelHint(full);
             ContactRemoteAccessHintTextBlock.Text = BuildRemoteAccessHint(verified, access, name);
-            bool online = selectedContactCard.Contact.RemoteAccountId is { } account && CurrentlyLinkedAccountIds().Contains(account);
-            string? received = BuildRemoteAccessReceivedText(name, access?.ReceivedMode, online);
+            string? received = BuildRemoteAccessReceivedText(name, access?.Received);
             ContactRemoteAccessReceivedTextBlock.Text = received ?? string.Empty;
             ContactRemoteAccessReceivedTextBlock.Visibility = received is null ? Visibility.Collapsed : Visibility.Visible;
             string? lastSession = BuildLastSessionText(access?.LastSessionAtUnixMs, DateTimeOffset.Now);
@@ -72,39 +135,47 @@ public sealed partial class MainWindow
         RenderRemoteControlAffordance(StartSelectedContactRemoteControlButton, selectedContactCard.Contact);
     }
 
-    internal static string BuildRemoteAccessHint(bool verified, Core.ContactRemoteAccessRecord? access, string name = "контакт")
+    internal static string BuildRemoteAccessHint(bool verified, Core.ContactRemoteAccessRecord? access, string? name = null)
     {
         if (!verified && (access?.GrantedMode is null))
         {
-            return "Чтобы разрешить управление, сначала проверьте контакт в разделе «Безопасность».";
+            return Loc.T("Чтобы разрешить управление, сначала проверьте контакт в разделе «Безопасность».");
         }
 
         if (access?.GrantedMode == RemoteAccessModeUnattended)
         {
-            return "Контакт может подключиться без вопроса, в том числе когда вас нет рядом.";
+            return Loc.T("Контакт может подключиться без вопроса, в том числе когда вас нет рядом.");
         }
 
         if (access?.GrantedMode == RemoteAccessModeAsk)
         {
-            return "Каждое подключение нужно будет подтвердить на этом компьютере.";
+            return Loc.T("Каждое подключение нужно будет подтвердить на этом компьютере.");
         }
 
-        return $"Выключено: «{name}» не может управлять этим компьютером.";
+        return Loc.F("Выключено: «{0}» не может управлять этим компьютером.", name ?? Loc.T("контакт"));
     }
 
-    /// The other direction: this contact lets us control ITS computer. Null when it does not.
-    internal static string? BuildRemoteAccessReceivedText(string name, string? receivedMode, bool online)
+    /// The other direction: this contact lets us control ITS computers. Null when it does not.
+    internal static string? BuildRemoteAccessReceivedText(string name, IReadOnlyList<Core.RemoteComputer>? computers)
     {
-        if (receivedMode is null)
+        if (computers is not { Count: > 0 })
         {
             return null;
         }
 
-        string how = receivedMode == RemoteAccessModeUnattended ? "без вопроса" : "с подтверждением каждый раз";
-        string now = online
-            ? "Нажмите «Управлять компьютером», чтобы подключиться."
-            : "Сейчас он не в сети — подключиться можно, когда появится.";
-        return $"«{name}» разрешил вам управлять своим компьютером ({how}). {now}";
+        static string How(Core.RemoteComputer computer) =>
+            computer.Mode == RemoteAccessModeUnattended ? Loc.T("без вопроса") : Loc.T("с подтверждением каждый раз");
+        if (computers.Count > 1)
+        {
+            return Loc.F("«{0}» разрешил вам управлять компьютерами: {1}.", name,
+                string.Join(", ", computers.Select(computer => $"{computer.Name} ({How(computer)})")));
+        }
+
+        string how = How(computers[0]);
+        string now = computers[0].Reachable
+            ? Loc.T("Нажмите «Управлять компьютером», чтобы подключиться.")
+            : Loc.T("Сейчас он не в сети — подключиться можно, когда появится.");
+        return Loc.F("«{0}» разрешил вам управлять своим компьютером ({1}). {2}", name, how, now);
     }
 
     /// «Последний сеанс: сегодня в 14:02» — either direction. Null when there was none.
@@ -117,9 +188,9 @@ public sealed partial class MainWindow
 
         DateTimeOffset at = DateTimeOffset.FromUnixTimeMilliseconds(ms).ToOffset(now.Offset);
         string when = at.Date == now.Date
-            ? $"сегодня в {at:HH:mm}"
-            : at.Date == now.Date.AddDays(-1) ? $"вчера в {at:HH:mm}" : $"{at:dd.MM.yyyy} в {at:HH:mm}";
-        return $"Последний сеанс: {when}";
+            ? Loc.F("сегодня в {0:HH:mm}", at)
+            : at.Date == now.Date.AddDays(-1) ? Loc.F("вчера в {0:HH:mm}", at) : Loc.F("{0:dd.MM.yyyy} в {1:HH:mm}", at, at);
+        return Loc.F("Последний сеанс: {0}", when);
     }
 
     private void OnContactRemoteAccessToggled(object sender, RoutedEventArgs e)
@@ -168,7 +239,7 @@ public sealed partial class MainWindow
 
         string contactId = selectedContactCard.Contact.ContactId;
         bool unattended = mode == RemoteAccessModeUnattended;
-        RemoteAccessWarning warning = BuildRemoteAccessWarning(selectedContactCard.Contact.Petname ?? "контакт", unattended);
+        RemoteAccessWarning warning = BuildRemoteAccessWarning(MainWindowPresentation.ContactTitle(selectedContactCard.Contact), unattended);
         var body = new StackPanel { Spacing = 8 };
         foreach (string paragraph in warning.Paragraphs)
         {
@@ -179,8 +250,8 @@ public sealed partial class MainWindow
         {
             Title = warning.Title,
             Content = body,
-            PrimaryButtonText = "Разрешить",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Разрешить"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -221,17 +292,17 @@ public sealed partial class MainWindow
     {
         var paragraphs = new List<string>
         {
-            $"«{name}» сможет видеть весь экран этого компьютера и управлять мышью и клавиатурой — всё, что здесь открыто.",
-            "Не сможет: экран блокировки и окна, запущенные от администратора, — Windows не отдаёт их чужому вводу.",
+            Loc.F("«{0}» сможет видеть весь экран этого компьютера и управлять мышью и клавиатурой — всё, что здесь открыто.", name),
+            Loc.T("Сначала доступ ограниченный: окна, запущенные от администратора, и сам Omni на этом компьютере ему недоступны. Полный доступ включается отдельно, с подтверждением Windows. Экран блокировки недоступен в любом случае."),
             unattended
-                ? "Подключение начнётся без вопроса. Пока идёт сеанс, поверх всех окон будет плашка «Остановить»."
-                : "Каждое подключение нужно будет подтвердить здесь. Пока идёт сеанс, поверх всех окон будет плашка «Остановить».",
-            "Отключить можно в любой момент — здесь же или в Настройках («Отозвать у всех»).",
+                ? Loc.T("Подключение начнётся без вопроса. Пока идёт сеанс, поверх всех окон будет плашка «Остановить».")
+                : Loc.T("Каждое подключение нужно будет подтвердить здесь. Пока идёт сеанс, поверх всех окон будет плашка «Остановить»."),
+            Loc.T("Отключить можно в любой момент — здесь же или в Настройках («Отозвать у всех»)."),
         };
         return new RemoteAccessWarning(
-            unattended ? $"Разрешить «{name}» подключаться без вопроса?" : $"Разрешить «{name}» управлять этим компьютером?",
+            unattended ? Loc.F("Разрешить «{0}» подключаться без вопроса?", name) : Loc.F("Разрешить «{0}» управлять этим компьютером?", name),
             paragraphs,
-            unattended ? $"Я понимаю, что «{name}» сможет подключиться, когда меня нет рядом" : null);
+            unattended ? Loc.F("Я понимаю, что «{0}» сможет подключиться, когда меня нет рядом", name) : null);
     }
 
     private void ApplyRemoteAccessGrant(string? mode)
@@ -245,16 +316,16 @@ public sealed partial class MainWindow
         {
             rustBridge.SetContactRemoteAccessGranted(selectedContactCard.Contact.ContactId, mode);
             ContactManagementStatusTextBlock.Text = mode is null
-                ? "Удалённый доступ отключён."
-                : "Удалённый доступ разрешён.";
+                ? Loc.T("Удалённый доступ отключён.")
+                : Loc.T("Удалённый доступ разрешён.");
             if (mode is not null)
             {
-                _ = OfferBackgroundModeAfterGrantAsync(selectedContactCard.Contact.Petname ?? "контакт");
+                _ = OfferBackgroundModeAfterGrantAsync(MainWindowPresentation.ContactTitle(selectedContactCard.Contact));
             }
         }
         catch (Exception ex)
         {
-            ContactManagementStatusTextBlock.Text = $"Не удалось изменить удалённый доступ: {NormalizeUserError(ex)}";
+            ContactManagementStatusTextBlock.Text = Loc.F("Не удалось изменить удалённый доступ: {0}", NormalizeUserError(ex));
         }
 
         RenderSelectedContactRemoteAccess();

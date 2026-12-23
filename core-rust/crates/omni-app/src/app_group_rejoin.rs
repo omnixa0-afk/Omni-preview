@@ -244,11 +244,7 @@ pub(crate) fn group_rejoin_round(storage: &Storage, transport: &crate::Transport
             let Some(dialog_key) = crate::reachable_session_dialog(storage, transport, account_id) else {
                 continue;
             };
-            let contact_name = if contact.petname.trim().is_empty() {
-                contact.public_display_name.clone().unwrap_or_default()
-            } else {
-                contact.petname.clone()
-            };
+            let contact_name = contact.shown_name().unwrap_or_default().to_string();
             let sent = device_join_request(storage, &group.group_id, &group.name, &dialog_key, &contact_name, now)
                 .and_then(|request| crate::app_groups::send_device_join(storage, transport, &dialog_key, &request));
             if let Err(error) = &sent {

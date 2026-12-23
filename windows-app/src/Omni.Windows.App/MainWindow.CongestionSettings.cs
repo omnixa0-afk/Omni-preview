@@ -136,7 +136,7 @@ public sealed partial class MainWindow
         if (currentCallInboxSnapshot?.CurrentCall is not null)
         {
             SettingsCongestionStatusTextBlock.Text =
-                $"{SettingsCongestionStatusTextBlock.Text} · применится после звонка";
+                Loc.F("{0} · применится после звонка", SettingsCongestionStatusTextBlock.Text);
             return;
         }
 
@@ -162,7 +162,7 @@ public sealed partial class MainWindow
                 if (outcome == "closed=0")
                 {
                     SettingsCongestionStatusTextBlock.Text =
-                        $"{SettingsCongestionStatusTextBlock.Text} · подействует на следующем соединении";
+                        Loc.F("{0} · подействует на следующем соединении", SettingsCongestionStatusTextBlock.Text);
                 }
 
                 RefreshTransportStatus();

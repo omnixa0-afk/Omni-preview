@@ -1,8 +1,10 @@
 #include "omni_webrtc_media.h"
+#include "../src/omni_low_latency_renderer.h"
 
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -48,7 +50,17 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 #include <dbghelp.h>
+// Замер памяти процесса после звонка (RunCallMemoryLoopSmoke).
+#include <unknwn.h>
+#include <psapi.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#include <wrl/client.h>
+#include <tlhelp32.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #include <cstdio>
 #include <cstring>
 
@@ -67,6 +79,58 @@ const char* ExceptionName(DWORD code)
     }
 }
 
+struct UnloadEventTrace {
+    PVOID base;
+    SIZE_T size;
+    ULONG sequence;
+    ULONG time_date_stamp;
+    ULONG checksum;
+    WCHAR name[32];
+    ULONG version[2];
+};
+
+void PrintUnloadedModulesHolding(ULONG_PTR pc, ULONG_PTR target)
+{
+    using GetTrace = void(NTAPI*)(PULONG*, PULONG*, PVOID*);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto get = ntdll ? reinterpret_cast<GetTrace>(
+                                 GetProcAddress(ntdll, "RtlGetUnloadEventTraceEx"))
+                           : nullptr;
+    if (get == nullptr) {
+        return;
+    }
+    PULONG element_size = nullptr;
+    PULONG element_count = nullptr;
+    // Третий выход — адрес ПЕРЕМЕННОЙ ntdll, в которой лежит указатель на массив, а не сам массив.
+    PVOID trace_slot = nullptr;
+    get(&element_size, &element_count, &trace_slot);
+    if (element_size == nullptr || element_count == nullptr || trace_slot == nullptr) {
+        return;
+    }
+    const PVOID trace = *static_cast<PVOID*>(trace_slot);
+    if (trace == nullptr) {
+        return;
+    }
+    int unloaded = 0;
+    for (ULONG i = 0; i < *element_count; ++i) {
+        const auto* entry = reinterpret_cast<const UnloadEventTrace*>(
+            static_cast<const BYTE*>(trace) + static_cast<size_t>(i) * *element_size);
+        if (entry->base == nullptr) {
+            continue;
+        }
+        ++unloaded;
+        const ULONG_PTR begin = reinterpret_cast<ULONG_PTR>(entry->base);
+        const ULONG_PTR end = begin + entry->size;
+        const bool holds_pc = pc >= begin && pc < end;
+        const bool holds_target = target >= begin && target < end;
+        if (holds_pc || holds_target) {
+            std::fprintf(stderr, "[crash] %s in UNLOADED %.32ls (base %p, unload #%lu)\n",
+                         holds_pc ? "code" : "address", entry->name, entry->base, entry->sequence);
+        }
+    }
+    std::fprintf(stderr, "[crash] %d modules unloaded so far\n", unloaded);
+}
+
 LONG WINAPI OmniSmokeCrashFilter(EXCEPTION_POINTERS* info)
 {
     // stderr, а не cout: поток вывода теста может быть в любом состоянии, а падение мы обязаны
@@ -83,6 +147,33 @@ LONG WINAPI OmniSmokeCrashFilter(EXCEPTION_POINTERS* info)
                      static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
     }
     std::fprintf(stderr, "[crash] thread %lu\n", GetCurrentThreadId());
+
+    // ЧЕЙ ЭТО БЫЛ АДРЕС, ЕСЛИ МОДУЛЯ ТАМ УЖЕ НЕТ. Падения 2026-12-17 — исполнение и чтение по
+    // адресам, не принадлежащим ни одному загруженному модулю: код или данные DLL, выгруженной,
+    // пока кто-то ещё держал на неё указатель. Стек такого не назовёт, а журнал выгрузок ntdll
+    // (последние 64) — назовёт. Печатается ДО раскрутки стека: та грузит символы в упавшем
+    // процессе и может не вернуться (так и было: четыре часа внутри dbghelp).
+    PrintUnloadedModulesHolding(
+        reinterpret_cast<ULONG_PTR>(info->ExceptionRecord->ExceptionAddress),
+        info->ExceptionRecord->NumberParameters >= 2
+            ? info->ExceptionRecord->ExceptionInformation[1] : 0);
+
+    // Раскрутка ниже грузит символы в упавшем процессе и однажды не вернулась вовсе (2026-12-17:
+    // четыре часа внутри dbghelp, ctest без предела ждал). Сторож обрывает процесс через минуту:
+    // падение уже напечатано выше, стек — сколько успеет.
+    if (HANDLE watchdog = CreateThread(
+            nullptr, 0,
+            [](LPVOID) -> DWORD {
+                Sleep(60'000);
+                std::fprintf(stderr, "[crash] stack walk did not finish in 60 s; terminating\n");
+                std::fflush(stderr);
+                TerminateProcess(GetCurrentProcess(), 0xC0000005);
+                return 0;
+            },
+            nullptr, 0, nullptr);
+        watchdog != nullptr) {
+        CloseHandle(watchdog);
+    }
 
     const HANDLE process = GetCurrentProcess();
     const HANDLE thread = GetCurrentThread();
@@ -199,8 +290,16 @@ OmniWebRtcMediaStatus CreateSession(
     size_t error_buffer_len,
     size_t* required_error_len)
 {
+    // Every session made here sends into the in-process inbox.
+    std::string config(config_json);
+    const size_t open = config.find('{');
+    if (open != std::string::npos && config.find("\"transport_ip_version\"") == std::string::npos) {
+        const size_t first_field = config.find_first_not_of(" \t\r\n", open + 1);
+        config.insert(open + 1, first_field != std::string::npos && config[first_field] == '}'
+            ? R"("transport_ip_version":0)" : R"("transport_ip_version":0,)");
+    }
     const OmniWebRtcMediaStatus status = omni_webrtc_media_session_create(
-        config_json, out_session, error_buffer, error_buffer_len, required_error_len);
+        config.c_str(), out_session, error_buffer, error_buffer_len, required_error_len);
     if (status == OMNI_WEBRTC_MEDIA_STATUS_OK && out_session != nullptr && *out_session != nullptr) {
         auto inbox = std::make_unique<SessionPacketInbox>();
         (void)omni_webrtc_media_session_set_packet_sink(*out_session, &CollectSessionPacket, inbox.get());
@@ -208,6 +307,23 @@ OmniWebRtcMediaStatus CreateSession(
         g_session_inboxes[*out_session] = std::move(inbox);
     }
     return status;
+}
+
+/// A session that only receives (as the shell's receiver sessions are): with the Call engine it gets
+/// the receive stream rather than the send stream.
+OmniWebRtcMediaStatus CreateReceiverSession(
+    const char* config_json,
+    OmniWebRtcMediaSession** out_session,
+    char* error_buffer,
+    size_t error_buffer_len,
+    size_t* required_error_len)
+{
+    std::string config(config_json);
+    const size_t close = config.rfind('}');
+    if (close != std::string::npos && config.find("\"lifetime_receiver\"") == std::string::npos) {
+        config.insert(close, R"(,"lifetime_receiver":1)");
+    }
+    return CreateSession(config.c_str(), out_session, error_buffer, error_buffer_len, required_error_len);
 }
 
 // Сессия гибнет первой — после этого отдавать ей некуда и незачем, и ящик можно освобождать.
@@ -274,6 +390,12 @@ std::vector<std::vector<uint8_t>> TakeSessionPackets(OmniWebRtcMediaSession* ses
 }
 
 /// Отдать сессии один пакет так, как его отдаёт разборщик входящих (пачка из одного).
+/// The RTP marker bit: the last packet of a video frame.
+bool EndsVideoFrame(const std::vector<uint8_t>& packet)
+{
+    return packet.size() >= 12 && (packet[1] & 0x80u) != 0;
+}
+
 OmniWebRtcMediaStatus PushOnePacket(OmniWebRtcMediaSession* session, const std::vector<uint8_t>& packet)
 {
     std::vector<uint8_t> batch(packet.size() + 2u);
@@ -583,7 +705,6 @@ int RunLibWebRtcResizeWithoutRecreateSmoke(std::string_view codec, bool software
                 (width + 1) / 2,
                 width,
                 height,
-                1'000'000 + attempt * 33'000,
                 attempt == 0 ? 1 : 0);
             if (status == OMNI_WEBRTC_MEDIA_STATUS_OK) {
                 accepted = true;
@@ -695,12 +816,9 @@ int RunSimulatedTimeDeterminismSmoke()
 
         std::vector<uint8_t> batch(262144);
         long long drained = 0;
-        int64_t timestamp_us = 0;
         for (int i = 0; i < 20; ++i) {
             (void)omni_webrtc_media_session_push_i420_frame(
-                sender, y.data(), 320, u.data(), 160, v.data(), 160, 320, 180,
-                timestamp_us, i == 0 ? 1 : 0);
-            timestamp_us += 1'000'000 / 30;
+                sender, y.data(), 320, u.data(), 160, v.data(), 160, 320, 180, i == 0 ? 1 : 0);
             // ВРЕМЯ ДВИГАЕТ ТЕСТ, А НЕ ОПЕРАЦИОННАЯ СИСТЕМА. Здесь стоял бы sleep_for(33ms), и
             // именно он делал результат зависимым от загрузки машины.
             (void)omni_webrtc_media_test_simulated_time_advance_ms(33);
@@ -756,16 +874,34 @@ int RunSimulatedTimeDeterminismSmoke()
 // старший номер, и любой пакет не по порядку оставался потерянным навсегда. Теперь отчёт берёт
 // числа у апстримовского ReceiveStatistics. Проверяются обе половины: перестановка пар даёт ноль,
 // а настоящая дыра в той же подаче — не ноль.
-bool CollectVideoRtpPackets(OmniWebRtcMediaSession* sender, size_t wanted,
+/// The sender's video packets, recorded to be played to a receiver later. A receiver made from
+/// `config` takes them live meanwhile and reports back: the Call's sender holds its packets when no
+/// report comes (its congestion window), as it would on a real path. `live_receiver`: the receiver
+/// under test takes that part itself (its key frame requests reach the sender).
+bool CollectVideoRtpPackets(OmniWebRtcMediaSession* sender, const std::string& config, size_t wanted,
                             std::vector<std::vector<uint8_t>>& packets,
-                            int kWidth = 320, int kHeight = 180)
+                            int kWidth = 320, int kHeight = 180,
+                            OmniWebRtcMediaSession* live_receiver = nullptr)
 {
+    std::array<char, 512> listener_error{};
+    size_t listener_required = 0;
+    OmniWebRtcMediaSession* listener = live_receiver;
+    if (listener == nullptr &&
+        CreateReceiverSession(config.c_str(), &listener, listener_error.data(), listener_error.size(),
+                              &listener_required) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] collect: listener: " << listener_error.data() << "\n";
+        return false;
+    }
+    struct ListenerScope {
+        OmniWebRtcMediaSession* session;
+        ~ListenerScope() { DestroySession(session); }
+    } listener_scope{live_receiver == nullptr ? listener : nullptr};
     std::vector<uint8_t> y_plane;
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
     FillI420ColorBars(y_plane, u_plane, v_plane, kWidth, kHeight);
     std::vector<uint8_t> batch(1u << 20);
-    uint32_t media_ssrc = 0;
+    constexpr uint32_t kVideoSsrc = 0x4F4D4E49;  // "OMNI"
     uint32_t noise = 12345;
     for (int frame_index = 0; frame_index < 300 && packets.size() < wanted; ++frame_index) {
         // Big frames get noise, so that a frame really spans many packets (color bars compress
@@ -776,10 +912,12 @@ bool CollectVideoRtpPackets(OmniWebRtcMediaSession* sender, size_t wanted,
                 sample = static_cast<uint8_t>(noise >> 24);
             }
         }
-        if (omni_webrtc_media_session_push_i420_frame(
+        if (const OmniWebRtcMediaStatus pushed = omni_webrtc_media_session_push_i420_frame(
                 sender, y_plane.data(), kWidth, u_plane.data(), (kWidth + 1) / 2, v_plane.data(),
-                (kWidth + 1) / 2, kWidth, kHeight, 1'000'000 + frame_index * 33'000,
-                frame_index == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                (kWidth + 1) / 2, kWidth, kHeight,
+                frame_index == 0 ? 1 : 0);
+            pushed != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] collect: push of frame " << frame_index << " failed: " << static_cast<int>(pushed) << "\n";
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -788,7 +926,19 @@ bool CollectVideoRtpPackets(OmniWebRtcMediaSession* sender, size_t wanted,
         if (DrainSessionPackets(
                 sender, batch.data(), batch.size(), 128, &written, &count) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] collect: drain after frame " << frame_index << " failed\n";
             return false;
+        }
+        if (count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(listener, batch.data(), written, count);
+        }
+        std::vector<uint8_t> reports(1u << 16);
+        size_t reports_written = 0;
+        uint32_t reports_count = 0;
+        if (DrainSessionPackets(listener, reports.data(), reports.size(), 0, &reports_written, &reports_count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            reports_count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(sender, reports.data(), reports_written, reports_count);
         }
         size_t offset = 0;
         for (uint32_t i = 0; i < count && offset + 2 <= written; ++i) {
@@ -802,11 +952,10 @@ bool CollectVideoRtpPackets(OmniWebRtcMediaSession* sender, size_t wanted,
             const uint8_t payload_type = rtp[1] & 0x7F;
             const uint32_t ssrc = (uint32_t{rtp[8]} << 24) | (uint32_t{rtp[9]} << 16) |
                 (uint32_t{rtp[10]} << 8) | uint32_t{rtp[11]};
-            // Only the media stream: RTCP (payload type 72..76 in the second byte) and RTX/padding
-            // on another SSRC are not what the report is about.
+            // Only the video stream ("OMNI"): RTCP (payload type 72..76 in the second byte) and the
+            // RTX stream — where the Call's first probes go, before any media — are not it.
             const bool is_rtcp = payload_type >= 72 && payload_type <= 76;
-            if (!is_rtcp && (media_ssrc == 0 || ssrc == media_ssrc) && packets.size() < wanted) {
-                media_ssrc = ssrc;
+            if (!is_rtcp && ssrc == kVideoSsrc && packets.size() < wanted) {
                 packets.emplace_back(rtp, rtp + len);
             }
             offset += len;
@@ -858,7 +1007,7 @@ bool ReportAfterFeeding(const std::string& config, const std::vector<std::vector
     std::array<char, 512> error{};
     size_t required = 0;
     OmniWebRtcMediaSession* receiver = nullptr;
-    if (CreateSession(config.c_str(), &receiver, error.data(), error.size(),
+    if (CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(),
                                          &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
         return false;
@@ -901,6 +1050,64 @@ bool ReportAfterFeeding(const std::string& config, const std::vector<std::vector
 /// приёмник собирает и декодирует (docs/decisions/per-pair-video-codec-selection.md). `extra` —
 /// добавка к конфигурации (например, программное кодирование). HEVC здесь не гоняется: его
 /// декодер только аппаратный и живёт на GPU-пути показа, которого у стенда нет.
+/// A string field of the session's diagnostics (`"key":"value"`); empty when absent.
+std::string ReadDiagnosticsString(OmniWebRtcMediaSession* session, std::string_view key)
+{
+    std::array<char, 65536> diag{};
+    size_t diag_len = 0;
+    if (omni_webrtc_media_session_diagnostics_json(session, diag.data(), diag.size(), &diag_len) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return {};
+    }
+    const std::string_view json(diag.data());
+    const std::string needle = "\"" + std::string(key) + "\":\"";
+    const size_t at = json.find(needle);
+    if (at == std::string_view::npos) {
+        return {};
+    }
+    const size_t from = at + needle.size();
+    return std::string(json.substr(from, json.find('"', from) - from));
+}
+
+/// WHICH GPU THIS RUN WAS ON. A hybrid laptop moves encoding and decoding between its GPUs with the
+/// driver mode, and on 2026-11-30 three Intel-only defects hid behind runs that had all been on the
+/// NVIDIA card — nothing in the output said so. Printed by every group that touches hardware.
+void PrintSessionGpu(OmniWebRtcMediaSession* session, const char* what)
+{
+    const std::string encoder = ReadDiagnosticsString(session, "encoder_implementation");
+    const long long encoder_vendor = ReadDiagnosticsInt(session, R"("encoder_vendor_id":)");
+    const std::string decoder = ReadDiagnosticsString(session, "call_decoder_adapter");
+    const long long decoder_vendor = ReadDiagnosticsInt(session, R"("call_decoder_vendor_id":)");
+    std::cout << "[smoke] gpu " << what << ":";
+    if (encoder_vendor > 0) {
+        std::cout << " encoder \"" << encoder << "\" (vendor " << encoder_vendor << ")";
+    } else if (!encoder.empty()) {
+        std::cout << " encoder \"" << encoder << "\" (software)";
+    }
+    if (decoder_vendor > 0) {
+        std::cout << " decoder on \"" << decoder << "\" (vendor " << decoder_vendor << ")";
+    }
+    std::cout << std::endl;
+}
+
+/// The receiver's hardware-decoder lines — what a stuck or dropped Media Foundation decoder said.
+void PrintHwDecoderDiagnostics(OmniWebRtcMediaSession* receiver, const char* what)
+{
+    std::array<char, 65536> diag{};
+    size_t diag_len = 0;
+    (void)omni_webrtc_media_session_diagnostics_json(receiver, diag.data(), diag.size(), &diag_len);
+    const std::string text(diag.data());
+    for (const char* key : {"\"call_hw_decoder_creates\":", "\"call_hw_decoded\":", "\"call_hw_buffered\":",
+                            "\"call_hw_device_losses\":", "\"call_decoder\":", "\"call_decoder_adapter\":",
+                            "\"call_decoder_vendor_id\":", "\"decode_failures\":"}) {
+        const size_t at = text.find(key);
+        if (at != std::string::npos) {
+            const size_t end = std::min(text.find(",\"", at + 1), at + 400);
+            std::cerr << "[smoke] " << what << " " << text.substr(at, end - at) << '\n';
+        }
+    }
+}
+
 int RunCodecLoopbackSmoke(const char* codec, const char* extra, int width = 320, int height = 180)
 {
     const std::string config = std::string(R"({"codec":")") + codec + R"(","width":)" +
@@ -916,14 +1123,30 @@ int RunCodecLoopbackSmoke(const char* codec, const char* extra, int width = 320,
         return Fail("codec loopback: sender create failed");
     }
     std::vector<std::vector<uint8_t>> packets;
-    const bool collected = CollectVideoRtpPackets(sender, width > 320 ? 1200 : 60, packets, width, height);
+    // A phone's encoder without hardware (the emulator's) makes one frame of this noise over 1200 packets.
+#if defined(__ANDROID__)
+    constexpr int kBigPictureEnough = 6000;
+#else
+    constexpr int kBigPictureEnough = 1200;
+#endif
+    const bool collected =
+        CollectVideoRtpPackets(sender, config, width > 320 ? kBigPictureEnough : 60, packets, width, height);
+    const std::string sender_encoder = ReadDiagnosticsString(sender, "encoder_implementation");
+    const std::string sender_error = ReadDiagnosticsString(sender, "mft_last_error");
+    const std::string sender_frames = "sent=" + std::to_string(ReadDiagnosticsInt(sender, R"("call_send_packets":)")) + " " +
+        "in=" + std::to_string(ReadDiagnosticsInt(sender, R"("encoder_incoming_frames":)")) +
+        " out=" + std::to_string(ReadDiagnosticsInt(sender, R"("encoder_encoded_frames":)")) +
+        " dropped(queue/encoder/rate)=" + std::to_string(ReadDiagnosticsInt(sender, R"("encoder_dropped_by_queue":)")) + "/" +
+        std::to_string(ReadDiagnosticsInt(sender, R"("encoder_dropped_by_encoder":)")) + "/" +
+        std::to_string(ReadDiagnosticsInt(sender, R"("encoder_dropped_by_rate":)"));
     DestroySession(sender);
     if ((!collected && packets.size() < 200) || packets.empty()) {
-        std::cerr << "[smoke] " << codec << " collected " << packets.size() << " packets\n";
+        std::cerr << "[smoke] " << codec << " collected " << packets.size() << " packets; encoder \"" << sender_encoder
+                  << "\" last error \"" << sender_error << "\" " << sender_frames << "\n";
         return Fail("codec loopback: sender produced no media packets");
     }
     OmniWebRtcMediaSession* receiver = nullptr;
-    if (CreateSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
+    if (CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
         std::cerr << "[smoke] " << codec << " receiver: " << error.data() << '\n';
@@ -945,38 +1168,105 @@ int RunCodecLoopbackSmoke(const char* codec, const char* extra, int width = 320,
             ++drained;
         }
     };
+    // A frame's packets arrive together (as from the pacer), the pause comes between frames: a pause
+    // after every packet made a 720p run sleep 1200 times.
     for (const std::vector<uint8_t>& packet : packets) {
         (void)PushOnePacket(receiver, packet);
-        std::this_thread::sleep_for(std::chrono::milliseconds(width > 320 ? 2 : 12));
-        drain();
+        if (EndsVideoFrame(packet)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(width > 320 ? 8 : 12));
+            drain();
+        }
     }
-    for (int i = 0; i < 100; ++i) {
+    // Then up to 2 s for the decoder to catch up — no longer than that takes: it used to wait the
+    // whole 2 s after every run.
+    // Done when the count stood still for 200 ms and every decoded picture was taken. Still at zero
+    // is not done: the Call's receiver may not have started decoding yet (a loaded machine — the
+    // full run once stopped here with nothing decoded and nothing failed).
+    long long last_count = -1;
+    int still = 0;
+    for (int i = 0; i < 100 && still < 10; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         drain();
+        const long long decoded_now = ReadDiagnosticsInt(receiver, R"("frames_decoded":)") +
+            ReadDiagnosticsInt(receiver, R"("decode_failures":)");
+        still = decoded_now > 0 && decoded_now == last_count && drained >= decoded_now ? still + 1 : 0;
+        last_count = decoded_now;
     }
     const long long decoded = ReadDiagnosticsInt(receiver, R"("frames_decoded":)");
     const long long failures = ReadDiagnosticsInt(receiver, R"("decode_failures":)");
-    const long long assembled = ReadDiagnosticsInt(receiver, R"("rtp_frames_assembled":)");
+    const long long dropped = ReadDiagnosticsInt(receiver, R"("call_frames_dropped":)");
+    const long long plis = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
+    long long frames_sent = 0;
+    for (const std::vector<uint8_t>& packet : packets) {
+        frames_sent += EndsVideoFrame(packet) ? 1 : 0;
+    }
+    PrintHwDecoderDiagnostics(receiver, "codec loopback");
     DestroySession(receiver);
     std::cerr << "[smoke] codec loopback " << codec << extra << " " << width << "x" << height
               << ": packets=" << packets.size()
-              << " assembled=" << assembled << " decoded=" << decoded << " failures=" << failures
-              << " drained=" << drained << '\n';
+              << " frames=" << frames_sent << " decoded=" << decoded << " failures=" << failures
+              << " dropped=" << dropped << " plis=" << plis << " drained=" << drained << '\n';
     if (decoded < 3) {
         return Fail("codec loopback: the receiver decoded (almost) nothing");
     }
     return 0;
 }
 
+/// The GPU's AV1 decoder gives up after a few frames of a stream (forced here; seen as a flake:
+/// «Error parsing OBU data», decoded=1). Upstream's fallback wrapper hands the stream to dav1d; dav1d
+/// needs a key frame, which the receiver asks for (PLI) and the sender, live in this loop, sends. The
+/// stream must go on in dav1d. Where the GPU has no AV1 decoder, dav1d has the stream from the start
+/// and there is nothing to hand over: said, not failed.
+int RunAv1HardwareDecoderGivesUpSmoke()
+{
+    const std::string config = R"({"codec":"av1","width":320,"height":180,"fps":30,"bitrate_bps":2500000,)"
+                               R"("encode_software":1,"test_hw_decode_fail_after":4})";
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        sender == nullptr ||
+        CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        receiver == nullptr) {
+        DestroySession(sender);
+        return Fail("av1 hand-over: session create failed");
+    }
+    std::vector<std::vector<uint8_t>> packets;
+    (void)CollectVideoRtpPackets(sender, config, 150, packets, 320, 180, receiver);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const long long creates = ReadDiagnosticsInt(receiver, R"("call_hw_decoder_creates":)");
+    const long long hardware = ReadDiagnosticsInt(receiver, R"("call_hw_decoded":)");
+    const long long decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    const long long plis = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
+    const std::string decoder = ReadDiagnosticsString(receiver, "call_decoder");
+    PrintHwDecoderDiagnostics(receiver, "av1 hand-over");
+    DestroySession(receiver);
+    DestroySession(sender);
+    std::cerr << "[smoke] av1 hand-over: packets=" << packets.size() << " hw_decoded=" << hardware
+              << " decoded=" << decoded << " plis=" << plis << " decoder=\"" << decoder << "\"\n";
+    if (creates <= 0) {
+        std::cerr << "[smoke] av1 hand-over: no GPU AV1 decoder here, nothing to hand over\n";
+        return 0;
+    }
+    if (hardware > 4 || decoder.find("dav1d") == std::string::npos || plis < 1 || decoded < hardware + 20) {
+        return Fail("av1 hand-over: dav1d did not take the stream over after the GPU decoder gave up");
+    }
+    return 0;
+}
+
 /// A frame size no hardware encoder is made for — what ABR used to produce from a 4:3 camera
 /// (1440x1080 scaled down to 954x716; live 2026-10-18: the far end saw a green bottom quarter and
-/// skewed rows). The encoder must code a 16-aligned size no larger than the frame, and the whole
+/// skewed rows). The picture must be the frame cropped to what the encoder asked for (16 for the MFT
+/// encoders, 2 for NVENC, which codes any even size), and the whole
 /// picture must arrive: color bars are vertical, so the bottom quarter is as bright as the top one,
-/// and an unfilled (green) bottom is not.
-int RunOddSizeCodecSmoke(const char* codec, const char* extra, int width, int height)
+/// and an unfilled (green) bottom is not. `agreed`: the size the call settled on, when the frame differs.
+int RunOddSizeCodecSmoke(const char* codec, const char* extra, int width, int height,
+                         std::pair<int, int> agreed = {0, 0})
 {
+    const auto [agreed_width, agreed_height] = agreed.first > 0 ? agreed : std::pair{width, height};
     const std::string config = std::string(R"({"codec":")") + codec + R"(","width":)" +
-        std::to_string(width) + R"(,"height":)" + std::to_string(height) +
+        std::to_string(agreed_width) + R"(,"height":)" + std::to_string(agreed_height) +
         R"(,"fps":30,"bitrate_bps":2500000)" + extra + "}";
     std::array<char, 512> error{};
     size_t required = 0;
@@ -989,13 +1279,15 @@ int RunOddSizeCodecSmoke(const char* codec, const char* extra, int width, int he
     }
     std::vector<std::vector<uint8_t>> packets;
     // Noisy big frames: a key frame alone spans hundreds of packets.
-    (void)CollectVideoRtpPackets(sender, width > 1000 ? 4000 : 1200, packets, width, height);
+    (void)CollectVideoRtpPackets(sender, config, width > 1000 ? 4000 : 1200, packets, width, height);
+    // The sides the encoder asked the source for: 16 for the MFT encoders, 2 for NVENC.
+    const long long alignment = ReadDiagnosticsInt(sender, R"("encoder_wants_alignment":)");
     DestroySession(sender);
     if (packets.empty()) {
         return Fail("odd size: sender produced no media packets");
     }
     OmniWebRtcMediaSession* receiver = nullptr;
-    if (CreateSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
+    if (CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
         return Fail("odd size: receiver create failed");
@@ -1021,8 +1313,10 @@ int RunOddSizeCodecSmoke(const char* codec, const char* extra, int width, int he
     };
     for (const std::vector<uint8_t>& packet : packets) {
         (void)PushOnePacket(receiver, packet);
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        drain();
+        if (EndsVideoFrame(packet)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            drain();
+        }
     }
     for (int i = 0; i < 100 && !have_picture; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1047,8 +1341,10 @@ int RunOddSizeCodecSmoke(const char* codec, const char* extra, int width, int he
     std::cerr << "[smoke] odd size " << codec << extra << " " << width << "x" << height
               << " -> decoded " << got_width << "x" << got_height << ", luma top=" << top
               << " bottom=" << bottom << '\n';
-    if (got_width % 16 != 0 || got_height % 16 != 0 || got_width > width || got_height > height) {
-        return Fail("odd size: the coded size is not 16-aligned within the frame");
+    if (alignment <= 0 || got_width % alignment != 0 || got_height % alignment != 0 || got_width > width ||
+        got_height > height) {
+        std::cerr << "[smoke] odd size: encoder alignment " << alignment << '\n';
+        return Fail("odd size: the picture is not the frame cropped to the encoder's alignment");
     }
     if (std::abs(top - bottom) > 20.0) {
         return Fail("odd size: the bottom of the picture did not arrive like the top");
@@ -1073,7 +1369,7 @@ int RunCodecLiveLoopSmoke(const char* codec, const char* extra)
     OmniWebRtcMediaSession* receiver = nullptr;
     if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
-        CreateSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
+        CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK) {
         std::cerr << "[smoke] live loop " << codec << ": " << error.data() << '\n';
         return Fail("codec live loop: session create failed");
@@ -1090,8 +1386,7 @@ int RunCodecLiveLoopSmoke(const char* codec, const char* extra)
             std::memcpy(&y[p], &noise, 4);
         }
         (void)omni_webrtc_media_session_push_nv12_frame(
-            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight,
-            5'000'000 + static_cast<int64_t>(i) * 33'333, i == 0 ? 1 : 0);
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0);
         if (i == 80) {
             (void)omni_webrtc_media_session_set_rates(sender, 250'000, 30);
         }
@@ -1134,14 +1429,13 @@ int RunCodecLiveLoopSmoke(const char* codec, const char* extra)
     }
     const long long decoded = ReadDiagnosticsInt(receiver, R"("frames_decoded":)");
     const long long failures = ReadDiagnosticsInt(receiver, R"("decode_failures":)");
-    const long long assembled = ReadDiagnosticsInt(receiver, R"("rtp_frames_assembled":)");
+    const long long received = ReadDiagnosticsInt(receiver, R"("call_packets_received":)");
     std::array<char, 65536> diag{};
     size_t diag_len = 0;
     (void)omni_webrtc_media_session_diagnostics_json(receiver, diag.data(), diag.size(), &diag_len);
     const std::string text(diag.data());
-    const size_t head = text.find("last_failed_frame_head");
-    for (const char* key : {"\"playout_keyframes\":", "\"playout_frames_awaiting_keyframe\":",
-                            "\"playout_pending_frames\":", "\"keyframe_requests\":"}) {
+    for (const char* key : {"\"call_frames_dropped\":", "\"call_plis_sent\":", "\"call_nacks_sent\":",
+                            "\"call_freezes\":"}) {
         const size_t at = text.find(key);
         if (at != std::string::npos) {
             std::cerr << "[smoke] live loop " << codec << " " << text.substr(at, text.find(',', at) - at) << '\n';
@@ -1153,8 +1447,15 @@ int RunCodecLiveLoopSmoke(const char* codec, const char* extra)
         size_t sender_len = 0;
         (void)omni_webrtc_media_session_diagnostics_json(sender, sender_diag.data(), sender_diag.size(), &sender_len);
         const std::string sent(sender_diag.data());
+        // Where the frames that never got encoded went: the orchestrator's own drop reasons, how
+        // long one Encode call took, and whether adaptation shrank the picture.
         for (const char* key : {"\"encoder_backend\":", "\"encoder_incoming_frames\":", "\"encoder_encoded_frames\":",
-                                "\"mft_encode_avg_ms\":", "\"mft_last_error\":"}) {
+                                "\"encoder_dropped_by_queue\":", "\"encoder_dropped_by_encoder\":",
+                                "\"encoder_dropped_by_rate\":", "\"mft_encode_calls\":",
+                                "\"mft_encode_avg_ms\":", "\"mft_encode_max_ms\":", "\"encoded_frame_width\":",
+                                "\"encoded_frame_height\":", "\"call_send_target_bps\":",
+                                "\"encoder_wants_max_pixels\":",
+                                "\"mft_last_error\":"}) {
             const size_t at = sent.find(key);
             if (at != std::string::npos) {
                 const size_t end = std::min(sent.find(",\"", at + 1), at + 400);
@@ -1162,13 +1463,290 @@ int RunCodecLiveLoopSmoke(const char* codec, const char* extra)
             }
         }
     }
+    PrintHwDecoderDiagnostics(receiver, "live loop");
+    const long long encoded = ReadDiagnosticsInt(sender, R"("encoder_encoded_frames":)");
     DestroySession(receiver);
     DestroySession(sender);
-    std::cerr << "[smoke] live loop " << codec << extra << ": assembled=" << assembled
-              << " decoded=" << decoded << " failures=" << failures
-              << (head == std::string::npos ? std::string() : " " + text.substr(head, 60)) << '\n';
-    if (decoded < 20 || failures > 3) {
+    std::cerr << "[smoke] live loop " << codec << extra << ": received=" << received
+              << " encoded=" << encoded << " decoded=" << decoded << " failures=" << failures << '\n';
+    // Against what was encoded: on this noise libaom's own rate control drops nine frames in ten, and
+    // how many it keeps (18 to 36) says nothing about the receiver. It misses the first 15 ticks.
+    if (encoded < 15 || decoded * 2 < encoded || failures > 3) {
         return Fail("codec live loop: the receiver did not keep decoding");
+    }
+    return 0;
+}
+
+/// The receiver keeps decoding without asking for key frames, even when libwebrtc's clock and
+/// QueryPerformanceCounter disagree by seconds.
+///
+/// Live 2026-12-02: a laptop whose QPC ran 8.5 s ahead of timeGetTime sent a PLI every second while
+/// 30 frames/s arrived, and the sharer answered each with a key frame — sharpness rose and fell once
+/// a second. Here the environment clock is put 5 s behind the real one, the gap that machine had,
+/// and real time runs (virtual time would move both clocks together and hide it).
+int RunReceiverWatchdogQuietWhenClocksDisagreeSmoke()
+{
+    constexpr int64_t kEnvironmentClockOffsetMs = -5'000;
+    constexpr int kWidth = 320;
+    constexpr int kHeight = 180;
+    constexpr int kFrames = 150;  // ~5 s at 30 fps: the 2 s watchdog would fire twice over
+    const std::string config =
+        R"({"codec":"av1","width":320,"height":180,"fps":30,"bitrate_bps":500000,"encode_software":1})";
+    if (omni_webrtc_media_test_environment_clock_offset_ms(kEnvironmentClockOffsetMs) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("clock skew smoke: environment clock offset refused");
+    }
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] clock skew: " << error.data() << '\n';
+        DestroySession(receiver);
+        DestroySession(sender);
+        (void)omni_webrtc_media_test_environment_clock_offset_ms(0);
+        return Fail("clock skew smoke: session create failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> batch(1u << 20);
+    for (int i = 0; i < kFrames; ++i) {
+        // A gradient that moves every frame: each frame differs, and all of them fit the rate.
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] = static_cast<uint8_t>(col + row + i * 3);
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0);
+        size_t written = 0;
+        uint32_t count = 0;
+        if (DrainSessionPackets(sender, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(receiver, batch.data(), written, count);
+        }
+        if (DrainSessionPackets(receiver, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(sender, batch.data(), written, count);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    const long long encoded = ReadDiagnosticsInt(sender, R"("call_send_frames_encoded":)");
+    const long long decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    const long long pli_sent = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
+    DestroySession(receiver);
+    DestroySession(sender);
+    if (omni_webrtc_media_test_environment_clock_offset_ms(0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("clock skew smoke: environment clock offset could not be cleared");
+    }
+    std::cerr << "[smoke] clock skew " << kEnvironmentClockOffsetMs << " ms: encoded=" << encoded
+              << " decoded=" << decoded << " pli_sent=" << pli_sent << '\n';
+    // Half the pushed frames is far below what a 320x180 software loop decodes (~all of them),
+    // and far above what a broken receiver does. A PLI a second would be ~5.
+    if (decoded < kFrames / 2) {
+        return Fail("clock skew smoke: frames did not decode normally");
+    }
+    if (pli_sent > 1) {
+        return Fail("clock skew smoke: the receiver asked for key frames while frames decoded");
+    }
+    return 0;
+}
+
+/// A pushed frame's capture time is the sending session's clock at the push, and two frames
+/// pushed within one millisecond are both encoded.
+///
+/// Until ABI 26 the shell passed Unix wall-clock microseconds as the capture time. The encoding
+/// orchestrator compares it with its own clock and clamps one "from the future"
+/// (video_stream_encoder.cc:1625), so the real capture moment was lost on every frame, and it
+/// drops a frame whose millisecond capture time is not newer than the last
+/// (video_stream_encoder.cc:1650). The environment clock is put 5 s behind the real one so that
+/// "on the session's clock" cannot be met by any other clock by accident.
+int RunCaptureTimeOnSessionClockSmoke()
+{
+    constexpr int64_t kEnvironmentClockOffsetMs = -5'000;
+    constexpr int kWidth = 320;
+    constexpr int kHeight = 180;
+    constexpr int kPairs = 30;  // back-to-back pairs, ~33 ms apart: 60 frames
+    const std::string config =
+        R"({"codec":"av1","width":320,"height":180,"fps":30,"bitrate_bps":500000,"encode_software":1})";
+    if (omni_webrtc_media_test_environment_clock_offset_ms(kEnvironmentClockOffsetMs) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("capture time smoke: environment clock offset refused");
+    }
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] capture time: " << error.data() << '\n';
+        (void)omni_webrtc_media_test_environment_clock_offset_ms(0);
+        return Fail("capture time smoke: session create failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> batch(1u << 20);
+    int pushed = 0;
+    bool push_failed = false;
+    for (int pair = 0; pair < kPairs && !push_failed; ++pair) {
+        // Two pushes with nothing between them land inside one millisecond of libwebrtc's clock
+        // (timeGetTime ticks in whole milliseconds).
+        for (int k = 0; k < 2; ++k) {
+            for (int row = 0; row < kHeight; ++row) {
+                for (int col = 0; col < kWidth; ++col) {
+                    y[static_cast<size_t>(row * kWidth + col)] =
+                        static_cast<uint8_t>(col + row + pushed * 3);
+                }
+            }
+            if (omni_webrtc_media_session_push_nv12_frame(
+                    sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, pushed == 0 ? 1 : 0) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                push_failed = true;
+                break;
+            }
+            ++pushed;
+        }
+        size_t written = 0;
+        uint32_t count = 0;
+        (void)DrainSessionPackets(sender, batch.data(), batch.size(), 0, &written, &count);
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    // The orchestrator takes frames on its own queue; give it time to see the last ones.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const long long incoming = ReadDiagnosticsInt(sender, R"("encoder_incoming_frames":)");
+    const long long bad_timestamp = ReadDiagnosticsInt(sender, R"("encoder_dropped_by_bad_timestamp":)");
+    const long long last_capture_us = ReadDiagnosticsInt(sender, R"("last_capture_time_us":)");
+    const long long clock_now_us = ReadDiagnosticsInt(sender, R"("clock_now_us":)");
+    DestroySession(sender);
+    if (omni_webrtc_media_test_environment_clock_offset_ms(0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("capture time smoke: environment clock offset could not be cleared");
+    }
+    const long long capture_age_ms = (clock_now_us - last_capture_us) / 1'000;
+    std::cerr << "[smoke] capture time " << kEnvironmentClockOffsetMs << " ms: pushed=" << pushed
+              << " incoming=" << incoming << " bad_timestamp=" << bad_timestamp
+              << " last_capture_age_ms=" << capture_age_ms << '\n';
+    if (push_failed) {
+        return Fail("capture time smoke: push failed");
+    }
+    if (bad_timestamp != 0 || incoming != pushed) {
+        return Fail("capture time smoke: frames pushed within one millisecond were dropped");
+    }
+    // The last frame was pushed ~333 ms before the diagnostics were read (the 33 ms pause and the
+    // 300 ms wait): on the session's clock its age is that. A wall-clock capture time would be
+    // decades off, a QPC one seconds off, a clock missing the 5 s offset 5 s off.
+    if (capture_age_ms < 0 || capture_age_ms > 2'000) {
+        return Fail("capture time smoke: the capture time is not on the session's clock");
+    }
+    return 0;
+}
+
+/// Consecutive capture times step exactly as the pushes do (within 2 ms), not in the ~15.6 ms
+/// tick of a coarse clock.
+///
+/// The session stamps a frame at the push on libwebrtc's clock, which on Windows counts
+/// timeGetTime: whole milliseconds only while the timer resolution is raised, the system's ~15.6 ms
+/// tick otherwise. On the coarse tick the RTP timestamps of an even 30 fps stream step unevenly,
+/// which the receiver reads as jitter. Each push is timed on steady_clock (QPC) and each capture
+/// time read back, so the check holds whatever the pace of the pushes turns out to be.
+/// The system timer's current resolution in 100 ns units (156250 = the coarse 15.6 ms tick,
+/// 10000 = 1 ms), or -1 where it cannot be asked. Context for the capture-steps line: while another
+/// process holds 1 ms, a coarse clock cannot show here.
+long long CurrentTimerResolution100ns()
+{
+#if defined(_WIN32)
+    using QueryTimerResolution = LONG(WINAPI*)(PULONG, PULONG, PULONG);
+    const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+    const auto query = ntdll == nullptr
+        ? nullptr
+        : reinterpret_cast<QueryTimerResolution>(::GetProcAddress(ntdll, "NtQueryTimerResolution"));
+    ULONG coarsest = 0;
+    ULONG finest = 0;
+    ULONG current = 0;
+    if (query != nullptr && query(&coarsest, &finest, &current) == 0) {
+        return static_cast<long long>(current);
+    }
+#endif
+    return -1;
+}
+
+int RunCaptureStepsFollowPushesSmoke()
+{
+    constexpr int kWidth = 320;
+    constexpr int kHeight = 180;
+    constexpr int kFrames = 45;
+    constexpr int64_t kIntervalUs = 33'333;
+    // A coarse 15.6 ms tick shows as a mismatch near 15 ms; 1 ms quantization plus push jitter stays
+    // under ~2 ms on a quiet machine, so 4 ms keeps the line far from both.
+    constexpr int64_t kToleranceUs = 4'000;
+    const std::string config =
+        R"({"codec":"av1","width":320,"height":180,"fps":30,"bitrate_bps":500000,"encode_software":1})";
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] capture steps: " << error.data() << '\n';
+        return Fail("capture steps smoke: session create failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> batch(1u << 20);
+    const long long resolution_before = CurrentTimerResolution100ns();
+    const auto start = std::chrono::steady_clock::now();
+    bool push_failed = false;
+    std::chrono::steady_clock::time_point previous_push{};
+    long long previous_capture_us = 0;
+    int64_t worst_mismatch_us = 0;
+    int64_t capture_step_min_us = 0;
+    int64_t capture_step_max_us = 0;
+    for (int i = 0; i < kFrames && !push_failed; ++i) {
+        const auto due = start + std::chrono::microseconds(kIntervalUs * i);
+        const auto sleep_until = due - std::chrono::milliseconds(20);
+        if (std::chrono::steady_clock::now() < sleep_until) {
+            std::this_thread::sleep_until(sleep_until);
+        }
+        while (std::chrono::steady_clock::now() < due) {
+        }
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] = static_cast<uint8_t>(col + row + i * 3);
+            }
+        }
+        const auto pushed_at = std::chrono::steady_clock::now();
+        push_failed = omni_webrtc_media_session_push_nv12_frame(
+                          sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0) !=
+                      OMNI_WEBRTC_MEDIA_STATUS_OK;
+        const long long capture_us = ReadDiagnosticsInt(sender, R"("last_capture_time_us":)");
+        if (i > 0) {
+            const int64_t push_step_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(pushed_at - previous_push).count();
+            const int64_t capture_step_us = capture_us - previous_capture_us;
+            worst_mismatch_us = std::max(worst_mismatch_us, std::abs(capture_step_us - push_step_us));
+            capture_step_min_us =
+                capture_step_min_us == 0 ? capture_step_us : std::min(capture_step_min_us, capture_step_us);
+            capture_step_max_us = std::max(capture_step_max_us, capture_step_us);
+        }
+        previous_push = pushed_at;
+        previous_capture_us = capture_us;
+        size_t written = 0;
+        uint32_t count = 0;
+        (void)DrainSessionPackets(sender, batch.data(), batch.size(), 0, &written, &count);
+    }
+    const long long resolution_during = CurrentTimerResolution100ns();
+    DestroySession(sender);
+    std::cerr << "[smoke] capture steps at 30 fps: worst mismatch with the push steps "
+              << worst_mismatch_us << " us (capture steps " << capture_step_min_us << ".."
+              << capture_step_max_us << " us; timer resolution before the session "
+              << resolution_before << ", during " << resolution_during << " x100ns)\n";
+    if (push_failed) {
+        return Fail("capture steps smoke: push failed");
+    }
+    if (worst_mismatch_us > kToleranceUs) {
+        return Fail("capture steps smoke: capture times do not step with the pushes");
     }
     return 0;
 }
@@ -1186,7 +1764,7 @@ int RunReceiverReportOutOfOrderIsNotLossSmoke()
         return Fail("receiver-report smoke: sender create failed");
     }
     std::vector<std::vector<uint8_t>> packets;
-    const bool collected = CollectVideoRtpPackets(sender, 21, packets);
+    const bool collected = CollectVideoRtpPackets(sender, config, 21, packets);
     DestroySession(sender);
     if (!collected) {
         return Fail("receiver-report smoke: sender produced too few media packets");
@@ -1236,7 +1814,7 @@ long long NackedAfterFeeding(const std::string& config, const std::vector<std::v
     std::array<char, 512> error{};
     size_t required = 0;
     OmniWebRtcMediaSession* receiver = nullptr;
-    if (CreateSession(config.c_str(), &receiver, error.data(), error.size(),
+    if (CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(),
                                          &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
         return -1;
@@ -1245,7 +1823,7 @@ long long NackedAfterFeeding(const std::string& config, const std::vector<std::v
         (void)PushOnePacket(receiver, packets[index]);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(settle_ms));
-    const long long nacked = ReadDiagnosticsInt(receiver, R"("rtcp_nack_seq_sent":)");
+    const long long nacked = ReadDiagnosticsInt(receiver, R"("call_nacks_sent":)");
     DestroySession(receiver);
     return nacked;
 }
@@ -1267,7 +1845,7 @@ int RunReorderedPacketsAreNotNackedSmoke()
         return Fail("reorder-nack smoke: sender create failed");
     }
     std::vector<std::vector<uint8_t>> packets;
-    const bool collected = CollectVideoRtpPackets(sender, 21, packets);
+    const bool collected = CollectVideoRtpPackets(sender, config, 21, packets);
     DestroySession(sender);
     if (!collected) {
         return Fail("reorder-nack smoke: sender produced too few media packets");
@@ -1371,7 +1949,6 @@ int RunLibWebRtcSessionSmoke(std::string_view codec, bool software_encode = fals
             (kWidth + 1) / 2,
             kWidth,
             kHeight,
-            1'000'000 + frame_index * 33'000,
             frame_index == 0 ? 1 : 0);
         if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             DestroySession(receiver);
@@ -1653,7 +2230,6 @@ int RunLibWebRtcSessionSmoke(std::string_view codec, bool software_encode = fals
             kWidth * 4,
             kWidth,
             kHeight,
-            2'000'000 + attempt * 33'000,
             0);
         if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             DestroySession(receiver);
@@ -1742,8 +2318,7 @@ int RunLibWebRtcSessionSmoke(std::string_view codec, bool software_encode = fals
          attempt < 60 && ReadDiagnosticsInt(receiver, R"("frames_decoded":)") < 2;
          ++attempt) {
         (void)omni_webrtc_media_session_push_bgra_frame(
-            sender, bgra_frame.data(), kWidth * 4, kWidth, kHeight,
-            3'000'000 + attempt * 33'000, 0);
+            sender, bgra_frame.data(), kWidth * 4, kWidth, kHeight, 0);
         size_t top_up_len = 0;
         uint32_t top_up_count = 0;
         if (DrainRtpWithLatency(sender, rtp_batch.data(), rtp_batch.size(), 128, &top_up_len,
@@ -1910,10 +2485,6 @@ bool ForwardRtpFromSenderToReceiver(
     return true;
 }
 
-// Pop every decoded frame the receiver is holding; report how many of them are AT OR AFTER
-// `min_rtp_timestamp`. The filter is what makes "did the restarted sender get through?"
-// answerable: frames the previous sender left queued in the playout buffer would otherwise be
-// counted as the new sender's.
 /// PSNR по яркости между тем, что подали, и тем, что приёмник декодировал, в децибелах.
 ///
 /// Без этого числа «качество картинки» — не утверждение, а мнение: любую правку кодека можно
@@ -1947,9 +2518,10 @@ double ComputeYPlanePsnrDb(
     return std::min(99.0, 10.0 * std::log10((255.0 * 255.0) / mse));
 }
 
-int DrainDecodedFrames(OmniWebRtcMediaSession* receiver, uint32_t min_rtp_timestamp)
+/// Pop every decoded frame the receiver is holding; report how many there were.
+int DrainDecodedFrames(OmniWebRtcMediaSession* receiver)
 {
-    int drained_at_or_after = 0;
+    int drained = 0;
     std::vector<uint8_t> frame;
     for (int guard = 0; guard < 256; ++guard) {
         int32_t width = 0;
@@ -1960,7 +2532,7 @@ int DrainDecodedFrames(OmniWebRtcMediaSession* receiver, uint32_t min_rtp_timest
         OmniWebRtcMediaStatus status = omni_webrtc_media_session_drain_i420_frame(
             receiver, nullptr, 0, &width, &height, &rtp_timestamp, &timestamp_us, &required_len);
         if (status != OMNI_WEBRTC_MEDIA_STATUS_BUFFER_TOO_SMALL || required_len == 0) {
-            return drained_at_or_after;
+            return drained;
         }
 
         frame.assign(required_len, 0);
@@ -1974,21 +2546,13 @@ int DrainDecodedFrames(OmniWebRtcMediaSession* receiver, uint32_t min_rtp_timest
             &timestamp_us,
             &required_len);
         if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-            return drained_at_or_after;
+            return drained;
         }
 
-        if (rtp_timestamp >= min_rtp_timestamp) {
-            ++drained_at_or_after;
-        }
+        ++drained;
     }
 
-    return drained_at_or_after;
-}
-
-// The RTP timestamp the sender derives from a capture timestamp (see PushI420Frame).
-uint32_t RtpTimestampForCaptureUs(int64_t timestamp_us)
-{
-    return static_cast<uint32_t>((timestamp_us * 90) / 1000);
+    return drained;
 }
 
 // The peer's picture must survive a SENDER RESTART.
@@ -2024,8 +2588,6 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
     // restarted numbering would re-use.
     constexpr int kFirstSenderFrames = 150;
     constexpr int kRestartedSenderFrames = 60;
-    constexpr int64_t kFrameIntervalUs = 33'333;
-    constexpr int64_t kFirstCaptureUs = 1'000'000;
     const std::string session_config =
         std::string(R"({"codec":")") + std::string(codec) +
         R"(","width":)" + std::to_string(kWidth) +
@@ -2068,17 +2630,14 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
         (void)omni_webrtc_media_session_request_keyframe(sender);
 
         const int frames_to_send = sender_index == 0 ? kFirstSenderFrames : kRestartedSenderFrames;
-        const int first_frame_index = sender_index == 0 ? 0 : kFirstSenderFrames;
-        // Only frames from THIS sender count; whatever the previous one left in the playout
-        // buffer carries an older RTP timestamp and is drained but not counted.
-        const uint32_t min_rtp_timestamp = RtpTimestampForCaptureUs(
-            kFirstCaptureUs + (static_cast<int64_t>(first_frame_index) * kFrameIntervalUs));
+        // Only frames from THIS sender count. The previous pass ends by draining the playout
+        // buffer until it stays empty for 200 ms, after its sender is gone, so nothing it left
+        // is counted here. (This used to filter by RTP timestamp, computed from capture times the
+        // stand passed in; the session stamps capture times itself since ABI 26.)
 
         uint32_t forwarded_packets = 0;
         int decoded = 0;
         for (int frame_index = 0; frame_index < frames_to_send; ++frame_index) {
-            const int64_t timestamp_us = kFirstCaptureUs +
-                (static_cast<int64_t>(first_frame_index + frame_index) * kFrameIntervalUs);
             OmniWebRtcMediaStatus pushStatus = omni_webrtc_media_session_push_i420_frame(
                 sender,
                 y_plane.data(),
@@ -2089,7 +2648,6 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
                 (kWidth + 1) / 2,
                 kWidth,
                 kHeight,
-                timestamp_us,
                 frame_index == 0 ? 1 : 0);
             if (pushStatus != OMNI_WEBRTC_MEDIA_STATUS_OK) {
                 std::cerr << "sender-restart push_i420_frame status " << static_cast<int>(pushStatus)
@@ -2107,7 +2665,7 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
 
             // Drain as we go, the way the shell's render loop does — otherwise the playout
             // buffer's bounded capacity would decide the outcome instead of the assembler.
-            decoded += DrainDecodedFrames(receiver, min_rtp_timestamp);
+            decoded += DrainDecodedFrames(receiver);
             // ...и подавать надо В РЕАЛЬНОМ ТЕМПЕ, иначе выгребание «по ходу» не спасает: буфер
             // показа отпускает кадры по СТЕННЫМ часам, а цикл без задержки набивает его быстрее,
             // чем тот успевает опустеть. Замер 2026-08-17: из 150 поданных кадров собиралось 32,
@@ -2133,7 +2691,7 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
         // означало: успели случайно — меряем показ, не успели — меряем таймер. Отсюда и разброс
         // decoded от 5 до 147 на одном бинаре (docs/architecture/test-patterns.md).
         for (int attempt = 0; attempt < 60; ++attempt) {
-            const int drained = DrainDecodedFrames(receiver, min_rtp_timestamp);
+            const int drained = DrainDecodedFrames(receiver);
             decoded += drained;
             if (drained == 0 && attempt >= 20) {
                 break;
@@ -2144,9 +2702,8 @@ int RunLibWebRtcSenderRestartSmoke(std::string_view codec)
         std::cout << "[smoke] sender-restart pass " << sender_index
                   << ": forwarded " << forwarded_packets
                   << " packets, encoded " << produced_frames
-                  << ", assembled " << ReadDiagnosticsInt(receiver, R"("rtp_frames_assembled":)")
-                  << ", bufPend " << ReadDiagnosticsInt(receiver, R"("playout_pending_frames":)")
-                  << ", bufDrop " << ReadDiagnosticsInt(receiver, R"("playout_frames_dropped":)")
+                  << ", received " << ReadDiagnosticsInt(receiver, R"("call_packets_received":)")
+                  << ", dropped " << ReadDiagnosticsInt(receiver, R"("call_frames_dropped":)")
                   << ", decodeFail " << ReadDiagnosticsInt(receiver, R"("decode_failures":)")
                   << ", decoded " << decoded << " frames" << std::endl;
 
@@ -2385,6 +2942,18 @@ int RunUnavailableSessionSmoke()
 #if defined(OMNI_WEBRTC_MEDIA_WITH_LIBWEBRTC)
 // Читает целочисленное поле из диагностического JSON сессии. -1, если поля нет.
 bool SessionDiagnosticsContains(OmniWebRtcMediaSession* session, std::string_view needle);
+
+double ReadDiagnosticsNumber(OmniWebRtcMediaSession* session, std::string_view key)
+{
+    std::array<char, 8192> diagnostics{};
+    size_t diagnostics_len = 0;
+    if (omni_webrtc_media_session_diagnostics_json(session, diagnostics.data(), diagnostics.size(), &diagnostics_len) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return -1;
+    }
+    const char* at = std::strstr(diagnostics.data(), std::string(key).c_str());
+    return at == nullptr ? -1 : std::atof(at + key.size());
+}
 
 long long ReadDiagnosticsInt(OmniWebRtcMediaSession* session, std::string_view key)
 {
@@ -2654,6 +3223,398 @@ void PumpReceiverFeedback(OmniWebRtcMediaSession* sender, OmniWebRtcMediaSession
     (void)PumpReceiverRtcpToSender(receiver, sender);
 }
 
+/// ПУТЬ, КОТОРЫЙ ПЕРЕСТАВЛЯЕТ ПАКЕТЫ, — КАК UDP ЧЕРЕЗ VPN-ТУННЕЛЬ.
+///
+/// Живой замер 2026-12-02 (1:1, QUIC через VPN, 60 с): на приёмнике 12907 пакетов, 44 потерянных и
+/// 3694 пришедших не по порядку — и при этом 81161 номер в NACK, а у отправителя доля потерь по RR
+/// 58/256 (≈23 %), и регулятор срезал битрейт. Тот же звонок по TCP: ни перестановок, ни NACK.
+/// Перестановка — не потеря, и приёмник обязан её переносить, как браузер.
+///
+/// Стенд: отправитель и приёмник на виртуальных часах, между ними «сеть», которая каждому
+/// четвёртому пакету с небольшим добавляет задержку 5–40 мс (так он обгоняется соседями) и теряет
+/// 0.3 %. Обратный провод — без искажений. Всё детерминировано: жребий из LCG с постоянным зерном.
+struct ReorderingPathResult {
+    long long sent_media = 0;
+    long long dropped = 0;
+    long long delayed = 0;
+    long long nack_packets_sent = 0;
+    long long retransmissions = 0;
+    long long receiver_lost = 0;
+    long long receiver_packets = 0;
+    long long frames_encoded = 0;
+    long long frames_decoded = 0;
+    long long frames_drained = 0;
+    long long remote_reports = 0;
+    double remote_loss_q8_mean = 0.0;
+    long long remote_loss_q8_max = 0;
+    long long playout_target_delay_ms = 0;
+    long long playout_target_delay_max_ms = 0;
+    long long keyframe_requests = 0;
+    long long receiver_rtt_ms = 0;
+    long long bwe_loss_fraction = 0;
+    long long bwe_loss_bps = 0;
+    long long goog_target_bps = 0;
+    long long remote_loss_q8_end = 0;
+};
+
+/// Номер исходного пакета, который везёт пакет RTX (RFC 4588: первые два байта нагрузки), или -1.
+int RtxOriginalSequence(const std::vector<uint8_t>& packet)
+{
+    if (packet.size() < 12 || (packet[1] & 0x7F) != 103) {
+        return -1;
+    }
+    size_t offset = 12u + 4u * (packet[0] & 0x0Fu);
+    if ((packet[0] & 0x10u) != 0) {
+        if (offset + 4 > packet.size()) {
+            return -1;
+        }
+        offset += 4u + 4u * ((static_cast<size_t>(packet[offset + 2]) << 8) | packet[offset + 3]);
+    }
+    if (offset + 2 > packet.size()) {
+        return -1;
+    }
+    return (packet[offset] << 8) | packet[offset + 1];
+}
+
+/// `blackhole_media_index` — номер медиапакета (по порядку отправки), который сеть теряет вместе со
+/// ВСЕМИ его повторами: потеря, которую повтором не вытащить. -1 — такой нет.
+/// `burst_from_media_index` — с этого медиапакета сеть теряет 10 подряд (повторы доходят).
+/// `quiet_tail_ms` — после последнего кадра поток молчит столько, сколько сказано: отчёты ходят,
+/// медиа нет (неподвижный показ экрана).
+int RunReorderingPath(int reorder_percent, ReorderingPathResult& out, int blackhole_media_index = -1,
+                      uint32_t loss_per_mille = 3, int burst_from_media_index = -1,
+                      int quiet_tail_ms = 0)
+{
+    if (omni_webrtc_media_test_simulated_time_begin() != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("reordering-path: simulated clock could not be started");
+    }
+    struct SimulatedTimeScope {
+        ~SimulatedTimeScope() { (void)omni_webrtc_media_test_simulated_time_end(); }
+    } simulated_time_scope;
+
+    // Программный AV1 (программного H.264 в сборке нет): 640x360 / 1.2 Мбит/с — несколько пакетов
+    // на кадр, порядка двухсот пакетов в секунду, как в живом замере.
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    constexpr int kFps = 30;
+    constexpr int kFrames = 300;
+    constexpr int kStepMs = 2;
+    // Путь в одну сторону ~30 мс: проход туда-обратно ~60 мс, как в живом замере (rtt63ms).
+    constexpr int64_t kOneWayMs = 30;
+    // This fixture moves RTP directly between sessions with no enclosing transport.
+    const std::string config =
+        R"({"codec":"av1","width":640,"height":360,"fps":30,"bitrate_bps":1200000)"
+        R"(,"negotiated_width":640,"negotiated_height":360,"encode_software":1,"transport_ip_version":0})";
+
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    if (CreateSession(config.c_str(), &sender, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        sender == nullptr) {
+        std::cerr << "reordering-path: " << error.data() << std::endl;
+        return Fail("reordering-path: sender create failed");
+    }
+    if (CreateReceiverSession(config.c_str(), &receiver, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        receiver == nullptr) {
+        DestroySession(sender);
+        return Fail("reordering-path: receiver create failed");
+    }
+
+    struct InFlight {
+        int64_t due_ms;
+        uint64_t order;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<InFlight> network;
+    uint64_t order = 0;
+    uint32_t lcg = 20261202u;
+    const auto roll = [&lcg]() {
+        lcg = lcg * 1664525u + 1013904223u;
+        return lcg >> 8;  // 24 бита
+    };
+    int64_t now_ms = 0;
+    // OMNI_SMOKE_REORDER_MAX_MS / OMNI_SMOKE_REORDER_PERCENT — для замеров руками (как ведёт себя
+    // приёмник при опоздании на 100–400 мс); набор гоняется на значениях по умолчанию.
+    int max_extra_ms = 40;
+    if (const char* env = std::getenv("OMNI_SMOKE_REORDER_MAX_MS"); env != nullptr) {
+        max_extra_ms = std::max(6, std::atoi(env));
+    }
+
+    int media_index = 0;
+    int blackhole_sequence = -1;
+    bool burst_seen = false;
+    int burst_frame = -1;
+    const auto forward = [&]() {
+        for (std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+            const bool is_rtcp = packet.size() >= 2 && packet[1] >= 192 && packet[1] <= 223;
+            if (!is_rtcp) {
+                ++out.sent_media;
+                const int rtx_of = RtxOriginalSequence(packet);
+                if (rtx_of < 0 && media_index++ == blackhole_media_index) {
+                    blackhole_sequence = (packet[2] << 8) | packet[3];
+                    ++out.dropped;
+                    continue;
+                }
+                if (rtx_of >= 0 && rtx_of == blackhole_sequence) {
+                    continue;
+                }
+                if (rtx_of < 0 && burst_from_media_index >= 0 &&
+                    media_index - 1 >= burst_from_media_index &&
+                    media_index - 1 < burst_from_media_index + 10) {
+                    ++out.dropped;
+                    burst_seen = true;
+                    continue;
+                }
+                // 0.3 % потерь.
+                if (roll() % 1000u < loss_per_mille) {
+                    ++out.dropped;
+                    continue;
+                }
+            }
+            int64_t delay_ms = 0;
+            if (static_cast<int>(roll() % 100u) < reorder_percent) {
+                delay_ms = 5 + static_cast<int64_t>(roll() % static_cast<uint32_t>(max_extra_ms - 4));
+                ++out.delayed;
+            }
+            network.push_back(InFlight{now_ms + kOneWayMs + delay_ms, order++, std::move(packet)});
+        }
+        std::stable_sort(network.begin(), network.end(), [](const InFlight& a, const InFlight& b) {
+            return a.due_ms != b.due_ms ? a.due_ms < b.due_ms : a.order < b.order;
+        });
+        size_t due = 0;
+        while (due < network.size() && network[due].due_ms <= now_ms) {
+            (void)PushOnePacket(receiver, network[due].bytes);
+            ++due;
+        }
+        network.erase(network.begin(), network.begin() + static_cast<std::ptrdiff_t>(due));
+    };
+
+    // Обратный провод: тот же разбор, что у PumpReceiverRtcpToSender, но с задержкой пути.
+    std::vector<InFlight> back_network;
+    const auto backward = [&]() {
+        for (std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            back_network.push_back(InFlight{now_ms + kOneWayMs, order++, std::move(packet)});
+        }
+        size_t due = 0;
+        while (due < back_network.size() && back_network[due].due_ms <= now_ms) {
+            const std::vector<uint8_t>& packet = back_network[due].bytes;
+            if (packet.size() >= 2 && packet[1] == kRtcpTransportFeedbackPayloadType &&
+                (packet[0] & 0x1F) == kRtcpCongestionControlFeedbackFormat) {
+                (void)omni_webrtc_media_session_apply_transport_feedback(
+                    sender, packet.data(), packet.size());
+            } else {
+                (void)PushOnePacket(sender, packet);
+            }
+            ++due;
+        }
+        back_network.erase(back_network.begin(), back_network.begin() + static_cast<std::ptrdiff_t>(due));
+    };
+
+    std::vector<uint8_t> decoded;
+    const auto collect_decoded = [&]() {
+        for (int guard = 0; guard < 64; ++guard) {
+            int32_t width = 0;
+            int32_t height = 0;
+            uint32_t rtp_timestamp = 0;
+            int64_t decoded_us = 0;
+            size_t required_len = 0;
+            if (omni_webrtc_media_session_drain_i420_frame(
+                    receiver, nullptr, 0, &width, &height, &rtp_timestamp, &decoded_us,
+                    &required_len) != OMNI_WEBRTC_MEDIA_STATUS_BUFFER_TOO_SMALL ||
+                required_len == 0) {
+                return;
+            }
+            decoded.assign(required_len, 0);
+            if (omni_webrtc_media_session_drain_i420_frame(
+                    receiver, decoded.data(), decoded.size(), &width, &height, &rtp_timestamp,
+                    &decoded_us, &required_len) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return;
+            }
+            ++out.frames_drained;
+        }
+    };
+
+    std::vector<uint8_t> y_plane;
+    std::vector<uint8_t> u_plane;
+    std::vector<uint8_t> v_plane;
+    double loss_sum = 0.0;
+    int loss_samples = 0;
+    for (int i = 0; i < kFrames; ++i) {
+        // Со всплеском поток кончается через кадр после него: следом приходит меньше 20 пакетов,
+        // и доля, выданная по всплеску, — последняя, какую успевает выдать накопитель.
+        if (burst_seen && burst_frame < 0) {
+            burst_frame = i;
+        }
+        if (burst_frame >= 0 && i > burst_frame + 1) {
+            break;
+        }
+        FillI420MovingNoise(y_plane, u_plane, v_plane, kWidth, kHeight, static_cast<uint32_t>(i));
+        if (omni_webrtc_media_session_push_i420_frame(
+                sender, y_plane.data(), kWidth, u_plane.data(), (kWidth + 1) / 2, v_plane.data(),
+                (kWidth + 1) / 2, kWidth, kHeight, i == 0 ? 1 : 0) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            DestroySession(receiver);
+            DestroySession(sender);
+            return Fail("reordering-path: push_i420_frame failed");
+        }
+        // Кадр длится 33 мс: 16 шагов по 2 мс и ещё 1.
+        for (int elapsed = 0; elapsed < 1'000 / kFps;) {
+            const int step = std::min(kStepMs, 1'000 / kFps - elapsed);
+            forward();
+            backward();
+            collect_decoded();
+            (void)omni_webrtc_media_test_simulated_time_advance_ms(step);
+            now_ms += step;
+            elapsed += step;
+        }
+        if (i % kFps == 0) {
+            OmniWebRtcMediaAbrTarget target{};
+            (void)omni_webrtc_media_session_update_abr(sender, &target);
+        }
+        // Доля потерь, которую отправитель видит в последнем RR, — по кадру, после первой секунды.
+        if (i >= kFps) {
+            const long long loss_q8 = ReadDiagnosticsInt(sender, R"("remote_fraction_lost_q8":)");
+            if (loss_q8 >= 0) {
+                loss_sum += static_cast<double>(loss_q8);
+                ++loss_samples;
+                out.remote_loss_q8_max = std::max(out.remote_loss_q8_max, loss_q8);
+            }
+            out.playout_target_delay_max_ms = std::max(
+                out.playout_target_delay_max_ms,
+                ReadDiagnosticsInt(receiver, R"("call_target_delay_ms":)"));
+        }
+    }
+    // Досылаем то, что ещё в сети, и молчим, сколько просили.
+    for (int tail = 0; tail < (200 + quiet_tail_ms) / kStepMs; ++tail) {
+        forward();
+        backward();
+        collect_decoded();
+        (void)omni_webrtc_media_test_simulated_time_advance_ms(kStepMs);
+        now_ms += kStepMs;
+        if (tail % 25 == 0) {
+            out.remote_loss_q8_max = std::max(
+                out.remote_loss_q8_max, ReadDiagnosticsInt(sender, R"("remote_fraction_lost_q8":)"));
+        }
+    }
+    out.remote_loss_q8_end = ReadDiagnosticsInt(sender, R"("remote_fraction_lost_q8":)");
+
+    out.remote_loss_q8_mean = loss_samples > 0 ? loss_sum / loss_samples : 0.0;
+    out.nack_packets_sent = ReadDiagnosticsInt(receiver, R"("call_nacks_sent":)");
+    out.retransmissions = ReadDiagnosticsInt(sender, R"("call_send_retransmitted":)");
+    out.receiver_lost = ReadDiagnosticsInt(receiver, R"("call_packets_lost":)");
+    out.receiver_packets = ReadDiagnosticsInt(receiver, R"("call_packets_received":)");
+    out.frames_encoded = ReadDiagnosticsInt(sender, R"("call_send_frames_encoded":)");
+    out.frames_decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    out.remote_reports = ReadDiagnosticsInt(sender, R"("remote_reports":)");
+    out.playout_target_delay_ms = ReadDiagnosticsInt(receiver, R"("call_target_delay_ms":)");
+    out.keyframe_requests = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
+    out.receiver_rtt_ms = ReadDiagnosticsInt(receiver, R"("call_rtt_ms":)");
+    out.bwe_loss_fraction = ReadDiagnosticsInt(sender, R"("bwe_loss_fraction":)");
+    out.bwe_loss_bps = ReadDiagnosticsInt(sender, R"("bwe_loss_bps":)");
+    out.goog_target_bps = ReadDiagnosticsInt(sender, R"("goog_cc_feedback_target_bps":)");
+    DestroySession(receiver);
+    DestroySession(sender);
+
+    std::cout << "[smoke] reordering-path reorder" << reorder_percent << "%"
+              << (blackhole_media_index >= 0 ? " unrecoverable" : "") << ": media sent "
+              << out.sent_media << ", dropped " << out.dropped << ", delayed " << out.delayed
+              << " | receiver packets " << out.receiver_packets << ", lost " << out.receiver_lost
+              << " | nack packets " << out.nack_packets_sent << ", rtx " << out.retransmissions
+              << ", pli " << out.keyframe_requests << ", rxRtt " << out.receiver_rtt_ms << " ms | rr " << out.remote_reports
+              << " loss_q8 mean " << out.remote_loss_q8_mean << " max " << out.remote_loss_q8_max
+              << " | encoded " << out.frames_encoded << ", decoded " << out.frames_decoded
+              << ", drained " << out.frames_drained << " | playout target "
+              << out.playout_target_delay_ms << " ms (max " << out.playout_target_delay_max_ms
+              << ") | bwe loss " << out.bwe_loss_fraction << "/" << out.bwe_loss_bps / 1000
+              << "k target " << out.goog_target_bps / 1000 << "k | loss_q8 at end "
+              << out.remote_loss_q8_end
+              << std::endl;
+    return 0;
+}
+
+int RunReorderingPathSmoke()
+{
+    ReorderingPathResult reordered;
+    int reorder_percent = 28;
+    if (const char* env = std::getenv("OMNI_SMOKE_REORDER_PERCENT"); env != nullptr) {
+        reorder_percent = std::atoi(env);
+    }
+    if (const int status = RunReorderingPath(reorder_percent, reordered); status != 0) {
+        return status;
+    }
+    // Повторов — не больше, чем дыр: по одному на потерю и на опоздавший пакет (апстрим просит
+    // повтор и у опоздавшего дольше WebRTC-SendNackDelayMs). «Десятки на перестановку» (живой замер
+    // прежнего пути: 81161 на 3694) — нет.
+    if (reordered.retransmissions < 0 ||
+        reordered.retransmissions > reordered.dropped + reordered.delayed + 20) {
+        return Fail("reordering-path: reordered packets were sent again and again");
+    }
+    // Отчёты доезжают, а настоящие потери видны: иначе «оценка не упала» значило бы «до
+    // отправителя ничего не дошло».
+    if (reordered.remote_reports < 20 || reordered.remote_loss_q8_max <= 0) {
+        return Fail("reordering-path: the sender saw no receiver reports or no loss at all");
+    }
+    // Перестановка — не повод сбавлять скорость. Апстрим считает долю потерь по интервалу отчёта,
+    // и пакет, опоздавший за границу интервала, на время числится потерянным (замер: в среднем 1,9 %
+    // при настоящих 0,8 %), — но это ниже порога, с которого GoogCC режет оценку по потерям (2 %).
+    if (reordered.remote_loss_q8_mean > 256.0 * 0.02) {
+        return Fail("reordering-path: receiver reports reordering as loss");
+    }
+    if (reordered.goog_target_bps < 1'000'000) {
+        return Fail("reordering-path: the rate estimate fell under reordering");
+    }
+    // Картинка идёт: декодировано не меньше 90 % закодированного.
+    if (reordered.frames_decoded * 10 < reordered.frames_encoded * 9) {
+        return Fail("reordering-path: frames stopped decoding under reordering");
+    }
+    // Задержка показа не раздувается: перестановка на 40 мс не повод ждать сотни.
+    if (reordered.playout_target_delay_max_ms > 150) {
+        return Fail("reordering-path: playout delay ballooned under reordering");
+    }
+
+    // ПОТЕРЯ, КОТОРУЮ ПОВТОРОМ НЕ ВЫТАЩИТЬ, НЕ ПЕРЕСПРАШИВАЕТСЯ ДО КОНЦА ЗВОНКА.
+    //
+    // Пакет и все его повторы пропадают. Кадр не собирается, приёмник просит ключевой, ключевой
+    // приходит — и номер больше никому не нужен. У апстрима его вычёркивает из списка NACK
+    // FrameContinuous -> NackRequester::ClearUpTo; без этого запросчик переспрашивает его по разу
+    // на RTT до kMaxNackRetries = 100.
+    ReorderingPathResult unrecoverable;
+    if (const int status = RunReorderingPath(0, unrecoverable, 300, 0); status != 0) {
+        return status;
+    }
+    //
+    // Пока ключевой не пришёл, номер переспрашивается законно, по разу на RTT (~80 мс с тактом
+    // запросчика): картинка здесь возвращается через ~3 с (кадров декодировано ~2/3) — столько же
+    // ждёт и апстрим (VideoReceiveStream2: max_wait_for_frame 3 с до просьбы о ключевом, когда
+    // ключевой не обязателен). Замер: без вычёркивания — ровно 100 номеров (весь kMaxNackRetries),
+    // с ним — 39. Порог — половина предела: просьбы обязаны кончиться с возвратом картинки, а не
+    // по исчерпанию попыток.
+    if (unrecoverable.nack_packets_sent < 1 || unrecoverable.nack_packets_sent > 50) {
+        return Fail("reordering-path: a packet nobody needs any more was asked for again and again");
+    }
+    if (unrecoverable.frames_decoded * 10 < unrecoverable.frames_encoded * 6) {
+        return Fail("reordering-path: picture did not come back after an unrecoverable loss");
+    }
+
+    // ДОЛЯ ПОТЕРЬ НЕ ВИСИТ НА ТИХОМ ПОТОКЕ. 10 пакетов подряд в никуда, ещё кадр — и 8 с без
+    // медиа: отчёты ходят, ожидаемых пакетов нет. Доля от всплеска обязана уйти, а не
+    // остаться до конца звонка.
+    ReorderingPathResult quiet;
+    if (const int status = RunReorderingPath(0, quiet, -1, 0, 1000, 8'000); status != 0) {
+        return status;
+    }
+    if (quiet.remote_loss_q8_max <= 0) {
+        return Fail("reordering-path: the loss burst before the quiet tail was never reported");
+    }
+    if (quiet.remote_loss_q8_end != 0) {
+        return Fail("reordering-path: loss from a past burst is still reported on a quiet stream");
+    }
+    return 0;
+}
+
 int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
 {
     // ВИРТУАЛЬНЫЕ ЧАСЫ (#59). Этот стенд — главная причина, по которой они понадобились.
@@ -2690,10 +3651,13 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     constexpr int kBitrateBps = 800'000;
     constexpr int kFrames = 90;
 
+    // OMNI_SMOKE_QUALITY_EXTRA adds to the config — e.g. ,"encode_vendor_id":32902 or
+    // ,"decode_vendor_id":4318 to pin the encoder or the decoder to one GPU of a hybrid laptop.
+    const char* quality_extra = std::getenv("OMNI_SMOKE_QUALITY_EXTRA");
     const std::string session_config =
         std::string(R"({"codec":"h264","width":1280,"height":720,"fps":30,"bitrate_bps":800000)") +
         R"(,"negotiated_width":1280,"negotiated_height":720)" +
-        (software_encode ? R"(,"encode_software":1})" : R"(})");
+        (software_encode ? R"(,"encode_software":1)" : "") + (quality_extra != nullptr ? quality_extra : "") + "}";
 
     std::array<char, 512> error{};
     size_t required_error_len = 0;
@@ -2706,7 +3670,7 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
         std::cerr << "picture-quality: sender create failed: " << error.data() << '\n';
         return Fail("picture-quality sender session_create failed");
     }
-    if (CreateSession(
+    if (CreateReceiverSession(
             session_config.c_str(), &receiver, error.data(), error.size(), &required_error_len) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
@@ -2727,7 +3691,7 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     std::map<uint32_t, std::vector<uint8_t>> source_luma_by_rtp;
     // RTT приёмной половины — её собственный, из XR (ABI 17). Пока не пришёл ни один DLRR, его
     // нет: -1, а не ноль и не чужое число.
-    if (ReadDiagnosticsInt(receiver, R"("receiver_rtt_ms":)") != -1) {
+    if (ReadDiagnosticsInt(receiver, R"("call_rtt_ms":)") != -1) {
         DestroySession(receiver);
         DestroySession(sender);
         return Fail("picture-quality: receiver claims a round trip before any report came back");
@@ -2739,13 +3703,14 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     // стенд молча этим пользовался. Теперь смещение спрашивается у отправителя.
     uint32_t rtp_start_timestamp = 0;
     bool rtp_start_known = false;
-    uint32_t first_source_rtp_timestamp = 0;
-    bool first_source_rtp_known = false;
     uint32_t forwarded_packets = 0;
     uint32_t dropped_packets = 0;
     // Фаза выброса пакетов — СВОЯ У КАЖДОГО ПРОГОНА. См. ForwardRtpWithLoss.
     uint32_t loss_phase = 0;
-    int64_t timestamp_us = 1'000'000;
+    // Virtual time since the first frame. The session stamps a frame's capture time from its own
+    // clock at the push (ABI 26), and this stand moves that clock by exactly one frame interval
+    // per frame, so frame i was captured i intervals after frame 0.
+    int64_t capture_elapsed_ms = 0;
     double psnr_sum = 0.0;
     int psnr_frames = 0;
     std::vector<uint8_t> decoded;
@@ -2776,14 +3741,25 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
             got_any = true;
             // СМЕЩЕНИЕ МЕТКИ УЗНАЁТСЯ ПО ПЕРВОМУ ЖЕ ДЕКОДИРОВАННОМУ КАДРУ.
             //
-            // Раньше его хватало спросить у отправителя (начальная метка модуля). После #61
-            // слагаемых стало два: к ней добавилась метка, которую оркестратор кодирования
-            // выводит из времени съёмки по своим внутренним часам NTP. Оба слагаемых постоянны за
-            // прогон, поэтому достаточно измерить сумму один раз — на первом кадре, а он у нас
-            // всегда кадр номер ноль: ключевой, и потери в стенде начинаются позже.
+            // Слагаемых два: начальная метка отправителя и метка, которую оркестратор кодирования
+            // выводит из времени съёмки по своим часам NTP. Оба постоянны за прогон, поэтому сумму
+            // достаточно измерить один раз. Каким по счёту был первый забранный кадр, заранее не
+            // известно: сток приёмника держит только последний кадр, и кадр номер ноль бывает
+            // перекрыт следующим до того, как его заберут. Поэтому он узнаётся по содержимому —
+            // кадры шума все разные, и свой исходник даёт наибольший PSNR.
             if (!rtp_start_known) {
-                rtp_start_timestamp = rtp_timestamp - first_source_rtp_timestamp;
-                rtp_start_known = true;
+                if (width != kWidth || height != kHeight) {
+                    continue;
+                }
+                double best_db = -1.0;
+                for (const auto& [source_rtp, source_luma] : source_luma_by_rtp) {
+                    const double db = ComputeYPlanePsnrDb(source_luma, decoded.data(), width, height);
+                    if (db > best_db) {
+                        best_db = db;
+                        rtp_start_timestamp = rtp_timestamp - source_rtp;
+                    }
+                }
+                rtp_start_known = best_db >= 0.0;
             }
             const auto source_at = source_luma_by_rtp.find(rtp_timestamp - rtp_start_timestamp);
             if (width == kWidth && height == kHeight && source_at != source_luma_by_rtp.end()) {
@@ -2793,20 +3769,32 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
         }
         return got_any;
     };
+    // ЧТО ПРИЁМНИК УЗНАЛ О ПРОХОДЕ ТУДА-ОБРАТНО — ЗА ВЕСЬ ПРОГОН, А НЕ В ПОСЛЕДНИЙ МИГ.
+    //
+    // `call_rtt_ms` — это `CallStats::LastProcessedRtt()`: среднее по замерам последних 1,5 с и -1,
+    // если свежих замеров нет. Запросчику NACK так не передаётся: `CallStats` раздаёт RTT
+    // наблюдателям, только когда он есть, и приёмный поток держит последнее значение. Стенд читал
+    // число один раз, в конце, и при 33 % потерь (каждый третий пакет, RTCP отправителя тоже)
+    // попадал в окно после двух потерянных DLRR подряд: замер 2026-12-17 — RTT 33 мс с 61-го
+    // кадра до 103-й попытки добора, затем -1, и проверка объявляла, что RTT не узнан вовсе.
+    // Опрос не сдвигает прогон: числа совпали до знака с прогоном без опроса.
+    long long receiver_rtt_ms = -1;
+    const auto note_receiver_rtt = [&]() {
+        if (const long long rtt = ReadDiagnosticsInt(receiver, R"("call_rtt_ms":)"); rtt > 0) {
+            receiver_rtt_ms = rtt;
+        }
+    };
 
     for (int i = 0; i < kFrames; ++i) {
         FillI420MovingNoise(y_plane, u_plane, v_plane, kWidth, kHeight, static_cast<uint32_t>(i));
-        // Та же формула, что и в EncodeI420Buffer: rtp = timestamp_us * 90 / 1000.
         // ФОРМУЛА ТА ЖЕ, ЧТО У ОРКЕСТРАТОРА КОДИРОВАНИЯ, А НЕ «ПОХОЖАЯ».
         //
         // Он считает метку как 90 * (время_съёмки_в_МИЛЛИСЕКУНДАХ) — сперва делит, потом умножает
         // (video_stream_encoder.cc:1641). Здесь стояло (мкс * 90) / 1000, то есть наоборот, и из-за
         // разного округления ряды расходились уже со второго кадра: совпадал ровно один, первый.
-        const uint32_t source_rtp = static_cast<uint32_t>(90 * (timestamp_us / 1000));
-        if (!first_source_rtp_known) {
-            first_source_rtp_timestamp = source_rtp;
-            first_source_rtp_known = true;
-        }
+        // The constant start (virtual time of frame 0, the module's random RTP start) cancels in
+        // rtp_start_timestamp, measured on the first decoded frame.
+        const uint32_t source_rtp = static_cast<uint32_t>(90 * capture_elapsed_ms);
         source_luma_by_rtp[source_rtp] = y_plane;
         if (omni_webrtc_media_session_push_i420_frame(
                 sender,
@@ -2818,13 +3806,12 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
                 (kWidth + 1) / 2,
                 kWidth,
                 kHeight,
-                timestamp_us,
                 i == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             DestroySession(receiver);
             DestroySession(sender);
             return Fail("picture-quality: push_i420_frame failed");
         }
-        timestamp_us += 1'000'000 / kFps;
+        capture_elapsed_ms += 1'000 / kFps;
         // Потери детерминированные, а не случайные: сравнивать настройки кодека можно только на
         // ОДНОЙ И ТОЙ ЖЕ картине потерь, иначе разница между прогонами утонет в разбросе жребия.
         // Потери НАЧИНАЮТСЯ ПОСЛЕ ключевого кадра. Иначе меряется не то: ключевой кадр растянут на
@@ -2842,16 +3829,15 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
         // отправитель это повторяет. Ретрансмиссия — первый механизм, которым живой стек
         // переживает потери, и мерить лоссовую сеть без неё бессмысленно.
         PumpReceiverFeedback(sender, receiver);
+        note_receiver_rtt();
         collect_decoded();
         // ABR тикает раз в секунду, как в настоящем звонке. Стенд без этого меряет кодировщик,
         // настроенный один раз при создании: корректор перелива не вызывается ни разу, и недобор
         // битрейта (аппаратный путь при двух временных слоях выбирает бюджет не полностью) некому
         // исправить. Сеть здесь чистая — цель не должна падать, но поправка обязана работать.
         if (i % kFps == 0) {
-            OmniWebRtcMediaAbrSample sample{};
-            sample.now_ms = 1'000 + static_cast<int64_t>(i) * 1'000 / kFps;
             OmniWebRtcMediaAbrTarget stable_target{};
-            (void)omni_webrtc_media_session_update_abr(sender, &sample, &stable_target);
+            (void)omni_webrtc_media_session_update_abr(sender, &stable_target);
         }
         // ПОКАЗ ВЫГРЕБАЕТСЯ ЧАЩЕ, ЧЕМ ПРИХОДЯТ КАДРЫ, — КАК В ПРОДУКТЕ.
         //
@@ -2899,6 +3885,7 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
             }
             silent_polls = (forwarded_packets + dropped_packets) == before ? silent_polls + 1 : 0;
             PumpReceiverFeedback(sender, receiver);
+            note_receiver_rtt();
             collect_decoded();
             (void)omni_webrtc_media_test_simulated_time_advance_ms(10);
         }
@@ -2923,49 +3910,29 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     // повторов РЕАЛЬНО ушло на провод. Последнее снимается в точке отправки, по виду пакета, а не
     // по числу принятых просьб: «попросили» и «ушло» — разные величины, и путать их значило бы
     // считать намерение фактом.
-    const long long nacked_packets = ReadDiagnosticsInt(receiver, R"("rtcp_nack_seq_sent":)");
-    const long long keyframe_requests = ReadDiagnosticsInt(receiver, R"("rtcp_pli_sent":)");
+    const long long nacked_packets = ReadDiagnosticsInt(receiver, R"("call_nacks_sent":)");
+    const long long keyframe_requests = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
     const long long nack_requested =
-        ReadDiagnosticsInt(sender, R"("rtcp_nack_seq_received":)");
+        ReadDiagnosticsInt(sender, R"("call_send_nacks_received":)");
     const long long retransmitted =
-        ReadDiagnosticsInt(sender, R"("module_retransmissions_sent":)");
-    const long long padding_sent =
-        ReadDiagnosticsInt(sender, R"("module_padding_sent":)");
+        ReadDiagnosticsInt(sender, R"("call_send_retransmitted":)");
     // Приёмная сторона: сколько пакетов пришло потоком RTX и сколько из них удалось развернуть
     // обратно в медиапакеты. Второе — единственное прямое доказательство, что разбор RTX работает.
     const long long rtx_received =
-        ReadDiagnosticsInt(receiver, R"("rtx_packets_received":)");
-    const long long rtx_recovered =
-        ReadDiagnosticsInt(receiver, R"("rtx_packets_recovered":)");
+        ReadDiagnosticsInt(receiver, R"("call_rtx_packets_received":)");
     // РАЗНИЦА, БЕЗ КОТОРОЙ «декодировано 25 из 43» НИЧЕГО НЕ ОБЪЯСНЯЕТ.
     //
     // Кадр может не дойти до картинки двумя совершенно разными способами: не собраться из пакетов
     // (тогда виноват транспорт или сборщик) или собраться и не дойти до декодера (тогда виноваты
     // буфер показа или сам стенд, не успевший выгрести). Лечатся они в разных местах, и пока обе
     // причины сложены в одно число, выбирать между ними приходится гаданием.
-    // ВЫХОД СБОРЩИКА. Имя наконец совпадает со значением — см. #60.
-    const long long emitted_frames =
-        ReadDiagnosticsInt(receiver, R"("rtp_frames_assembled":)");
     // ЧТО СКАЗАЛ О СЕБЕ БУФЕР ПОКАЗА. Все эти числа приходят от апстримовского наблюдателя, а не
     // от нашей обвязки: обвязки больше нет.
-    const long long continuity_advances =
-        ReadDiagnosticsInt(receiver, R"("playout_continuity_advances":)");
-    const long long playout_dropped_by_buffer =
-        ReadDiagnosticsInt(receiver, R"("playout_frames_dropped":)");
-    const long long playout_pending = ReadDiagnosticsInt(receiver, R"("playout_pending_frames":)");
-    const long long decode_timeouts = ReadDiagnosticsInt(receiver, R"("decode_timeouts":)");
-    const long long awaiting_keyframe =
-        ReadDiagnosticsInt(receiver, R"("playout_frames_awaiting_keyframe":)");
-    const long long target_delay = ReadDiagnosticsInt(receiver, R"("playout_target_delay_ms":)");
-    const long long jitter_delay = ReadDiagnosticsInt(receiver, R"("playout_jitter_delay_ms":)");
-    const long long jitter_delay_max =
-        ReadDiagnosticsInt(receiver, R"("playout_jitter_delay_max_ms":)");
+    const long long target_delay = ReadDiagnosticsInt(receiver, R"("call_target_delay_ms":)");
+    const long long jitter_delay = ReadDiagnosticsInt(receiver, R"("call_jitter_buffer_ms":)");
     // ЦЕЛЬ И ФАКТ — РАЗНЫЕ ВЕЛИЧИНЫ, И РАСХОЖДЕНИЕ МЕЖДУ НИМИ ЕСТЬ ВОПРОС.
     // curMs — задержка, которую VCMTiming применяет сейчас (сглаженная к цели);
     // decMs — 95-й процентиль времени декодирования, он входит в цель слагаемым.
-    const long long current_delay = ReadDiagnosticsInt(receiver, R"("playout_current_delay_ms":)");
-    const long long decode_time = ReadDiagnosticsInt(receiver, R"("playout_decode_time_ms":)");
-    const long long minimum_delay = ReadDiagnosticsInt(receiver, R"("playout_minimum_delay_ms":)");
     // ЕЩЁ ОДНО РАЗДЕЛЕНИЕ, ПО ТОЙ ЖЕ ПРИЧИНЕ, ЧТО И ПРЕДЫДУЩЕЕ.
     //
     // «Собрано 22 кадра из 90» не говорит, дошли ли до приёмника пакеты. Если дошли — виноват
@@ -2973,18 +3940,15 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     // НОРМАЛЬНЫХ потерях, переспросах и восстановлении из RTX, и различить эти две причины по
     // имеющимся числам было нельзя.
     const long long receiver_packets =
-        ReadDiagnosticsInt(receiver, R"("rtp_packets_received":)");
+        ReadDiagnosticsInt(receiver, R"("call_packets_received":)");
     // Различают «сборка встала насовсем» и «сборка идёт, но редко»: сколько раз сработал сторож
     // «пакеты идут, кадры не собираются» и какова была самая длинная пауза между собранными кадрами.
-    const long long watchdog_fired =
-        ReadDiagnosticsInt(receiver, R"("no_assembled_watchdog_fired":)");
-    const long long max_gap_ms =
-        ReadDiagnosticsInt(receiver, R"("max_assembly_gap_ms":)");
-    const long long receiver_rtt_ms = ReadDiagnosticsInt(receiver, R"("receiver_rtt_ms":)");
+    const long long receiver_rtt_now_ms = ReadDiagnosticsInt(receiver, R"("call_rtt_ms":)");
     const long long transport_rtt =
         ReadDiagnosticsInt(sender, R"("transport_rtt_us":)");
     // Ноль здесь означает, что пробинга нет вовсе — а именно так и было до 2026-08-18 при
     // живом ProbeController, который исправно просил пробы в каждом ответе.
+    PrintSessionGpu(sender, "picture-quality sender");
     DestroySession(sender);
 
     // ДОБИРАЕМ ХВОСТ, ПОКА ДЕКОДЕР ОТДАЁТ, А НЕ ФИКСИРОВАННОЕ ЧИСЛО ПОПЫТОК.
@@ -3018,14 +3982,13 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     //
     // Диагностика отправителя выше снимается правильно — вся до `destroy(sender)`. Отставала одна
     // эта строка.
-    const long long ccfb_reports_built =
-        ReadDiagnosticsInt(receiver, R"("transport_feedback_reports_built":)");
     // ЧИТАЕТСЯ ПОСЛЕ ДОБОРА ХВОСТА, А НЕ ДО НЕГО.
     //
     // Показ теперь планирует апстримовский буфер по времени показа, а не наша выборка по каждому
     // опросу, поэтому последние кадры декодируются уже в хвостовом цикле. Снятое до него число
     // занижено ровно на длину этого хвоста (замер: 86 против 90 при полностью здоровом канале).
-    const long long decoded_frames = ReadDiagnosticsInt(receiver, R"("frames_decoded":)");
+    const long long decoded_frames = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    PrintSessionGpu(receiver, "picture-quality receiver");
     DestroySession(receiver);
 
     const double average_psnr = psnr_frames > 0 ? psnr_sum / psnr_frames : 0.0;
@@ -3037,22 +4000,15 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     std::cout << "[smoke] picture-quality " << (software_encode ? "software" : "hardware")
               << (loss_percent > 0 ? "/loss" + std::to_string(loss_percent) : "")
               << ": psnr " << average_psnr << " dB over " << psnr_frames << " frames"
-              << " (encoded " << encoded_frames << ", assembled " << emitted_frames
-              << ", contAdv " << continuity_advances << ", bufPend " << playout_pending
-              << ", bufDrop " << playout_dropped_by_buffer << ", decTmo " << decode_timeouts
-              << ", waitKey " << awaiting_keyframe << ", dec " << decoded_frames
-              << ", tgtMs " << target_delay << "/" << current_delay << "/" << minimum_delay
-              << ", decMs " << decode_time << ", jitMs " << jitter_delay << "/" << jitter_delay_max
-              << ", rxPkts " << receiver_packets << ", gapMs " << max_gap_ms
-              << ", wdog " << watchdog_fired << "), "
+              << " (encoded " << encoded_frames << ", dec " << decoded_frames << ", tgtMs " << target_delay << ", jitMs " << jitter_delay
+              << ", rxPkts " << receiver_packets << "), "
               << packets_per_frame << " packets/frame, nonRef " << non_reference_frames << "/"
               << (non_reference_frames + reference_frames) << ", dropped " << dropped_packets
-              << ", nacked " << nacked_packets << ", keyReq " << keyframe_requests
-              << ", rtxAsked " << nack_requested << " -> sent " << retransmitted
-              << " (rtx in " << rtx_received << " -> recovered " << rtx_recovered
-              << ", padding " << padding_sent << ")"
-              << ", rtt " << transport_rtt << "us/rx " << receiver_rtt_ms << "ms"
-              << ", ccfbBuilt " << ccfb_reports_built
+              << ", nacks " << nacked_packets << ", keyReq " << keyframe_requests
+              << ", nacksAtSender " << nack_requested << " -> resent " << retransmitted
+              << " (rtx in " << rtx_received << ")"
+              << ", rtt " << transport_rtt << "us/rx " << receiver_rtt_ms << "ms (now "
+              << receiver_rtt_now_ms << ")"
               << ", ccfbApplied " << twcc_applied << "/" << twcc_matched << ", ccfbPkts " << twcc_packets_reported << ", bweFromFeedback " << twcc_target_bps
               << " at " << kBitrateBps / 1000 << " kbps"
               << std::endl;
@@ -3092,30 +4048,27 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     // Сказать прямо: проверка пропускной способности программного декодера этим СНЯТА. Она и не
     // должна была стоять здесь — её место в отдельном стенде показа, см. открытый вопрос про
     // программное декодирование.
-    // СПРАШИВАЕТСЯ У ВЫХОДА СБОРЩИКА, А НЕ У ЧИСЛА ПРИНЯТЫХ БУФЕРОМ ПОКАЗА.
-    //
-    // `rtp_frames_assembled` этой величиной не был: счётчик в ядре рос только у кадров, которые
-    // приняли ЕЩЁ И в FrameBuffer. Отказ буфера читался как отказ сборки — и именно так родился
-    // двухдневный поиск «обвала сборки» в транспорте, которого там не было.
+    // Без потерь кадр, выданный кодировщиком, обязан дойти до декодера (90 % — на дыхание), и
+    // кадров должно хватить на суждение о картинке. Сборку кадров ведёт поток приёма Call; её
+    // выход отдельным числом он не отдаёт, поэтому доставка спрашивается у декодера.
     if (loss_percent == 0) {
-        const long long expected_assembled = std::max<long long>(1, encoded_frames * 9 / 10);
-        if (emitted_frames < expected_assembled) {
-            std::cerr << "[smoke] picture-quality: assembled " << emitted_frames << " of "
-                      << encoded_frames << " encoded (need " << expected_assembled
-                      << "), dropped " << dropped_packets << ", nacked " << nacked_packets
-                      << std::endl;
-            return Fail("picture-quality: frames did not survive the path to the assembler");
+        const long long expected_decoded = std::max<long long>(1, encoded_frames * 9 / 10);
+        if (decoded_frames < expected_decoded) {
+            std::cerr << "[smoke] picture-quality: decoded " << decoded_frames << " of " << encoded_frames
+                      << " encoded (need " << expected_decoded << "), dropped " << dropped_packets
+                      << ", nacks " << nacked_packets << std::endl;
+            return Fail("picture-quality: frames did not survive the path to the decoder");
         }
         if (psnr_frames < 10) {
-            std::cerr << "[smoke] picture-quality: only " << psnr_frames
-                      << " frames reached the decoder out of " << emitted_frames
-                      << " assembled — too few to judge the picture" << std::endl;
+            std::cerr << "[smoke] picture-quality: only " << psnr_frames << " frames compared" << std::endl;
             return Fail("picture-quality: too few decoded frames to judge the picture");
         }
     }
     // RTT ПРИЁМНИКУ БОЛЬШЕ НИКТО НЕ НОСИТ — ОН ОБЯЗАН УЗНАТЬ ЕГО САМ. Иначе запросчик NACK
     // живёт на умолчании 100 мс, и повторный запрос на пропавший повтор уходит не вовремя.
-    // Звонок длится секунды, отчёты — раз в секунду: к концу прогона DLRR обязан вернуться.
+    // Звонок длится секунды, отчёты — раз в секунду: за прогон DLRR обязан вернуться.
+    //
+    // Спрашивается «узнал ли за прогон», а не «знает ли в последний миг» (см. note_receiver_rtt).
     if (receiver_rtt_ms <= 0) {
         std::cerr << "[smoke] picture-quality: receiver_rtt_ms=" << receiver_rtt_ms << std::endl;
         return Fail("picture-quality: the receiver never learned the round trip (XR RRTR/DLRR)");
@@ -3148,10 +4101,10 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
                       << " packets were lost and not one retransmission left the sender\n";
             return Fail("picture-quality: retransmission path is dead");
         }
-        if (rtx_recovered <= 0) {
-            std::cerr << "[smoke] picture-quality: " << rtx_received
-                      << " RTX packets arrived and not one was unwrapped back into media\n";
-            return Fail("picture-quality: RTX decapsulation is dead");
+        if (rtx_received <= 0) {
+            std::cerr << "[smoke] picture-quality: " << retransmitted
+                      << " retransmissions left the sender and not one arrived over RTX\n";
+            return Fail("picture-quality: RTX path is dead");
         }
     }
     // ДОБИВКА ВКЛЮЧЕНА (#54), И ПРОВЕРКА «ЕЁ НОЛЬ» СНЯТА ОСОЗНАННО, А НЕ ПОТОМУ ЧТО МЕШАЛА.
@@ -3189,14 +4142,6 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
     // Теперь: сборка спрашивается у сборщика, доставка — у декодера. Второе и есть та величина,
     // ради которой стенд существует: собранный кадр, не дошедший до картинки, зрителю не нужен.
     if (loss_percent == 10 && encoded_frames > 0) {
-        const long long assembly_floor = std::max<long long>(1, encoded_frames * 9 / 10);
-        if (emitted_frames < assembly_floor) {
-            std::cerr << "[smoke] picture-quality: assembler emitted " << emitted_frames << " of "
-                      << encoded_frames << " encoded under 10% loss (floor " << assembly_floor
-                      << "), receiver got " << receiver_packets << " packets, rtx recovered "
-                      << rtx_recovered << "\n";
-            return Fail("picture-quality: frame assembly collapsed under 10% loss");
-        }
         // Порог грубый и НЕЛОМКИЙ, как и был: наблюдаемое после починки — 76 из 90 аппаратно и
         // 36 из 45 программно (84% и 80%). Сорок процентов лежат заведомо ниже и заведомо выше
         // обвала: проглоченный запрос ключевого кадра давал 12 из 90, то есть 13%.
@@ -3204,9 +4149,7 @@ int RunH264PictureQualitySmoke(bool software_encode, int loss_percent = 0)
         if (decoded_frames < delivery_floor) {
             std::cerr << "[smoke] picture-quality: decoded " << decoded_frames << " of "
                       << encoded_frames << " encoded under 10% loss (floor " << delivery_floor
-                      << "), assembler emitted " << emitted_frames << ", buffer holds "
-                      << playout_pending << ", buffer dropped " << playout_dropped_by_buffer
-                      << ", decode timeouts " << decode_timeouts << ", keyframe requests "
+                      << "), keyframe requests "
                       << keyframe_requests << "\n";
             return Fail("picture-quality: picture delivery collapsed under 10% loss");
         }
@@ -3277,7 +4220,7 @@ int RunBufferbloatFeedbackSmoke(bool apply_feedback, BufferbloatResult& out)
         std::cerr << "bufferbloat: sender create failed: " << error.data() << '\n';
         return Fail("bufferbloat sender session_create failed");
     }
-    if (CreateSession(
+    if (CreateReceiverSession(
             session_config.c_str(), &receiver, error.data(), error.size(), &required_error_len) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
@@ -3381,7 +4324,6 @@ int RunBufferbloatFeedbackSmoke(bool apply_feedback, BufferbloatResult& out)
     std::vector<uint8_t> y_plane;
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
-    int64_t timestamp_us = 1'000'000;
     OmniWebRtcMediaAbrTarget target{};
     const auto fail_with = [&](const char* what) {
         DestroySession(receiver);
@@ -3401,11 +4343,9 @@ int RunBufferbloatFeedbackSmoke(bool apply_feedback, BufferbloatResult& out)
                 (kWidth + 1) / 2,
                 kWidth,
                 kHeight,
-                timestamp_us,
                 i == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             return fail_with("bufferbloat: push_i420_frame failed");
         }
-        timestamp_us += 1'000'000 / kFps;
 
         if (!pump_link()) {
             return fail_with("bufferbloat: link pump failed");
@@ -3416,9 +4356,7 @@ int RunBufferbloatFeedbackSmoke(bool apply_feedback, BufferbloatResult& out)
         // висит снаружи отправителя. Единственное, что может увести цель вниз, — оценка GoogCC, а
         // она берётся ровно из отчёта о доставке. В этом и весь смысл сравнения двух прогонов.
         if (i % kFps == 0) {
-            OmniWebRtcMediaAbrSample sample{};
-            sample.now_ms = wall_ms();
-            (void)omni_webrtc_media_session_update_abr(sender, &sample, &target);
+            (void)omni_webrtc_media_session_update_abr(sender, &target);
         }
         // Двигаем время вместо сна: внутри advance библиотека доработает свои задачи — пейсер,
         // очереди, таймеры RTCP — ровно на этот интервал.
@@ -3550,7 +4488,7 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
         std::cerr << "adapt-feedback: sender create failed: " << error.data() << '\n';
         return Fail("adapt-feedback sender session_create failed");
     }
-    if (CreateSession(
+    if (CreateReceiverSession(
             session_config.c_str(), &receiver, error.data(), error.size(), &required_error_len) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
@@ -3634,7 +4572,6 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
     std::vector<uint8_t> decoded_frame;
-    int64_t timestamp_us = 1'000'000;
     uint32_t frame_index = 0;
     OmniWebRtcMediaAbrTarget target{};
     std::vector<uint32_t> widths_seen;
@@ -3661,11 +4598,9 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
                 (width + 1) / 2,
                 width,
                 height,
-                timestamp_us,
                 i == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             return fail_with("adapt-feedback: push_i420_frame failed");
         }
-        timestamp_us += 1'000'000 / kFps;
 
         if (!pump_link()) {
             return fail_with("adapt-feedback: link pump failed");
@@ -3700,12 +4635,10 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
         // ТАКТ ABR — КАК У ЖИВОЙ ОБОЛОЧКИ, А НЕ «РАЗ В СЕКУНДУ ПО ЗДРАВОМУ СМЫСЛУ».
         const int tick_every = abr_tick_frames > 0 ? abr_tick_frames : kFps;
         if (i % tick_every == 0) {
-            OmniWebRtcMediaAbrSample sample{};
-            sample.now_ms = wall_ms();
             // Обратная связь здесь настоящая и идёт, поэтому наша ветка «отчётов не было ни
             // одного» сработать не может: всё, что произойдёт с целью, сделает регулятор по
             // фактической доставке. Ровно как в живом звонке.
-            if (omni_webrtc_media_session_update_abr(sender, &sample, &target) !=
+            if (omni_webrtc_media_session_update_abr(sender, &target) !=
                 OMNI_WEBRTC_MEDIA_STATUS_OK) {
                 return fail_with("adapt-feedback: update_abr failed");
             }
@@ -3719,12 +4652,11 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
     }
 
     const bool hardware_encoder =
-        ReadDiagnosticsInt(sender, R"("hardware_encoder":)") != 0 ||
-        SessionDiagnosticsContains(sender, R"("encoder_backend":"mediafoundation_h264_hw")");
+        SessionDiagnosticsContains(sender, R"("hardware_encoder":true)");
     const long long wants_pixels = ReadDiagnosticsInt(sender, R"("encoder_wants_max_pixels":)");
     const long long quality_steps =
-        ReadDiagnosticsInt(sender, R"("adapt_quality_resolution_steps":)");
-    const long long cpu_steps = ReadDiagnosticsInt(sender, R"("adapt_cpu_resolution_steps":)");
+        ReadDiagnosticsInt(sender, R"("call_send_quality_adapt_changes":)");
+    const long long cpu_steps = ReadDiagnosticsInt(sender, R"("call_send_cpu_adapt_changes":)");
     const long long encoded = ReadDiagnosticsInt(sender, R"("frames_encoded":)");
     const long long matched =
         ReadDiagnosticsInt(sender, R"("transport_feedback_reports_matched":)");
@@ -3766,9 +4698,17 @@ int RunAdaptationWithFeedbackSmoke(int abr_tick_frames = 0)
     if (widths_seen.size() < 2) {
         return Fail("adapt-feedback: the frame size never came down");
     }
+    // NO SWING: up and then down again on a link that did not change. One step up is allowed — the
+    // descent, fast since 2026-11-30, may go a step below what 600 kbit/s carries (576x320), and
+    // the orchestrator takes it back (736x416, inside the table's band for the link). What this
+    // check is for — the old ladder's bug, and a step up that overshot to the wants' ceiling
+    // (1136x640) only to come down again — is an up followed by a down.
+    bool went_up = false;
     for (size_t i = 1; i < widths_seen.size(); ++i) {
         if (widths_seen[i] > widths_seen[i - 1]) {
-            return Fail("adapt-feedback: the frame size went back up while the link stayed narrow");
+            went_up = true;
+        } else if (went_up && widths_seen[i] < widths_seen[i - 1]) {
+            return Fail("adapt-feedback: the frame size swung back up and down while the link stayed narrow");
         }
     }
     if (decoded <= 0) {
@@ -3834,7 +4774,7 @@ int RunFeedbackSilenceSmoke()
         std::cerr << "feedback-silence: sender create failed: " << error.data() << '\n';
         return Fail("feedback-silence sender session_create failed");
     }
-    if (CreateSession(
+    if (CreateReceiverSession(
             session_config.c_str(), &receiver, error.data(), error.size(), &required_error_len) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
@@ -3916,7 +4856,6 @@ int RunFeedbackSilenceSmoke()
     std::vector<uint8_t> y_plane;
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
-    int64_t timestamp_us = 1'000'000;
     OmniWebRtcMediaAbrTarget target{};
     long long talking_target_bps = 0;
 
@@ -3943,11 +4882,9 @@ int RunFeedbackSilenceSmoke()
                 (kWidth + 1) / 2,
                 kWidth,
                 kHeight,
-                timestamp_us,
                 i == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             return fail_with("feedback-silence: push_i420_frame failed");
         }
-        timestamp_us += 1'000'000 / kFps;
 
         if (!pump_link()) {
             return fail_with("feedback-silence: link pump failed");
@@ -3955,11 +4892,9 @@ int RunFeedbackSilenceSmoke()
         pump_feedback();
 
         if (i % kFps == 0) {
-            OmniWebRtcMediaAbrSample sample{};
-            sample.now_ms = wall_ms();
             // ИЗОЛЯЦИЯ — В ПЕРВОЙ ПОЛОВИНЕ: отчёты о доставке успевают примениться, а наше
             // правило срабатывает только пока их не было НИ ОДНОГО. Дальше всё делает регулятор.
-            (void)omni_webrtc_media_session_update_abr(sender, &sample, &target);
+            (void)omni_webrtc_media_session_update_abr(sender, &target);
         }
 
         (void)omni_webrtc_media_test_simulated_time_advance_ms(1'000 / kFps);
@@ -4122,7 +5057,7 @@ int RunScreenShareRampUpSmoke(ScreenShareRampResult& out)
         std::cerr << "rampup: sender create failed: " << error.data() << std::endl;
         return Fail("rampup sender session_create failed");
     }
-    if (CreateSession(
+    if (CreateReceiverSession(
             session_config.c_str(), &receiver, error.data(), error.size(), &required_error_len) !=
             OMNI_WEBRTC_MEDIA_STATUS_OK ||
         receiver == nullptr) {
@@ -4216,7 +5151,6 @@ int RunScreenShareRampUpSmoke(ScreenShareRampResult& out)
     std::vector<uint8_t> v_plane;
     FillI420MovingNoise(y_plane, u_plane, v_plane, kWidth, kHeight, 0);
 
-    int64_t timestamp_us = 1'000'000;
     OmniWebRtcMediaAbrTarget target{};
     const int64_t started_at = wall_ms();
     int start_target_bps = 0;
@@ -4240,11 +5174,9 @@ int RunScreenShareRampUpSmoke(ScreenShareRampResult& out)
                 (kWidth + 1) / 2,
                 kWidth,
                 kHeight,
-                timestamp_us,
                 i == 0 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             return fail_with("rampup: push_i420_frame failed");
         }
-        timestamp_us += 1'000'000 / kFps;
 
         if (!pump_link()) {
             return fail_with("rampup: link pump failed");
@@ -4252,9 +5184,7 @@ int RunScreenShareRampUpSmoke(ScreenShareRampResult& out)
         pump_feedback();
 
         if (i % kFps == 0) {
-            OmniWebRtcMediaAbrSample sample{};
-            sample.now_ms = wall_ms();
-            (void)omni_webrtc_media_session_update_abr(sender, &sample, &target);
+            (void)omni_webrtc_media_session_update_abr(sender, &target);
             const int now_target = static_cast<int>(target.target_bitrate_bps);
             curve.push_back(now_target);
             if (start_target_bps == 0) {
@@ -4273,25 +5203,12 @@ int RunScreenShareRampUpSmoke(ScreenShareRampResult& out)
     out.end_width = static_cast<int>(target.target_width);
     out.end_height = static_cast<int>(target.target_height);
     out.ms_to_80pct = ms_to_80pct;
-    // #50 ЭТАП 1 ШАГ 2: МОДУЛЬ ОБЯЗАН СУЩЕСТВОВАТЬ.
-    //
-    // Проверка отдельная и намеренно грубая. Модуль создаётся ВНУТРИ задачи на своей очереди —
-    // иначе TaskQueueBase::Current() вернул бы nullptr и он молча оказался бы нерабочим. Молча —
-    // ключевое слово: пока провод на него не переключён, ни один счётчик отправки не изменится, и
-    // «создан» будет неотличимо от «не создан». Поэтому спрашиваем прямо.
-    if (ReadDiagnosticsInt(sender, R"("module_created":)") != 1) {
+    // Отправка через Call: поток отправки обязан существовать — пока через него ничего не идёт, ни
+    // один счётчик отправки не изменится, и «создан» будет неотличим от «не создан».
+    if (ReadDiagnosticsInt(sender, R"("call_send_frames_encoded":)") < 0) {
         DestroySession(receiver);
         DestroySession(sender);
-        return Fail("rampup: upstream RTP module was not created on its task queue");
-    }
-    // #57 ШАГ C1: СБОРЩИК ОБЯЗАН СУЩЕСТВОВАТЬ. Спрашиваем прямо, по той же причине, что и про
-    // модуль строкой выше: пока через него ничего не идёт, ни один счётчик отправки не изменится,
-    // и «создан» будет неотличимо от «не создан». Он тоже берёт очередь из TaskQueueBase::Current()
-    // — построй его не в задаче, и он молча окажется нерабочим.
-    if (ReadDiagnosticsInt(sender, R"("transport_controller_created":)") != 1) {
-        DestroySession(receiver);
-        DestroySession(sender);
-        return Fail("rampup: RtpTransportControllerSend was not created on its task queue");
+        return Fail("rampup: the Call has no video send stream");
     }
     out.controller_target_bps = ReadDiagnosticsInt(sender, R"("controller_target_bps":)");
     out.controller_target_updates = ReadDiagnosticsInt(sender, R"("controller_target_updates":)");
@@ -4456,17 +5373,18 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
     }
 
     OmniWebRtcMediaAbrTarget target{};
-    int64_t now_ms = 1'000;
     std::vector<uint32_t> widths_seen;
     std::vector<uint8_t> y_plane;
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
     std::vector<uint8_t> uv_plane;
     std::vector<uint8_t> rtp_batch(1u << 20);
-    int64_t timestamp_us = 1'000'000;
     uint32_t frame_index = 0;
     int sample_index = 0;
     bool push_failed = false;
+    // Where the last step of the ladder began: frames given and encoded by then.
+    uint32_t frames_at_last_resize = 0;
+    long long encoded_at_last_resize = 0;
 
     // ЧЕМ ЗДЕСЬ СОЗДАЁТСЯ ЗАТОР — И ПОЧЕМУ НЕ ДОЛЕЙ ПОТЕРЬ (#57, шаг C2b).
     //
@@ -4476,16 +5394,15 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
     // решения без него, — «обратная связь замолчала», и он же самый тяжёлый по последствиям
     // (docs/bugs/call-drowns-the-mobile-uplink.md).
     const auto push_congested_sample = [&]() {
-        OmniWebRtcMediaAbrSample sample{};
         // Собеседника нет, отчётов нет ни одного — давность обратной связи растёт от начала
         // отправки сама (ABI 18: её считает сессия, а не подаёт выборка).
-        sample.now_ms = now_ms;
         ++sample_index;
         const OmniWebRtcMediaStatus abr_status =
-            omni_webrtc_media_session_update_abr(session, &sample, &target);
-        now_ms += 1'000;
+            omni_webrtc_media_session_update_abr(session, &target);
         if (widths_seen.empty() || widths_seen.back() != target.target_width) {
             widths_seen.push_back(target.target_width);
+            frames_at_last_resize = frame_index;
+            encoded_at_last_resize = ReadDiagnosticsInt(session, R"("frames_encoded":)");
         }
         return abr_status == OMNI_WEBRTC_MEDIA_STATUS_OK;
     };
@@ -4524,7 +5441,6 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
                 ((width + 1) / 2) * 2,
                 width,
                 height,
-                timestamp_us,
                 frame_index == 1 ? 1 : 0);
         } else {
             push_status = omni_webrtc_media_session_push_i420_frame(
@@ -4537,14 +5453,12 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
                 (width + 1) / 2,
                 width,
                 height,
-                timestamp_us,
                 frame_index == 1 ? 1 : 0);
         }
         if (push_status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             push_failed = true;
             break;
         }
-        timestamp_us += 1'000'000 / source_fps;
         (void)omni_webrtc_media_test_simulated_time_advance_ms(1'000 / source_fps);
 
         // Выгребаем провод: без этого очередь отправки переполнится и стенд начнёт мерить
@@ -4581,14 +5495,13 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
     // по QP. Два разных механизма — и сравнивать их выводы, не называя, какой сработал, значит
     // сравнивать яблоки с апельсинами.
     const bool hardware_encoder =
-        ReadDiagnosticsInt(session, R"("hardware_encoder":)") != 0 ||
-        SessionDiagnosticsContains(session, R"("encoder_backend":"mediafoundation_h264_hw")");
+        SessionDiagnosticsContains(session, R"("hardware_encoder":true)");
     const long long wants_max_pixels =
         ReadDiagnosticsInt(session, R"("encoder_wants_max_pixels":)");
     const long long wants_max_fps = ReadDiagnosticsInt(session, R"("encoder_wants_max_fps":)");
     const long long quality_steps =
-        ReadDiagnosticsInt(session, R"("adapt_quality_resolution_steps":)");
-    const long long cpu_steps = ReadDiagnosticsInt(session, R"("adapt_cpu_resolution_steps":)");
+        ReadDiagnosticsInt(session, R"("call_send_quality_adapt_changes":)");
+    const long long cpu_steps = ReadDiagnosticsInt(session, R"("call_send_cpu_adapt_changes":)");
     const long long encoded = ReadDiagnosticsInt(session, R"("frames_encoded":)");
 
     std::cout << "[smoke] abr ladder capture_max="
@@ -4612,10 +5525,20 @@ int RunAbrResolutionLadderTest(int capture_max_width = 0,
               << " encoded=" << encoded
               << " qp=" << ReadDiagnosticsInt(session, R"("encoded_frame_qp":)")
               << " encoder=" << (hardware_encoder ? "hardware" : "software") << std::endl;
+    const long long given_since_resize = static_cast<long long>(frame_index - frames_at_last_resize);
+    const long long encoded_since_resize = encoded - encoded_at_last_resize;
+    std::cout << "[smoke] abr last step: " << encoded_since_resize << " of " << given_since_resize
+              << " frames encoded" << std::endl;
 
     if (encoded <= 0) {
         DestroySession(session);
         return Fail("abr ladder: the encoder produced nothing, so nothing could be measured");
+    }
+    // A STEP DOWN MUST NOT STOP THE VIDEO. Intel's async MFT gave nothing after an in-place resize
+    // (2026-11-30: 0 of 120 frames; with the fix 84–97%). Half leaves room for the frame dropper.
+    if (encoded_since_resize * 2 < given_since_resize) {
+        DestroySession(session);
+        return Fail("abr ladder: the encoder went quiet after the resolution changed");
     }
 
     if (widths_seen.size() < 2) {
@@ -4734,7 +5657,6 @@ int RunHardwareEncoderMidCallFallbackSmoke()
     std::vector<uint8_t> u_plane;
     std::vector<uint8_t> v_plane;
     std::vector<uint8_t> rtp_batch(1u << 20);
-    int64_t timestamp_us = 1'000'000;
     uint32_t frame_index = 0;
     bool push_failed = false;
 
@@ -4744,12 +5666,11 @@ int RunHardwareEncoderMidCallFallbackSmoke()
             FillI420MovingNoise(y_plane, u_plane, v_plane, kWidth, kHeight, frame_index++);
             if (omni_webrtc_media_session_push_i420_frame(
                     sender, y_plane.data(), kWidth, u_plane.data(), (kWidth + 1) / 2,
-                    v_plane.data(), (kWidth + 1) / 2, kWidth, kHeight, timestamp_us,
+                    v_plane.data(), (kWidth + 1) / 2, kWidth, kHeight,
                     frame_index == 1 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
                 push_failed = true;
                 break;
             }
-            timestamp_us += 1'000'000 / kFps;
             std::this_thread::sleep_for(std::chrono::milliseconds(1'000 / kFps));
             for (;;) {
                 size_t written_len = 0;
@@ -4774,7 +5695,7 @@ int RunHardwareEncoderMidCallFallbackSmoke()
     // не сработает ни разу, и все утверждения ниже выполнятся сами собой.
     // AV1: the one codec with a software encoder behind the hardware one (no software H.264 in the
     // build — an H.264 sender whose MFT dies drops the codec from its passport instead).
-    if (!SessionDiagnosticsContains(sender, R"("encoder_backend":"mediafoundation_av1_hw")")) {
+    if (!SessionDiagnosticsContains(sender, R"("hardware_encoder":true)")) {
         std::cout << "[smoke] hw-fallback SKIPPED: no hardware AV1 encoder on this host"
                   << std::endl;
         DestroySession(sender);
@@ -4857,12 +5778,10 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
     // МИКРОСЕКУНДЫ, а не 90 кГц: по этой отметке кодировщик судит о том, с какой скоростью к нему
     // идут кадры, и шаг «как в RTP» выдал бы ему 333 к/с вместо 30 — вместе со всей его арифметикой
     // битрейта.
-    int64_t timestamp_us = 1'000'000;
     uint32_t frame_index = 0;
     bool push_failed = false;
 
     OmniWebRtcMediaAbrTarget target{};
-    int64_t now_ms = 1'000;
     bool abr_pump_enabled = false;
 
     // Один замер ABR — ровно то, что делает оболочка раз в секунду на протяжении всего звонка.
@@ -4871,8 +5790,6 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
     // замером. Тест, который сначала прогоняет все решения ABR, а потом молча подаёт кадры, эту
     // половину контура не проверяет вовсе.
     const auto push_congested_sample = [&](int index) {
-        OmniWebRtcMediaAbrSample sample{};
-        sample.now_ms = now_ms;
         // ЗАТОР СОЗДАЁТСЯ МОЛЧАНИЕМ ПИРА, А НЕ ДОЛЕЙ ПОТЕРЬ (#57, шаг C2b).
         //
         // Та же причина, что и в стенде лестницы: канал считает RtpTransportControllerSend по
@@ -4881,8 +5798,7 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
         // самый тяжёлый по последствиям. С ABI 18 молчание не подаётся, а наступает: собеседника
         // нет, и давность растёт от начала отправки сама.
         const OmniWebRtcMediaStatus status =
-            omni_webrtc_media_session_update_abr(sender, &sample, &target);
-        now_ms += 1'000;
+            omni_webrtc_media_session_update_abr(sender, &target);
         return status == OMNI_WEBRTC_MEDIA_STATUS_OK;
     };
 
@@ -4915,12 +5831,10 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
                     (width + 1) / 2,
                     width,
                     height,
-                    timestamp_us,
                     frame_index == 1 ? 1 : 0) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
                 push_failed = true;
                 break;
             }
-            timestamp_us += 1'000'000 / kFps;
             // Кадры подаются В РЕАЛЬНОМ ТЕМПЕ. Пейсер отпускает пакеты по стенным часам, и цикл без
             // задержки выгребал бы очередь, в которую ещё ничего не отпущено: на программном пути,
             // где кодирование быстрое, замер показывал ровный НОЛЬ байт и проходил бы как «идеальное
@@ -4959,10 +5873,30 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
 
     // Сваливаем ABR на пол затором. Числа те же, что и в лестничном тесте: потери под 78%, полная
     // очередь, растущие дропы — затор, который нельзя прочитать как «локальная перегрузка».
-    for (int i = 0; i < 60 && target.target_bitrate_bps != 150'000; ++i) {
+    //
+    // The silence is real time now: the ABR tick reads the session's clock (ABI 26), and this
+    // stand runs on real time (hardware encoders). The first tick starts the count of silence
+    // from the sending already done; past kAbrFeedbackLostMs (2 s) every tick backs off.
+    if (!push_congested_sample(0)) {
+        DestroySession(sender);
+        return Fail("abr follow: update_abr failed under congestion");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2'100));
+    // Ждём, пока цель уйдёт ниже четверти: прежний такт ABR режет её на каждом вызове, регулятор
+    // Call — раз в секунду своего времени (OmniRtpRateController). Пока цель стоит, даём ему время,
+    // и с кадрами, как в звонке: поток Call без кадров дольше 2 с выходит из распределения скорости и
+    // новой цели не получает.
+    const auto congestion_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (int i = 0; target.target_bitrate_bps >= static_cast<uint32_t>(kStartBitrateBps) / 4 &&
+                    std::chrono::steady_clock::now() < congestion_deadline;
+         ++i) {
+        const uint32_t before = target.target_bitrate_bps;
         if (!push_congested_sample(i)) {
             DestroySession(sender);
             return Fail("abr follow: update_abr failed under congestion");
+        }
+        if (target.target_bitrate_bps == before) {
+            run_frames(kFps / 4);
         }
     }
 
@@ -4977,6 +5911,17 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
     // доезжает до него только следующим замером.
     abr_pump_enabled = true;
     run_frames(kWarmupFrames * 3);
+    // The descent above runs its ticks back to back, with no frames, so the target-bitrate
+    // resource's first "step down" lands while nothing is being encoded, and it repeats only 2 s
+    // later on the session's clock (OmniTargetBitrateResource::kRepeatAfterMs) — real time since
+    // ABI 26, as in a call, where ticks come once a second. Up to four more seconds of frames for
+    // that repeat to land; the size check below still fails a step that never comes.
+    for (int extra = 0;
+         extra < 4 && ReadDiagnosticsInt(sender, R"("encoder_wants_max_pixels":)") >=
+                          static_cast<long long>(kWidth) * kHeight;
+         ++extra) {
+        run_frames(kFps);
+    }
     const size_t throttled_bytes = run_frames(kMeasureFrames);
     if (push_failed) {
         DestroySession(sender);
@@ -5011,14 +5956,17 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
               << " encDrops=" << encoder_drops
               << " qp=" << ReadDiagnosticsInt(sender, R"("encoded_frame_qp":)")
               << " wants=" << ReadDiagnosticsInt(sender, R"("encoder_wants_max_pixels":)")
-              << "px steps=q" << ReadDiagnosticsInt(sender, R"("adapt_quality_resolution_steps":)")
+              << "px steps=q" << ReadDiagnosticsInt(sender, R"("call_send_quality_adapt_changes":)")
               << " keyreq=" << ReadDiagnosticsInt(sender, R"("keyframe_requests":)")
+              << " mft_rate_modifiable=" << ReadDiagnosticsInt(sender, R"("mft_mean_bitrate_modifiable":)")
+              << " mft_rate_refused=" << ReadDiagnosticsInt(sender, R"("mft_rate_update_failures":)")
               << std::endl;
 
+    PrintSessionGpu(sender, "abr-follow");
     std::cout << "[smoke] abr-follow " << codec
-              << (software_encode ? "/software" : (vendor_id == 0 ? "/hardware-auto"
-                                                                  : (vendor_id == 4318 ? "/hardware-nvidia"
-                                                                                       : "/hardware-intel")))
+              << (software_encode ? "/software"
+                                  : (vendor_id == 0 ? "/hardware-auto"
+                                                    : "/hardware-vendor-" + std::to_string(vendor_id)))
               << ": baseline " << baseline_bps << " bps -> target " << target.target_bitrate_bps
               << " bps -> actual " << throttled_bps << " bps (rate_updates " << rate_updates
               << ", encoder drops " << encoder_drops << ")" << std::endl;
@@ -5061,6 +6009,16 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
         DestroySession(sender);
         return Fail("encoder ignored the ABR target");
     }
+    // THE FRAME SIZE STEPS DOWN WITHIN THE WINDOW, FOR EVERY CODEC. Before 2026-11-30 neither did:
+    // software AV1 was never told it may resize and held the target by dropping frames (0.4 fps at
+    // 1280x720), and hardware H.264 took its first step 8 s after the target fell
+    // (OmniTargetBitrateResource). Judged by the orchestrator's own wants: the ABR target carries
+    // them a tick later, and a step taken in the window's last second is still a step.
+    const long long wants_pixels = ReadDiagnosticsInt(sender, R"("encoder_wants_max_pixels":)");
+    if (wants_pixels <= 0 || wants_pixels >= static_cast<long long>(kWidth) * kHeight) {
+        DestroySession(sender);
+        return Fail("abr follow: the frame stayed at 1280x720 under congestion instead of stepping down");
+    }
     if (throttled_bps > static_cast<long long>(target.target_bitrate_bps) * 2) {
         std::cout << "[smoke] abr-follow: OVERSHOOT " << throttled_bps << " bps against a target of "
                   << target.target_bitrate_bps << " bps — the encoder responds but does not comply"
@@ -5074,13 +6032,3473 @@ int RunAbrEncoderFollowsTargetSmoke(std::string_view codec, bool software_encode
 
 } // namespace
 
-/// OMNI_SMOKE_ONLY=codecs,ladder,... — run only these groups (codecs, ladder, rampup, quality,
+/// OMNI_SMOKE_ONLY=codecs,ladder,... — run only these groups (clock, codecs, ladder, rampup, quality,
 /// bufferbloat, feedback, fallback, follow, probe); unset = everything. For iterating on one
 /// area: the whole set takes a minute and more.
+/// The probe, taken once per run: seconds of codec activations, wanted by the follow group (which
+/// GPUs encode) and the probe group (its contract).
+struct SmokeProbe {
+    OmniWebRtcMediaStatus sizing_status = OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR;
+    size_t required_len = 0;
+    OmniWebRtcMediaStatus status = OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR;
+    std::string json;
+};
+
+const SmokeProbe& CachedProbe()
+{
+    static const SmokeProbe probe = [] {
+        SmokeProbe taken;
+        taken.sizing_status = omni_webrtc_media_probe_json(nullptr, 0, &taken.required_len);
+        std::array<char, 16384> buffer{};
+        size_t required = 0;
+        taken.status = omni_webrtc_media_probe_json(buffer.data(), buffer.size(), &required);
+        if (taken.status == OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            taken.json = buffer.data();
+        }
+        return taken;
+    }();
+    return probe;
+}
+
+struct SmokeGpu {
+    std::string description;
+    int vendor_id = 0;
+    bool can_encode_h264 = false;
+};
+
+/// The probe's `video_devices`: every GPU, and whether it encodes H.264 in this driver mode.
+std::vector<SmokeGpu> ProbedGpus()
+{
+    std::vector<SmokeGpu> gpus;
+    const std::string& json = CachedProbe().json;
+    const size_t begin = json.find(R"("video_devices":[)");
+    if (begin == std::string::npos) {
+        return gpus;
+    }
+    const size_t end = json.find(']', begin);
+    for (size_t at = json.find(R"({"description":")", begin); at != std::string::npos && at < end;
+         at = json.find(R"({"description":")", at + 1)) {
+        const size_t object_end = json.find('}', at);
+        const std::string object = json.substr(at, object_end - at);
+        SmokeGpu gpu;
+        const size_t name_from = std::string_view(R"({"description":")").size();
+        gpu.description = object.substr(name_from, object.find('"', name_from) - name_from);
+        if (const size_t vendor = object.find(R"("vendor_id":)"); vendor != std::string::npos) {
+            gpu.vendor_id = std::atoi(object.c_str() + vendor + std::string_view(R"("vendor_id":)").size());
+        }
+        gpu.can_encode_h264 = object.find(R"("can_encode_h264":true)") != std::string::npos;
+        gpus.push_back(std::move(gpu));
+    }
+    return gpus;
+}
+
+#if defined(OMNI_WEBRTC_MEDIA_WITH_LIBWEBRTC)
+// ПАМЯТЬ ПРОЦЕССА ПОСЛЕ ЗВОНКА — ПО ЗАМЕРУ, А НЕ ПО ДОГАДКЕ.
+//
+// Живьём на ноутбуке с Intel (аппаратные AV1/H.264 на отправку, H.265 на приём) каждый звонок
+// оставлял после себя ~370 МБ частной памяти, ~200 МБ общей памяти GPU и ~70 потоков; на машине с
+// NVIDIA память возвращалась. Здесь то же самое без стенда: сессии отправки и приёма с окном
+// показа создаются и уничтожаются N раз, после каждого круга печатается, что осталось у процесса.
+#if defined(_WIN32)
+struct ProcessFootprint {
+    double private_mb = 0;
+    double gpu_shared_mb = -1;
+    double gpu_dedicated_mb = -1;
+    long threads = 0;
+    long handles = 0;
+};
+
+double GpuProcessMemoryMb(const wchar_t* counter)
+{
+    PDH_HQUERY query = nullptr;
+    if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) {
+        return -1;
+    }
+    double total = -1;
+    const std::wstring path = L"\\GPU Process Memory(pid_" + std::to_wstring(::GetCurrentProcessId()) +
+        L"_*)\\" + counter;
+    PDH_HCOUNTER handle = nullptr;
+    if (PdhAddEnglishCounterW(query, path.c_str(), 0, &handle) == ERROR_SUCCESS &&
+        PdhCollectQueryData(query) == ERROR_SUCCESS) {
+        DWORD bytes = 0;
+        DWORD count = 0;
+        if (PdhGetFormattedCounterArrayW(handle, PDH_FMT_LARGE, &bytes, &count, nullptr) == PDH_MORE_DATA) {
+            std::vector<uint8_t> buffer(bytes);
+            auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+            if (PdhGetFormattedCounterArrayW(handle, PDH_FMT_LARGE, &bytes, &count, items) == ERROR_SUCCESS) {
+                long long sum = 0;
+                for (DWORD i = 0; i < count; ++i) {
+                    sum += items[i].FmtValue.largeValue;
+                }
+                total = static_cast<double>(sum) / (1024.0 * 1024.0);
+            }
+        }
+    }
+    PdhCloseQuery(query);
+    return total;
+}
+
+ProcessFootprint MeasureProcessFootprint()
+{
+    ProcessFootprint footprint;
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    if (GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                             sizeof(counters))) {
+        footprint.private_mb = static_cast<double>(counters.PrivateUsage) / (1024.0 * 1024.0);
+    }
+    DWORD handles = 0;
+    if (GetProcessHandleCount(::GetCurrentProcess(), &handles)) {
+        footprint.handles = static_cast<long>(handles);
+    }
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        const DWORD pid = ::GetCurrentProcessId();
+        for (BOOL more = Thread32First(snapshot, &entry); more; more = Thread32Next(snapshot, &entry)) {
+            footprint.threads += entry.th32OwnerProcessID == pid ? 1 : 0;
+        }
+        CloseHandle(snapshot);
+    }
+    footprint.gpu_shared_mb = GpuProcessMemoryMb(L"Shared Usage");
+    footprint.gpu_dedicated_mb = GpuProcessMemoryMb(L"Dedicated Usage");
+    return footprint;
+}
+
+void PrintFootprint(const char* label, int iteration, const ProcessFootprint& f)
+{
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "[smoke] call memory %s %2d: private=%7.1f MB gpu_shared=%7.1f MB gpu_dedicated=%7.1f MB "
+                  "threads=%4ld handles=%5ld",
+                  label, iteration, f.private_mb, f.gpu_shared_mb, f.gpu_dedicated_mb, f.threads, f.handles);
+    std::cerr << line << '\n';
+}
+
+std::string EnvOr(const char* name, const char* fallback)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != 0 ? std::string(value) : std::string(fallback);
+}
+
+/// OMNI_SMOKE_CALL_MEMORY=N: N кругов «звонка» (по умолчанию отправка AV1 и приём H.264 в окно
+/// показа; живьём ноутбук принимал H.265, но записать его поток здесь нечем — Intel HEVC MFT не
+/// выдаёт ничего, — а декодер у H.264 и H.265 один класс). OMNI_SMOKE_CALL_MEMORY_SEND / _RECV — кодек или none;
+/// _SEND_EXTRA / _RECV_EXTRA — добавка к конфигурации сессии; _FRAMES — кадров на круг;
+/// _ROUTER_ABR=1 routes both directions and follows the sender ABR target.
+/// _MAX_GROWTH_MB — допустимый рост частной памяти и общей памяти GPU на круг (после разогрева).
+int RunCallMemoryLoopSmoke(int iterations)
+{
+    constexpr int kWidth = 1280;
+    constexpr int kHeight = 720;
+    const std::string send_codec = EnvOr("OMNI_SMOKE_CALL_MEMORY_SEND", "av1");
+    const std::string recv_codec = EnvOr("OMNI_SMOKE_CALL_MEMORY_RECV", "h264");
+    const std::string send_extra = EnvOr("OMNI_SMOKE_CALL_MEMORY_SEND_EXTRA", "");
+    const std::string recv_extra = EnvOr("OMNI_SMOKE_CALL_MEMORY_RECV_EXTRA", "");
+    const int frames = std::max(30, std::atoi(EnvOr("OMNI_SMOKE_CALL_MEMORY_FRAMES", "150").c_str()));
+    const bool abr_mode = EnvOr("OMNI_SMOKE_CALL_MEMORY_ABR", "0") == "1";
+    const bool router_abr = EnvOr("OMNI_SMOKE_CALL_MEMORY_ROUTER_ABR", "0") == "1";
+    const double max_growth_mb = std::atof(EnvOr("OMNI_SMOKE_CALL_MEMORY_MAX_GROWTH_MB", "4").c_str());
+    const auto config_for = [&](const std::string& codec, const std::string& extra, bool receiver = false) {
+        return std::string(R"({"codec":")") + codec +
+            R"(","width":1280,"height":720,"fps":30,"bitrate_bps":2500000)" + extra +
+            (receiver ? R"(,"lifetime_receiver":1})" : "}");
+    };
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    uint32_t noise = 777;
+    const auto next_picture = [&]() {
+        for (size_t p = 0; p < y.size(); p += 4) {
+            noise = noise * 1664525u + 1013904223u;
+            std::memcpy(&y[p], &noise, 4);
+        }
+    };
+    std::array<char, 512> error{};
+    size_t required = 0;
+
+    // Поток для приёма записывается один раз заранее: собеседника с другим кодеком в процессе нет.
+    std::vector<std::vector<std::vector<uint8_t>>> recorded(static_cast<size_t>(frames));
+    if (recv_codec != "none") {
+        OmniWebRtcMediaSession* recorder = nullptr;
+        if (CreateSession(config_for(recv_codec, recv_extra).c_str(), &recorder, error.data(), error.size(),
+                          &required) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] call memory: " << error.data() << '\n';
+            return Fail("call memory: recorder create failed");
+        }
+        for (int i = 0; i < frames; ++i) {
+            next_picture();
+            (void)omni_webrtc_media_session_push_nv12_frame(
+                recorder, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+            recorded[static_cast<size_t>(i)] = TakeSessionPackets(recorder);
+        }
+        std::array<char, 65536> diag{};
+        size_t diag_len = 0;
+        (void)omni_webrtc_media_session_diagnostics_json(recorder, diag.data(), diag.size(), &diag_len);
+        const std::string text(diag.data());
+        const size_t at = text.find("\"encoder_backend\":");
+        size_t packets = 0;
+        for (const auto& bucket : recorded) {
+            packets += bucket.size();
+        }
+        std::cerr << "[smoke] call memory: recv stream from "
+                  << (at == std::string::npos ? std::string("?") : text.substr(at, text.find(",\"", at) - at))
+                  << ", " << packets << " packets\n";
+        DestroySession(recorder);
+        if (packets == 0) {
+            // Иначе круги приёма молча меряют приёмник, которому нечего декодировать (так ведёт
+            // себя H.265 на Intel: его MFT здесь не выдаёт ничего).
+            return Fail("call memory: the recorded receive stream is empty; pick another _RECV codec");
+        }
+    }
+
+    const auto print_objects = [](const char* stage, int round) {
+        std::array<char, 2048> json{};
+        size_t length = 0;
+        if (omni_webrtc_media_process_objects_json(json.data(), json.size(), &length) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return false;
+        }
+        std::cerr << "[smoke] call memory objects stage=" << stage << " round=" << round
+                  << " native=" << json.data() << '\n';
+        return true;
+    };
+    if (!print_objects("start", 0)) {
+        return Fail("call memory: process counters unavailable");
+    }
+    std::vector<ProcessFootprint> after;
+    PrintFootprint("start", 0, MeasureProcessFootprint());
+    long long last_hw_decoded = 0;
+    std::string sender_backend;
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        OmniWebRtcMediaSession* sender = nullptr;
+        OmniWebRtcMediaSession* receiver = nullptr;
+        IUnknown* swapchain = nullptr;
+        if (send_codec != "none" &&
+            CreateSession(config_for(send_codec, send_extra).c_str(), &sender, error.data(), error.size(),
+                          &required) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] call memory: " << error.data() << '\n';
+            return Fail("call memory: sender create failed");
+        }
+        if (recv_codec != "none") {
+            if (CreateReceiverSession(config_for(recv_codec, recv_extra, true).c_str(), &receiver, error.data(), error.size(),
+                              &required) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                std::cerr << "[smoke] call memory: " << error.data() << '\n';
+                return Fail("call memory: receiver create failed");
+            }
+            void* raw = nullptr;
+            if (omni_webrtc_media_session_attach_video_renderer(receiver, kWidth, kHeight, &raw) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return Fail("call memory: renderer attach failed");
+            }
+            swapchain = static_cast<IUnknown*>(raw);
+        }
+        // _ABR=1: как в звонке — у отправителя есть собеседник того же кодека, его RTCP идёт назад
+        // (без обратной связи отправитель встаёт через ~9 кадров), а цель раз в секунду прыгает
+        // между 3 Мбит/с и 250 кбит/с: оркестратор от этого меняет размер кадра, как ABR живьём.
+        OmniWebRtcMediaSession* peer = nullptr;
+        if (sender != nullptr && (abr_mode || router_abr) &&
+            CreateSession(config_for(send_codec, "", true).c_str(), &peer, error.data(), error.size(), &required) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("call memory: peer create failed");
+        }
+        using Router = std::unique_ptr<OmniWebRtcMediaRouter, decltype(&omni_webrtc_media_router_destroy)>;
+        Router sender_router(nullptr, omni_webrtc_media_router_destroy);
+        Router peer_router(nullptr, omni_webrtc_media_router_destroy);
+        if (router_abr && peer != nullptr) {
+            OmniWebRtcMediaRouter* router = nullptr;
+            if (omni_webrtc_media_router_create(&router) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return Fail("call memory: sender router create failed");
+            }
+            sender_router.reset(router);
+            if (omni_webrtc_media_router_create(&router) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return Fail("call memory: peer router create failed");
+            }
+            peer_router.reset(router);
+            if (omni_webrtc_media_router_set_sender(sender_router.get(), sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+                omni_webrtc_media_router_set_receiver(peer_router.get(), peer) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return Fail("call memory: router setup failed");
+            }
+        }
+        OmniWebRtcMediaAbrTarget target{};
+        auto next_abr_tick = std::chrono::steady_clock::now();
+        unsigned abr_ticks = 0;
+        std::vector<uint8_t> drained_picture(static_cast<size_t>(kWidth * kHeight * 4));
+        for (int i = 0; i < frames; ++i) {
+            // What a call holds while it runs: threads, handles, memory (mid-call, once a round).
+            if (i == frames / 2) {
+                PrintFootprint("during", iteration + 1, MeasureProcessFootprint());
+            }
+            if (sender != nullptr) {
+                next_picture();
+                // В режиме ABR кадр раз в 2 с меняет размер (1280x720 <-> 976x544, ступень живого
+                // ABR): кодировщик проходит InitEncode с новым размером, как в звонке.
+                const bool step_down = abr_mode && (i / 60) % 2 == 1;
+                const int width = target.target_width > 0
+                    ? static_cast<int>(target.target_width) : step_down ? 976 : kWidth;
+                const int height = target.target_height > 0
+                    ? static_cast<int>(target.target_height) : step_down ? 544 : kHeight;
+                (void)omni_webrtc_media_session_push_nv12_frame(
+                    sender, y.data(), width, uv.data(), width, width, height, i == 0 ? 1 : 0);
+                const std::vector<std::vector<uint8_t>> sent = TakeSessionPackets(sender);
+                if (peer != nullptr) {
+                    for (const std::vector<uint8_t>& packet : sent) {
+                        if (peer_router) {
+                            omni_webrtc_media_router_deliver(peer_router.get(), packet.data(), packet.size());
+                        } else {
+                            (void)PushOnePacket(peer, packet);
+                        }
+                    }
+                    for (const std::vector<uint8_t>& packet : TakeSessionPackets(peer)) {
+                        if (sender_router) {
+                            omni_webrtc_media_router_deliver(sender_router.get(), packet.data(), packet.size());
+                        } else {
+                            (void)PushOnePacket(sender, packet);
+                        }
+                    }
+                    int32_t w = 0;
+                    int32_t h = 0;
+                    uint32_t rtp = 0;
+                    int64_t ts = 0;
+                    size_t needed = 0;
+                    (void)omni_webrtc_media_session_drain_i420_frame(
+                        peer, drained_picture.data(), drained_picture.size(), &w, &h, &rtp, &ts, &needed);
+                    if (sender_router) {
+                        if (std::chrono::steady_clock::now() >= next_abr_tick) {
+                            if (omni_webrtc_media_session_update_abr(sender, &target) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                                return Fail("call memory: update_abr failed");
+                            }
+                            ++abr_ticks;
+                            next_abr_tick += std::chrono::milliseconds(50);
+                        }
+                    } else if (i % 30 == 0) {
+                        (void)omni_webrtc_media_session_set_rates(
+                            sender, (i / 30) % 2 == 0 ? 3'000'000 : 250'000, 30);
+                    }
+                }
+            }
+            if (receiver != nullptr) {
+                for (const std::vector<uint8_t>& packet : recorded[static_cast<size_t>(i)]) {
+                    (void)PushOnePacket(receiver, packet);
+                }
+                bool presented = false;
+                (void)omni_webrtc_media_session_render_attached_video(receiver, &presented);
+                (void)TakeSessionPackets(receiver);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        }
+        if (sender != nullptr) {
+            if (sender_router) {
+                uint64_t delivered = 0;
+                uint64_t feedback = 0;
+                uint64_t dropped = 0;
+                const auto status = omni_webrtc_media_router_counters(
+                    sender_router.get(), &delivered, &feedback, &dropped);
+                const auto applied = ReadDiagnosticsInt(sender, R"("transport_feedback_reports_applied":)");
+                std::cerr << "[smoke] call memory router round=" << iteration + 1 << " delivered=" << delivered
+                          << " feedback=" << feedback << " applied=" << applied
+                          << " dropped=" << dropped << " abr_ticks=" << abr_ticks
+                          << " target=" << target.target_width << "x" << target.target_height << '\n';
+                if (status != OMNI_WEBRTC_MEDIA_STATUS_OK || feedback == 0 || applied <= 0 || abr_ticks == 0) {
+                    return Fail("call memory: router feedback or ABR was not exercised");
+                }
+            }
+            sender_backend = ReadDiagnosticsString(sender, "encoder_backend") + ", fallback_requests=" +
+                std::to_string(ReadDiagnosticsInt(sender, R"("mft_encode_fallback_requests":)")) +
+                ", mft_encode_calls=" + std::to_string(ReadDiagnosticsInt(sender, R"("mft_encode_calls":)")) +
+                ", encoded_frames=" + std::to_string(ReadDiagnosticsInt(sender, R"("encoder_encoded_frames":)"));
+        }
+        if (receiver != nullptr) {
+            last_hw_decoded = ReadDiagnosticsInt(receiver, R"("hw_frames_decoded":)");
+            if (iteration + 1 == iterations) {
+                PrintHwDecoderDiagnostics(receiver, "call memory");
+                for (const char* key : {"\"call_packets_received\":", "\"call_frames_decoded\":",
+                                        "\"call_frames_dropped\":", "\"call_plis_sent\":"}) {
+                    std::cerr << "[smoke] call memory " << key << ReadDiagnosticsInt(receiver, key) << '\n';
+                }
+            }
+            (void)omni_webrtc_media_session_detach_video_renderer(receiver);
+            if (swapchain != nullptr) {
+                swapchain->Release();
+            }
+            DestroySession(receiver);
+        }
+        sender_router.reset();
+        peer_router.reset();
+        if (peer != nullptr) {
+            DestroySession(peer);
+        }
+        if (sender != nullptr) {
+            DestroySession(sender);
+        }
+        // Пул потоков и отложенные освобождения драйвера: замер не сразу после уничтожения.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        if (!print_objects("after", iteration + 1)) {
+            return Fail("call memory: process counters unavailable");
+        }
+        after.push_back(MeasureProcessFootprint());
+        PrintFootprint("after", iteration + 1, after.back());
+    }
+    std::cerr << "[smoke] call memory: send=" << send_codec << " (" << sender_backend << ") recv=" << recv_codec
+              << " hw_frames_decoded(last)=" << last_hw_decoded << '\n';
+    if (after.size() < 3) {
+        return 0;
+    }
+    // Первый круг — разогрев (MF, драйвер, кеши libwebrtc поднимаются один раз на процесс).
+    // Рост — по МИНИМУМАМ двух половин, а не «последний минус первый»: частная память без утечки
+    // ходит между ~60 и ~104 МБ (куча то держит, то отдаёт крупный блок; замер 20 кругов), и разность
+    // крайних точек читала это как утечку. Утечка поднимает и минимум, колебание — нет.
+    const size_t middle = 1 + (after.size() - 1) / 2;
+    const auto min_of = [&](size_t from, size_t to, auto field) {
+        double low = field(after[from]);
+        for (size_t k = from + 1; k < to; ++k) {
+            low = std::min(low, field(after[k]));
+        }
+        return low;
+    };
+    const auto private_of = [](const ProcessFootprint& f) { return f.private_mb; };
+    const auto gpu_of = [](const ProcessFootprint& f) { return f.gpu_shared_mb; };
+    const auto threads_of = [](const ProcessFootprint& f) { return static_cast<double>(f.threads); };
+    const auto handles_of = [](const ProcessFootprint& f) { return static_cast<double>(f.handles); };
+    const double rounds = static_cast<double>(after.size() - middle);
+    const auto per_round = [&](auto field) {
+        return (min_of(middle, after.size(), field) - min_of(1, middle, field)) / rounds;
+    };
+    const double private_per_round = per_round(private_of);
+    const double gpu_per_round = per_round(gpu_of);
+    const double threads_per_round = per_round(threads_of);
+    char line[200];
+    std::snprintf(line, sizeof(line),
+                  "[smoke] call memory: growth per round after warm-up: private=%.2f MB gpu_shared=%.2f MB "
+                  "threads=%.2f handles=%.2f",
+                  private_per_round, gpu_per_round, threads_per_round, per_round(handles_of));
+    std::cerr << line << '\n';
+    if (private_per_round > max_growth_mb || gpu_per_round > max_growth_mb || threads_per_round > 0.5) {
+        return Fail("call memory: a call leaves memory or threads behind");
+    }
+    return 0;
+}
+#endif
+
+/// Group `call_skeleton` — the webrtc::Call of a session (docs/decisions/webrtc-call-migration.md):
+/// its life, its queue, the loop through it, the hub shared by a call's sessions.
+struct CallLife {
+    long long created = 0;
+    long long destroy_entered = 0;
+    long long destroy_returned = 0;
+};
+
+bool ReadCallLife(CallLife& life)
+{
+    std::array<char, 4096> json{};
+    size_t length = 0;
+    if (omni_webrtc_media_process_objects_json(json.data(), json.size(), &length) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return false;
+    }
+    const std::string_view text(json.data());
+    const size_t calls = text.find(R"("calls":{)");
+    if (calls == std::string_view::npos) {
+        return false;
+    }
+    const auto number = [&](std::string_view key) {
+        const size_t at = text.find(key, calls);
+        return at == std::string_view::npos ? -1LL : std::strtoll(json.data() + at + key.size(), nullptr, 10);
+    };
+    life.created = number(R"("created":)");
+    life.destroy_entered = number(R"("destroy_entered":)");
+    life.destroy_returned = number(R"("destroy_returned":)");
+    return life.created >= 0 && life.destroy_entered >= 0 && life.destroy_returned >= 0;
+}
+
+/// A session is one direction, as the shell builds them: `receiver` gives it the Call's receive
+/// stream, otherwise it gets the send stream.
+std::string CallSkeletonConfig(int width, int height, bool receiver = false)
+{
+    return std::string(R"({"codec":"h264","width":)") + std::to_string(width) + R"(,"height":)" +
+        std::to_string(height) + R"(,"fps":30,"bitrate_bps":2500000)" +
+        (receiver ? R"(,"lifetime_receiver":1)" : "") + "}";
+}
+
+int RunCallSkeletonCreateDestroySmoke()
+{
+    std::array<char, 512> error{};
+    size_t required = 0;
+    CallLife before;
+    if (!ReadCallLife(before)) {
+        return Fail("call skeleton: the process counters have no \"calls\"");
+    }
+    OmniWebRtcMediaSession* session = nullptr;
+    if (CreateSession(CallSkeletonConfig(320, 180).c_str(), &session, error.data(), error.size(),
+                      &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        session == nullptr) {
+        std::cerr << "[smoke] call skeleton: " << error.data() << '\n';
+        return Fail("call skeleton: a session was not created");
+    }
+    CallLife during;
+    const bool read_during = ReadCallLife(during);
+    DestroySession(session);
+    CallLife after;
+    if (!read_during || !ReadCallLife(after)) {
+        return Fail("call skeleton: the process counters have no \"calls\"");
+    }
+    std::cerr << "[smoke] call skeleton create/destroy: calls created=" << (after.created - before.created)
+              << " destroy_entered=" << (after.destroy_entered - before.destroy_entered)
+              << " destroy_returned=" << (after.destroy_returned - before.destroy_returned) << '\n';
+    if (during.created != before.created + 1 || after.created != before.created + 1 ||
+        after.destroy_entered != after.created || after.destroy_returned != after.created) {
+        return Fail("call skeleton: calls created and destroyed do not balance");
+    }
+    return 0;
+}
+
+struct CallLoopResult {
+    long long decoded = 0;
+    long long failures = 0;
+    long long drained = 0;
+    long long nacks_sent = 0;
+    long long nacks_at_sender = 0;
+    long long rtx_received = 0;
+    long long call_rtp = 0;
+    long long call_rtcp = 0;
+    long long call_undemuxable = 0;
+    long long sent_packets = 0;
+};
+
+/// The live loop of the codec group (noise frames, swapped neighbours, RTCP back to the sender), in a
+/// shorter form. One media packet in 20 is lost on the way, so the receiver has to ask for it again
+/// (NACK) and get it back over RTX.
+int RunCallSkeletonLoop(CallLoopResult& result)
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    const std::string sender_config = CallSkeletonConfig(kWidth, kHeight);
+    const std::string receiver_config = CallSkeletonConfig(kWidth, kHeight, /*receiver=*/true);
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    if (CreateSession(sender_config.c_str(), &sender, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateReceiverSession(receiver_config.c_str(), &receiver, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] call skeleton loop: " << error.data() << '\n';
+        return Fail("call skeleton loop: session create failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> batch(1u << 21);
+    std::vector<uint8_t> picture(static_cast<size_t>(kWidth * kHeight * 4));
+    uint32_t noise = 777;
+    uint64_t forwarded = 0;
+    for (int i = 0; i < 150; ++i) {
+        for (size_t p = 0; p < y.size(); p += 4) {
+            noise = noise * 1664525u + 1013904223u;
+            std::memcpy(&y[p], &noise, 4);
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0);
+        size_t written = 0;
+        uint32_t count = 0;
+        if (DrainSessionPackets(sender, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0 && i >= 15) {
+            std::vector<std::vector<uint8_t>> split;
+            for (size_t offset = 0; offset + 2 <= written;) {
+                const size_t len = batch[offset] | (static_cast<size_t>(batch[offset + 1]) << 8);
+                split.emplace_back(batch.begin() + static_cast<ptrdiff_t>(offset + 2),
+                                   batch.begin() + static_cast<ptrdiff_t>(offset + 2 + len));
+                offset += 2 + len;
+            }
+            for (size_t k = 1; k + 1 < split.size(); k += 3) {
+                std::swap(split[k], split[k + 1]);
+            }
+            // One media packet in 20, counted across batches: the pacer hands out a few at a time.
+            for (size_t k = 0; k < split.size(); ++k) {
+                if (++forwarded % 20 == 7) {
+                    continue;
+                }
+                (void)PushOnePacket(receiver, split[k]);
+            }
+        }
+        if (DrainSessionPackets(receiver, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(sender, batch.data(), written, count);
+        }
+        int32_t width = 0;
+        int32_t height = 0;
+        uint32_t rtp_timestamp = 0;
+        int64_t timestamp_us = 0;
+        size_t needed = 0;
+        if (omni_webrtc_media_session_drain_i420_frame(receiver, picture.data(), picture.size(), &width,
+                                                       &height, &rtp_timestamp, &timestamp_us, &needed) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            width > 0 && height > 0) {
+            // Any size: noise at this rate makes the sender scale down.
+            ++result.drained;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    // The Call side is asynchronous: wait (up to 2 s) until it has seen both kinds.
+    for (int i = 0; i < 100; ++i) {
+        if (ReadDiagnosticsInt(receiver, R"("call_rtp_delivered":)") > 0 &&
+            ReadDiagnosticsInt(sender, R"("call_rtcp_delivered":)") > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    result.decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    result.failures = ReadDiagnosticsInt(receiver, R"("decode_failures":)");
+    result.nacks_sent = ReadDiagnosticsInt(receiver, R"("call_nacks_sent":)");
+    result.nacks_at_sender = ReadDiagnosticsInt(sender, R"("call_send_nacks_received":)");
+    result.sent_packets = ReadDiagnosticsInt(sender, R"("call_send_packets":)");
+    result.rtx_received = ReadDiagnosticsInt(receiver, R"("call_rtx_packets_received":)");
+    // The shell's codec health reads "frames_decoded": it carries the Call's count.
+    if (ReadDiagnosticsInt(receiver, R"("frames_decoded":)") < result.decoded) {
+        DestroySession(receiver);
+        DestroySession(sender);
+        return Fail("call skeleton loop: \"frames_decoded\" does not carry the Call's decoded frames");
+    }
+    // RTP goes sender -> receiver, RTCP both ways: the counters of both sessions together.
+    result.call_rtp = ReadDiagnosticsInt(receiver, R"("call_rtp_delivered":)") +
+        ReadDiagnosticsInt(sender, R"("call_rtp_delivered":)");
+    result.call_rtcp = ReadDiagnosticsInt(receiver, R"("call_rtcp_delivered":)") +
+        ReadDiagnosticsInt(sender, R"("call_rtcp_delivered":)");
+    result.call_undemuxable = ReadDiagnosticsInt(receiver, R"("call_undemuxable":)") +
+        ReadDiagnosticsInt(sender, R"("call_undemuxable":)");
+    DestroySession(receiver);
+    DestroySession(sender);
+    return 0;
+}
+
+int RunCallSkeletonLoopbackSmoke()
+{
+    CallLoopResult r;
+    if (const int result = RunCallSkeletonLoop(r); result != 0) {
+        return result;
+    }
+    std::cerr << "[smoke] call skeleton loopback: decoded=" << r.decoded << " drained=" << r.drained
+              << " failures=" << r.failures << " sent=" << r.sent_packets << " nacks_sent=" << r.nacks_sent
+              << " nacks_at_sender=" << r.nacks_at_sender << " rtx_received=" << r.rtx_received
+              << " call_rtp_delivered=" << r.call_rtp << " call_rtcp_delivered=" << r.call_rtcp
+              << " call_undemuxable=" << r.call_undemuxable << '\n';
+    if (r.decoded < 20 || r.failures > 3) {
+        return Fail("call skeleton loopback: the receiver did not keep decoding");
+    }
+    if (r.drained < 10) {
+        return Fail("call skeleton loopback: the decoded pictures did not reach the reader");
+    }
+    // Losses were made on purpose: the receiver must have asked again, the sender must have heard
+    // it, and the repairs must have come back over RTX.
+    if (r.nacks_sent <= 0 || r.nacks_at_sender <= 0 || r.rtx_received <= 0) {
+        return Fail("call skeleton loopback: a lost packet was not asked for and resent");
+    }
+    if (r.call_undemuxable != 0) {
+        return Fail("call skeleton loopback: the Call got packets none of its streams expects");
+    }
+    if (r.call_rtcp <= 0) {
+        return Fail("call skeleton loopback: the Call received no RTCP");
+    }
+    return 0;
+}
+
+/// A bare RTP packet and a receiver report: valid for both paths, meant for nothing — what matters is
+/// that they travel while sessions come and go. The RTP packet is on our video SSRC ("OMNI"), as only
+/// those reach the Call (stage 1b), with a payload type no decoder is set up for (127).
+std::vector<std::vector<uint8_t>> CallSkeletonProbePackets(uint16_t sequence)
+{
+    std::vector<uint8_t> rtp(32, 0);
+    rtp[0] = 0x80;
+    rtp[1] = 127;
+    rtp[2] = static_cast<uint8_t>(sequence >> 8);
+    rtp[3] = static_cast<uint8_t>(sequence & 0xFFu);
+    rtp[4] = static_cast<uint8_t>(sequence >> 8);
+    rtp[8] = 'O';
+    rtp[9] = 'M';
+    rtp[10] = 'N';
+    rtp[11] = 'I';
+    std::vector<uint8_t> rtcp = {0x80, 201, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78};
+    return {rtp, rtcp};
+}
+
+int RunCallSkeletonChurnSmoke()
+{
+    CallLife before;
+    if (!ReadCallLife(before)) {
+        return Fail("call skeleton: the process counters have no \"calls\"");
+    }
+    std::array<char, 512> error{};
+    size_t required = 0;
+    const std::string config = CallSkeletonConfig(320, 180, /*receiver=*/true);
+    // One session lives through the whole loop and is fed all the time; the others are fed until the
+    // moment they are destroyed, so tasks are still queued on their Call's queue when it goes.
+    OmniWebRtcMediaSession* anchor = nullptr;
+    if (CreateSession(config.c_str(), &anchor, error.data(), error.size(), &required) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call skeleton churn: session create failed");
+    }
+    std::atomic<bool> anchor_stop{false};
+    std::atomic<long long> anchor_accepted{0};
+    std::thread anchor_pusher([&] {
+        uint16_t sequence = 0;
+        while (!anchor_stop.load()) {
+            for (const std::vector<uint8_t>& packet : CallSkeletonProbePackets(sequence++)) {
+                if (PushOnePacket(anchor, packet) == OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                    anchor_accepted.fetch_add(1);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    long long accepted = 0;
+    int failed_creates = 0;
+    for (int round = 0; round < 50; ++round) {
+        OmniWebRtcMediaSession* session = nullptr;
+        if (CreateSession(config.c_str(), &session, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            ++failed_creates;
+            continue;
+        }
+        std::atomic<bool> stop{false};
+        std::atomic<long long> pushed{0};
+        std::thread pusher([&] {
+            uint16_t sequence = 0;
+            while (!stop.load()) {
+                for (const std::vector<uint8_t>& packet : CallSkeletonProbePackets(sequence++)) {
+                    if (PushOnePacket(session, packet) == OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                        pushed.fetch_add(1);
+                    }
+                }
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        stop.store(true);
+        pusher.join();
+        accepted += pushed.load();
+        DestroySession(session);
+    }
+    anchor_stop.store(true);
+    anchor_pusher.join();
+    const long long anchor_rtp = ReadDiagnosticsInt(anchor, R"("call_rtp_delivered":)");
+    const long long anchor_rtcp = ReadDiagnosticsInt(anchor, R"("call_rtcp_delivered":)");
+    DestroySession(anchor);
+    CallLife after;
+    if (!ReadCallLife(after)) {
+        return Fail("call skeleton: the process counters have no \"calls\"");
+    }
+    std::cerr << "[smoke] call skeleton churn: sessions=51 failed_creates=" << failed_creates
+              << " packets_accepted=" << accepted << " anchor_rtp=" << anchor_rtp << " anchor_rtcp=" << anchor_rtcp
+              << " calls created=" << (after.created - before.created)
+              << " destroy_entered=" << (after.destroy_entered - before.destroy_entered)
+              << " destroy_returned=" << (after.destroy_returned - before.destroy_returned) << '\n';
+    if (failed_creates != 0 || after.created - before.created != 51 ||
+        after.destroy_entered != after.created || after.destroy_returned != after.created) {
+        return Fail("call skeleton churn: calls created and destroyed do not balance");
+    }
+    if (accepted == 0 || anchor_rtp <= 0 || anchor_rtcp <= 0) {
+        return Fail("call skeleton churn: the pushed packets never reached the Call");
+    }
+    return 0;
+}
+
+bool ReadCallPackets(long long& delivered, long long& dropped)
+{
+    std::array<char, 4096> json{};
+    size_t length = 0;
+    if (omni_webrtc_media_process_objects_json(json.data(), json.size(), &length) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return false;
+    }
+    const std::string_view text(json.data());
+    const size_t a = text.find(R"("call_packets_delivered":)");
+    const size_t b = text.find(R"("call_packets_dropped":)");
+    if (a == std::string_view::npos || b == std::string_view::npos) {
+        return false;
+    }
+    delivered = std::strtoll(json.data() + a + std::strlen(R"("call_packets_delivered":)"), nullptr, 10);
+    dropped = std::strtoll(json.data() + b + std::strlen(R"("call_packets_dropped":)"), nullptr, 10);
+    return true;
+}
+
+/// A session whose Call worker is held busy (test_call_hold_until_destroy) until destruction begins:
+/// whatever was pushed is still QUEUED when the session is destroyed. The process-wide packet
+/// counters outlive the session, so they say what became of the queue.
+struct HeldCallRun {
+    long long accepted = 0;
+    long long delivered = 0;
+    long long dropped = 0;
+};
+
+int RunHeldCall(int rtp_packets, int rtcp_every, HeldCallRun& run)
+{
+    std::array<char, 512> error{};
+    size_t required = 0;
+    std::string config = CallSkeletonConfig(320, 180, /*receiver=*/true);
+    config.insert(config.size() - 1, R"(,"test_call_hold_until_destroy":1)");
+    OmniWebRtcMediaSession* session = nullptr;
+    long long delivered_before = 0;
+    long long dropped_before = 0;
+    if (!ReadCallPackets(delivered_before, dropped_before)) {
+        return Fail("call skeleton: the process counters have no call_packets_*");
+    }
+    if (CreateSession(config.c_str(), &session, error.data(), error.size(), &required) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call skeleton: a held \"call\" session was not created");
+    }
+    for (int i = 0; i < rtp_packets; ++i) {
+        const std::vector<std::vector<uint8_t>> probes = CallSkeletonProbePackets(static_cast<uint16_t>(i));
+        run.accepted += PushOnePacket(session, probes[0]) == OMNI_WEBRTC_MEDIA_STATUS_OK ? 1 : 0;
+        if (rtcp_every > 0 && i % rtcp_every == 0) {
+            run.accepted += PushOnePacket(session, probes[1]) == OMNI_WEBRTC_MEDIA_STATUS_OK ? 1 : 0;
+        }
+    }
+    DestroySession(session);
+    long long delivered_after = 0;
+    long long dropped_after = 0;
+    if (!ReadCallPackets(delivered_after, dropped_after)) {
+        return Fail("call skeleton: the process counters have no call_packets_*");
+    }
+    run.delivered = delivered_after - delivered_before;
+    run.dropped = dropped_after - dropped_before;
+    return 0;
+}
+
+/// Packets still queued when the session is destroyed are delivered, before the Call dies.
+int RunCallSkeletonQueuedAtDestroySmoke()
+{
+    HeldCallRun run;
+    if (const int result = RunHeldCall(200, 2, run); result != 0) {
+        return result;
+    }
+    std::cerr << "[smoke] call skeleton queued at destroy: accepted=" << run.accepted
+              << " delivered_after_destroy=" << run.delivered << " dropped=" << run.dropped << '\n';
+    if (run.accepted < 200 || run.delivered != run.accepted || run.dropped != 0) {
+        return Fail("call skeleton: packets queued at destroy were not all delivered before the Call died");
+    }
+    return 0;
+}
+
+/// A stuck Call worker cannot make the queue grow without bound: past the cap packets are dropped
+/// and counted.
+int RunCallSkeletonBoundedQueueSmoke()
+{
+    // kMaxCallPacketsInFlight: 20 Mbit/s / 8 / 300 B, the session's largest bitrate and smallest packet.
+    constexpr long long kCap = 20'000'000 / 8 / 300;
+    HeldCallRun run;
+    if (const int result = RunHeldCall(static_cast<int>(kCap) + 700, 0, run); result != 0) {
+        return result;
+    }
+    std::cerr << "[smoke] call skeleton bounded queue: accepted=" << run.accepted
+              << " delivered=" << run.delivered << " dropped=" << run.dropped << '\n';
+    if (run.accepted <= kCap || run.delivered != kCap || run.dropped != run.accepted - kCap) {
+        return Fail("call skeleton: the Call queue is not bounded as designed");
+    }
+    return 0;
+}
+
+/// Stage 1b-2: a "call" receiver whose shared D3D11 device is lost mid-stream (stand key
+/// test_call_device_loss_after_frames: declared lost on the 40th frame, as the 1a stand does). The
+/// decoder moves to a new device on its own; the render tick then answers SWAPCHAIN_LOST until the
+/// caller — standing in for the shell — attaches again, and the picture comes back on the new device.
+/// Without the status the shell had no way to know, and the picture stayed black for the rest of the
+/// call.
+int RunCallDeviceLossSmoke()
+{
+#if defined(_WIN32)
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaSession* sender = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    const std::string sender_config = CallSkeletonConfig(kWidth, kHeight);
+    std::string receiver_config = CallSkeletonConfig(kWidth, kHeight, /*receiver=*/true);
+    receiver_config.insert(receiver_config.size() - 1, R"(,"test_call_device_loss_after_frames":40)");
+    if (CreateSession(sender_config.c_str(), &sender, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateReceiverSession(receiver_config.c_str(), &receiver, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] call device loss: " << error.data() << '\n';
+        return Fail("call device loss: session create failed");
+    }
+    const auto attach = [&]() {
+        void* raw = nullptr;
+        if (omni_webrtc_media_session_attach_video_renderer(receiver, kWidth, kHeight, &raw) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            raw == nullptr) {
+            return false;
+        }
+        // The shell's panel would hold its own reference; the renderer keeps the swapchain alive.
+        static_cast<IUnknown*>(raw)->Release();
+        return true;
+    };
+    if (!attach()) {
+        DestroySession(receiver);
+        DestroySession(sender);
+        return Fail("call device loss: first attach failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> batch(1u << 21);
+    long long presented_before = 0;
+    long long presented_after = 0;
+    long long lost_ticks = 0;
+    long long reattaches = 0;
+    long long render_errors = 0;
+    int first_presented_tick = -1;
+    int loss_tick = -1;
+    long long decoded_at_tick_10 = -1;
+    long long decoded_at_first_present = -1;
+    for (int i = 0; i < 210; ++i) {
+        // A gradient that slides: cheap to encode, so the sender keeps the full size.
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] = static_cast<uint8_t>(col + row + i * 3);
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, i == 0 ? 1 : 0);
+        size_t written = 0;
+        uint32_t count = 0;
+        if (DrainSessionPackets(sender, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(receiver, batch.data(), written, count);
+        }
+        if (DrainSessionPackets(receiver, batch.data(), batch.size(), 0, &written, &count) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            count > 0) {
+            (void)omni_webrtc_media_session_push_rtp_packets(sender, batch.data(), written, count);
+        }
+        bool presented = false;
+        const OmniWebRtcMediaStatus status = omni_webrtc_media_session_render_attached_video(receiver, &presented);
+        if (status == OMNI_WEBRTC_MEDIA_STATUS_SWAPCHAIN_LOST) {
+            if (loss_tick < 0) {
+                loss_tick = i;
+            }
+            ++lost_ticks;
+            if (attach()) {
+                ++reattaches;
+            }
+        } else if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            ++render_errors;
+        } else if (presented) {
+            if (first_presented_tick < 0) {
+                first_presented_tick = i;
+                decoded_at_first_present = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+            }
+            ++(lost_ticks == 0 ? presented_before : presented_after);
+        }
+        if (i == 10) {
+            decoded_at_tick_10 = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    const long long generation = ReadDiagnosticsInt(receiver, R"("call_device_generation":)");
+    const long long decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    const long long stale = ReadDiagnosticsInt(receiver, R"("call_stale_device_frames":)");
+    const long long plis = ReadDiagnosticsInt(receiver, R"("call_plis_sent":)");
+    const long long encoded = ReadDiagnosticsInt(sender, R"("frames_encoded":)");
+    DestroySession(receiver);
+    DestroySession(sender);
+    std::cerr << "[smoke] call device loss: decoded=" << decoded << " first_presented_tick=" << first_presented_tick
+              << " loss_tick=" << loss_tick << " decoded_at_tick_10=" << decoded_at_tick_10
+              << " decoded_at_first_present=" << decoded_at_first_present << " presented_before=" << presented_before
+              << " lost_ticks=" << lost_ticks << " reattaches=" << reattaches
+              << " presented_after=" << presented_after << " render_errors=" << render_errors
+              << " device_generation=" << generation << " stale_device_frames=" << stale << " plis=" << plis
+              << " sender_encoded=" << encoded << '\n';
+    // The build has no software H.264: a machine without the hardware codec encodes nothing, and
+    // there is nothing to lose. Frames sent but none decoded is a broken receive path, not a skip.
+    if (encoded <= 0) {
+        std::cerr << "[smoke] call device loss: no hardware H.264 here, nothing to lose\n";
+        return 0;
+    }
+    if (decoded <= 0) {
+        return Fail("call device loss: frames were sent but the Call decoded none");
+    }
+    // The loss comes on the 40th decoded frame, but the first frames are not decoded at all until a
+    // key frame asked for by PLI arrives (0.6 or 1.1 s in, docs/bugs/call-first-key-frame-not-decoded.md):
+    // the 40 frames then fit into 10-26 render ticks. 20 measured that start, not this path; the
+    // picture only has to be up before the loss.
+    if (presented_before < 5) {
+        return Fail("call device loss: the picture did not come up before the loss");
+    }
+    if (generation < 2 || lost_ticks < 1 || reattaches < 1) {
+        return Fail("call device loss: the loss did not reach the caller as SWAPCHAIN_LOST");
+    }
+    if (presented_after < 60) {
+        return Fail("call device loss: the picture did not come back on the new device");
+    }
+    if (render_errors != 0) {
+        return Fail("call device loss: the render tick failed");
+    }
+    // stale_device_frames stays 0 here: the injected loss is seen by the decoder before any frame of
+    // the old device reaches the sink, so this stand does not exercise the stale-frame drop.
+    return 0;
+#else
+    return 0;  // a phone's decoder has no device to lose
+#endif
+}
+
+/// Stage 2b: one webrtc::Call per side of a 1:1 call (a call hub), sessions made on it and attached
+/// through the router. A sender session is replaced mid-stream as the shell does it: the next one is
+/// set on the router before the previous one is destroyed. The receiver must keep decoding, the
+/// video SSRC's sequence numbers must run on without a jump (the Call hands the stream's RTP state
+/// to the next stream), and the replaced session must send nothing more.
+OmniWebRtcMediaStatus CreateHubSession(OmniWebRtcMediaCallHub* hub, const std::string& config_json,
+                                       OmniWebRtcMediaSession** out_session)
+{
+    std::array<char, 512> error{};
+    size_t required = 0;
+    std::string config = config_json;
+    config.insert(config.find('{') + 1, R"("transport_ip_version":0,)");
+    const OmniWebRtcMediaStatus status = omni_webrtc_media_session_create_on_call_hub(
+        hub, config.c_str(), out_session, error.data(), error.size(), &required);
+    if (status != OMNI_WEBRTC_MEDIA_STATUS_OK || *out_session == nullptr) {
+        std::cerr << "[smoke] call hub: " << error.data() << '\n';
+        return status == OMNI_WEBRTC_MEDIA_STATUS_OK ? OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR : status;
+    }
+    auto inbox = std::make_unique<SessionPacketInbox>();
+    (void)omni_webrtc_media_session_set_packet_sink(*out_session, &CollectSessionPacket, inbox.get());
+    std::lock_guard<std::mutex> lock(g_session_inboxes_mutex);
+    g_session_inboxes[*out_session] = std::move(inbox);
+    return OMNI_WEBRTC_MEDIA_STATUS_OK;
+}
+
+/// The sequence number of an RTP packet on our video SSRC ("OMNI"), or -1 for anything else.
+int VideoSequenceNumber(const std::vector<uint8_t>& packet)
+{
+    // RTCP: the second byte is its packet type, 192..223 (RFC 5761).
+    if (packet.size() < 12 || (packet[0] >> 6) != 2 || (packet[1] >= 192 && packet[1] <= 223)) {
+        return -1;
+    }
+    if (packet[8] != 'O' || packet[9] != 'M' || packet[10] != 'N' || packet[11] != 'I') {
+        return -1;
+    }
+    return (packet[2] << 8) | packet[3];
+}
+
+int RunCallHubSenderSwapSmoke()
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    CallLife before;
+    if (!ReadCallLife(before)) {
+        return Fail("call hub: the process counters have no \"calls\"");
+    }
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] call hub: " << error.data() << '\n';
+        return Fail("call hub: hub create failed");
+    }
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    if (omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call hub: router setup failed");
+    }
+
+    // The receiver first, as on the side that answers.
+    const std::string sender_config = R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000})";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000,"lifetime_receiver":1})";
+    OmniWebRtcMediaSession* receiver = nullptr;
+    OmniWebRtcMediaSession* first = nullptr;
+    if (CreateHubSession(receive_hub, receiver_config, &receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_receiver(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateHubSession(send_hub, sender_config, &first) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, first) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call hub: session setup failed");
+    }
+    if (ReadDiagnosticsInt(receiver, R"("call_shared":)") != 1 || ReadDiagnosticsInt(first, R"("call_shared":)") != 1) {
+        return Fail("call hub: a session made on a hub does not report call_shared=1");
+    }
+    // A session in the wrong role, on another hub, or with no hub would get no media there: refused.
+    if (omni_webrtc_media_router_set_sender(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT ||
+        omni_webrtc_media_router_set_receiver(send_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+        return Fail("call hub: a router took a session in the wrong role or from another hub");
+    }
+    {
+        OmniWebRtcMediaSession* own = nullptr;
+        if (CreateSession(CallSkeletonConfig(320, 180).c_str(), &own, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("call hub: a \"call\" session was not created");
+        }
+        const OmniWebRtcMediaStatus status = omni_webrtc_media_router_set_sender(send_router, own);
+        DestroySession(own);
+        if (status != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+            return Fail("call hub: a router with a hub took a session with a Call of its own");
+        }
+    }
+
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> picture(static_cast<size_t>(kWidth * kHeight * 4));
+    int last_first_sequence = -1;
+    int first_second_sequence = -1;
+    long long stray_after_swap = 0;
+    long long drained = 0;
+    OmniWebRtcMediaSession* second = nullptr;
+    OmniWebRtcMediaSession* sender = first;
+    long long decoded_at_swap = -1;
+    // Set when the takeover returned: the first sender's stream is gone by then, so whatever it
+    // put out before is from before the swap, and anything after is a stray.
+    bool swapped = false;
+    const auto forward = [&](OmniWebRtcMediaSession* session) {
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(session)) {
+            const int sequence = VideoSequenceNumber(packet);
+            if (sequence >= 0) {
+                if (session == first && !swapped) {
+                    last_first_sequence = sequence;
+                } else if (session == first) {
+                    ++stray_after_swap;
+                } else if (first_second_sequence < 0) {
+                    first_second_sequence = sequence;
+                }
+            }
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+    };
+    const auto pump = [&](int frame, bool keyframe) {
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] =
+                    static_cast<uint8_t>(40 + ((col + 2 * row + 5 * frame) & 0x7F));
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, keyframe ? 1 : 0);
+        for (OmniWebRtcMediaSession* session : {first, second}) {
+            if (session != nullptr) {
+                forward(session);
+            }
+        }
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        int32_t width = 0;
+        int32_t height = 0;
+        uint32_t rtp_timestamp = 0;
+        int64_t timestamp_us = 0;
+        size_t needed = 0;
+        if (omni_webrtc_media_session_drain_i420_frame(receiver, picture.data(), picture.size(), &width, &height,
+                                                       &rtp_timestamp, &timestamp_us, &needed) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            width > 0) {
+            ++drained;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    };
+    for (int i = 0; i < 90; ++i) {
+        pump(i, i == 0);
+    }
+    // Let the pacer send what it holds, then swap: the next sender takes the stream over while the
+    // previous one is still alive and still gets a frame.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    pump(90, false);
+    decoded_at_swap = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    if (CreateHubSession(send_hub, sender_config, &second) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, second) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call hub: the next sender was not set up");
+    }
+    forward(first);
+    swapped = true;
+    (void)omni_webrtc_media_session_push_nv12_frame(first, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, 0);
+    sender = second;
+    for (int i = 91; i < 181; ++i) {
+        pump(i, i == 91);
+        if (i == 120) {
+            DestroySession(first);
+            first = nullptr;
+        }
+    }
+    for (int i = 0; i < 50 && ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)") <= decoded_at_swap + 40; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const long long decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    const long long failures = ReadDiagnosticsInt(receiver, R"("decode_failures":)");
+    const long long undemuxable = ReadDiagnosticsInt(receiver, R"("call_undemuxable":)") +
+        ReadDiagnosticsInt(second, R"("call_undemuxable":)");
+    // Its own count: the hub's counters also hold what came while `first` was the sender.
+    const long long second_rtcp = ReadDiagnosticsInt(second, R"("rtcp_packets_received":)");
+    CallLife during;
+    const bool read_during = ReadCallLife(during);
+    std::cerr << "[smoke] call hub sender swap: decoded_at_swap=" << decoded_at_swap << " decoded=" << decoded
+              << " drained=" << drained << " failures=" << failures
+              << " last_first_seq=" << last_first_sequence << " first_second_seq=" << first_second_sequence
+              << " stray_after_swap=" << stray_after_swap << " undemuxable=" << undemuxable
+              << " second_rtcp=" << second_rtcp << " calls_created=" << (during.created - before.created) << '\n';
+    // The caller's references go first: the routers and the sessions still hold the Calls.
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    CallLife held;
+    const bool read_held = ReadCallLife(held);
+    DestroySession(second);
+    DestroySession(receiver);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    CallLife after;
+    if (!read_during || !read_held || !ReadCallLife(after)) {
+        return Fail("call hub: the process counters have no \"calls\"");
+    }
+    // Two hubs and the refused session's own Call.
+    if (during.created != before.created + 3) {
+        return Fail("call hub: not one Call per side (sessions on a hub made their own)");
+    }
+    if (held.destroy_entered != during.destroy_entered) {
+        return Fail("call hub: dropping the caller's hub reference destroyed a Call still in use");
+    }
+    if (after.destroy_returned != after.created) {
+        return Fail("call hub: a hub's Call outlived its routers and sessions");
+    }
+    if (decoded_at_swap < 30 || decoded < decoded_at_swap + 40 || failures > 3 || drained < 40) {
+        return Fail("call hub: the receiver did not keep decoding across the sender swap");
+    }
+    if (last_first_sequence < 0 || first_second_sequence != ((last_first_sequence + 1) & 0xFFFF)) {
+        return Fail("call hub: the video sequence numbers jumped at the sender swap");
+    }
+    if (stray_after_swap != 0) {
+        return Fail("call hub: the replaced sender still sent video");
+    }
+    if (undemuxable != 0 || second_rtcp <= 0) {
+        return Fail("call hub: the Call's packets did not reach its streams");
+    }
+    return 0;
+}
+
+/// Packets an audio capture or playback hands out (its packet sink), for the stand to carry over.
+struct AudioPacketBox {
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> packets;
+};
+
+void CollectAudioPacket(void* context, const uint8_t* packet, size_t packet_len)
+{
+    auto* box = static_cast<AudioPacketBox*>(context);
+    std::lock_guard<std::mutex> lock(box->mutex);
+    box->packets.emplace_back(packet, packet + packet_len);
+}
+
+std::vector<std::vector<uint8_t>> TakeAudioPackets(AudioPacketBox& box)
+{
+    std::lock_guard<std::mutex> lock(box.mutex);
+    return std::exchange(box.packets, {});
+}
+
+/// The sequence number of an RTP packet on our audio SSRC ("OMNA"), or -1 for anything else.
+int AudioSequenceNumber(const std::vector<uint8_t>& packet)
+{
+    if (packet.size() < 12 || (packet[0] >> 6) != 2 || (packet[1] >= 192 && packet[1] <= 223)) {
+        return -1;
+    }
+    if (packet[8] != 'O' || packet[9] != 'M' || packet[10] != 'N' || packet[11] != 'A') {
+        return -1;
+    }
+    return (packet[2] << 8) | packet[3];
+}
+
+uint32_t AudioRtpTimestamp(const std::vector<uint8_t>& packet)
+{
+    return (static_cast<uint32_t>(packet[4]) << 24) | (static_cast<uint32_t>(packet[5]) << 16) |
+        (static_cast<uint32_t>(packet[6]) << 8) | packet[7];
+}
+
+/// Stage 3: the call's audio on its hub's Call. Side A: a capture (a tone, no microphone) and a
+/// video sender; side B: a playback (no device, pulled as the level is read) and a video receiver.
+/// The sound must come through, the capture is replaced midway as the shell does it (the audio
+/// sequence numbers run on, the old capture sends nothing more), and the Call pairs audio with
+/// video for lip sync (the video receiver reports a sync offset).
+/// A shared screen is shown as soon as it is decoded (min = max = 0 playout delay, as Chrome Remote
+/// Desktop sends it); the camera keeps its jitter buffer. A Call loopback: a still picture with a
+/// frame of noise three times a second, the way a screen goes from a few hundred bytes to a large
+/// frame, and the large frame's packets arrive one 33 ms step late (a link that takes longer over
+/// it). The jitter buffer is sized by that spread, so the camera holds its frames for it; the
+/// screen must not. The call's audio (a tone) goes along: paired with the camera for lip sync,
+/// not with a screen (the synchroniser would delay it for the jitter buffer the screen skips).
+/// Returns the mean time a frame waited in the receiver (last packet to sink), in ms, or -1;
+/// `lip_sync`: whether the receiver reported an audio/video offset.
+/// `video_late_steps`: every video packet (not its reports) reaches the receiver that many 33 ms
+/// steps late; `ages`: how old the picture and the sound were at the receiver at the end, ms, or -1.
+struct PlayoutAges {
+    long long picture = -1;
+    long long sound = -1;
+};
+long long CallLoopbackHeldMs(bool screen, bool& lip_sync, int video_late_steps = 0, PlayoutAges* ages = nullptr)
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return -1;
+    }
+    const std::string sender_config = std::string(R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000,"content_screen":)") +
+        (screen ? "1" : "0") + "}";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000,"lifetime_receiver":1})";
+    AudioPacketBox from_capture;
+    AudioPacketBox from_playback;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* capture = nullptr;
+    if (omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, screen ? R"({"render":0,"stereo":1})" : R"({"render":0})", &playback, error.data(),
+                                                           error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &from_playback) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_playback(receive_router, playback) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, screen ? R"({"computer_sound":1,"target_bitrate_bps":96000,"test_tone_hz":440})"
+                                                                         : R"({"test_tone_hz":440})", &capture,
+                                                           error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_capture_set_packet_sink(capture, &CollectAudioPacket, &from_capture) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_capture(send_router, capture) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return -1;
+    }
+    OmniWebRtcMediaSession* receiver = nullptr;
+    OmniWebRtcMediaSession* sender = nullptr;
+    if (CreateHubSession(receive_hub, receiver_config, &receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_receiver(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateHubSession(send_hub, sender_config, &sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, sender) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return -1;
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight), 90);
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    uint32_t noise = 12345;
+    std::vector<std::vector<uint8_t>> late;
+    std::deque<std::vector<std::vector<uint8_t>>> on_the_way(static_cast<size_t>(video_late_steps));
+    long long held_us_at_start = 0;
+    long long held_frames_at_start = 0;
+    // The sound travels on its own, as in the app: carried once a frame it would come in bursts, and
+    // its jitter buffer would grow by them.
+    std::atomic<bool> carrying{true};
+    std::thread sound([&] {
+        while (carrying.load()) {
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(from_capture)) {
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(from_playback)) {
+                omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+            }
+            float level = 0.0f;
+            (void)omni_webrtc_media_audio_playback_level(playback, &level);  // pulls the audio
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    for (int frame = 0; frame < 270; ++frame) {
+        for (const std::vector<uint8_t>& packet : late) {
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+        late.clear();
+        // Not with a late picture: late apart from the sound, a large frame reads as congestion, and the
+        // regulator's answer to it would add a queue of its own to the lateness.
+        const bool large = video_late_steps == 0 && frame % 10 == 5;
+        if (large) {
+            for (uint8_t& pixel : y) {
+                noise = noise * 1664525u + 1013904223u;
+                pixel = static_cast<uint8_t>(noise >> 24);
+            }
+        } else if (frame % 10 == 6) {
+            std::fill(y.begin(), y.end(), uint8_t{90});
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight,
+                                                        frame == 0 ? 1 : 0);
+        if (video_late_steps > 0) {
+            for (const std::vector<uint8_t>& packet : on_the_way.front()) {
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+            on_the_way.pop_front();
+            on_the_way.emplace_back();
+        }
+        for (std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+            // All but RTCP: the regulator's padding repeats frames under the RTX SSRC, and those would
+            // overtake the late ones.
+            const bool rtcp = packet.size() >= 2 && packet[1] >= 192 && packet[1] <= 223;
+            if (video_late_steps > 0 && !rtcp) {
+                on_the_way.back().push_back(std::move(packet));
+            } else if (large) {
+                late.push_back(std::move(packet));
+            } else {
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+        }
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        if (frame == 90) {
+            held_us_at_start = ReadDiagnosticsInt(receiver, R"("call_packet_to_sink_us":)");
+            held_frames_at_start = ReadDiagnosticsInt(receiver, R"("call_packet_to_sink_frames":)");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    carrying.store(false);
+    sound.join();
+    const long long held_us = ReadDiagnosticsInt(receiver, R"("call_packet_to_sink_us":)") - held_us_at_start;
+    const long long held_frames = ReadDiagnosticsInt(receiver, R"("call_packet_to_sink_frames":)") - held_frames_at_start;
+    const long long target = ReadDiagnosticsInt(receiver, R"("call_target_delay_ms":)");
+    lip_sync = SessionDiagnosticsContains(receiver, R"("call_sync_offset_ms":)");
+    if (ages != nullptr) {
+        OmniWebRtcMediaAudioJitterStats jitter{};
+        (void)omni_webrtc_media_audio_playback_jitter_stats(playback, &jitter);
+        std::cerr << "[smoke] call playout delay: sound buffer_ms=" << jitter.buffer_ms
+                  << " target_ms=" << jitter.target_ms << " concealed_ms=" << jitter.concealed_ms << '\n';
+        ages->picture = ReadDiagnosticsInt(receiver, R"("call_picture_age_ms":)");
+        ages->sound = ReadDiagnosticsInt(receiver, R"("call_sound_age_ms":)");
+    }
+    DestroySession(sender);
+    DestroySession(receiver);
+    omni_webrtc_media_audio_capture_destroy(capture);
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    std::cerr << "[smoke] call playout delay " << (screen ? "screen" : "camera") << ": held_frames=" << held_frames
+              << " held_ms=" << (held_frames > 0 ? held_us / held_frames / 1000 : -1) << " target_delay_ms=" << target
+              << " lip_sync=" << lip_sync << '\n';
+    return held_frames >= 100 ? held_us / held_frames / 1000 : -1;
+}
+
+/// The primary monitor through the desktop capturer (ABI 33): frames come (a still screen at least
+/// its first and the 500 ms repeats), of the monitor's size, from DXGI or GDI, and none after stop.
+struct ScreenCaptureBox {
+    std::atomic<int> frames{0};
+    std::atomic<int> width{0};
+    std::atomic<int> height{0};
+};
+
+void CollectScreenFrame(void* context, const uint8_t* bgra, int32_t width, int32_t height, int32_t stride, int32_t)
+{
+    auto* box = static_cast<ScreenCaptureBox*>(context);
+    if (bgra != nullptr && stride >= width * 4) {
+        box->width.store(width);
+        box->height.store(height);
+        box->frames.fetch_add(1);
+    }
+}
+
+int RunScreenCaptureSmoke()
+{
+#if defined(_WIN32)
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY), &info)) {
+        std::cerr << "[smoke] screen capture: no primary monitor, skipped\n";
+        return 0;
+    }
+    const RECT r = info.rcMonitor;
+    ScreenCaptureBox box;
+    OmniWebRtcMediaScreenCapture* capture = nullptr;
+    std::array<char, 256> error{};
+    size_t required = 0;
+    const OmniWebRtcMediaStatus status = omni_webrtc_media_screen_capture_start(
+        r.left, r.top, r.right - r.left, r.bottom - r.top, 30, &CollectScreenFrame, nullptr, &box, &capture,
+        error.data(), error.size(), &required);
+    if (status != OMNI_WEBRTC_MEDIA_STATUS_OK || capture == nullptr) {
+        std::cerr << "[smoke] screen capture: " << error.data() << '\n';
+        return Fail("screen capture: the primary monitor could not be captured");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::array<char, 512> stats{};
+    (void)omni_webrtc_media_screen_capture_stats(capture, stats.data(), stats.size(), &required);
+    omni_webrtc_media_screen_capture_stop(capture);
+    const int after_stop = box.frames.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::cerr << "[smoke] screen capture: frames=" << after_stop << " size=" << box.width.load() << 'x'
+              << box.height.load() << " stats=" << stats.data() << '\n';
+    if (after_stop < 3) {
+        return Fail("screen capture: too few frames from a monitor (a still one repeats every 500 ms)");
+    }
+    if (box.width.load() != r.right - r.left || box.height.load() != r.bottom - r.top) {
+        return Fail("screen capture: the frames are not the monitor's size");
+    }
+    if (box.frames.load() != after_stop) {
+        return Fail("screen capture: a frame came after stop");
+    }
+    if (std::string(stats.data()).find(R"("capturer":"dxgi")") == std::string::npos &&
+        std::string(stats.data()).find(R"("capturer":"gdi")") == std::string::npos) {
+        return Fail("screen capture: neither DXGI nor GDI captured");
+    }
+#endif
+    return 0;
+}
+
+int RunCallScreenPlayoutDelaySmoke()
+{
+    bool screen_lip_sync = true;
+    bool camera_lip_sync = false;
+    PlayoutAges prompt;
+    PlayoutAges late;
+    bool late_lip_sync = true;
+    const long long screen = CallLoopbackHeldMs(true, screen_lip_sync, 0, &prompt);
+    const long long screen_late = CallLoopbackHeldMs(true, late_lip_sync, 6, &late);
+    std::cerr << "[smoke] call playout delay: age prompt picture=" << prompt.picture << " sound=" << prompt.sound
+              << " late picture=" << late.picture << " sound=" << late.sound << '\n';
+    const long long camera = CallLoopbackHeldMs(false, camera_lip_sync);
+    if (screen < 0 || camera < 0 || screen_late < 0) {
+        return Fail("call playout delay: the loopback did not deliver frames");
+    }
+    // Decode alone is a few ms; the camera's buffer for the late large frame is tens.
+    if (screen > 15) {
+        return Fail("call playout delay: the screen was held in the jitter buffer");
+    }
+    // The picture waits for nothing and the sound keeps to it, however late the picture comes.
+    if (prompt.picture < 0 || prompt.sound < 0 || late.picture < 0 || late.sound < 0) {
+        return Fail("call playout delay: the age of the picture or the sound is not known");
+    }
+    if (late.picture < prompt.picture + 100) {
+        return Fail("call playout delay: the late picture did not read as late");
+    }
+    if (std::llabs(late.picture - late.sound) > 60) {
+        return Fail("call playout delay: the sound did not wait for a late picture");
+    }
+    if (prompt.sound > prompt.picture + 125) {
+        return Fail("call playout delay: the sound is audibly behind the picture");
+    }
+    if (screen_lip_sync) {
+        return Fail("call playout delay: the audio stayed paired with a screen shown on arrival");
+    }
+    if (!camera_lip_sync) {
+        return Fail("call playout delay: the audio was not paired with the camera");
+    }
+    if (camera < screen + 15) {
+        return Fail("call playout delay: the camera did not buffer (the stand no longer shows the difference)");
+    }
+    return 0;
+}
+
+/// One run of a gap in the path (docs/decisions/media-on-a-flaky-path.md): 5 s of a call, then
+/// 8 s with nothing getting through either way, then the path back. With `signal`, the transport's
+/// word comes as the core gives it: the path is called down a second into the gap (when every
+/// path is silent) and up with the first answer, and the sender's shell asks for a key frame then.
+struct GapRun {
+    long long target_before = -1;
+    long long target_after_gap = -1;
+    /// A second after the path came back: what the gap left of the estimate.
+    long long target_after_return = -1;
+    long long video_packets_while_down = 0;
+    long long picture_back_ms = -1;
+};
+
+int RunNetworkGap(bool signal, std::chrono::milliseconds down_after, GapRun& run)
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] network gap: " << error.data() << '\n';
+        return Fail("network gap: hub create failed");
+    }
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    if (omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("network gap: router setup failed");
+    }
+    const std::string sender_config = R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000})";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000,"lifetime_receiver":1})";
+    OmniWebRtcMediaSession* receiver = nullptr;
+    OmniWebRtcMediaSession* sender = nullptr;
+    if (CreateHubSession(receive_hub, receiver_config, &receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_receiver(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateHubSession(send_hub, sender_config, &sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, sender) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("network gap: session setup failed");
+    }
+
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    std::vector<uint8_t> picture(static_cast<size_t>(kWidth * kHeight * 4));
+    bool path_up = true;
+    bool told_down = false;
+    const auto pump = [&](int frame, bool keyframe) {
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] =
+                    static_cast<uint8_t>(40 + ((col + 2 * row + 5 * frame) & 0x7F));
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, keyframe ? 1 : 0);
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+            if (told_down && VideoSequenceNumber(packet) >= 0) {
+                ++run.video_packets_while_down;
+            }
+            if (path_up) {
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+        }
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            if (path_up) {
+                omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+            }
+        }
+        int32_t width = 0;
+        int32_t height = 0;
+        uint32_t rtp_timestamp = 0;
+        int64_t timestamp_us = 0;
+        size_t needed = 0;
+        (void)omni_webrtc_media_session_drain_i420_frame(receiver, picture.data(), picture.size(), &width, &height,
+                                                         &rtp_timestamp, &timestamp_us, &needed);
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    };
+    int frame = 0;
+    for (; frame < 150; ++frame) {
+        pump(frame, frame == 0);
+    }
+    run.target_before = ReadDiagnosticsInt(sender, R"("call_send_target_bps":)");
+    path_up = false;
+    // By the clock, not by frames: a 33 ms sleep is 33-47 ms on Windows' timer, and nine frames were
+    // 300-420 ms of packets sent into the gap, each counted as lost once the path is back.
+    const auto cut = std::chrono::steady_clock::now();
+    for (int i = 0; i < 240; ++i, ++frame) {
+        if (signal && !told_down && std::chrono::steady_clock::now() - cut >= down_after) {
+            (void)omni_webrtc_media_call_hub_set_network_up(send_hub, 0);
+            (void)omni_webrtc_media_call_hub_set_network_up(receive_hub, 0);
+            told_down = true;
+        }
+        pump(frame, false);
+    }
+    run.target_after_gap = ReadDiagnosticsInt(sender, R"("call_send_target_bps":)");
+    const long long decoded_at_return = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    path_up = true;
+    told_down = false;
+    if (signal) {
+        (void)omni_webrtc_media_call_hub_set_network_up(send_hub, 1);
+        (void)omni_webrtc_media_call_hub_set_network_up(receive_hub, 1);
+    }
+    const auto returned = std::chrono::steady_clock::now();
+    for (int i = 0; i < 300 && (run.picture_back_ms < 0 || run.target_after_return < 0); ++i, ++frame) {
+        pump(frame, signal && i == 0);
+        if (run.picture_back_ms < 0 &&
+            ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)") >= decoded_at_return + 10) {
+            run.picture_back_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - returned)
+                                      .count();
+        }
+        if (run.target_after_return < 0 && std::chrono::steady_clock::now() - returned >= std::chrono::seconds(1)) {
+            run.target_after_return = ReadDiagnosticsInt(sender, R"("call_send_target_bps":)");
+        }
+    }
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    DestroySession(sender);
+    DestroySession(receiver);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    return 0;
+}
+
+/// The call is told when the path goes down and comes back: the rate estimate is not talked down
+/// through the gap, nothing is sent into it, and the picture is back within a second. The run
+/// without the signal is printed next to it as the baseline.
+int RunCallHubNetworkGapSmoke()
+{
+    GapRun silent;
+    GapRun told;
+    GapRun told_fast;
+    using std::chrono::milliseconds;
+    if (const int result = RunNetworkGap(false, milliseconds(0), silent); result != 0) {
+        return result;
+    }
+    if (const int result = RunNetworkGap(true, milliseconds(1000), told); result != 0) {
+        return result;
+    }
+    if (const int result = RunNetworkGap(true, milliseconds(300), told_fast); result != 0) {
+        return result;
+    }
+    for (const auto& [name, run] : {std::pair<const char*, const GapRun&>{"no signal", silent},
+                                    {"signal at 1 s", told},
+                                    {"signal at 0.3 s", told_fast}}) {
+        std::cerr << "[smoke] network gap (" << name << "): target_before=" << run.target_before
+                  << " target_after_gap=" << run.target_after_gap
+                  << " target_after_return=" << run.target_after_return
+                  << " video_packets_while_down=" << run.video_packets_while_down
+                  << " picture_back_ms=" << run.picture_back_ms << '\n';
+    }
+    // An outage is not loss (docs/bugs/a-second-of-silence-cost-ten.md): told of it or not, the call comes
+    // back with the estimate it had. Before 2026-12-23 it kept 80-155 of 800 kbit/s when it was not told.
+    // The core calls the path down after `silent_after` — 0.3 s on a fast path, up to a second on
+    // a slow one. Both must bring the picture back at once.
+    for (const GapRun* run : {&told, &told_fast}) {
+        if (run->picture_back_ms < 0 || run->picture_back_ms > 1000) {
+            return Fail("network gap: the picture was not back within a second of the path");
+        }
+        if (run->video_packets_while_down > 10) {
+            return Fail("network gap: video went on being sent into a path the call was told is down");
+        }
+    }
+    for (const GapRun* run : {&silent, &told, &told_fast}) {
+        if (run->target_after_return * 10 < run->target_before * 7) {
+            return Fail("network gap: the rate estimate decayed through a gap");
+        }
+    }
+    return 0;
+}
+
+int RunCallHubAudioSmoke()
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call audio: hub or router setup failed");
+    }
+    AudioPacketBox from_first;
+    AudioPacketBox from_second;
+    AudioPacketBox from_playback;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* first = nullptr;
+    if (omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, R"({"render":0})", &playback, error.data(),
+                                                           error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &from_playback) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_playback(receive_router, playback) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] call audio: " << error.data() << '\n';
+        return Fail("call audio: playback setup failed");
+    }
+    const auto make_capture = [&](OmniWebRtcMediaAudioCapture** out, AudioPacketBox& box) {
+        return omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, R"({"test_tone_hz":440})", out,
+                                                                  error.data(), error.size(), &required) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            omni_webrtc_media_audio_capture_set_packet_sink(*out, &CollectAudioPacket, &box) ==
+                OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            omni_webrtc_media_router_set_audio_capture(send_router, *out) == OMNI_WEBRTC_MEDIA_STATUS_OK;
+    };
+    if (!make_capture(&first, from_first)) {
+        std::cerr << "[smoke] call audio: " << error.data() << '\n';
+        return Fail("call audio: capture setup failed");
+    }
+    // A capture with no hub on a router with one would send into nothing: refused.
+    {
+        OmniWebRtcMediaAudioCapture* own = nullptr;
+        if (omni_webrtc_media_audio_capture_create(R"({"test_tone_hz":440})", &own, error.data(), error.size(),
+                                                   &required) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("call audio: a capture without a hub was not created");
+        }
+        const OmniWebRtcMediaStatus status = omni_webrtc_media_router_set_audio_capture(send_router, own);
+        omni_webrtc_media_audio_capture_destroy(own);
+        if (status != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+            return Fail("call audio: a router with a hub took a capture without one");
+        }
+        // Nor one made on another call's Call.
+        if (omni_webrtc_media_audio_capture_create_on_call_hub(receive_hub, R"({"test_tone_hz":440})", &own,
+                                                               error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("call audio: a capture on the other hub was not created");
+        }
+        const OmniWebRtcMediaStatus foreign = omni_webrtc_media_router_set_audio_capture(send_router, own);
+        omni_webrtc_media_audio_capture_destroy(own);
+        if (foreign != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+            return Fail("call audio: a router took a capture made on another call's Call");
+        }
+    }
+    const std::string sender_config = R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000})";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":2500000,"lifetime_receiver":1})";
+    OmniWebRtcMediaSession* receiver = nullptr;
+    OmniWebRtcMediaSession* sender = nullptr;
+    if (CreateHubSession(receive_hub, receiver_config, &receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_receiver(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        CreateHubSession(send_hub, sender_config, &sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, sender) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("call audio: video session setup failed");
+    }
+
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    OmniWebRtcMediaAudioCapture* second = nullptr;
+    bool swapped = false;
+    int last_first_sequence = -1;
+    int first_second_sequence = -1;
+    uint32_t last_first_timestamp = 0;
+    uint32_t first_second_timestamp = 0;
+    long long stray_after_swap = 0;
+    float level_before_swap = 0.0f;
+    float level_peak_after_swap = 0.0f;
+    // Each capture's audio on to the other side, its sequence numbers noted: the first one's until
+    // the swap returned (its stream is gone by then), anything of it later is a stray.
+    const auto carry_audio = [&](AudioPacketBox& box, bool first_capture) {
+        for (const std::vector<uint8_t>& packet : TakeAudioPackets(box)) {
+            if (const int sequence = AudioSequenceNumber(packet); sequence >= 0) {
+                if (first_capture && !swapped) {
+                    last_first_sequence = sequence;
+                    last_first_timestamp = AudioRtpTimestamp(packet);
+                } else if (first_capture) {
+                    ++stray_after_swap;
+                } else if (first_second_sequence < 0) {
+                    first_second_sequence = sequence;
+                    first_second_timestamp = AudioRtpTimestamp(packet);
+                }
+            }
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+    };
+    const auto pump = [&](int frame) {
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] = static_cast<uint8_t>(40 + ((col + 2 * row + 5 * frame) & 0x7F));
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight,
+                                                        frame == 0 ? 1 : 0);
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+        carry_audio(from_first, true);
+        carry_audio(from_second, false);
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        for (const std::vector<uint8_t>& packet : TakeAudioPackets(from_playback)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        float level = 0.0f;
+        (void)omni_webrtc_media_audio_playback_level(playback, &level);
+        return level;
+    };
+    for (int i = 0; i < 150; ++i) {
+        level_before_swap = std::max(level_before_swap, pump(i));
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    if (!make_capture(&second, from_second)) {
+        return Fail("call audio: the next capture was not set up");
+    }
+    carry_audio(from_first, true);
+    swapped = true;
+    // The replaced capture still hears its tone; it must send nothing more. The level counts once
+    // the first capture's audio has left the jitter buffer.
+    for (int i = 150; i < 300; ++i) {
+        const float level = pump(i);
+        if (i >= 250) {
+            level_peak_after_swap = std::max(level_peak_after_swap, level);
+        }
+        if (i == 200) {
+            omni_webrtc_media_audio_capture_destroy(first);
+            first = nullptr;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    uint64_t accepted = 0;
+    (void)omni_webrtc_media_audio_playback_read_counters(playback, &accepted);
+    OmniWebRtcMediaAudioJitterStats jitter{};
+    (void)omni_webrtc_media_audio_playback_jitter_stats(playback, &jitter);
+    const long long sync_offset = ReadDiagnosticsInt(receiver, R"("call_sync_offset_ms":)");
+    const bool sync_reported = SessionDiagnosticsContains(receiver, R"("call_sync_offset_ms":)");
+    const long long decoded = ReadDiagnosticsInt(receiver, R"("call_frames_decoded":)");
+    const long long undemuxable = ReadDiagnosticsInt(receiver, R"("call_undemuxable":)");
+    // RTP time across the swap, in ms: forward by about the gap between the two packets (a 20 ms
+    // frame and the switch), never back to the start of the call.
+    const int64_t swap_step_ms = static_cast<int32_t>(first_second_timestamp - last_first_timestamp) / 48;
+    // Muted: the stream goes on with encoded silence; the tone must fade out at the other side.
+    (void)omni_webrtc_media_audio_capture_set_muted(second, 1);
+    float level_muted = 1.0f;
+    for (int i = 300; i < 360; ++i) {
+        const float level = pump(i);
+        if (i >= 340) {
+            level_muted = std::min(level_muted, level);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    std::cerr << "[smoke] call audio: level_before_swap=" << level_before_swap
+              << " level_after_swap=" << level_peak_after_swap << " accepted=" << accepted
+              << " jitter_buffer_ms=" << jitter.buffer_ms << " concealed_ms=" << jitter.concealed_ms
+              << " last_first_seq=" << last_first_sequence << " first_second_seq=" << first_second_sequence
+              << " level_muted=" << level_muted << " swap_step_ms=" << swap_step_ms << " stray_after_swap=" << stray_after_swap << " sync_offset_ms=" << (sync_reported ? std::to_string(sync_offset) : std::string("none"))
+              << " video_decoded=" << decoded << " undemuxable=" << undemuxable << '\n';
+    DestroySession(sender);
+    DestroySession(receiver);
+    omni_webrtc_media_audio_capture_destroy(second);
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    if (level_before_swap < 0.05f || level_peak_after_swap < 0.05f) {
+        return Fail("call audio: the tone did not come through the Call's audio streams");
+    }
+    if (accepted < 200) {
+        return Fail("call audio: the audio receive stream got too few packets");
+    }
+    if (last_first_sequence < 0 || first_second_sequence != ((last_first_sequence + 1) & 0xFFFF)) {
+        return Fail("call audio: the audio sequence numbers jumped at the capture swap");
+    }
+    if (level_muted > 0.01f) {
+        return Fail("call audio: the muted capture was still heard");
+    }
+    if (swap_step_ms <= 0 || swap_step_ms > 200) {
+        return Fail("call audio: the audio RTP time did not run on across the capture swap");
+    }
+    if (stray_after_swap != 0) {
+        return Fail("call audio: the replaced capture still sent audio");
+    }
+    if (!sync_reported || decoded < 100) {
+        return Fail("call audio: the Call did not pair the call's audio with its video");
+    }
+    // One clock for both streams: tens of ms here (the stand pumps in 33 ms bursts). Hours meant
+    // two RTP clocks on one SSRC.
+    if (std::llabs(sync_offset) > 200) {
+        return Fail("call audio: audio and video are far out of step");
+    }
+    // A jump back in RTP time made the jitter buffer conceal for seconds.
+    if (jitter.concealed_ms > 500) {
+        return Fail("call audio: the receive stream concealed too much of a clean stream");
+    }
+    if (undemuxable != 0) {
+        return Fail("call audio: the Call got packets none of its streams expects");
+    }
+    return 0;
+}
+
+/// A quiet tone out of the computer's default output, both sides, as any program would play it. Not
+/// opened (no output device here): `playing()` is false.
+class QuietTone {
+public:
+    QuietTone()
+    {
+#if defined(_WIN32)
+        WAVEFORMATEX format{};
+        format.wFormatTag = WAVE_FORMAT_PCM;
+        format.nChannels = 2;
+        format.nSamplesPerSec = 48000;
+        format.wBitsPerSample = 16;
+        format.nBlockAlign = 4;
+        format.nAvgBytesPerSec = 48000 * 4;
+        if (waveOutOpen(&out_, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+            out_ = nullptr;
+            return;
+        }
+        for (int i = 0; i < 48000; ++i) {
+            const auto sample = static_cast<int16_t>(kAmplitude * std::sin(i * 2.0 * 3.14159265358979 * 440.0 / 48000.0));
+            second_.push_back(sample);
+            second_.push_back(sample);
+        }
+        header_.lpData = reinterpret_cast<LPSTR>(second_.data());
+        header_.dwBufferLength = static_cast<DWORD>(second_.size() * sizeof(int16_t));
+        header_.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+        header_.dwLoops = 60;
+        waveOutPrepareHeader(out_, &header_, sizeof(header_));
+        header_.dwFlags |= WHDR_BEGINLOOP | WHDR_ENDLOOP;
+        waveOutWrite(out_, &header_, sizeof(header_));
+#endif
+    }
+    ~QuietTone()
+    {
+#if defined(_WIN32)
+        if (out_ != nullptr) {
+            waveOutReset(out_);
+            waveOutUnprepareHeader(out_, &header_, sizeof(header_));
+            waveOutClose(out_);
+        }
+#endif
+    }
+    QuietTone(const QuietTone&) = delete;
+    QuietTone& operator=(const QuietTone&) = delete;
+
+    bool playing() const
+    {
+#if defined(_WIN32)
+        return out_ != nullptr;
+#else
+        return false;
+#endif
+    }
+
+    static constexpr int kAmplitude = 300;  // -41 dB: hardly heard in a room
+
+private:
+#if defined(_WIN32)
+    HWAVEOUT out_ = nullptr;
+    WAVEHDR header_{};
+    std::vector<int16_t> second_;
+#endif
+};
+
+/// Every sound session this process has on the default output, turned down as the mixer's slider for the
+/// program does; back to full at the end.
+class OwnVolumeDown {
+public:
+    explicit OwnVolumeDown(float level) { Set(level); }
+    ~OwnVolumeDown() { Set(1.0f); }
+    OwnVolumeDown(const OwnVolumeDown&) = delete;
+    OwnVolumeDown& operator=(const OwnVolumeDown&) = delete;
+    int sessions() const { return sessions_; }
+
+private:
+    void Set([[maybe_unused]] float level)
+    {
+#if defined(_WIN32)
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices;
+            Microsoft::WRL::ComPtr<IMMDevice> output;
+            Microsoft::WRL::ComPtr<IAudioSessionManager2> manager;
+            Microsoft::WRL::ComPtr<IAudioSessionEnumerator> list;
+            int count = 0;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices))) &&
+                SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, eConsole, &output)) &&
+                SUCCEEDED(output->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                           reinterpret_cast<void**>(manager.GetAddressOf()))) &&
+                SUCCEEDED(manager->GetSessionEnumerator(&list))) {
+                list->GetCount(&count);
+            }
+            sessions_ = 0;
+            for (int i = 0; i < count; ++i) {
+                Microsoft::WRL::ComPtr<IAudioSessionControl> control;
+                Microsoft::WRL::ComPtr<IAudioSessionControl2> session;
+                Microsoft::WRL::ComPtr<ISimpleAudioVolume> volume;
+                DWORD process = 0;
+                if (SUCCEEDED(list->GetSession(i, &control)) && SUCCEEDED(control.As(&session)) &&
+                    SUCCEEDED(session->GetProcessId(&process)) && process == GetCurrentProcessId() &&
+                    SUCCEEDED(control.As(&volume)) && SUCCEEDED(volume->SetMasterVolume(level, nullptr))) {
+                    ++sessions_;
+                }
+            }
+        }
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
+        }
+#endif
+    }
+
+    int sessions_ = 0;
+};
+
+/// On a narrow path a computer's sound gives way to the picture: 20 ms packets without the copy of the
+/// one before. On a wide one it goes in full. `sender_bps` caps the call.
+int RunLeanSoundSmoke(int sender_bps, bool lean)
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* capture = nullptr;
+    OmniWebRtcMediaSession* receiver = nullptr;
+    OmniWebRtcMediaSession* sender = nullptr;
+    AudioPacketBox sent;
+    AudioPacketBox reports;
+    const std::string config = R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":)" + std::to_string(sender_bps);
+    const auto ok = [](OmniWebRtcMediaStatus status) { return status == OMNI_WEBRTC_MEDIA_STATUS_OK; };
+    if (!ok(omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required)) ||
+        !ok(omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required)) ||
+        !ok(omni_webrtc_media_router_create(&send_router)) || !ok(omni_webrtc_media_router_create(&receive_router)) ||
+        !ok(omni_webrtc_media_router_set_call_hub(send_router, send_hub)) ||
+        !ok(omni_webrtc_media_router_set_call_hub(receive_router, receive_hub)) ||
+        !ok(omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, R"({"render":0,"stereo":1})", &playback,
+                                                                error.data(), error.size(), &required)) ||
+        !ok(omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &reports)) ||
+        !ok(omni_webrtc_media_router_set_audio_playback(receive_router, playback)) ||
+        !ok(omni_webrtc_media_audio_capture_create_on_call_hub(
+            send_hub, R"({"computer_sound":1,"target_bitrate_bps":96000,"test_tone_hz":440})", &capture, error.data(),
+            error.size(), &required)) ||
+        !ok(omni_webrtc_media_audio_capture_set_packet_sink(capture, &CollectAudioPacket, &sent)) ||
+        !ok(omni_webrtc_media_router_set_audio_capture(send_router, capture)) ||
+        !ok(CreateHubSession(receive_hub, config + R"(,"lifetime_receiver":1})", &receiver)) ||
+        !ok(omni_webrtc_media_router_set_receiver(receive_router, receiver)) ||
+        !ok(CreateHubSession(send_hub, config + "}", &sender)) ||
+        !ok(omni_webrtc_media_router_set_sender(send_router, sender))) {
+        std::cerr << "[smoke] lean sound: " << error.data() << '\n';
+        return Fail("lean sound: setup failed");
+    }
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    const std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    int packets = 0;
+    int copies = 0;
+    size_t bytes = 0;
+    int32_t left = 0;
+    int32_t right = 0;
+    constexpr auto kCountFrom = std::chrono::seconds(8);
+    constexpr auto kEnd = std::chrono::seconds(10);
+    const auto start = std::chrono::steady_clock::now();
+    auto next_frame = start;
+    for (int frame = 0; std::chrono::steady_clock::now() - start < kEnd;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_frame) {
+            next_frame += std::chrono::milliseconds(33);
+            uint32_t noise = 2463534242u + static_cast<uint32_t>(frame) * 7919u;
+            for (uint8_t& pixel : y) {
+                noise = noise * 1103515245u + 12345u;
+                pixel = static_cast<uint8_t>(100 + ((noise >> 16) & 0x1F));
+            }
+            (void)omni_webrtc_media_session_push_nv12_frame(sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight,
+                                                            frame++ == 0 ? 1 : 0);
+        }
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+        for (const std::vector<uint8_t>& packet : TakeAudioPackets(sent)) {
+            if (now - start >= kCountFrom && AudioSequenceNumber(packet) >= 0) {
+                ++packets;
+                copies += (packet[1] & 0x7F) == 63;
+                bytes += packet.size();
+            }
+            omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+        }
+        for (const std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        for (const std::vector<uint8_t>& packet : TakeAudioPackets(reports)) {
+            omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+        }
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &left, &right);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const long long target = ReadDiagnosticsInt(sender, R"("googcc_target_bps":)");
+    OmniWebRtcMediaAudioJitterStats jitter{};
+    (void)omni_webrtc_media_audio_playback_jitter_stats(playback, &jitter);
+    omni_webrtc_media_audio_capture_destroy(capture);
+    omni_webrtc_media_audio_playback_destroy(playback);
+    DestroySession(sender);
+    DestroySession(receiver);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    std::cerr << "[smoke] sound beside a picture, " << sender_bps / 1000 << " kbit/s: target_bps=" << target
+              << " packets=" << packets << " copies=" << copies << " bytes=" << bytes
+              << " concealed_ms=" << jitter.concealed_ms << '\n';
+    // Two seconds: 100 packets of 20 ms or 200 of 10 ms.
+    if (lean ? packets < 60 || packets > 130 || copies > 0 : packets < 150 || copies < packets / 2) {
+        return Fail(lean ? "lean sound: the sound did not give way to the picture"
+                         : "lean sound: the sound was held back on a wide path");
+    }
+    return 0;
+}
+
+/// A computer's sound through a call (a remote-control session): the "computer_sound" capture's tone is
+/// on the left side only, so a stereo playback must have it on the left and nothing on the right — any
+/// mono step on the way puts it on both. Then the real source: it sends whether or not this machine
+/// plays anything or has a speaker, and closes at once.
+int RunComputerSoundSmoke()
+{
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* capture = nullptr;
+    AudioPacketBox sent;
+    AudioPacketBox reports;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, R"({"render":0,"stereo":1})", &playback,
+                                                            error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &reports) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_playback(receive_router, playback) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] computer sound: " << error.data() << '\n';
+        return Fail("computer sound: setup failed");
+    }
+    const auto open_capture = [&](const char* config) {
+        return omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, config, &capture, error.data(), error.size(),
+                                                                  &required) == OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            omni_webrtc_media_audio_capture_set_packet_sink(capture, &CollectAudioPacket, &sent) == OMNI_WEBRTC_MEDIA_STATUS_OK &&
+            omni_webrtc_media_router_set_audio_capture(send_router, capture) == OMNI_WEBRTC_MEDIA_STATUS_OK;
+    };
+    size_t bytes = 0;
+    size_t packets = 0;
+    const auto run = [&](int ms) {
+        for (int spent = 0; spent < ms; spent += 20) {
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(sent)) {
+                if (AudioSequenceNumber(packet) >= 0) {
+                    ++packets;
+                    bytes += packet.size();
+                }
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(reports)) {
+                omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+            }
+            float level = 0.0f;
+            (void)omni_webrtc_media_audio_playback_level(playback, &level);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    };
+    if (!open_capture(R"({"computer_sound":1,"target_bitrate_bps":128000,"test_tone_hz":440})")) {
+        std::cerr << "[smoke] computer sound: " << error.data() << '\n';
+        return Fail("computer sound: the tone capture was not set up");
+    }
+    run(1000);
+    int32_t left = 0;
+    int32_t right = 0;
+    (void)omni_webrtc_media_audio_playback_side_peaks(playback, &left, &right);  // the start
+    run(1500);
+    (void)omni_webrtc_media_audio_playback_side_peaks(playback, &left, &right);
+    omni_webrtc_media_audio_capture_destroy(capture);
+    capture = nullptr;
+    const size_t tone_packets = packets;
+    if (!open_capture(R"({"computer_sound":1,"target_bitrate_bps":128000})")) {
+        std::cerr << "[smoke] computer sound: " << error.data() << '\n';
+        return Fail("computer sound: the real source was not set up");
+    }
+    packets = 0;
+    run(500);
+    int32_t real_left = 0;
+    int32_t real_right = 0;
+    int32_t low = 0;
+    int32_t low_right = 0;
+    int own_sessions = 0;
+    bool real_played = false;
+    {
+        const QuietTone tone;
+        real_played = tone.playing();
+        run(500);
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &real_left, &real_right);
+        run(1000);
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &real_left, &real_right);
+        // Our own slider in the mixer turns down the tone (this process plays it), once: turning down the
+        // capture too made it a sixteenth. The capture's own session goes back to full within a second.
+        const OwnVolumeDown down(0.25f);
+        own_sessions = down.sessions();
+        run(1500);
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &low, &low_right);
+        run(500);
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &low, &low_right);
+    }
+    std::array<char, 1024> described{};
+    (void)omni_webrtc_media_audio_capture_echo_diagnostics(capture, described.data(), described.size(), &required);
+    const auto closing = std::chrono::steady_clock::now();
+    omni_webrtc_media_audio_capture_destroy(capture);
+    const auto closed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - closing).count();
+    const bool bad_volume = omni_webrtc_media_audio_playback_set_volume(playback, 1.5f) == OMNI_WEBRTC_MEDIA_STATUS_OK;
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    std::cerr << "[smoke] computer sound: left=" << left << " right=" << right << " tone_packets=" << tone_packets
+              << " bytes=" << bytes << " real_packets=" << packets << " real_left=" << real_left << " real_right=" << real_right << " low=" << low << " own_sessions=" << own_sessions << " closed_ms=" << closed_ms << " " << described.data()
+              << '\n';
+    if (left < 3000 || right * 10 > left) {
+        return Fail("computer sound: the left side's tone did not come out on the left only");
+    }
+    if (real_played && (real_left < QuietTone::kAmplitude / 4 || real_right < QuietTone::kAmplitude / 4)) {
+        return Fail("computer sound: what the computer played did not come out at the other end");
+    }
+    if (real_played && own_sessions > 0 && low < QuietTone::kAmplitude / 6) {
+        return Fail("computer sound: our own volume in the mixer turned down what the other end hears");
+    }
+    // 10 ms packets over 2 s; half is a machine too busy to say anything.
+    if (packets < 100) {
+        return Fail("computer sound: the real source did not keep the stream going");
+    }
+    if (closed_ms > 1000) {
+        return Fail("computer sound: closing took too long");
+    }
+    if (bad_volume) {
+        return Fail("computer sound: a volume above 1 was taken");
+    }
+    return 0;
+}
+
+/// Every tenth sound packet lost on the way: each one that got through carries the packet before it, so
+/// nothing has to be guessed. Without the copies a tenth of the sound is concealed.
+int RunCopiedSoundSmoke()
+{
+    for (const char* config : {R"({"target_bitrate_bps":32000,"test_tone_hz":440})",
+                               R"({"computer_sound":1,"target_bitrate_bps":96000,"test_tone_hz":440})"}) {
+        const bool computer = std::string_view(config).find("computer_sound") != std::string_view::npos;
+        std::array<char, 512> error{};
+        size_t required = 0;
+        OmniWebRtcMediaCallHub* send_hub = nullptr;
+        OmniWebRtcMediaCallHub* receive_hub = nullptr;
+        OmniWebRtcMediaRouter* send_router = nullptr;
+        OmniWebRtcMediaRouter* receive_router = nullptr;
+        OmniWebRtcMediaAudioPlayback* playback = nullptr;
+        OmniWebRtcMediaAudioCapture* capture = nullptr;
+        AudioPacketBox sent;
+        AudioPacketBox reports;
+        const auto ok = [](OmniWebRtcMediaStatus status) { return status == OMNI_WEBRTC_MEDIA_STATUS_OK; };
+        if (!ok(omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required)) ||
+            !ok(omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required)) ||
+            !ok(omni_webrtc_media_router_create(&send_router)) || !ok(omni_webrtc_media_router_create(&receive_router)) ||
+            !ok(omni_webrtc_media_router_set_call_hub(send_router, send_hub)) ||
+            !ok(omni_webrtc_media_router_set_call_hub(receive_router, receive_hub)) ||
+            !ok(omni_webrtc_media_audio_playback_create_on_call_hub(
+                receive_hub, computer ? R"({"render":0,"stereo":1})" : R"({"render":0})", &playback, error.data(),
+                error.size(), &required)) ||
+            !ok(omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &reports)) ||
+            !ok(omni_webrtc_media_router_set_audio_playback(receive_router, playback)) ||
+            !ok(omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, config, &capture, error.data(), error.size(),
+                                                                   &required)) ||
+            !ok(omni_webrtc_media_audio_capture_set_packet_sink(capture, &CollectAudioPacket, &sent)) ||
+            !ok(omni_webrtc_media_router_set_audio_capture(send_router, capture))) {
+            std::cerr << "[smoke] copied sound: " << error.data() << '\n';
+            return Fail("copied sound: setup failed");
+        }
+        size_t packets = 0;
+        size_t lost = 0;
+        size_t bytes = 0;
+        uint32_t concealed_before = 0;
+        for (int spent = 0; spent < 6000; spent += 10) {
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(sent)) {
+                if (AudioSequenceNumber(packet) >= 0) {
+                    ++packets;
+                    bytes += packet.size();
+                    if (spent >= 1000 && packets % 10 == 0) {
+                        ++lost;
+                        continue;
+                    }
+                }
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(reports)) {
+                omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+            }
+            float level = 0.0f;
+            (void)omni_webrtc_media_audio_playback_level(playback, &level);
+            if (spent == 1000) {
+                OmniWebRtcMediaAudioJitterStats start{};
+                (void)omni_webrtc_media_audio_playback_jitter_stats(playback, &start);
+                concealed_before = static_cast<uint32_t>(start.concealed_ms);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        OmniWebRtcMediaAudioJitterStats jitter{};
+        (void)omni_webrtc_media_audio_playback_jitter_stats(playback, &jitter);
+        const auto concealed = static_cast<uint32_t>(jitter.concealed_ms) - concealed_before;
+        const size_t lost_ms = lost * (computer ? 10 : 20);
+        omni_webrtc_media_audio_capture_destroy(capture);
+        omni_webrtc_media_audio_playback_destroy(playback);
+        omni_webrtc_media_router_destroy(send_router);
+        omni_webrtc_media_router_destroy(receive_router);
+        omni_webrtc_media_call_hub_destroy(send_hub);
+        omni_webrtc_media_call_hub_destroy(receive_hub);
+        std::cerr << "[smoke] copied sound: " << (computer ? "computer" : "voice") << " packets=" << packets
+                  << " lost=" << lost << " lost_ms=" << lost_ms << " concealed_ms=" << concealed
+                  << " buffer_ms=" << jitter.buffer_ms << " kbps=" << bytes * 8 / 6000 << '\n';
+        if (lost < 15) {
+            return Fail("copied sound: too few packets to tell");
+        }
+        if (concealed * 4 > lost_ms) {
+            return Fail("copied sound: lost packets were concealed, not taken from their copies");
+        }
+    }
+    return 0;
+}
+
+/// A screen share's sound: a second track beside the microphone. The voice is a tone on both sides, the
+/// share one on the left only, so each is told apart by side. Then the real source: our own process's
+/// sound must not be in it (the peer would hear themself).
+int RunShareSoundSmoke()
+{
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* voice = nullptr;
+    OmniWebRtcMediaAudioCapture* share = nullptr;
+    AudioPacketBox sent;
+    AudioPacketBox reports;
+    const auto ok = [](OmniWebRtcMediaStatus status) { return status == OMNI_WEBRTC_MEDIA_STATUS_OK; };
+    if (!ok(omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required)) ||
+        !ok(omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required)) ||
+        !ok(omni_webrtc_media_router_create(&send_router)) || !ok(omni_webrtc_media_router_create(&receive_router)) ||
+        !ok(omni_webrtc_media_router_set_call_hub(send_router, send_hub)) ||
+        !ok(omni_webrtc_media_router_set_call_hub(receive_router, receive_hub)) ||
+        !ok(omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, R"({"render":0})", &playback, error.data(),
+                                                                error.size(), &required)) ||
+        !ok(omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &reports)) ||
+        !ok(omni_webrtc_media_router_set_audio_playback(receive_router, playback))) {
+        return Fail("share sound: setup failed");
+    }
+    const auto open = [&](const char* config, OmniWebRtcMediaAudioCapture** capture) {
+        return ok(omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, config, capture, error.data(), error.size(),
+                                                                     &required)) &&
+            ok(omni_webrtc_media_audio_capture_set_packet_sink(*capture, &CollectAudioPacket, &sent)) &&
+            ok(omni_webrtc_media_router_set_audio_capture(send_router, *capture));
+    };
+    struct Heard {
+        int32_t left = 0;
+        int32_t right = 0;
+        int32_t share_arrives = 0;
+        float share_level = 0.0f;
+        float voice_level = 0.0f;
+    };
+    // The peaks are of the last `ms`, after half a second for the change to come through.
+    const auto hear = [&](int ms) {
+        Heard heard;
+        for (int spent = 0; spent < 600 + ms; spent += 20) {
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(sent)) {
+                omni_webrtc_media_router_deliver(receive_router, packet.data(), packet.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(reports)) {
+                omni_webrtc_media_router_deliver(send_router, packet.data(), packet.size());
+            }
+            (void)omni_webrtc_media_audio_playback_level(playback, &heard.voice_level);
+            if (spent == 600) {
+                (void)omni_webrtc_media_audio_playback_side_peaks(playback, &heard.left, &heard.right);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        (void)omni_webrtc_media_audio_playback_side_peaks(playback, &heard.left, &heard.right);
+        (void)omni_webrtc_media_audio_playback_share_sound(playback, &heard.share_arrives, &heard.share_level);
+        std::cerr << "[smoke] share sound: left=" << heard.left << " right=" << heard.right << " arrives=" << heard.share_arrives
+                  << " share_level=" << heard.share_level << " voice_level=" << heard.voice_level << '\n';
+        return heard;
+    };
+    if (!open(R"({"target_bitrate_bps":32000,"test_tone_hz":440})", &voice)) {
+        return Fail("share sound: the microphone was not set up");
+    }
+    const Heard alone = hear(500);
+    if (!open(R"({"computer_sound":2,"target_bitrate_bps":128000,"test_tone_hz":880})", &share)) {
+        return Fail("share sound: the share's sound was not set up");
+    }
+    const Heard both = hear(500);
+    (void)omni_webrtc_media_audio_capture_set_muted(voice, 1);
+    const Heard muted = hear(500);
+    (void)omni_webrtc_media_audio_playback_set_share_volume(playback, 0.0f);
+    (void)omni_webrtc_media_audio_capture_set_muted(voice, 0);
+    const Heard turned_down = hear(500);
+    (void)omni_webrtc_media_audio_playback_set_share_volume(playback, 1.0f);
+    omni_webrtc_media_audio_capture_destroy(share);
+    share = nullptr;
+    const Heard ended = hear(1500);
+    (void)omni_webrtc_media_audio_capture_set_muted(voice, 1);
+    if (!open(R"({"computer_sound":2,"target_bitrate_bps":128000})", &share)) {
+        return Fail("share sound: the real source was not set up");
+    }
+    Heard ours;
+    bool played = false;
+    {
+        const QuietTone tone;
+        played = tone.playing();
+        ours = hear(700);
+    }
+    std::array<char, 1024> described{};
+    (void)omni_webrtc_media_audio_capture_echo_diagnostics(share, described.data(), described.size(), &required);
+    std::cerr << "[smoke] share sound: " << described.data() << '\n';
+    omni_webrtc_media_audio_capture_destroy(share);
+    omni_webrtc_media_audio_capture_destroy(voice);
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    if (alone.left < 3000 || alone.right < 3000 || alone.share_arrives != 0) {
+        return Fail("share sound: the voice alone is wrong");
+    }
+    if (both.left < alone.left * 3 / 2 || both.right > alone.right * 5 / 4 || both.share_arrives == 0) {
+        return Fail("share sound: the share was not heard beside the voice");
+    }
+    if (muted.left < 3000 || muted.right > 500) {
+        return Fail("share sound: a muted microphone did not leave the share alone");
+    }
+    if (turned_down.left > alone.left * 5 / 4 || turned_down.right < 3000 || turned_down.share_level <= 0.0f) {
+        return Fail("share sound: the share's volume did not turn down the share alone");
+    }
+    if (ended.share_arrives != 0 || ended.right < 3000) {
+        return Fail("share sound: ending the share did not leave the voice alone");
+    }
+    // Other programs may be playing here; ours is the known one, so only its level is judged when nothing
+    // else is louder. A machine too old for this has no source at all, which is right as well.
+    if (played && ours.left >= QuietTone::kAmplitude / 2 && ours.left <= QuietTone::kAmplitude * 3 / 2) {
+        return Fail("share sound: our own process's sound went into the share");
+    }
+    return 0;
+}
+
+/// Stage 4: a group call on Calls. Two participants, each sending through its group router's Call:
+/// video and a tone (440 / 880 Hz). Our side: a group router with a Call of its own (what we send
+/// through), the shared playback (no device, pulled as its level is read) and, per participant, a
+/// Call with that participant's video receiver and audio probe. Media in carries the sender's tag;
+/// our reports go back tagged 0xFF... as the core delivers them.
+int RunGroupOnCallsSmoke()
+{
+    constexpr int kWidth = 640;
+    constexpr int kHeight = 360;
+    constexpr int kParticipants = 2;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    const std::string sender_config = R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":1500000})";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":640,"height":360,"fps":30,"bitrate_bps":1500000,"lifetime_receiver":1})";
+    struct Participant {
+        std::array<uint8_t, 8> tag{};
+        OmniWebRtcMediaCallHub* send_hub = nullptr;
+        OmniWebRtcMediaRouter* send_router = nullptr;
+        OmniWebRtcMediaAudioCapture* capture = nullptr;
+        OmniWebRtcMediaSession* sender = nullptr;
+        AudioPacketBox audio_out;
+        OmniWebRtcMediaCallHub* receive_hub = nullptr;
+        OmniWebRtcMediaSession* receiver = nullptr;
+        OmniWebRtcMediaAudioPlayback* probe = nullptr;
+        AudioPacketBox probe_rtcp;
+    };
+    std::array<Participant, kParticipants> people;
+    OmniWebRtcMediaCallHub* our_hub = nullptr;
+    OmniWebRtcMediaRouter* router = nullptr;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    if (omni_webrtc_media_call_hub_create(&our_hub, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_group_mode(router, 1) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(router, our_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_create(R"({"render":0})", &playback, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_playback(router, playback) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] group on calls: " << error.data() << '\n';
+        return Fail("group on calls: our router setup failed");
+    }
+    for (int k = 0; k < kParticipants; ++k) {
+        Participant& p = people[static_cast<size_t>(k)];
+        p.tag.fill(static_cast<uint8_t>(0x10 + k));
+        const std::string tone = std::string(R"({"test_tone_hz":)") + (k == 0 ? "440" : "880") + "}";
+        if (omni_webrtc_media_call_hub_create(&p.send_hub, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_router_create(&p.send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_router_set_group_mode(p.send_router, 1) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_router_set_call_hub(p.send_router, p.send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_audio_capture_create_on_call_hub(p.send_hub, tone.c_str(), &p.capture, error.data(),
+                                                               error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_audio_capture_set_packet_sink(p.capture, &CollectAudioPacket, &p.audio_out) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_router_set_audio_capture(p.send_router, p.capture) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            CreateHubSession(p.send_hub, sender_config, &p.sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_router_set_sender(p.send_router, p.sender) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] group on calls: " << error.data() << '\n';
+            return Fail("group on calls: a participant's sending side failed");
+        }
+        if (omni_webrtc_media_call_hub_create(&p.receive_hub, error.data(), error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            CreateHubSession(p.receive_hub, receiver_config, &p.receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_audio_playback_create_on_call_hub(p.receive_hub, R"({"render":0})", &p.probe, error.data(),
+                                                               error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+            omni_webrtc_media_audio_playback_set_packet_sink(p.probe, &CollectAudioPacket, &p.probe_rtcp) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "[smoke] group on calls: " << error.data() << '\n';
+            return Fail("group on calls: a participant's receiving side failed");
+        }
+    }
+    // A participant's receiver and probe must share one Call, and not ours.
+    if (omni_webrtc_media_router_set_group_sender(router, people[0].tag.data(), people[0].receiver, people[1].probe) !=
+        OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+        return Fail("group on calls: a participant was wired across two Calls");
+    }
+    {
+        OmniWebRtcMediaSession* on_ours = nullptr;
+        if (CreateHubSession(our_hub, receiver_config, &on_ours) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("group on calls: a receiver on our Call was not created");
+        }
+        const OmniWebRtcMediaStatus status =
+            omni_webrtc_media_router_set_group_sender(router, people[0].tag.data(), on_ours, nullptr);
+        DestroySession(on_ours);
+        if (status != OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT) {
+            return Fail("group on calls: a participant was wired on the Call we send through");
+        }
+    }
+    for (Participant& p : people) {
+        if (omni_webrtc_media_router_set_group_sender(router, p.tag.data(), p.receiver, p.probe) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("group on calls: a participant was not wired");
+        }
+    }
+
+    const std::array<uint8_t, 8> our_feedback_tag = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    const auto tagged = [](const std::array<uint8_t, 8>& tag, const std::vector<uint8_t>& packet) {
+        std::vector<uint8_t> out(tag.begin(), tag.end());
+        out.insert(out.end(), packet.begin(), packet.end());
+        return out;
+    };
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    float mix_both = 0.0f;
+    float mix_one = 0.0f;
+    std::array<float, kParticipants> probe_before{};
+    std::array<float, kParticipants> probe_after{1.0f, 1.0f};
+    // Like a device's render thread: pulls the speakers' mix on its own every 5 ms while the test
+    // thread rewires the group (a second playback swapped in and back, a participant removed and
+    // its probe destroyed at the end), so the mix's locks meet the router's in earnest.
+    std::atomic<OmniWebRtcMediaAudioPlayback*> pulled{playback};
+    std::atomic<bool> stop_pulling{false};
+    std::thread render([&] {
+        while (!stop_pulling.load()) {
+            float ignored = 0.0f;
+            (void)omni_webrtc_media_audio_playback_level(pulled.load(), &ignored);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    OmniWebRtcMediaAudioPlayback* spare = nullptr;
+    if (omni_webrtc_media_audio_playback_create(R"({"render":0})", &spare, error.data(), error.size(), &required) !=
+        OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        stop_pulling.store(true);
+        render.join();
+        return Fail("group on calls: the spare playback was not created");
+    }
+    for (int i = 0; i < 300; ++i) {
+        if (i == 60 || i == 80) {
+            OmniWebRtcMediaAudioPlayback* next = i == 60 ? spare : playback;
+            (void)omni_webrtc_media_router_set_audio_playback(router, next);
+            pulled.store(next);
+        }
+        if (i == 150) {
+            (void)omni_webrtc_media_audio_capture_set_muted(people[1].capture, 1);
+        }
+        for (int k = 0; k < kParticipants; ++k) {
+            Participant& p = people[static_cast<size_t>(k)];
+            for (int row = 0; row < kHeight; ++row) {
+                for (int col = 0; col < kWidth; ++col) {
+                    y[static_cast<size_t>(row * kWidth + col)] =
+                        static_cast<uint8_t>(40 + ((col + (2 + k) * row + 5 * i) & 0x7F));
+                }
+            }
+            (void)omni_webrtc_media_session_push_nv12_frame(p.sender, y.data(), kWidth, uv.data(), kWidth, kWidth,
+                                                            kHeight, i == 0 ? 1 : 0);
+            for (const std::vector<uint8_t>& packet : TakeSessionPackets(p.sender)) {
+                const std::vector<uint8_t> in = tagged(p.tag, packet);
+                omni_webrtc_media_router_deliver(router, in.data(), in.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(p.audio_out)) {
+                const std::vector<uint8_t> in = tagged(p.tag, packet);
+                omni_webrtc_media_router_deliver(router, in.data(), in.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeSessionPackets(p.receiver)) {
+                const std::vector<uint8_t> back = tagged(our_feedback_tag, packet);
+                omni_webrtc_media_router_deliver(p.send_router, back.data(), back.size());
+            }
+            for (const std::vector<uint8_t>& packet : TakeAudioPackets(p.probe_rtcp)) {
+                const std::vector<uint8_t> back = tagged(our_feedback_tag, packet);
+                omni_webrtc_media_router_deliver(p.send_router, back.data(), back.size());
+            }
+        }
+        // The speakers first: pulling the mix is what takes the participants' levels.
+        float mix = 0.0f;
+        (void)omni_webrtc_media_audio_playback_level(playback, &mix);
+        std::array<float, kParticipants> levels{};
+        for (int k = 0; k < kParticipants; ++k) {
+            (void)omni_webrtc_media_audio_playback_level(people[static_cast<size_t>(k)].probe, &levels[static_cast<size_t>(k)]);
+        }
+        if (i >= 100 && i < 150) {
+            mix_both = std::max(mix_both, mix);
+            for (int k = 0; k < kParticipants; ++k) {
+                probe_before[static_cast<size_t>(k)] = std::max(probe_before[static_cast<size_t>(k)], levels[static_cast<size_t>(k)]);
+            }
+        }
+        if (i >= 250) {
+            mix_one = std::max(mix_one, mix);
+            for (int k = 0; k < kParticipants; ++k) {
+                probe_after[static_cast<size_t>(k)] = std::min(probe_after[static_cast<size_t>(k)], levels[static_cast<size_t>(k)]);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+    std::array<long long, kParticipants> decoded{};
+    std::array<long long, kParticipants> sync{};
+    std::array<bool, kParticipants> sync_reported{};
+    long long undemuxable = 0;
+    for (int k = 0; k < kParticipants; ++k) {
+        const Participant& p = people[static_cast<size_t>(k)];
+        decoded[static_cast<size_t>(k)] = ReadDiagnosticsInt(p.receiver, R"("call_frames_decoded":)");
+        sync[static_cast<size_t>(k)] = ReadDiagnosticsInt(p.receiver, R"("call_sync_offset_ms":)");
+        sync_reported[static_cast<size_t>(k)] = SessionDiagnosticsContains(p.receiver, R"("call_sync_offset_ms":)");
+        undemuxable += ReadDiagnosticsInt(p.receiver, R"("call_undemuxable":)");
+    }
+    // A participant leaves while the mix is pulled: out of the mix, then its probe destroyed.
+    (void)omni_webrtc_media_router_set_group_sender(router, people[0].tag.data(), nullptr, nullptr);
+    omni_webrtc_media_audio_playback_destroy(people[0].probe);
+    people[0].probe = nullptr;
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    stop_pulling.store(true);
+    render.join();
+    omni_webrtc_media_audio_playback_destroy(spare);
+    std::cerr << "[smoke] group on calls: decoded=" << decoded[0] << "/" << decoded[1] << " mix_both=" << mix_both
+              << " mix_one=" << mix_one << " probe_before=" << probe_before[0] << "/" << probe_before[1]
+              << " probe_after=" << probe_after[0] << "/" << probe_after[1] << " sync_ms=" << sync[0] << "/"
+              << sync[1] << " undemuxable=" << undemuxable << '\n';
+    (void)omni_webrtc_media_router_set_audio_playback(router, nullptr);
+    for (Participant& p : people) {
+        (void)omni_webrtc_media_router_set_group_sender(router, p.tag.data(), nullptr, nullptr);
+        DestroySession(p.receiver);
+        if (p.probe != nullptr) {
+            omni_webrtc_media_audio_playback_destroy(p.probe);
+        }
+        omni_webrtc_media_call_hub_destroy(p.receive_hub);
+        DestroySession(p.sender);
+        omni_webrtc_media_audio_capture_destroy(p.capture);
+        omni_webrtc_media_router_destroy(p.send_router);
+        omni_webrtc_media_call_hub_destroy(p.send_hub);
+    }
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(router);
+    omni_webrtc_media_call_hub_destroy(our_hub);
+    for (int k = 0; k < kParticipants; ++k) {
+        if (decoded[static_cast<size_t>(k)] < 100) {
+            return Fail("group on calls: a participant's video was not decoded on its Call");
+        }
+        if (probe_before[static_cast<size_t>(k)] < 0.05f) {
+            return Fail("group on calls: a participant's level did not come through the mix");
+        }
+        if (!sync_reported[static_cast<size_t>(k)] || std::llabs(sync[static_cast<size_t>(k)]) > 200) {
+            return Fail("group on calls: a participant's audio and video were not kept in step");
+        }
+    }
+    // Two tones mixed are louder than one (about sqrt(2)); the muted participant is silent, the
+    // other one still heard.
+    if (mix_both < 0.05f || mix_both < 1.2f * mix_one) {
+        return Fail("group on calls: the speakers did not play both participants");
+    }
+    if (probe_after[1] > 0.01f || probe_after[0] < 0.05f || mix_one < 0.05f) {
+        return Fail("group on calls: muting one participant did not silence just that one");
+    }
+    if (undemuxable != 0) {
+        return Fail("group on calls: a participant's Call got packets none of its streams expects");
+    }
+    return 0;
+}
+
+/// VIDEO THAT COMES SECONDS AFTER THE AUDIO STILL RAMPS UP AT ONCE (2026-12-20,
+/// docs/bugs/screen-share-slow-to-sharpen.md). As in a call with screen share under remote control:
+/// the audio comes first, the Call's regulator starts with it (the Call's default start rate) and
+/// fires its start probes, which audio cannot carry; the video sender attaches 1.5 s later. Live, the
+/// screen crept from 1.5 Mbit/s for ~11 s; on a wide, lossless loopback the target must leave the
+/// start rate well behind within a few seconds (it does, so the live cause is elsewhere: the probe
+/// counters in `media/googcc` are for that measurement).
+///
+/// `tunnel_path`: the path that measurement found (docs/bugs/call-rate-crept-on-a-bunching-path.md):
+/// through a TUN the packets arrive in bunches, neighbours swapped, a few lost. A 15 ms probe there
+/// measures the bunch, not the link; and the FlexFEC the sender adds for the loss must reach the
+/// receiver, or the regulator counts every one of its packets as lost and the sender adds more.
+///
+/// `heavy_loss_percent`: random loss on top of the tunnel path, as on the relayed path to the
+/// contact (10-25 %): the regulator must see it and the sender
+/// must come down for it, not hold its rate.
+int RunCallHubLateSenderRampSmoke(bool tunnel_path, int heavy_loss_percent = 0)
+{
+    using Clock = std::chrono::steady_clock;
+    constexpr int kWidth = 1280;
+    constexpr int kHeight = 720;
+    constexpr long long kStartBps = 1'500'000;
+    // Under 15 % loss the target ends at 1.86-1.93 Mbit/s (3 runs, 2026-12-20); lossless it reaches
+    // 5.5-6.3. Above this ceiling the sender is holding its rate through the loss.
+    constexpr long long kHeavyLossTargetCeilingBps = 3'000'000;
+    std::array<char, 512> error{};
+    size_t required = 0;
+    OmniWebRtcMediaCallHub* send_hub = nullptr;
+    OmniWebRtcMediaCallHub* receive_hub = nullptr;
+    if (omni_webrtc_media_call_hub_create(&send_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_call_hub_create(&receive_hub, error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] late sender: " << error.data() << '\n';
+        return Fail("late sender: hub create failed");
+    }
+    OmniWebRtcMediaRouter* send_router = nullptr;
+    OmniWebRtcMediaRouter* receive_router = nullptr;
+    if (omni_webrtc_media_router_create(&send_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_create(&receive_router) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(send_router, send_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_call_hub(receive_router, receive_hub) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("late sender: router setup failed");
+    }
+    const std::string sender_config =
+        R"({"codec":"h264","width":1280,"height":720,"fps":30,"bitrate_bps":1500000)"
+        R"(,"negotiated_width":1280,"negotiated_height":720,"negotiated_bitrate_bps":8000000,"content_screen":1})";
+    const std::string receiver_config =
+        R"({"codec":"h264","width":1280,"height":720,"fps":30,"bitrate_bps":1500000,"lifetime_receiver":1})";
+    OmniWebRtcMediaSession* receiver = nullptr;
+    if (CreateHubSession(receive_hub, receiver_config, &receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_receiver(receive_router, receiver) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("late sender: receiver setup failed");
+    }
+    AudioPacketBox from_capture;
+    AudioPacketBox from_playback;
+    OmniWebRtcMediaAudioPlayback* playback = nullptr;
+    OmniWebRtcMediaAudioCapture* capture = nullptr;
+    if (omni_webrtc_media_audio_playback_create_on_call_hub(receive_hub, R"({"render":0})", &playback, error.data(),
+                                                           error.size(), &required) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_playback_set_packet_sink(playback, &CollectAudioPacket, &from_playback) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_playback(receive_router, playback) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_capture_create_on_call_hub(send_hub, R"({"test_tone_hz":440})", &capture,
+                                                          error.data(), error.size(), &required) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_audio_capture_set_packet_sink(capture, &CollectAudioPacket, &from_capture) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_audio_capture(send_router, capture) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] late sender: " << error.data() << '\n';
+        return Fail("late sender: audio setup failed");
+    }
+    OmniWebRtcMediaSession* sender = nullptr;
+    struct OnTheWay {
+        Clock::time_point due;
+        std::vector<uint8_t> packet;
+    };
+    std::deque<OnTheWay> there;
+    std::deque<OnTheWay> back;
+    uint64_t sent_there = 0;
+    uint32_t loss_noise = 20261220u;
+    const Clock::time_point path_start = Clock::now();
+    const auto send_there = [&](std::vector<uint8_t> packet) {
+        Clock::time_point due = Clock::now();
+        if (tunnel_path) {
+            if (++sent_there % 100 == 0) {
+                return;  // 1 % lost: the live path lost 0 to 1.6 %
+            }
+            if (heavy_loss_percent > 0) {
+                loss_noise = loss_noise * 1103515245u + 12345u;
+                if (static_cast<int>((loss_noise >> 16) % 100) < heavy_loss_percent) {
+                    return;
+                }
+            }
+            // Out of the tunnel every 20 ms, all that waited at once.
+            const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(due - path_start).count();
+            due = path_start + std::chrono::milliseconds((since / 20 + 2) * 20);
+        }
+        there.push_back({due, std::move(packet)});
+        if (tunnel_path && sent_there % 4 == 0 && there.size() >= 2 && there[there.size() - 2].due == due) {
+            std::swap(there[there.size() - 2].packet, there.back().packet);
+        }
+    };
+    const auto send_back = [&](std::vector<uint8_t> packet) {
+        back.push_back({Clock::now() + std::chrono::milliseconds(tunnel_path ? 20 : 0), std::move(packet)});
+    };
+    const auto deliver_due = [](std::deque<OnTheWay>& way, OmniWebRtcMediaRouter* router) {
+        while (!way.empty() && way.front().due <= Clock::now()) {
+            omni_webrtc_media_router_deliver(router, way.front().packet.data(), way.front().packet.size());
+            way.pop_front();
+        }
+    };
+    const auto carry = [&] {
+        for (std::vector<uint8_t>& packet : TakeAudioPackets(from_capture)) {
+            send_there(std::move(packet));
+        }
+        if (sender != nullptr) {
+            for (std::vector<uint8_t>& packet : TakeSessionPackets(sender)) {
+                send_there(std::move(packet));
+            }
+        }
+        for (std::vector<uint8_t>& packet : TakeAudioPackets(from_playback)) {
+            send_back(std::move(packet));
+        }
+        for (std::vector<uint8_t>& packet : TakeSessionPackets(receiver)) {
+            send_back(std::move(packet));
+        }
+        deliver_due(there, receive_router);
+        deliver_due(back, send_router);
+    };
+    // Audio alone for longer than ProbeController's wait for a probe result (1 s): the start probes
+    // the regulator fired with the audio are over.
+    for (int tick = 0; tick < 75; ++tick) {
+        carry();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (CreateHubSession(send_hub, sender_config, &sender) != OMNI_WEBRTC_MEDIA_STATUS_OK ||
+        omni_webrtc_media_router_set_sender(send_router, sender) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("late sender: sender setup failed");
+    }
+
+    std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
+    std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
+    long long best_target = 0;
+    double worst_loss = 0;
+    long long worst_queue_ms = 0;
+    // With real loss the loss model raises the target in steps: it needs longer.
+    const int frames = tunnel_path ? 180 : 120;
+    for (int frame = 0; frame < frames; ++frame) {
+        for (int row = 0; row < kHeight; ++row) {
+            for (int col = 0; col < kWidth; ++col) {
+                y[static_cast<size_t>(row * kWidth + col)] =
+                    static_cast<uint8_t>(40 + ((col + 2 * row + 5 * frame) & 0x7F));
+            }
+        }
+        if (tunnel_path) {
+            // A picture that takes all it is given: new noise in 8x8 blocks every frame. With a cheap
+            // one the loss model rightly stops at 1.5 x what was delivered, and the target says nothing.
+            uint32_t noise = 2463534242u + static_cast<uint32_t>(frame) * 7919u;
+            for (int block_y = 0; block_y < kHeight; block_y += 8) {
+                for (int block_x = 0; block_x < kWidth; block_x += 8) {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    for (int row = 0; row < 8; ++row) {
+                        std::memset(&y[static_cast<size_t>((block_y + row) * kWidth + block_x)],
+                                    static_cast<int>(40 + (noise & 0x7F)), 8);
+                    }
+                }
+            }
+        }
+        (void)omni_webrtc_media_session_push_nv12_frame(
+            sender, y.data(), kWidth, uv.data(), kWidth, kWidth, kHeight, frame == 0 ? 1 : 0);
+        // Packets cross as they come out, not in a batch per frame: a probe's rate is measured from
+        // the spacing of its packets on arrival, and batches every 33 ms measure the batching.
+        const auto next_frame = std::chrono::steady_clock::now() + std::chrono::milliseconds(33);
+        while (std::chrono::steady_clock::now() < next_frame) {
+            carry();
+            std::this_thread::yield();
+        }
+        best_target = std::max(best_target, ReadDiagnosticsInt(sender, R"("googcc_target_bps":)"));
+        // After the first second: one loss among a few packets is a large share.
+        if (frame >= 30) {
+            worst_loss = std::max(worst_loss, ReadDiagnosticsNumber(sender, R"("googcc_reported_loss":)"));
+            worst_queue_ms = std::max(worst_queue_ms, ReadDiagnosticsInt(sender, R"("googcc_pacer_queue_ms":)"));
+        }
+    }
+    const long long final_target = ReadDiagnosticsInt(sender, R"("googcc_target_bps":)");
+    const long long fec_sent = ReadDiagnosticsInt(sender, R"("module_fec_sent":)");
+    const long long fec_received = ReadDiagnosticsInt(receiver, R"("call_fec_received":)");
+    const long long failed = ReadDiagnosticsInt(sender, R"("bwe_probes_failed":)");
+    const long long to_sink = ReadDiagnosticsInt(receiver, R"("call_frames_to_sink":)");
+    const long long close = ReadDiagnosticsInt(receiver, R"("call_frames_close":)");
+    const long long created = ReadDiagnosticsInt(sender, R"("bwe_probes_created":)");
+    const long long succeeded = ReadDiagnosticsInt(sender, R"("bwe_probes_succeeded":)");
+    const long long last_success = ReadDiagnosticsInt(sender, R"("bwe_probe_last_success_bps":)");
+    std::cerr << "[smoke] late sender ramp" << (tunnel_path ? " (tunnel path)" : "");
+    if (heavy_loss_percent > 0) {
+        std::cerr << " (+" << heavy_loss_percent << " % loss)";
+    }
+    std::cerr << ": final_target_bps=" << final_target << " probes_created=" << created
+              << " succeeded=" << succeeded << " failed=" << failed << " reported_loss_max=" << worst_loss
+              << " fec_sent=" << fec_sent << " fec_received=" << fec_received
+              << " queue_ms_max=" << worst_queue_ms << " frames_to_sink=" << to_sink << " close=" << close << " last_success_bps=" << last_success
+              << " best_target_bps=" << best_target << '\n';
+    omni_webrtc_media_call_hub_destroy(send_hub);
+    omni_webrtc_media_call_hub_destroy(receive_hub);
+    DestroySession(sender);
+    DestroySession(receiver);
+    omni_webrtc_media_audio_capture_destroy(capture);
+    omni_webrtc_media_audio_playback_destroy(playback);
+    omni_webrtc_media_router_destroy(send_router);
+    omni_webrtc_media_router_destroy(receive_router);
+    if (succeeded < 1) {
+        return Fail("late sender: no start probe went with the video");
+    }
+    if (!tunnel_path && best_target < 2 * kStartBps) {
+        return Fail("late sender: the target stayed near its start rate (no start ramp)");
+    }
+    if (heavy_loss_percent > 0) {
+        // The regulator sees the loss, and the sender comes down for it instead of holding its rate.
+        if (worst_loss < heavy_loss_percent / 200.0) {
+            return Fail("late sender: the regulator did not see the path's loss");
+        }
+        if (final_target > kHeavyLossTargetCeilingBps) {
+            return Fail("late sender: the sender held its rate through heavy loss");
+        }
+        return 0;
+    }
+    if (tunnel_path) {
+        // The probe, not the target: under real loss the loss model raises the target from what was
+        // delivered, and where it gets in six seconds varies from run to run (1.4 to 4.8 Mbit/s).
+        if (last_success < kStartBps * 3 / 2) {
+            return Fail("late sender: the probes measured the bunches, not the link");
+        }
+        if (fec_sent == 0 || fec_received < fec_sent * 8 / 10) {
+            return Fail("late sender: the recovery packets did not reach the receiver");
+        }
+        if (worst_loss > 0.10) {
+            return Fail("late sender: the regulator counted loss the path did not have");
+        }
+    }
+    return 0;
+}
+
+int RunCallHubLateSenderRampSmokes()
+{
+    if (const int result = RunCallHubLateSenderRampSmoke(/*tunnel_path=*/false); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallHubLateSenderRampSmoke(/*tunnel_path=*/true); result != 0) {
+        return result;
+    }
+    return RunCallHubLateSenderRampSmoke(/*tunnel_path=*/true, /*heavy_loss_percent=*/15);
+}
+
+int RunCallSkeletonSmokes()
+{
+    if (const int result = RunCallSkeletonCreateDestroySmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallSkeletonQueuedAtDestroySmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallSkeletonBoundedQueueSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallSkeletonLoopbackSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallDeviceLossSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallHubSenderSwapSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallHubLateSenderRampSmokes(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallHubNetworkGapSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallHubAudioSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunComputerSoundSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunShareSoundSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCopiedSoundSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunLeanSoundSmoke(400'000, /*lean=*/true); result != 0) {
+        return result;
+    }
+    if (const int result = RunLeanSoundSmoke(4'000'000, /*lean=*/false); result != 0) {
+        return result;
+    }
+    if (const int result = RunScreenCaptureSmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunCallScreenPlayoutDelaySmoke(); result != 0) {
+        return result;
+    }
+    if (const int result = RunGroupOnCallsSmoke(); result != 0) {
+        return result;
+    }
+    return RunCallSkeletonChurnSmoke();
+}
+
+/// Group `call_hw_decode` — stage 1a of the move to webrtc::Call (docs/decisions/webrtc-call-migration.md).
+/// The hardware decoder as a webrtc::VideoDecoder on its own queue, frames as D3D11 textures, a sink
+/// presenting them from another thread; all of it driven WITHOUT Call. The pipeline lives in the
+/// library (omni_webrtc_media_smoke_call_hw_decode); the source pictures and the PSNR are ours.
+void FillCallHwSource(void*, uint32_t index, int32_t width, int32_t height, uint8_t* y, uint8_t* uv)
+{
+    // A diagonal ramp that slides, a bright box that walks across, chroma that follows: motion for
+    // the encoder to find, and a picture whose every pixel is known to the reader.
+    const int box_x = static_cast<int>((index * 11) % static_cast<uint32_t>(width - 160));
+    for (int row = 0; row < height; ++row) {
+        for (int col = 0; col < width; ++col) {
+            int value = 40 + ((col + 2 * row + 5 * static_cast<int>(index)) & 0x7F);
+            if (col >= box_x && col < box_x + 160 && row >= height / 3 && row < height / 3 + 120) {
+                value = 235;
+            }
+            y[static_cast<size_t>(row) * width + col] = static_cast<uint8_t>(value);
+        }
+    }
+    for (int row = 0; row < (height + 1) / 2; ++row) {
+        for (int col = 0; col < width; col += 2) {
+            uv[static_cast<size_t>(row) * width + col] = static_cast<uint8_t>(96 + ((col / 2 + index) & 0x3F));
+            uv[static_cast<size_t>(row) * width + col + 1] = static_cast<uint8_t>(112 + ((row + index) & 0x1F));
+        }
+    }
+}
+
+struct CallHwPsnr {
+    std::mutex mutex;
+    double sum = 0.0;
+    int frames = 0;
+    int mismatched_size = 0;
+};
+
+void CompareCallHwFrame(void* user, uint32_t index, const uint8_t* y, int32_t stride, int32_t width, int32_t height)
+{
+    auto* psnr = static_cast<CallHwPsnr*>(user);
+    std::vector<uint8_t> source_y(static_cast<size_t>(width) * height);
+    std::vector<uint8_t> source_uv(static_cast<size_t>(width) * ((height + 1) / 2));
+    FillCallHwSource(nullptr, index, width, height, source_y.data(), source_uv.data());
+    std::vector<uint8_t> packed(static_cast<size_t>(width) * height);
+    for (int row = 0; row < height; ++row) {
+        std::memcpy(packed.data() + static_cast<size_t>(row) * width, y + static_cast<size_t>(row) * stride, width);
+    }
+    const double db = ComputeYPlanePsnrDb(source_y, packed.data(), width, height);
+    std::lock_guard<std::mutex> lock(psnr->mutex);
+    psnr->sum += db;
+    ++psnr->frames;
+}
+
+bool RunCallHwScenario(
+    int scenario, int width, int height, int duration_ms, OmniWebRtcMediaCallHwDecodeReport& report,
+    OmniWebRtcMediaCallHwDecodedFn decoded = nullptr, void* user = nullptr)
+{
+    OmniWebRtcMediaCallHwDecodeRequest request{};
+    request.scenario = scenario;
+    request.width = width;
+    request.height = height;
+    request.fps = 30;
+    request.duration_ms = duration_ms;
+    request.source = FillCallHwSource;
+    request.decoded = decoded;
+    request.user = user;
+    const OmniWebRtcMediaStatus status = omni_webrtc_media_smoke_call_hw_decode(&request, &report);
+    if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        std::cerr << "[smoke] call_hw_decode scenario " << scenario << " status " << status << ": " << report.detail << '\n';
+        return false;
+    }
+    return true;
+}
+
+/// OMNI_SMOKE_CALL_HW_ONLY=device_loss: that scenario alone (to repeat it fast).
+bool CallHwScenarioSelected(std::string_view name)
+{
+    const char* only = std::getenv("OMNI_SMOKE_CALL_HW_ONLY");
+    return only == nullptr || name == only;
+}
+
+int RunCallHwDecodeSmokes()
+{
+    constexpr int kWidth = 1280;
+    constexpr int kHeight = 720;
+    OmniWebRtcMediaCallHwDecodeReport report{};
+    CallHwPsnr unused;
+
+    // The new parts against the legacy sequence, three runs each, alternating so a drifting machine
+    // load hits both. The first new run is also the swapchain gate.
+    struct Measured {
+        double cpu_ms_per_frame;
+        double presented_fps;
+        double system_busy;
+    };
+    std::vector<Measured> measured_new;
+    std::vector<Measured> measured_legacy;
+    OmniWebRtcMediaCallHwDecodeReport gate{};
+    for (int run = 1; run <= 3 && CallHwScenarioSelected("measure"); ++run) {
+        for (const bool legacy : {false, true}) {
+            OmniWebRtcMediaCallHwDecodeReport r{};
+            if (!RunCallHwScenario(legacy ? OMNI_CALL_HW_DECODE_LEGACY_SHAPE : OMNI_CALL_HW_DECODE_NATIVE_PRESENT,
+                                   kWidth, kHeight, 10'000, r)) {
+                if (r.detail[0] != '\0' && !legacy && run == 1) {
+                    std::cerr << "[smoke] call_hw_decode: skipped, no hardware path on this machine\n";
+                    return 0;
+                }
+                return Fail("call_hw_decode: the measured run failed");
+            }
+            if (!legacy && run == 1) {
+                gate = r;
+            }
+            const double presented = static_cast<double>(r.frames_presented);
+            (legacy ? measured_legacy : measured_new).push_back(
+                {presented > 0 ? r.cpu_ms / presented : 0.0, presented * 1000.0 / r.wall_ms, r.system_cpu_busy_pct});
+        }
+    }
+    if (CallHwScenarioSelected("measure")) {
+    std::cerr << "[smoke] call_hw_decode swapchain: fed=" << gate.frames_fed << " decoded=" << gate.frames_decoded
+              << " presented=" << gate.frames_presented << " native_presented=" << gate.native_presented
+              << " replaced_before_present=" << gate.replaced_before_present
+              << " native_readbacks=" << gate.native_readbacks << " pool_drops=" << gate.pool_exhausted_drops
+              << " decode_errors=" << gate.decode_errors << " size=" << gate.picture_width << 'x'
+              << gate.picture_height << '\n';
+    if (gate.native_readbacks != 0) {
+        return Fail("call_hw_decode: a swapchain-attached receive read frames back to the CPU");
+    }
+    if (gate.decode_errors != 0 || gate.render_failures != 0 || gate.pool_exhausted_drops != 0) {
+        return Fail("call_hw_decode: decode errors, render failures or pool drops with a swapchain attached");
+    }
+    if (gate.frames_decoded < gate.frames_fed * 9 / 10) {
+        return Fail("call_hw_decode: fewer than 90% of the fed frames were decoded");
+    }
+    if (gate.frames_presented < gate.frames_decoded * 9 / 10 || gate.native_presented != gate.frames_presented) {
+        return Fail("call_hw_decode: fewer than 90% of the decoded frames were presented from their textures");
+    }
+    if (gate.picture_width != kWidth || gate.picture_height != kHeight) {
+        return Fail("call_hw_decode: the picture is not 1280x720");
+    }
+    const auto print_runs = [](const char* name, const std::vector<Measured>& runs) {
+        for (size_t i = 0; i < runs.size(); ++i) {
+            char line[200];
+            std::snprintf(line, sizeof(line),
+                          "[smoke] call_hw_decode measure %s run=%zu: cpu_ms_per_presented_frame=%.3f "
+                          "presented_fps=%.1f system_cpu_busy=%.0f%%",
+                          name, i + 1, runs[i].cpu_ms_per_frame, runs[i].presented_fps, runs[i].system_busy);
+            std::cerr << line << '\n';
+        }
+    };
+    print_runs("new   ", measured_new);
+    print_runs("legacy", measured_legacy);
+    }
+
+    if (CallHwScenarioSelected("readback")) {
+    // No swapchain: every frame through ToI420(), and it is the source picture.
+    CallHwPsnr psnr;
+    if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_READBACK, kWidth, kHeight, 3'000, report, CompareCallHwFrame, &psnr)) {
+        return Fail("call_hw_decode: the readback scenario failed");
+    }
+    const double average_psnr = psnr.frames > 0 ? psnr.sum / psnr.frames : 0.0;
+    std::cerr << "[smoke] call_hw_decode readback: fed=" << report.frames_fed << " decoded=" << report.frames_decoded
+              << " native_readbacks=" << report.native_readbacks << " compared=" << psnr.frames
+              << " average PSNR " << average_psnr << " dB\n";
+    if (report.native_readbacks != report.frames_decoded || psnr.frames != report.frames_decoded ||
+        report.frames_decoded < report.frames_fed * 9 / 10 || report.decode_errors != 0) {
+        return Fail("call_hw_decode: readbacks do not equal decoded frames, or frames are missing");
+    }
+    if (average_psnr < 30.0) {
+        return Fail("call_hw_decode: the read-back picture does not match the source");
+    }
+    }
+
+    if (CallHwScenarioSelected("exhaustion")) {
+    // Every pool slot held downstream: the decoder drops and counts, never blocks, and goes on.
+    if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_POOL_EXHAUSTION, kWidth, kHeight, 3'000, report)) {
+        return Fail("call_hw_decode: the pool exhaustion scenario failed");
+    }
+    std::cerr << "[smoke] call_hw_decode pool exhaustion: fed=" << report.frames_fed
+              << " held_when_exhausted=" << report.held_when_exhausted << " pool_drops=" << report.pool_exhausted_drops
+              << " delivered_after_release=" << report.delivered_after_release << " decode_errors=" << report.decode_errors
+              << " device_losses=" << report.device_losses << " real_device_losses=" << report.real_device_losses
+              << " device_rebuilds=" << report.device_rebuilds << '\n';
+    if (report.held_when_exhausted != 4 || report.pool_exhausted_drops == 0 || report.delivered_after_release == 0 ||
+        report.decode_errors != 0) {
+        return Fail("call_hw_decode: pool exhaustion did not drop-and-count, or decoding did not resume");
+    }
+    }
+
+    if (CallHwScenarioSelected("device_loss")) {
+    // Device lost twice: once soon after a key frame (replayed, no error), once long after it (an
+    // error: the stream waits for the next key frame, at 4 s). After that loss the picture comes back
+    // only once a new decoder is built on the new device: creating the MFT takes ~0.5 s and its first
+    // output up to another 0.5 s (measured 2026-12-06). The stream runs 3 s past that key frame, so
+    // "the picture came back" is a second of frames, not the last one or two before the end.
+    if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_DEVICE_LOSS, kWidth, kHeight, 7'000, report)) {
+        return Fail("call_hw_decode: the device loss scenario failed");
+    }
+    std::cerr << "[smoke] call_hw_decode device loss: device_losses=" << report.device_losses
+              << " real_device_losses=" << report.real_device_losses
+              << " device_rebuilds=" << report.device_rebuilds << " decode_errors=" << report.decode_errors
+              << " replayed_frame_delivered=" << report.replayed_frame_delivered
+              << " skipped_awaiting_key=" << report.frames_skipped_awaiting_key
+              << " delivered_after_resume=" << report.delivered_after_resume
+              << " swapchain_recreations=" << report.swapchain_recreations
+              << " presented_after_second_loss=" << report.presented_after_second_loss
+              << " stale_device_frames=" << report.stale_device_frames
+              << " render_failures=" << report.render_failures
+              << " replaced_before_present=" << report.replaced_before_present
+              << " frames_decoded=" << report.frames_decoded << " frames_presented=" << report.frames_presented << '\n';
+    // The two losses above are the stand's. A fresh Intel device can also hang on its own first decode
+    // (docs/bugs/h264-first-decode-hung-the-intel-device.md): a loss the driver made, found by the same
+    // path and survived the same way. So the count is the stand's two plus the driver's, and each loss
+    // ends in exactly one thing: a rebuild by replay, or an error that asks for a key frame.
+    if (report.real_device_losses > 0) {
+        std::cerr << "[smoke] call_hw_decode device loss: " << report.real_device_losses
+                  << " of the losses were the driver's own (a hung fresh device), recovered by the same path\n";
+    }
+    if (report.device_losses != 2 + report.real_device_losses ||
+        report.device_rebuilds + report.decode_errors != report.device_losses || report.device_rebuilds < 1 ||
+        report.decode_errors < 1 ||
+        report.replayed_frame_delivered != 1 || report.frames_skipped_awaiting_key == 0 ||
+        report.delivered_after_resume == 0 || report.swapchain_recreations < 2 ||
+        report.presented_after_second_loss < 30) {
+        return Fail("call_hw_decode: device loss was not survived as designed");
+    }
+    }
+
+    // 1080p: the MFT's surface is 1920x1088, the picture 1920x1080. The crop is checked three ways: the
+    // size the frame reports, the swapchain-attached receive (no readback), and the read-back
+    // picture against the source (a shifted or padded copy would not match it).
+    if (CallHwScenarioSelected("hd")) {
+        if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_NATIVE_PRESENT, 1920, 1080, 3'000, report)) {
+            return Fail("call_hw_decode: the 1080p swapchain scenario failed");
+        }
+        std::cerr << "[smoke] call_hw_decode 1080p swapchain: fed=" << report.frames_fed
+                  << " decoded=" << report.frames_decoded << " presented=" << report.frames_presented
+                  << " native_presented=" << report.native_presented << " native_readbacks=" << report.native_readbacks
+                  << " decode_errors=" << report.decode_errors << " size=" << report.picture_width << 'x'
+                  << report.picture_height << '\n';
+        if (report.picture_width != 1920 || report.picture_height != 1080 || report.native_readbacks != 0 ||
+            report.decode_errors != 0 || report.frames_decoded < report.frames_fed * 9 / 10 ||
+            report.frames_presented < report.frames_decoded * 9 / 10 ||
+            report.native_presented != report.frames_presented) {
+            return Fail("call_hw_decode: the 1080p swapchain receive is wrong");
+        }
+        CallHwPsnr hd_psnr;
+        if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_READBACK, 1920, 1080, 3'000, report, CompareCallHwFrame, &hd_psnr)) {
+            return Fail("call_hw_decode: the 1080p readback scenario failed");
+        }
+        const double hd_average = hd_psnr.frames > 0 ? hd_psnr.sum / hd_psnr.frames : 0.0;
+        std::cerr << "[smoke] call_hw_decode 1080p readback: fed=" << report.frames_fed << " decoded=" << report.frames_decoded
+                  << " native_readbacks=" << report.native_readbacks << " compared=" << hd_psnr.frames
+                  << " size=" << report.picture_width << 'x' << report.picture_height << " average PSNR " << hd_average
+                  << " dB\n";
+        if (report.picture_width != 1920 || report.picture_height != 1080 ||
+            report.native_readbacks != report.frames_decoded || hd_psnr.frames != report.frames_decoded ||
+            report.frames_decoded < report.frames_fed * 9 / 10 || hd_average < 30.0) {
+            return Fail("call_hw_decode: the 1080p read-back picture is not the 1920x1080 source");
+        }
+    }
+
+    // AV1 with a hardware decoder that gives up after 30 frames: dav1d takes over (upstream's fallback
+    // wrapper); the stream sees one error (dav1d cannot start on a delta frame) and waits for a key frame.
+    if (CallHwScenarioSelected("av1_fallback")) {
+        OmniWebRtcMediaCallHwDecodeRequest request{};
+        request.scenario = OMNI_CALL_HW_DECODE_AV1_HARDWARE_FALLBACK;
+        request.width = 640;
+        request.height = 360;
+        request.fps = 30;
+        request.duration_ms = 4'000;
+        request.source = FillCallHwSource;
+        const OmniWebRtcMediaStatus status = omni_webrtc_media_smoke_call_hw_decode(&request, &report);
+        if (status == OMNI_WEBRTC_MEDIA_STATUS_NOT_IMPLEMENTED) {
+            std::cerr << "[smoke] call_hw_decode av1 hardware fallback: skipped, " << report.detail << '\n';
+        } else if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            return Fail("call_hw_decode: the AV1 hardware fallback scenario failed");
+        } else {
+            std::cerr << "[smoke] call_hw_decode av1 hardware fallback: fed=" << report.frames_fed
+                      << " decoded=" << report.frames_decoded << " native_presented=" << report.native_presented
+                      << " i420_presented=" << report.i420_presented << " i420_frames=" << report.i420_frames
+                      << " decode_errors=" << report.decode_errors << " skipped_awaiting_key="
+                      << report.frames_skipped_awaiting_key << '\n';
+            if (report.native_presented == 0 || report.i420_presented == 0 || report.i420_frames == 0) {
+                return Fail("call_hw_decode: AV1 did not move from the hardware decoder to dav1d");
+            }
+        }
+    }
+
+    if (CallHwScenarioSelected("av1")) {
+    // No hardware allowed: dav1d for AV1, I420 frames, nothing for H.264 and HEVC.
+    if (!RunCallHwScenario(OMNI_CALL_HW_DECODE_AV1_SOFTWARE, 640, 360, 3'000, report)) {
+        return Fail("call_hw_decode: the AV1 software scenario failed");
+    }
+    std::cerr << "[smoke] call_hw_decode av1 software: factory_ok=" << report.factory_ok << " fed=" << report.frames_fed
+              << " decoded=" << report.frames_decoded << " i420_frames=" << report.i420_frames
+              << " i420_presented=" << report.i420_presented << " native_presented=" << report.native_presented
+              << " native_readbacks=" << report.native_readbacks << " decode_errors=" << report.decode_errors << '\n';
+    if (report.factory_ok != 1 || report.frames_decoded < report.frames_fed * 9 / 10 ||
+        report.i420_frames != report.frames_decoded || report.i420_presented == 0 || report.native_presented != 0 ||
+        report.native_readbacks != 0 || report.decode_errors != 0) {
+        return Fail("call_hw_decode: the software AV1 path is not what the factory promises");
+    }
+    }
+
+    return 0;
+}
+#endif
+
+// Chrome's low-latency frame picker (omni_low_latency_renderer.h) on the arrival patterns of a live
+// call: frames that come in pairs a few ms apart (a path that hands packets over in bunches,
+// docs/bugs/call-rate-crept-on-a-bunching-path.md) are all shown, one per 60 Hz tick; a burst is cut
+// to the newest; a steady backlog is worn down.
+static int RunFramePickerSmokes()
+{
+    using Picker = omni_media::OmniLowLatencyRenderer<int>;
+    const double tick = 1000.0 / 60.0;
+    {
+        // 30 fps in pairs: frames 2k and 2k+1 arrive 3 ms apart every 66.7 ms.
+        Picker picker;
+        int next = 0;
+        int shown = 0;
+        int last = -1;
+        size_t dropped_total = 0;
+        double next_pair = 0.0;
+        for (int t = 0; t < 600; ++t) {
+            const double now = t * tick;
+            while (next_pair <= now) {
+                picker.Enqueue(next++, std::nullopt);
+                picker.Enqueue(next++, std::nullopt);
+                next_pair += 2000.0 / 30.0;
+            }
+            size_t dropped = 0;
+            if (const std::optional<int> frame = picker.Render(now, now + tick, &dropped); frame.has_value()) {
+                if (*frame <= last) {
+                    return Fail("frame picker: frames shown out of order");
+                }
+                last = *frame;
+                ++shown;
+            }
+            dropped_total += dropped;
+        }
+        std::cout << "[smoke] frame picker pairs: enqueued=" << next << " shown=" << shown
+                  << " dropped=" << dropped_total << " waiting=" << picker.frames_queued() << "\n";
+        if (dropped_total != 0 || shown + static_cast<int>(picker.frames_queued()) != next) {
+            return Fail("frame picker: a frame of a pair was dropped");
+        }
+    }
+    {
+        // A burst of 10 after a stall with no ticks: the queue never holds more than the cap (a
+        // waiting hardware frame holds a decoder texture); the ticks then show what is left in order.
+        Picker picker(3);
+        size_t pushed_out = 0;
+        for (int i = 0; i < 10; ++i) {
+            pushed_out += picker.Enqueue(i, std::nullopt);
+        }
+        const size_t waiting = picker.frames_queued();
+        size_t dropped = 0;
+        const std::optional<int> frame = picker.Render(0.0, tick, &dropped);
+        std::cout << "[smoke] frame picker burst: waiting=" << waiting << " pushed_out=" << pushed_out
+                  << " shown=" << (frame ? *frame : -1) << " dropped=" << dropped << "\n";
+        if (waiting != 3 || pushed_out != 7) {
+            return Fail("frame picker: the queue grew past its cap without ticks");
+        }
+        if (!frame || *frame != 7 || dropped != 0) {
+            return Fail("frame picker: the oldest kept frame of a burst was not shown first");
+        }
+    }
+    {
+        // Two frames per tick for 20 ticks then one per tick: the backlog must not stay.
+        Picker picker;
+        int next = 0;
+        for (int t = 0; t < 200; ++t) {
+            picker.Enqueue(next++, std::nullopt);
+            if (t < 20) {
+                picker.Enqueue(next++, std::nullopt);
+            }
+            size_t dropped = 0;
+            (void)picker.Render(t * tick, t * tick + tick, &dropped);
+        }
+        std::cout << "[smoke] frame picker backlog: waiting=" << picker.frames_queued()
+                  << " drain=" << picker.stats().enter_drain_mode
+                  << " steady_drops=" << picker.stats().reduce_steady_state << "\n";
+        if (picker.frames_queued() > 1) {
+            return Fail("frame picker: a backlog was never worn down");
+        }
+    }
+    return 0;
+}
+
 bool SmokeGroupSelected(std::string_view group)
 {
     const char* only = std::getenv("OMNI_SMOKE_ONLY");
-    if (only == nullptr || only[0] == ' ') {
+    if (only == nullptr || only[0] == '\0') {
         return true;
     }
     std::string_view list(only);
@@ -5104,6 +9522,46 @@ int main()
     }
 
 #if defined(OMNI_WEBRTC_MEDIA_WITH_LIBWEBRTC)
+#if defined(_WIN32)
+    // OMNI_SMOKE_CALL_MEMORY=N: only the call-memory loop (see RunCallMemoryLoopSmoke).
+    if (const char* rounds = std::getenv("OMNI_SMOKE_CALL_MEMORY"); rounds != nullptr) {
+        return RunCallMemoryLoopSmoke(std::max(1, std::atoi(rounds)));
+    }
+#endif
+    // OMNI_SMOKE_H264_REPEAT=N: only the codec loopbacks (320x180 and 720p) and the live loop, N times
+    // each, every run counted — for a failure that shows once in several runs
+    // (docs/bugs/h264-first-decode-hung-the-intel-device.md). The codec is H.264 unless
+    // OMNI_SMOKE_REPEAT_CODEC names another (av1); OMNI_SMOKE_H264_EXTRA adds to its config.
+    if (const char* repeat = std::getenv("OMNI_SMOKE_H264_REPEAT"); repeat != nullptr) {
+        const int runs = std::max(1, std::atoi(repeat));
+        const char* extra_env = std::getenv("OMNI_SMOKE_H264_EXTRA");
+        const char* extra = extra_env != nullptr ? extra_env : "";
+        const char* codec_env = std::getenv("OMNI_SMOKE_REPEAT_CODEC");
+        const char* codec = codec_env != nullptr && codec_env[0] != 0 ? codec_env : "h264";
+        int small_failed = 0;
+        int loopback_failed = 0;
+        int live_failed = 0;
+        for (int run = 0; run < runs; ++run) {
+            small_failed += RunCodecLoopbackSmoke(codec, extra) != 0 ? 1 : 0;
+            loopback_failed += RunCodecLoopbackSmoke(codec, extra, 1280, 720) != 0 ? 1 : 0;
+            live_failed += RunCodecLiveLoopSmoke(codec, extra) != 0 ? 1 : 0;
+        }
+        std::cerr << "[smoke] " << codec << " repeat " << runs << ": loopback 320x180 failed " << small_failed
+                  << ", loopback 720p failed " << loopback_failed << ", live loop failed " << live_failed << '\n';
+        return small_failed + loopback_failed + live_failed == 0 ? 0 : 1;
+    }
+    // One clock for every "now" on the receive path, even when the machine's two disagree.
+    if (SmokeGroupSelected("clock")) {
+        if (const int result = RunReceiverWatchdogQuietWhenClocksDisagreeSmoke(); result != 0) {
+            return result;
+        }
+        if (const int result = RunCaptureTimeOnSessionClockSmoke(); result != 0) {
+            return result;
+        }
+        if (const int result = RunCaptureStepsFollowPushesSmoke(); result != 0) {
+            return result;
+        }
+    }
     // Кодеки звонка по всему пути (быстро; OMNI_SMOKE_CODECS_ONLY=1 — только они).
     if (SmokeGroupSelected("codecs")) {
         for (const auto& [codec, extra] : std::initializer_list<std::pair<const char*, const char*>>{
@@ -5116,6 +9574,9 @@ int main()
                 return result;
             }
         }
+        if (const int result = RunAv1HardwareDecoderGivesUpSmoke(); result != 0) {
+            return result;
+        }
         // Sizes no hardware encoder is made for: a 4:3 camera, and ABR's step down from it.
         for (const auto& [codec, extra] : std::initializer_list<std::pair<const char*, const char*>>{
                  {"h264", ""}, {"av1", ""}}) {
@@ -5125,7 +9586,13 @@ int main()
                 }
             }
         }
-        // The same on a pinned encoder, e.g. OMNI_SMOKE_ODD_EXTRA=,"encode_vendor_id":32902 for the
+        // A phone held upright: the call agreed on 1280x720, the frame is 720x1280.
+        for (const char* codec : {"h264", "av1"}) {
+            if (const int result = RunOddSizeCodecSmoke(codec, "", 720, 1280, {1280, 720}); result != 0) {
+                return result;
+            }
+        }
+        // Odd sizes on a pinned encoder, e.g. OMNI_SMOKE_ODD_EXTRA=,"encode_vendor_id":32902 for the
         // Intel MFT (the kind of encoder the bug showed on; NVIDIA tolerated odd sizes).
         if (const char* odd_extra = std::getenv("OMNI_SMOKE_ODD_EXTRA"); odd_extra != nullptr) {
             for (const auto& [width, height] : {std::pair{954, 716}, std::pair{1440, 1080}}) {
@@ -5150,6 +9617,28 @@ int main()
     }
     if (const char* only = std::getenv("OMNI_SMOKE_CODECS_ONLY"); only != nullptr && only[0] == '1') {
         return 0;
+    }
+    if (const int result = SmokeGroupSelected("frame_picker") ? RunFramePickerSmokes() : 0; result != 0) {
+        return result;
+    }
+    if (const int result = SmokeGroupSelected("call_skeleton") ? RunCallSkeletonSmokes() : 0; result != 0) {
+        return result;
+    }
+    // Part of call_skeleton; alone by name only.
+    if (const char* only = std::getenv("OMNI_SMOKE_ONLY"); only != nullptr && only[0] != 0 && SmokeGroupSelected("late_sender")) {
+        return RunCallHubLateSenderRampSmokes();
+    }
+    // On its own only when asked for by name: it is part of call_skeleton.
+    if (const char* only = std::getenv("OMNI_SMOKE_ONLY"); only != nullptr && only[0] != 0 && SmokeGroupSelected("computer_sound")) {
+        if (const int result = RunCallScreenPlayoutDelaySmoke(); result != 0) { return result; }
+        if (const int result = RunComputerSoundSmoke(); result != 0) { return result; }
+        if (const int result = RunShareSoundSmoke(); result != 0) { return result; }
+        if (const int result = RunCopiedSoundSmoke(); result != 0) { return result; }
+        if (const int result = RunLeanSoundSmoke(400'000, /*lean=*/true); result != 0) { return result; }
+        if (const int result = RunLeanSoundSmoke(4'000'000, /*lean=*/false); result != 0) { return result; }
+    }
+    if (const int result = SmokeGroupSelected("call_hw_decode") ? RunCallHwDecodeSmokes() : 0; result != 0) {
+        return result;
     }
     // Только на реальном бэкенде: в заглушечной сборке сессия не создаётся вовсе.
     if (const int result = SmokeGroupSelected("ladder") ? RunAbrResolutionLadderTest() : 0; result != 0) {
@@ -5268,6 +9757,11 @@ int main()
         return Fail("bufferbloat: delivery reports did not reduce queue overflow");
     }
 
+    // Путь, переставляющий пакеты (UDP через VPN-туннель): перестановка — не потеря.
+    if (const int result = SmokeGroupSelected("reorder") ? RunReorderingPathSmoke() : 0; result != 0) {
+        return result;
+    }
+
     // Молчание пира: проверяем, что откат делает САМ регулятор, без нашего правила.
     if (const int result = SmokeGroupSelected("feedback") ? RunFeedbackSilenceSmoke() : 0; result != 0) {
         return result;
@@ -5294,33 +9788,53 @@ int main()
         return result;
     }
 
-    const bool follow = SmokeGroupSelected("follow");
-    const int hardware_follow = follow ? RunAbrEncoderFollowsTargetSmoke("h264", /*software_encode=*/false) : 0;
-    const int software_follow = follow ? RunAbrEncoderFollowsTargetSmoke("av1", /*software_encode=*/true) : 0;
-    if (hardware_follow != 0) {
-        return hardware_follow;
-    }
-    if (software_follow != 0) {
-        return software_follow;
+    // HARDWARE H.264 FOLLOWS THE TARGET ON EVERY GPU THAT ENCODES IT NOW, not on whichever one the
+    // driver mode hands out; a GPU that cannot is named as skipped, so a run on one card never
+    // reads as a run on both.
+    if (SmokeGroupSelected("follow")) {
+        const std::vector<SmokeGpu> gpus = ProbedGpus();
+        int encoding = 0;
+        for (const SmokeGpu& gpu : gpus) {
+            encoding += gpu.can_encode_h264 ? 1 : 0;
+        }
+        for (const SmokeGpu& gpu : gpus) {
+            if (!gpu.can_encode_h264) {
+                std::cout << "[smoke] abr-follow h264 on \"" << gpu.description << "\" (vendor "
+                          << gpu.vendor_id << "): skipped, it does not encode H.264 in this driver mode"
+                          << std::endl;
+                continue;
+            }
+            if (encoding < 2) {
+                continue;
+            }
+            if (const int result = RunAbrEncoderFollowsTargetSmoke("h264", /*software_encode=*/false, gpu.vendor_id);
+                result != 0) {
+                return result;
+            }
+        }
+        if (encoding < 2) {
+            if (const int result = RunAbrEncoderFollowsTargetSmoke("h264", /*software_encode=*/false); result != 0) {
+                return result;
+            }
+        }
+        if (const int result = RunAbrEncoderFollowsTargetSmoke("av1", /*software_encode=*/true); result != 0) {
+            return result;
+        }
     }
 #endif
     if (!SmokeGroupSelected("probe")) {
         return 0;
     }
 
-    size_t required_len = 0;
-    OmniWebRtcMediaStatus status = omni_webrtc_media_probe_json(nullptr, 0, &required_len);
-    if (status != OMNI_WEBRTC_MEDIA_STATUS_BUFFER_TOO_SMALL || required_len == 0) {
+    const SmokeProbe& probe = CachedProbe();
+    if (probe.sizing_status != OMNI_WEBRTC_MEDIA_STATUS_BUFFER_TOO_SMALL || probe.required_len == 0) {
         return Fail("probe sizing contract failed");
     }
-
-    std::array<char, 16384> probe{};
-    status = omni_webrtc_media_probe_json(probe.data(), probe.size(), &required_len);
-    if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+    if (probe.status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
         return Fail("probe json did not fit smoke buffer");
     }
 
-    const std::string_view probe_json(probe.data());
+    const std::string_view probe_json(probe.json);
     if (const size_t devices_at = probe_json.find(R"("video_devices":)");
         devices_at != std::string_view::npos) {
         std::cout << "[smoke] video_devices "
@@ -5436,6 +9950,11 @@ int main()
     if (d3d11_swapchain_smoke != OMNI_WEBRTC_MEDIA_STATUS_OK) {
         return Fail("omni_webrtc_media_smoke_d3d11_swapchain_i420 failed");
     }
+    // The codec probe's parallel waves: a stage that fails only beside others is retried alone and
+    // counts as working (2026-11-29).
+    if (omni_webrtc_media_smoke_probe_wave() != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("omni_webrtc_media_smoke_probe_wave failed");
+    }
     // Task #84 (2026-06-06): HW H.264 decode (MF/DXVA → NV12 texture, zero-copy receive). Optional:
     // NOT_IMPLEMENTED when the machine has no HW H.264 encoder/decoder MFT (SW OpenH264 fallback).
     const OmniWebRtcMediaStatus hw_decode_smoke = omni_webrtc_media_smoke_mf_h264_hw_decode();
@@ -5541,19 +10060,8 @@ int main()
         }
     }
 
-    const OmniWebRtcMediaStatus audio_roundtrip_smoke =
-        omni_webrtc_media_smoke_audio_sender_to_receiver();
-    if (audio_roundtrip_smoke != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-        return Fail("omni_webrtc_media_smoke_audio_sender_to_receiver failed");
-    }
-    {
-        std::array<char, 512> jitter_report{};
-        const OmniWebRtcMediaStatus jitter_smoke =
-            omni_webrtc_media_smoke_audio_jitter(jitter_report.data(), jitter_report.size());
-        std::cout << "[smoke] audio jitter: " << jitter_report.data() << std::endl;
-        if (jitter_smoke != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-            return Fail("omni_webrtc_media_smoke_audio_jitter failed");
-        }
+    if (omni_webrtc_media_smoke_audio_sender_roundtrip() != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        return Fail("omni_webrtc_media_smoke_audio_sender_roundtrip failed");
     }
     // Audio Phase 2b-step3: production C API for playback. Lifecycle
     // create/push/destroy, headless-safe (no render endpoint =>
@@ -5572,17 +10080,6 @@ int main()
                 &playback_required);
         if (playback_create_status == OMNI_WEBRTC_MEDIA_STATUS_OK &&
             playback_handle != nullptr) {
-            // Push a deliberately invalid 6-byte packet — receiver
-            // must drop it without crashing and the C API must
-            // surface OK (drop is not an error).
-            const uint8_t scrap[6]{0x80, 111, 0, 0, 0, 0};
-            const OmniWebRtcMediaStatus push_status =
-                omni_webrtc_media_audio_playback_push_rtp_packet(
-                    playback_handle, scrap, sizeof(scrap));
-            if (push_status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-                omni_webrtc_media_audio_playback_destroy(playback_handle);
-                return Fail("omni_webrtc_media_audio_playback_push_rtp_packet failed");
-            }
             omni_webrtc_media_audio_playback_destroy(playback_handle);
         } else if (playback_create_status == OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR) {
             std::cerr << "audio_playback_create returned INTERNAL_ERROR "

@@ -36,7 +36,7 @@ internal sealed class BackupImportSession
         if (!string.Equals(selectedBackupPath, normalizedPath, StringComparison.OrdinalIgnoreCase) ||
             string.IsNullOrWhiteSpace(InspectionToken))
         {
-            throw new InvalidOperationException("Проверка резервной копии устарела. Проверьте файл повторно перед импортом.");
+            throw new InvalidOperationException(Loc.T("Проверка резервной копии устарела. Проверьте файл повторно перед импортом."));
         }
 
         return InspectionToken;
@@ -53,7 +53,7 @@ internal sealed class BackupImportSession
     {
         if (string.IsNullOrWhiteSpace(fullPath))
         {
-            throw new InvalidOperationException("Путь к резервной копии не задан.");
+            throw new InvalidOperationException(Loc.T("Путь к резервной копии не задан."));
         }
 
         return Path.GetFullPath(fullPath);

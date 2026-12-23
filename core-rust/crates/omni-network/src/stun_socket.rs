@@ -7,7 +7,7 @@
 //! This is how srflx candidates are gathered everywhere else too (ICE / libjuice / pion / iroh):
 //! the binding request leaves from the socket that will carry the traffic.
 //!
-//! The wrapper sits directly on the raw UDP socket, below the `MuxRouter`. It sends binding requests itself and, on
+//! The wrapper sits directly on the raw UDP socket. It sends binding requests itself and, on
 //! receive, takes out exactly the datagrams that answer a request it is waiting for (matching txid
 //! AND the server that was asked); everything else — all of QUIC — passes through untouched.
 //! See docs/bugs/every-nat-was-classified-symmetric.md.
@@ -25,6 +25,7 @@ use omni_net_primitives::stun::{
     stun_transaction_id,
 };
 pub use omni_net_primitives::stun::{Reflexive, StunProbe};
+use omni_net_primitives::egress_pin::EgressPin;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use quinn::udp::{RecvMeta, Transmit};
@@ -50,6 +51,10 @@ pub struct StunSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     local: SocketAddr,
     pending: Mutex<HashMap<[u8; 12], Pending>>,
+    /// The manual network-adapter pin: while the chosen adapter is gone nothing is sent or taken,
+    /// and only datagrams to its own addresses are taken while it is there. The outgoing interface
+    /// itself is the socket's option, set by the owner ([`crate::QuicOverUdpInterface`]).
+    egress: Arc<EgressPin>,
 }
 
 impl StunSocket {
@@ -59,7 +64,13 @@ impl StunSocket {
             inner,
             local,
             pending: Mutex::new(HashMap::new()),
+            egress: Arc::new(EgressPin::default()),
         }))
+    }
+
+    /// The pin this socket obeys.
+    pub fn egress(&self) -> &Arc<EgressPin> {
+        &self.egress
     }
 
     /// Ask every server in `servers` (`host:port`) at once, from this socket, and cross-check the
@@ -118,6 +129,9 @@ impl StunSocket {
         server: SocketAddr,
         writable: &mut Pin<Box<dyn UdpPoller>>,
     ) -> io::Result<([u8; 12], oneshot::Receiver<SocketAddr>)> {
+        if !self.egress.admits_remote(server.ip()) {
+            return Err(omni_net_primitives::egress_pin::adapter_missing());
+        }
         let txid = fresh_txid();
         let (reply, answer) = oneshot::channel();
         self.pending.lock().insert(txid, Pending { server, reply });
@@ -189,6 +203,10 @@ impl StunSocket {
         let mut kept = 0;
         for index in 0..count {
             let entry = meta[index];
+            // Not addressed to the chosen adapter (or it is gone): not ours to take.
+            if entry.dst_ip.is_some_and(|ip| !self.egress.admits_local(ip)) || self.egress.is_missing() {
+                continue;
+            }
             let single = entry.stride >= entry.len;
             if single && self.take_answer(&bufs[index][..entry.len], entry.addr) {
                 continue;
@@ -221,6 +239,11 @@ impl AsyncUdpSocket for StunSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        if !self.egress.admits_remote(transmit.destination.ip()) {
+            // Dropped, as the network would: QUIC sees loss, and the link ends on its own. The
+            // chosen adapter is gone, or has no address of the destination's family.
+            return Ok(());
+        }
         self.inner.try_send(transmit)
     }
 

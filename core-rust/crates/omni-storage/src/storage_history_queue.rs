@@ -56,7 +56,24 @@ impl Storage {
         Ok(())
     }
 
-    /// Every value of the profile's own.
+    /// Every value of the active profile's own whose key starts with `prefix`: (the rest of the key, value).
+    pub(crate) fn list_profile_meta(&self, prefix: &str) -> OmniResult<Vec<(String, String)>> {
+        let prefix = profile_meta_key(&self.require_active_profile_id()?, prefix);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT substr(key, length(?1) + 1), value FROM app_meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+            )
+            .map_err(map_sqlite_error)?;
+        let rows = statement
+            .query_map(params![prefix], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_error)?;
+        Ok(rows)
+    }
+
+    /// Delete every value of the profile's own.
     pub(crate) fn delete_profile_meta(&self, profile_id: &LocalProfileId) -> OmniResult<()> {
         let prefix = profile_meta_key(profile_id, "");
         self.connection
@@ -209,15 +226,6 @@ impl Storage {
                 ],
             )
             .map_err(map_sqlite_error)?;
-        self.connection
-            .execute(
-                "
-                INSERT OR IGNORE INTO inbound_dedup (message_id, dialog_key, first_seen_unix_ms, profile_id)
-                VALUES (?1, ?2, ?3, ?4)
-                ",
-                params![id, dialog_key, created_at_unix_ms, profile_id.0],
-            )
-            .map_err(map_sqlite_error)?;
 
         self.get_message_by_id(id)
     }
@@ -294,30 +302,54 @@ impl Storage {
         }
 
         let normalized_dialog_key = normalize_dialog_key(dialog_key);
-        let before_message_id = before_message_id.unwrap_or_default();
-        let filtered_messages = self
-            .list_messages_for_dialog(&normalized_dialog_key)?
-            .into_iter()
-            .filter(|message| {
-                before_created_at_unix_ms.is_none_or(|cursor_created_at_unix_ms| {
-                    message.created_at_unix_ms < cursor_created_at_unix_ms
-                        || (message.created_at_unix_ms == cursor_created_at_unix_ms
-                            && message.id.as_str() < before_message_id)
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let mut newest_first = filtered_messages
-            .into_iter()
-            .rev()
-            .take(limit + 1)
-            .collect::<Vec<_>>();
-        let has_older = newest_first.len() > limit;
-        if has_older {
-            newest_first.pop();
+        let profile_id = self.resolve_transition_profile_id()?;
+        let upper = before_created_at_unix_ms.unwrap_or(i64::MAX);
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        // Each stream contributes at most a page plus one lookahead row. Seek backwards
+        // on idx_messages_profile_dialog_created before loading attachments and reactions.
+        let mut statement = self.connection.prepare_cached(
+            "SELECT id, dialog_key, direction, body, status, remote_delivered_at_unix_ms,
+                    created_at_unix_ms, updated_at_unix_ms
+             FROM messages
+             WHERE profile_id = ?1 AND dialog_key = ?2 AND created_at_unix_ms <= ?3
+               AND (?4 IS NULL OR (created_at_unix_ms, id) < (?3, ?4))
+             ORDER BY created_at_unix_ms DESC, id DESC LIMIT ?5",
+        ).map_err(map_sqlite_error)?;
+        let args = params![profile_id.0, normalized_dialog_key, upper, before_message_id, fetch];
+        let rows = statement.query_map(args, map_message_row).map_err(map_sqlite_error)?;
+        let mut newest_first = rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)?;
+        if normalized_dialog_key.starts_with(omni_types::DIALOG_KEY_INSTANCE_PREFIX)
+            || normalized_dialog_key.starts_with(omni_types::DIALOG_KEY_ACCOUNT_PREFIX)
+        {
+            // Use the same synthetic key and timestamp as build_call_history_message_record.
+            let mut calls = self.connection.prepare_cached(
+                "SELECT call_id FROM call_sessions
+                 WHERE profile_id = ?1 AND dialog_key = ?2 AND state = 'ended' AND outcome IS NOT NULL
+                   AND (?4 IS NULL OR (COALESCE(ended_at_unix_ms, updated_at_unix_ms),
+                                       'call-history:' || call_id) < (?3, ?4))
+                 ORDER BY COALESCE(ended_at_unix_ms, updated_at_unix_ms) DESC, call_id DESC LIMIT ?5",
+            ).map_err(map_sqlite_error)?;
+            let ids = calls.query_map(args, |row| row.get::<_, String>(0)).map_err(map_sqlite_error)?;
+            for id in ids {
+                if let Some(call) = self.get_call_summary(&id.map_err(map_sqlite_error)?)? {
+                    if let Some(message) = build_call_history_message_record(&call) {
+                        newest_first.push(message);
+                    }
+                }
+            }
+            newest_first.sort_by(|a, b| {
+                b.created_at_unix_ms.cmp(&a.created_at_unix_ms).then_with(|| b.id.cmp(&a.id))
+            });
         }
-        newest_first.reverse();
-        let messages = newest_first;
+        let has_older = newest_first.len() > limit;
+        newest_first.truncate(limit);
+        let messages = newest_first.into_iter().rev().map(|message| {
+            if message.call_history_event.is_some() {
+                Ok(message)
+            } else {
+                self.attach_runtime_info_to_message(message)
+            }
+        }).collect::<OmniResult<Vec<_>>>()?;
 
         Ok(ListMessagesPageResponse {
             dialog_key: normalized_dialog_key,
@@ -875,6 +907,7 @@ impl Storage {
         let profile_id = self.resolve_transition_profile_id()?;
         let normalized_dialog_key = normalize_dialog_key(dialog_key);
         self.delete_attachment_assets_for_dialog(&normalized_dialog_key)?;
+        self.remove_profile_meta(&format!("{CHAT_RETENTION_PREFIX}{normalized_dialog_key}"))?;
 
         self.connection
             .execute(
@@ -885,12 +918,6 @@ impl Storage {
         self.connection
             .execute(
                 "DELETE FROM outbound_queue WHERE dialog_key = ?1 AND profile_id = ?2",
-                params![normalized_dialog_key, profile_id.0],
-            )
-            .map_err(map_sqlite_error)?;
-        self.connection
-            .execute(
-                "DELETE FROM inbound_dedup WHERE dialog_key = ?1 AND profile_id = ?2",
                 params![normalized_dialog_key, profile_id.0],
             )
             .map_err(map_sqlite_error)?;
@@ -1182,17 +1209,6 @@ impl Storage {
         self.connection
             .execute(
                 "
-                UPDATE inbound_dedup
-                SET dialog_key = ?2
-                WHERE dialog_key = ?1
-                  AND profile_id = ?3
-                ",
-                params![legacy_dialog_key, stable_dialog_key, profile_id.0],
-            )
-            .map_err(map_sqlite_error)?;
-        self.connection
-            .execute(
-                "
                 UPDATE call_sessions
                 SET dialog_key = ?2,
                     updated_at_unix_ms = ?3
@@ -1246,17 +1262,6 @@ impl Storage {
         self.connection
             .execute(
                 "
-                UPDATE inbound_dedup
-                SET dialog_key = ?2
-                WHERE dialog_key = ?1
-                  AND profile_id = ?3
-                ",
-                params![legacy_dialog_key, stable_dialog_key, profile_id.0],
-            )
-            .map_err(map_sqlite_error)?;
-        self.connection
-            .execute(
-                "
                 UPDATE delivery_receipts
                 SET dialog_key = ?2,
                     recorded_at_unix_ms = ?3
@@ -1303,7 +1308,7 @@ impl Storage {
             )
             .map_err(map_sqlite_error)?;
 
-        Ok(())
+        self.rebind_chat_actions(&legacy_dialog_key, &stable_dialog_key)
     }
 }
 

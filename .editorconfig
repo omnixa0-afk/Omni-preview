@@ -17,6 +17,10 @@ end_of_line = crlf
 [*.{yml,yaml,json,ps1,csproj,sln,props,targets,xml,xaml}]
 indent_size = 2
 
+# Windows PowerShell 5.1 reads a .ps1 without a BOM as ANSI: Cyrillic text breaks parsing.
+[*.ps1]
+charset = utf-8-bom
+
 [*.rs]
 indent_size = 4
 

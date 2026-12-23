@@ -20,7 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 # Sync `node` client only — no async/tokio in an untrusted helper (see btdht.rs's sync-vs-async note).
-mainline = { version = "7", default-features = false, features = ["node"] }
+mainline = { version = "8.0.1", default-features = false, features = ["node"] }
 # The pkarr shape of our records (src/pkarr_shape.rs): base64url of the payload, and the per-slot
 # signing key derived from the seed.
 base64.workspace = true

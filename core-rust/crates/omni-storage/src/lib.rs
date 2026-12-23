@@ -168,6 +168,7 @@ pub struct AttachmentRuntimeInfo {
     pub dialog_key: String,
     pub local_blob_path: Option<PathBuf>,
     pub local_blob_managed: bool,
+    pub local_source_path: Option<PathBuf>,
     pub temp_download_path: Option<PathBuf>,
     pub requested_save_path: Option<PathBuf>,
     pub active_transfer_id: Option<String>,
@@ -197,6 +198,7 @@ impl AttachmentRuntimeInfo {
             content_chunk_size_bytes: self.content_chunk_size_bytes,
             created_at_unix_ms,
             presentation: self.attachment.presentation.clone(),
+            album: self.attachment.album.clone(),
             reply_to: self.reply_to.clone(),
         }
     }
@@ -241,6 +243,11 @@ pub struct LocalPublicProfileState {
 ///
 /// See `docs/decisions/path-confinement-tm006.md`.
 pub(crate) fn confine_destructive_path(path: &Path) -> OmniResult<PathBuf> {
+    confine_path(path, false)
+}
+
+/// As `confine_destructive_path`, `allow_root` letting a bare drive root through.
+fn confine_path(path: &Path, allow_root: bool) -> OmniResult<PathBuf> {
     if !path.is_absolute() {
         return Err(OmniError::InvalidInput(format!(
             "destructive path must be absolute, got '{}'",
@@ -355,7 +362,7 @@ pub(crate) fn confine_destructive_path(path: &Path) -> OmniResult<PathBuf> {
 
     // Reject bare drive root (`C:\`) — canonicalized form on Windows is
     // `\\?\C:\` then we stripped to "" — that's the root.
-    if comparable.is_empty() || comparable == "\\" || comparable == "/" {
+    if !allow_root && (comparable.is_empty() || comparable == "\\" || comparable == "/") {
         return Err(OmniError::InvalidInput(format!(
             "destructive path resolves to a filesystem root: '{}'",
             canonical.display()
@@ -388,10 +395,12 @@ impl Storage {
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(map_sqlite_error)?;
-        // WAL + NORMAL: no fsync per commit (only at checkpoints) and still no corruption on a crash;
-        // a power cut can lose only the last transactions, which the queue re-sends anyway.
+        // A commit is on the disk before it returns. With NORMAL a power cut (a phone that shut off,
+        // live 2026-12-23) took the last commits back, and with them the ratchet a message had already
+        // left on: the contact could not open anything more, and the next message would have been
+        // sealed with a key already used. Costs about a millisecond a commit on an SSD.
         connection
-            .pragma_update(None, "synchronous", "NORMAL")
+            .pragma_update(None, "synchronous", "FULL")
             .map_err(map_sqlite_error)?;
         // Deleted messages, contacts and keys are overwritten, not left readable in free pages.
         connection
@@ -583,6 +592,14 @@ impl Storage {
         confine_destructive_path(path)
     }
 
+    /// The folder files are received into (a drop of the session's peer): as
+    /// `confine_destructive_path_for_callers`, but a drive root is allowed — a receive adds files
+    /// under free names and never overwrites or deletes, and Explorer itself takes a drop on `E:\`
+    /// (stand 2026-12-10). System folders stay refused.
+    pub fn confine_receiving_folder(path: &Path) -> OmniResult<PathBuf> {
+        confine_path(path, true)
+    }
+
     /// Wipe everything this database owns EXCEPT the db file and its SQLite journals: the mesh
     /// transport identity, the DHT node cache, the settings sidecars, attachments and profile media.
     ///
@@ -651,7 +668,7 @@ impl Storage {
         "stun-servers.json",
         "connection-privacy-mode.json",
         "transport-identity.key",
-        "carrier-policy.json",
+        "transport-policy.json",
     ];
 
     /// Every file this database owns: the db itself, its SQLite journals, and its sidecars.
@@ -659,7 +676,7 @@ impl Storage {
     /// Sidecars are enumerated by PREFIX (`<db file name>` + `-…`/`.…`) rather than by a list of
     /// names. The list was the bug: it was written once and never grew with the sidecars, so a wipe
     /// silently left behind the DHT node cache (peers we had contacted), the discoverability mode,
-    /// carrier policy and the connection-privacy choice — real traces, surviving the very
+    /// transport policy, server name and the connection-privacy choice — real traces, surviving the very
     /// operation whose whole job is to leave none. A prefix rule cannot go stale: a new sidecar is
     /// covered the day it is written, with nobody having to remember this function exists.
     fn local_data_file_targets(path: &Path) -> OmniResult<Vec<PathBuf>> {
@@ -747,6 +764,7 @@ impl Storage {
                 .join(path)
         };
         let normalized = fs::canonicalize(&absolute).unwrap_or(absolute);
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut comparable = normalized.to_string_lossy().to_string();
         #[cfg(windows)]
         comparable.make_ascii_lowercase();
@@ -873,7 +891,9 @@ impl Storage {
     }
 }
 
+pub mod cursor_picture;
 pub mod photo;
+pub mod video;
 pub mod video_note;
 pub mod voice;
 
@@ -884,6 +904,8 @@ include!("storage_migrations.rs");
 include!("storage_ownership.rs");
 
 include!("storage_profile_folder.rs");
+include!("storage_summary.rs");
+include!("storage_vacuum.rs");
 
 include!("storage_profile_foundation.rs");
 
@@ -894,6 +916,8 @@ include!("storage_message_actions.rs");
 include!("storage_workspaces.rs");
 include!("storage_workspace_files.rs");
 include!("storage_remote_access.rs");
+include!("storage_exit_grants.rs");
+include!("storage_notifications.rs");
 
 include!("storage_mesh_dialog_route.rs");
 include!("storage_mesh_peer_book.rs");
@@ -902,6 +926,10 @@ include!("storage_rendezvous_providers.rs");
 include!("storage_mesh_bootstrap_invites.rs");
 
 include!("storage_attachments.rs");
+
+include!("storage_linked_files.rs");
+include!("storage_own_files.rs");
+include!("storage_retention.rs");
 include!("storage_file_at_rest.rs");
 
 include!("storage_calls.rs");

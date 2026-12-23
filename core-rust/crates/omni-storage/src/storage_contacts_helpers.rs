@@ -1,13 +1,4 @@
-﻿fn name_looks_like_account_placeholder(value: &str, remote_account_id: Option<&str>) -> bool {
-    let trimmed_value = value.trim();
-    if trimmed_value.is_empty() {
-        return true;
-    }
-
-    remote_account_id.is_some_and(|account_id| trimmed_value == account_id.trim())
-}
-
-fn current_contact_presence_miss_count(storage: &Storage, contact_id: &ContactId) -> OmniResult<i64> {
+﻿fn current_contact_presence_miss_count(storage: &Storage, contact_id: &ContactId) -> OmniResult<i64> {
     let profile_id = storage.require_active_profile_id()?;
     let contact_id =
         storage.resolve_canonical_contact_id_for_profile(&profile_id, contact_id, current_unix_ms())?;
@@ -46,7 +37,7 @@ fn merge_contact_snapshots(
     let remote_account_id_hint = remote_account_id.as_ref().map(|value| value.0.as_str());
     let petname = candidates
         .iter()
-        .filter(|candidate| !name_looks_like_account_placeholder(&candidate.petname, remote_account_id_hint))
+        .filter(|candidate| !omni_identity::name_is_placeholder(&candidate.petname, remote_account_id_hint))
         .max_by_key(|candidate| (candidate.updated_at_unix_ms, candidate.petname.len()))
         .map(|candidate| candidate.petname.clone())
         .unwrap_or_else(|| canonical.petname.clone());
@@ -179,7 +170,7 @@ fn contact_priority_tuple(candidate: &ContactSnapshot) -> (i32, i32, i32, i32, i
         omni_identity::ContactRelationshipState::Pending => 1,
         omni_identity::ContactRelationshipState::Declined => 0,
     };
-    let has_custom_petname = if name_looks_like_account_placeholder(
+    let has_custom_petname = if omni_identity::name_is_placeholder(
         &candidate.petname,
         candidate.remote_account_id.as_ref().map(|value| value.0.as_str()),
     ) {

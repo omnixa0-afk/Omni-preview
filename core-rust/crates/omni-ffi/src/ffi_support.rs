@@ -10,8 +10,8 @@ use serde::{de::DeserializeOwned, Serialize};
 #[repr(C)]
 pub struct OmniAppHandle {
     pub(crate) inner: OmniApp,
-    /// This app's entry in the media send path's table of live apps (`live_media_apps`): a send
-    /// target names the app by it, never by the handle's address.
+    /// This app's id in `live_media_apps`: what its calls, leases and packet targets are kept by,
+    /// never the handle's address.
     pub(crate) media_app_id: u64,
 }
 
@@ -70,7 +70,9 @@ impl std::ops::DerefMut for HandleGuard {
 static LIVE_HANDLES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 fn live_handles() -> std::sync::MutexGuard<'static, Vec<usize>> {
-    LIVE_HANDLES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    LIVE_HANDLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn register_live_handle(handle: *mut OmniAppHandle) {
@@ -91,11 +93,13 @@ pub(crate) fn handle_is_live(handle: *mut OmniAppHandle) -> bool {
     live_handles().contains(&(handle as usize))
 }
 
-const HANDLE_FREED: &str = "the core was closed: this handle is no longer valid";
+pub(crate) const HANDLE_FREED: &str = "the core was closed: this handle is no longer valid";
 
 pub(crate) fn require_handle(handle: *mut OmniAppHandle) -> OmniResult<HandleGuard> {
     if handle.is_null() {
-        return Err(OmniError::InvalidInput("handle must not be null".to_string()));
+        return Err(OmniError::InvalidInput(
+            "handle must not be null".to_string(),
+        ));
     }
     // The lock is cloned out while the handle is known live (`omni_app_free` cannot free it in
     // between: it retires it under the same lock first), then taken.
@@ -226,9 +230,9 @@ pub(crate) fn set_link_cost_impl(cost: *const c_char) -> OmniResult<()> {
             "link cost must not be null".to_string(),
         ));
     }
-    let cost = unsafe { CStr::from_ptr(cost) }
-        .to_str()
-        .map_err(|error| OmniError::InvalidInput(format!("link cost is not valid UTF-8: {error}")))?;
+    let cost = unsafe { CStr::from_ptr(cost) }.to_str().map_err(|error| {
+        OmniError::InvalidInput(format!("link cost is not valid UTF-8: {error}"))
+    })?;
     let parsed = match cost.trim().to_ascii_lowercase().as_str() {
         "metered" => omni_app::LinkCost::Metered,
         "unmetered" => omni_app::LinkCost::Unmetered,

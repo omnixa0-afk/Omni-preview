@@ -34,7 +34,7 @@ use omni_protocol::{
 use omni_storage::{GroupMemberRecord, GroupRecord, Storage, WorkspaceMemberRefRecord, WorkspaceMainRuleRecord, WorkspaceRepoRecord};
 use omni_types::{OmniError, OmniResult};
 
-use crate::app_git_bridge::git_command;
+use crate::app_git_bridge::git_in;
 
 #[path = "app_workspace_files.rs"]
 mod files;
@@ -285,7 +285,7 @@ pub(crate) fn set_aside_projects_of_groups_left(storage: &Storage) -> Vec<PathBu
         if let Err(error) = storage.delete_group_workspace_rows(&group.group_id) {
             omni_app_trace_log("workspace/left", &format!("group={} rows stay: {error}", group.group_id));
         }
-        let _ = crate::app_groups::insert_system_line(storage, &group.group_id, "Данные проектов группы удалены с этого компьютера", current_unix_ms());
+        let _ = crate::app_groups::insert_system_line(storage, &group.group_id, &omni_types::ui_text("Данные проектов группы удалены с этого компьютера", &[]), current_unix_ms());
         crate::record_group_changed_event(&db_path, &group.group_id);
     }
     set_aside
@@ -431,9 +431,7 @@ fn account_segment(account_id: &str) -> String {
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> OmniResult<String> {
-    let out = git_command()
-        .arg("-C")
-        .arg(dir)
+    let out = git_in(dir)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -843,26 +841,37 @@ pub(crate) fn news(storage: &Storage, group_id: &str) -> Vec<NewsLine> {
     storage.get_profile_meta(&news_key(group_id)).ok().flatten().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
 }
 
-/// «Аня · api: новая ветка feat/x; обновлена main» — what a member's announcement changed, or none.
+/// «Аня · api: новая ветка feat/x; обновлена main» — what a member's announcement changed, or none
+/// (an [`omni_types::ui_text`]).
 fn branches_line(who: &str, repo: &str, before: &HashMap<String, String>, now: &[(String, String)]) -> Option<String> {
     let short = |name: &str| name.strip_prefix("refs/heads/").unwrap_or(name).to_string();
     let added: Vec<String> = now.iter().filter(|(n, _)| !before.contains_key(n)).map(|(n, _)| short(n)).collect();
     let moved: Vec<String> = now.iter().filter(|(n, o)| before.get(n).is_some_and(|b| b != o)).map(|(n, _)| short(n)).collect();
     let gone: Vec<String> = before.keys().filter(|n| !now.iter().any(|(m, _)| m == *n)).map(|n| short(n)).collect();
     let named = |list: &[String]| {
-        let mut text = list.iter().take(FEED_BRANCHES_NAMED).cloned().collect::<Vec<_>>().join(", ");
+        let text = list.iter().take(FEED_BRANCHES_NAMED).cloned().collect::<Vec<_>>().join(", ");
         if list.len() > FEED_BRANCHES_NAMED {
-            text.push_str(&format!(" и ещё {}", list.len() - FEED_BRANCHES_NAMED));
+            omni_types::ui_text("{0} и ещё {1}", &[&text, &(list.len() - FEED_BRANCHES_NAMED).to_string()])
+        } else {
+            text
         }
-        text
     };
-    let mut parts = Vec::new();
-    for (list, one, many) in [(&added, "новая ветка", "новые ветки"), (&moved, "обновлена", "обновлены"), (&gone, "убрана", "убраны")] {
+    let mut parts: Option<String> = None;
+    let kinds: [(&Vec<String>, &'static str, &'static str); 3] = [
+        (&added, "новая ветка {0}", "новые ветки {0}"),
+        (&moved, "обновлена {0}", "обновлены {0}"),
+        (&gone, "убрана {0}", "убраны {0}"),
+    ];
+    for (list, one, many) in kinds {
         if !list.is_empty() {
-            parts.push(format!("{} {}", if list.len() == 1 { one } else { many }, named(list)));
+            let part = omni_types::ui_text(if list.len() == 1 { one } else { many }, &[&named(list)]);
+            parts = Some(match parts {
+                Some(before) => omni_types::ui_text("{0}; {1}", &[&before, &part]),
+                None => part,
+            });
         }
     }
-    (!parts.is_empty()).then(|| format!("{who} · {repo}: {}", parts.join("; ")))
+    parts.map(|parts| omni_types::ui_text("{0} · {1}: {2}", &[who, repo, &parts]))
 }
 
 /// An admin's `WorkspaceRule` line: kept when it is newer than the rule we have.
@@ -1130,7 +1139,7 @@ fn advance_main(
             &format!("group={} repo={} {} -> {tip}", record.group_id, record.repo, before.as_deref().unwrap_or("none")),
         );
         let subject = run_git(published, &["log", "-1", "--format=%s", tip]).unwrap_or_default();
-        say_in_feed(storage, &group.group_id, None, Some(&record.repo), &format!("{}: общий main обновлён — «{subject}»", record.repo), crate::current_unix_ms())?;
+        say_in_feed(storage, &group.group_id, None, Some(&record.repo), &omni_types::ui_text("{0}: общий main обновлён — «{1}»", &[&record.repo, &subject]), crate::current_unix_ms())?;
         // «#12» in the commits the shared main took: every node moves it, one writes it into the
         // tasks — the maintainer whose `main` it is (the first by account when several hold it).
         let mover = candidates.iter().filter(|(_, oid)| oid == tip).map(|(account, _)| account).min();
@@ -1231,9 +1240,7 @@ fn ref_oid(dir: &Path, name: &str) -> OmniResult<Option<String>> {
 
 /// `ancestor` is `descendant` or one of its ancestors.
 fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> OmniResult<bool> {
-    let status = git_command()
-        .arg("-C")
-        .arg(dir)
+    let status = git_in(dir)
         .args(["merge-base", "--is-ancestor", ancestor, descendant])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1344,8 +1351,8 @@ fn ask_own_devices(db_path: &str, mesh: &Arc<MeshRuntime>, group: &GroupRecord, 
         let (db, mesh, record, thread_key) = (db_path.to_string(), Arc::clone(mesh), record.clone(), key.clone());
         let spawned = std::thread::Builder::new().name("omni-workspace-own".to_string()).spawn(move || {
             let refspec = format!("+{MINE}*:{DEVICES}{}/heads/*", thread_key.2);
-            let open = |node: MeshNodeAddress| {
-                mesh.open_bulk_stream(node).map_err(|e| OmniError::Transport(format!("git stream to our device: {e}")))
+            let open = |node: MeshNodeAddress, tag: [u8; 4]| {
+                mesh.open_bulk_stream(node, tag).map_err(|e| OmniError::Transport(format!("git stream to our device: {e}"))).map(omni_mesh_runtime::OpenedBulkStream::into_stream)
             };
             let published = PathBuf::from(&record.published_path);
             let space = format!("{DEVICES}{}/", thread_key.2);
@@ -1381,8 +1388,8 @@ fn fetch_and_mark(
     through_holder: bool,
 ) -> OmniResult<u64> {
     let published = Path::new(&record.published_path);
-    let open = |node: MeshNodeAddress| {
-        mesh.open_bulk_stream(node).map_err(|e| OmniError::Transport(format!("git stream to the member: {e}")))
+    let open = |node: MeshNodeAddress, tag: [u8; 4]| {
+        mesh.open_bulk_stream(node, tag).map_err(|e| OmniError::Transport(format!("git stream to the member: {e}"))).map(omni_mesh_runtime::OpenedBulkStream::into_stream)
     };
     // From an agent only its `agent/*` branches (section 5).
     let segment = account_segment(account_id);
@@ -1441,9 +1448,7 @@ fn keep_announced(published: &Path, segment: &str, branches: &[WorkspaceMemberRe
 
 /// Which of `oids` are commits in the repository at `dir`.
 fn commits_present<'a>(dir: &Path, oids: impl Iterator<Item = &'a str>) -> OmniResult<HashSet<String>> {
-    let mut child = git_command()
-        .arg("-C")
-        .arg(dir)
+    let mut child = git_in(dir)
         .args(["cat-file", "--batch-check"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1587,13 +1592,13 @@ mod tests {
         let before: HashMap<String, String> = [pair("main", "a"), pair("old", "b")].into_iter().collect();
         let now = vec![pair("main", "c"), pair("feat/x", "d")];
         assert_eq!(
-            branches_line("Аня", "api", &before, &now).as_deref(),
+            branches_line("Аня", "api", &before, &now).map(|line| omni_types::ui_text_russian(&line)).as_deref(),
             Some("Аня · api: новая ветка feat/x; обновлена main; убрана old")
         );
         assert_eq!(branches_line("Аня", "api", &before, &[pair("main", "a"), pair("old", "b")]), None, "the same again is no news");
         let many: Vec<(String, String)> = (1..=5).map(|i| pair(&format!("b{i}"), "e")).collect();
         assert_eq!(
-            branches_line("Аня", "api", &HashMap::new(), &many).as_deref(),
+            branches_line("Аня", "api", &HashMap::new(), &many).map(|line| omni_types::ui_text_russian(&line)).as_deref(),
             Some("Аня · api: новые ветки b1, b2, b3 и ещё 2")
         );
     }

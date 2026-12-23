@@ -7,6 +7,10 @@
 //
 // This file holds what 1:1 and groups share (identity cache, sign/open, the shell's injector) and the
 // 1:1 state. The group half lives with the call runtime in `app_group_calls.rs`, next to `MediaState`.
+//
+// While the peer controls our screen 1:1, the cursor goes apart from the picture: its shape as a call
+// event, its position as a sealed datagram (docs/decisions/remote-cursor.md). The controller's core
+// decides whose hand moves the cursor, so every platform's shell only draws.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -16,12 +20,12 @@ use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
 use omni_protocol::{
     screen_control_signed_bytes, split_screen_control_signature, wrap_screen_control, ScreenControlBatch,
-    ScreenControlOutbox, ScreenControlReceiver, ScreenInputEvent,
+    ScreenControlOutbox, ScreenControlReceiver, ScreenCursorPosition, ScreenInputEvent,
 };
 use omni_storage::Storage;
-use omni_types::{CallScreenControlV1, CallState, OmniError, OmniResult};
+use omni_types::{CallCursorShapeV1, CallScreenControlV1, CallState, OmniError, OmniResult};
 
-use crate::{current_unix_ms, OmniApp};
+use crate::{current_unix_ms, omni_app_trace_log, OmniApp};
 
 const B64: base64::engine::general_purpose::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -68,6 +72,106 @@ impl ScreenControlSinkSlot {
             events: Vec::new(),
             release: true,
         });
+    }
+}
+
+/// The sharer's cursor as the controller's shell gets it (docs/decisions/remote-cursor.md).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScreenCursorDelivery {
+    pub dialog_key: String,
+    /// The shape the cursor is drawn with; 0 = none known yet (draw the shell's own arrow).
+    pub shape_id: u32,
+    /// 0..=65535 across the shared monitor.
+    pub x: u16,
+    pub y: u16,
+    /// False while the sharer's cursor is on another monitor.
+    pub inside: bool,
+    /// The sharer moves the cursor themselves: draw theirs where it is. False: our own pointer, in
+    /// the sharer's shape, is the cursor.
+    pub owner_moved: bool,
+    /// The shape, when it is not the one handed last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<ScreenCursorShape>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScreenCursorShape {
+    /// PNG, base64 — checked by our own decoder before it reaches a shell.
+    pub png: String,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+}
+
+/// The controller's shell's receiver of the sharer's cursor.
+pub type ScreenCursorSink = Arc<dyn Fn(&ScreenCursorDelivery) + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct ScreenCursorSinkSlot(RwLock<Option<ScreenCursorSink>>);
+
+impl ScreenCursorSinkSlot {
+    fn set(&self, sink: Option<ScreenCursorSink>) {
+        if let Ok(mut slot) = self.0.write() {
+            *slot = sink;
+        }
+    }
+
+    pub(crate) fn deliver(&self, delivery: &ScreenCursorDelivery) {
+        if let Some(sink) = self.0.read().ok().and_then(|slot| slot.clone()) {
+            sink(delivery);
+        }
+    }
+}
+
+/// Cursor shapes kept per call on either side; past this the sharer starts its list afresh (new
+/// numbers) and the controller forgets its oldest.
+const CURSOR_SHAPES_MAX: usize = 64;
+/// The sharer moves the cursor if a position lands farther than this (0..65535 units, ~1 %) from our
+/// last pointer, and our pointer has rested at least `OWN_REST_MS`.
+const OWNER_MOVE_DISTANCE: u16 = 655;
+const OWN_REST_MS: i64 = 300;
+
+/// Our side of the cursor in a 1:1 call with screen control.
+#[derive(Default)]
+struct CursorState {
+    // Sharer.
+    /// Shapes sent in this call: pixel hash → number.
+    sent_shapes: HashMap<u64, u32>,
+    last_shape_id: u32,
+    shape_now: u32,
+    tx_counter: u64,
+    // Controller.
+    got_shapes: HashMap<u32, ScreenCursorShape>,
+    rx_counter: u64,
+    rx_last: Option<(u16, u16, bool)>,
+    shape_handed: u32,
+    owner_moving: bool,
+    /// Where our pointer last went (as sent to the sharer) and when it changed.
+    own_pointer: Option<(u16, u16)>,
+    own_pointer_ms: i64,
+}
+
+impl CursorState {
+    /// Controller: a position arrived; whose hand moved it.
+    fn note_position(&mut self, position: &ScreenCursorPosition, now_ms: i64) {
+        let here = (position.x, position.y, position.inside);
+        let moved = self.rx_last != Some(here);
+        self.rx_last = Some(here);
+        let far = self.own_pointer.is_none_or(|(x, y)| {
+            x.abs_diff(position.x) > OWNER_MOVE_DISTANCE || y.abs_diff(position.y) > OWNER_MOVE_DISTANCE
+        });
+        let rested = now_ms - self.own_pointer_ms >= OWN_REST_MS;
+        if moved && far && rested {
+            self.owner_moving = true;
+        }
+    }
+
+    /// Controller: our pointer went to `pointer` — the cursor is ours again.
+    fn note_own_pointer(&mut self, pointer: (u16, u16), now_ms: i64) {
+        if self.own_pointer != Some(pointer) {
+            self.own_pointer = Some(pointer);
+            self.own_pointer_ms = now_ms;
+            self.owner_moving = false;
+        }
     }
 }
 
@@ -164,6 +268,87 @@ struct OneToOne {
     /// What the peer last said about its side (locked, its owner's hand on the mouse).
     peer_state: Option<omni_types::ScreenControlSharerState>,
     outbox: ScreenControlOutbox,
+    /// What our input to the peer did since the last `screen-control/out` line.
+    sent: InputTrace,
+    /// What the peer's input to us did since the last `screen-control/in` line.
+    got: InputTrace,
+    cursor: CursorState,
+}
+
+/// How often the input counters reach the trace while input flows.
+const INPUT_TRACE_EVERY_MS: i64 = 2_000;
+/// A pause longer than this is the viewer not controlling (keep-alives come every 100 ms while it
+/// does), not a hole: the next batch starts a fresh measurement instead of reporting it as a gap.
+const INPUT_IDLE_MS: i64 = 10_000;
+
+/// Input counters between two trace lines. A controller that sees the pointer freeze needs to know
+/// on which side the batches stopped: never sent, failed to send, lost on the way (missing
+/// counters on arrival) or arrived and were thrown away. The batches themselves carry 250 ms of
+/// redundancy, so a freeze means a hole of at least that long — `max_gap_ms` shows how long.
+#[derive(Debug, Default)]
+struct InputTrace {
+    since_ms: i64,
+    last_ms: i64,
+    batches: u64,
+    failed: u64,
+    max_gap_ms: i64,
+    /// Arrivals: batches the counter says were sent and never came.
+    missing: u64,
+    /// Arrivals: older than the last accepted one (reordered or replayed).
+    stale: u64,
+    /// Arrivals: events lost beyond the redundancy window (the shell released keys and buttons).
+    released: u64,
+    /// Arrivals: refused before the shell (not granted, bad signature).
+    refused: u64,
+    last_counter: Option<u64>,
+    last_error: Option<String>,
+}
+
+impl InputTrace {
+    /// Count one batch at `now_ms`; the gap is measured from the previous one.
+    fn note(&mut self, now_ms: i64) {
+        if self.last_ms > 0 && now_ms - self.last_ms <= INPUT_IDLE_MS {
+            self.max_gap_ms = self.max_gap_ms.max(now_ms - self.last_ms);
+        }
+        if self.since_ms == 0 {
+            self.since_ms = now_ms;
+        }
+        self.last_ms = now_ms;
+        self.batches += 1;
+    }
+
+    /// Arrival counter: how many batches were skipped since the last one seen.
+    fn note_counter(&mut self, counter: u64) {
+        if let Some(last) = self.last_counter {
+            if counter > last + 1 {
+                self.missing += counter - last - 1;
+            }
+        }
+        if self.last_counter.is_none_or(|last| counter > last) {
+            self.last_counter = Some(counter);
+        }
+    }
+
+    /// The line to trace if it is due, and the counters started afresh (the gap keeps its anchor).
+    fn take_due(&mut self, now_ms: i64) -> Option<String> {
+        if self.since_ms == 0 || now_ms - self.since_ms < INPUT_TRACE_EVERY_MS {
+            return None;
+        }
+        let line = format!(
+            "batches={} failed={} missing={} stale={} released={} refused={} max_gap_ms={} window_ms={}{}",
+            self.batches,
+            self.failed,
+            self.missing,
+            self.stale,
+            self.released,
+            self.refused,
+            self.max_gap_ms,
+            now_ms - self.since_ms,
+            self.last_error.as_deref().map(|error| format!(" error=\"{error}\"")).unwrap_or_default(),
+        );
+        *self = InputTrace { last_ms: self.last_ms, last_counter: self.last_counter, ..InputTrace::default() };
+        Some(line)
+    }
 }
 
 static ONE_TO_ONE: OnceLock<Mutex<HashMap<String, OneToOne>>> = OnceLock::new();
@@ -200,6 +385,27 @@ fn fresh(call_id: &str, dialog_key: &str, peer_pub: [u8; 32]) -> OneToOne {
         peer_grants_me: false,
         peer_state: None,
         outbox: ScreenControlOutbox::default(),
+        sent: InputTrace::default(),
+        got: InputTrace::default(),
+        cursor: CursorState::default(),
+    }
+}
+
+/// Count one batch of our input handed to the mesh (or refused by it) and trace the counters when due.
+fn note_input_sent(db_path: &str, dialog_key: &str, call_id: &str, error: Option<&OmniError>) {
+    let now_ms = current_unix_ms();
+    let line = {
+        let Ok(mut states) = one_to_one().lock() else { return };
+        let Some(state) = states.get_mut(db_path).filter(|state| state.call_id == call_id) else { return };
+        state.sent.note(now_ms);
+        if let Some(error) = error {
+            state.sent.failed += 1;
+            state.sent.last_error = Some(error.to_string());
+        }
+        state.sent.take_due(now_ms)
+    };
+    if let Some(line) = line {
+        omni_app_trace_log("screen-control/out", &format!("dialog={dialog_key} {line}"));
     }
 }
 
@@ -219,6 +425,18 @@ fn live_call(db_path: &str) -> Option<(String, String)> {
         .flatten()
         .filter(|runtime| runtime.summary.state == CallState::Active)
         .map(|runtime| (runtime.summary.call_id, runtime.summary.dialog_key))
+}
+
+/// The current 1:1 call's id while screen control is granted in it either way — the span in which
+/// the clipboard is shared (docs/decisions/remote-control-v2.md §3).
+pub(crate) fn live_call_with_control(db_path: &str) -> Option<String> {
+    let (call_id, _) = live_call(db_path)?;
+    let granted = one_to_one()
+        .lock()
+        .ok()?
+        .get(db_path)
+        .is_some_and(|state| state.call_id == call_id && (state.i_grant || state.peer_grants_me));
+    granted.then_some(call_id)
 }
 
 /// The peer's identity key for the current call, from its secure session.
@@ -277,22 +495,137 @@ pub(crate) fn handle_incoming_screen_control_datagram(
     let Some(me) = cached_public_identity(db_path) else {
         return true;
     };
+    let now_ms = current_unix_ms();
+    let mut trace_line = None;
     let delivery = {
         let Ok(mut states) = one_to_one().lock() else { return true };
         let Some(state) = states.get_mut(db_path) else { return true };
-        if !state.i_grant || state.call_id != call_id || state.dialog_key != dialog_key || live_dialog != dialog_key {
-            return true; // not granted (any more): dropped before the shell
+        state.got.note(now_ms);
+        let refused = !state.i_grant
+            || state.call_id != call_id
+            || state.dialog_key != dialog_key
+            || live_dialog != dialog_key;
+        let batch = if refused { None } else { open_batch(&state.peer_pub, &call_id, &me, signed) };
+        let step = batch.as_ref().and_then(|batch| {
+            state.got.note_counter(batch.counter);
+            state.rx.accept(batch)
+        });
+        match (&batch, &step) {
+            (None, _) => state.got.refused += 1,
+            (Some(_), None) => state.got.stale += 1,
+            (Some(_), Some(step)) if step.gap => state.got.released += 1,
+            _ => {}
         }
-        let Some(batch) = open_batch(&state.peer_pub, &call_id, &me, signed) else {
+        if let Some(line) = state.got.take_due(now_ms) {
+            trace_line = Some(format!("dialog={dialog_key} {line}"));
+        }
+        // Not granted (any more), forged, or older than what the shell already has: dropped here.
+        let Some(step) = step else {
+            drop(states);
+            if let Some(line) = trace_line {
+                omni_app_trace_log("screen-control/in", &line);
+            }
             return true;
         };
-        let Some(step) = state.rx.accept(&batch) else { return true };
         ScreenControlDelivery {
             dialog_key: dialog_key.to_string(),
             viewer: encode_identity(&state.peer_pub),
             pointer: step.pointer,
             events: step.events,
             release: step.gap,
+        }
+    };
+    if let Some(line) = trace_line {
+        omni_app_trace_log("screen-control/in", &line);
+    }
+    sink.deliver(&delivery);
+    true
+}
+
+/// The peer's cursor shape (inbound `CallCursorShapeV1`): kept for the positions that name it. Kept
+/// even if the peer's grant has not reached us yet — the first shape follows the grant at once, and
+/// a lost one would leave the controller with the arrow until the shape changes; positions, not
+/// shapes, are what a grant lets through. The PNG is decoded here once, by our own decoder, before
+/// any shell's decoder sees it.
+pub(crate) fn handle_incoming_call_cursor_shape(
+    storage: &Storage,
+    shape: &CallCursorShapeV1,
+    from: &omni_crypto::SessionAddress,
+) -> OmniResult<()> {
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    let Ok((call_id, dialog_key, peer_pub)) = current_peer_identity(storage) else {
+        return Ok(()); // no live call
+    };
+    if call_id != shape.call_id || !crate::current_call_event_is_from_its_peer(&db_path, &call_id, from) {
+        return Ok(());
+    }
+    if !cursor_png_is_sound(&shape.png) {
+        omni_app_trace_log("screen-control/cursor", &format!("shape {} refused: not a cursor picture", shape.shape_id));
+        return Ok(());
+    }
+    with_call_state(&db_path, &call_id, &dialog_key, peer_pub, |state| {
+        let shapes = &mut state.cursor.got_shapes;
+        if shapes.len() >= CURSOR_SHAPES_MAX && !shapes.contains_key(&shape.shape_id) {
+            if let Some(oldest) = shapes.keys().min().copied() {
+                shapes.remove(&oldest);
+            }
+        }
+        shapes.insert(
+            shape.shape_id,
+            ScreenCursorShape { png: shape.png.clone(), hotspot_x: shape.hotspot_x, hotspot_y: shape.hotspot_y },
+        );
+    })
+}
+
+/// A PNG of cursor size (base64) that our own decoder opens whole.
+fn cursor_png_is_sound(png_b64: &str) -> bool {
+    B64.decode(png_b64).is_ok_and(|png| {
+        png.len() <= omni_types::CALL_CURSOR_PNG_MAX_BYTES && omni_storage::cursor_picture::cursor_png_is_sound(&png)
+    })
+}
+
+/// A 1:1 cursor datagram from the peer of `dialog_key`. `false` if it was not one.
+pub(crate) fn handle_incoming_cursor_datagram(
+    db_path: &str,
+    dialog_key: &str,
+    payload: &[u8],
+    sink: &ScreenCursorSinkSlot,
+) -> bool {
+    if !ScreenCursorPosition::is_cursor_datagram(payload) {
+        return false;
+    }
+    let Some(position) = ScreenCursorPosition::parse(payload) else {
+        return true;
+    };
+    let Some((call_id, live_dialog)) = live_call(db_path) else {
+        return true;
+    };
+    let delivery = {
+        let Ok(mut states) = one_to_one().lock() else { return true };
+        let Some(state) = states.get_mut(db_path) else { return true };
+        if !state.peer_grants_me || state.call_id != call_id || state.dialog_key != dialog_key || live_dialog != dialog_key {
+            return true;
+        }
+        let cursor = &mut state.cursor;
+        if position.counter <= cursor.rx_counter {
+            return true; // older than what the shell already has
+        }
+        cursor.rx_counter = position.counter;
+        cursor.note_position(&position, current_unix_ms());
+        let shape = (position.shape_id != cursor.shape_handed)
+            .then(|| cursor.got_shapes.get(&position.shape_id).cloned())
+            .flatten();
+        if shape.is_some() {
+            cursor.shape_handed = position.shape_id;
+        }
+        ScreenCursorDelivery {
+            dialog_key: dialog_key.to_string(),
+            shape_id: cursor.shape_handed,
+            x: position.x,
+            y: position.y,
+            inside: position.inside,
+            owner_moved: cursor.owner_moving,
+            shape,
         }
     };
     sink.deliver(&delivery);
@@ -312,6 +645,103 @@ impl OmniApp {
     /// Install (or with `None` remove) the shell's injector.
     pub fn set_screen_control_sink(&self, sink: Option<ScreenControlSink>) {
         self.screen_control_sink.set(sink);
+    }
+
+    /// Install (or with `None` remove) the controller's receiver of the sharer's cursor.
+    pub fn set_screen_cursor_sink(&self, sink: Option<ScreenCursorSink>) {
+        self.screen_cursor_sink.set(sink);
+    }
+
+    /// Sharer, while we let the peer control our screen in the current 1:1 call: the cursor's shape
+    /// changed (`bgra` packed rows with alpha). A shape already sent in this call is only named again.
+    pub fn send_call_cursor_shape(&self, bgra: &[u8], width: u32, height: u32, hotspot: (u16, u16)) -> OmniResult<()> {
+        // Size and pixels checked before anything is counted as sent.
+        let png = omni_storage::cursor_picture::encode_cursor_png(bgra, width, height)?;
+        if png.len() > omni_types::CALL_CURSOR_PNG_MAX_BYTES {
+            return Err(OmniError::InvalidInput("the cursor picture is too large to send".into()));
+        }
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        let (call_id, dialog_key) =
+            live_call(&db_path).ok_or_else(|| OmniError::InvalidInput("there is no active call".into()))?;
+        let hash = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (width, height, hotspot, bgra).hash(&mut hasher);
+            hasher.finish()
+        };
+        let shape_id = {
+            let mut states = one_to_one()
+                .lock()
+                .map_err(|_| OmniError::Internal("screen control registry poisoned".into()))?;
+            let state = states
+                .get_mut(&db_path)
+                .filter(|state| state.call_id == call_id && state.i_grant)
+                .ok_or_else(|| OmniError::InvalidInput("we do not let the peer control our screen".into()))?;
+            if let Some(&known) = state.cursor.sent_shapes.get(&hash) {
+                state.cursor.shape_now = known;
+                return Ok(());
+            }
+            if state.cursor.sent_shapes.len() >= CURSOR_SHAPES_MAX {
+                state.cursor.sent_shapes.clear(); // the peer forgets its oldest the same way
+            }
+            state.cursor.last_shape_id += 1;
+            state.cursor.last_shape_id
+        };
+        {
+            let _session_guard = crate::lock_app_session_guard(&self.session_lock)?;
+            let runtime = crate::current_call_runtime(&db_path)?
+                .ok_or_else(|| OmniError::InvalidInput("there is no active call".into()))?;
+            crate::send_call_event_for_session_address(
+                &self.storage,
+                &self.transport,
+                &dialog_key,
+                &omni_crypto::SessionAddress {
+                    remote_account_id: runtime.remote_account_id,
+                    remote_device_id: runtime.remote_device_id,
+                },
+                &omni_types::LogicalEventEnvelopeV1::call_cursor_shape(CallCursorShapeV1 {
+                    call_id: call_id.clone(),
+                    shape_id,
+                    sent_at_unix_ms: current_unix_ms(),
+                    png: B64.encode(&png),
+                    hotspot_x: hotspot.0,
+                    hotspot_y: hotspot.1,
+                }),
+                omni_messaging::SecurityPayloadKind::CallCursorShape,
+            )?;
+        }
+        if let Ok(mut states) = one_to_one().lock() {
+            if let Some(state) = states.get_mut(&db_path).filter(|state| state.call_id == call_id) {
+                state.cursor.sent_shapes.insert(hash, shape_id);
+                state.cursor.shape_now = shape_id;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sharer, while we let the peer control our screen in the current 1:1 call: where the cursor is,
+    /// 0..=65535 across the shared monitor. Unreliable: the next one comes within 500 ms.
+    pub fn send_call_cursor_position(&self, x: u16, y: u16, inside: bool) -> OmniResult<()> {
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        let (call_id, dialog_key) =
+            live_call(&db_path).ok_or_else(|| OmniError::InvalidInput("there is no active call".into()))?;
+        let wire = {
+            let mut states = one_to_one()
+                .lock()
+                .map_err(|_| OmniError::Internal("screen control registry poisoned".into()))?;
+            let state = states
+                .get_mut(&db_path)
+                .filter(|state| state.call_id == call_id && state.i_grant)
+                .ok_or_else(|| OmniError::InvalidInput("we do not let the peer control our screen".into()))?;
+            state.cursor.tx_counter += 1;
+            ScreenCursorPosition { counter: state.cursor.tx_counter, shape_id: state.cursor.shape_now, x, y, inside }.encode()
+        };
+        let (Some(node), Some(mesh)) = (self.mesh_node_for_dialog(&dialog_key)?, self.mesh_runtime()) else {
+            return Err(OmniError::Transport(format!("no mesh link for the cursor in '{dialog_key}'")));
+        };
+        let sealed = crate::seal_direct_call_datagram(&db_path, &dialog_key, &wire)?;
+        mesh.send_media(node, &sealed)
+            .map_err(|error| OmniError::Transport(format!("cursor send failed: {error}")))
     }
 
     /// Let the peer of the current 1:1 call control the screen we share, or stop letting them. The
@@ -439,7 +869,11 @@ impl OmniApp {
                 .get_mut(&db_path)
                 .filter(|state| state.call_id == call_id && state.peer_grants_me)
                 .ok_or_else(|| OmniError::InvalidInput("the peer has not granted screen control".into()))?;
-            let batch = state.outbox.batch(current_unix_ms(), pointer, events);
+            let now_ms = current_unix_ms();
+            if let Some(pointer) = pointer {
+                state.cursor.note_own_pointer(pointer, now_ms);
+            }
+            let batch = state.outbox.batch(now_ms, pointer, events);
             wrap_screen_control(&sign_batch(&seed, &call_id, &state.peer_pub, &batch)?)
         };
         let (Some(node), Some(mesh)) = (self.mesh_node_for_dialog(dialog_key)?, self.mesh_runtime()) else {
@@ -448,8 +882,11 @@ impl OmniApp {
         // Sealed like the call's media: the signature proves who sent the input, the seal keeps the
         // keystrokes from anyone on the path.
         let sealed = crate::seal_direct_call_datagram(&db_path, dialog_key, &wire)?;
-        mesh.send_media(node, &sealed)
-            .map_err(|error| OmniError::Transport(format!("screen control send failed: {error}")))
+        let sent = mesh
+            .send_input(node, &sealed)
+            .map_err(|error| OmniError::Transport(format!("screen control send failed: {error}")));
+        note_input_sent(&db_path, dialog_key, &call_id, sent.as_ref().err());
+        sent
     }
 }
 
@@ -562,6 +999,88 @@ mod tests {
 
         crate::set_current_call_runtime(db_path, None).unwrap();
         clear_screen_control_for_profile(db_path);
+    }
+
+    fn tiny_cursor_png() -> String {
+        // 2×2: opaque black, transparent, white, half-transparent red (BGRA).
+        let bgra = [0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 255, 128];
+        B64.encode(omni_storage::cursor_picture::encode_cursor_png(&bgra, 2, 2).unwrap())
+    }
+
+    /// The peer lets us control its screen: its positions reach the cursor sink, its shape goes with
+    /// the first position that names it and not again, an older position is dropped, and nothing
+    /// arrives once the peer withdraws the grant.
+    #[test]
+    fn the_sharers_cursor_reaches_the_controller_only_while_it_may_control() {
+        let db_path = "test-db-cursor-1to1";
+        let (call_id, dialog) = ("call-cur", "dialog:instance:cur-peer");
+        live_call(db_path, call_id, dialog, CallState::Active);
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| {
+            state.peer_grants_me = true;
+            state.cursor.got_shapes.insert(
+                1,
+                ScreenCursorShape { png: tiny_cursor_png(), hotspot_x: 0, hotspot_y: 0 },
+            );
+        })
+        .unwrap();
+        let got = Arc::new(Mutex::new(Vec::<ScreenCursorDelivery>::new()));
+        let sink = ScreenCursorSinkSlot::default();
+        let into = Arc::clone(&got);
+        sink.set(Some(Arc::new(move |d| into.lock().unwrap().push(d.clone()))));
+        let at = |counter: u64, x: u16| {
+            ScreenCursorPosition { counter, shape_id: 1, x, y: 100, inside: true }.encode()
+        };
+
+        assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(1, 10_000), &sink));
+        assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(2, 20_000), &sink));
+        assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(2, 30_000), &sink), "repeat");
+        assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(1, 40_000), &sink), "older");
+        {
+            let got = got.lock().unwrap();
+            assert_eq!(got.len(), 2, "a repeated or older counter is dropped");
+            assert!(got[0].shape.is_some(), "the shape goes with the first position that names it");
+            assert_eq!((got[0].shape_id, got[0].x), (1, 10_000));
+            assert!(got[1].shape.is_none(), "and not again");
+            assert!(got[1].owner_moved, "we never moved our pointer: the sharer moves the cursor");
+        }
+
+        // Negative: RTP is not a cursor datagram; a grant withdrawn lets nothing through.
+        assert!(!handle_incoming_cursor_datagram(db_path, dialog, &[0x80, 0x60, 0, 1], &sink));
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| state.peer_grants_me = false).unwrap();
+        assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(3, 50_000), &sink));
+        assert_eq!(got.lock().unwrap().len(), 2, "no grant: no cursor");
+
+        crate::set_current_call_runtime(db_path, None).unwrap();
+        clear_screen_control_for_profile(db_path);
+    }
+
+    /// Whose hand moves the cursor: positions that echo our own pointer, or come while our pointer
+    /// is still moving, leave the cursor ours; a position far from ours after our pointer rested is
+    /// the sharer's hand, until our pointer moves again.
+    #[test]
+    fn the_cursor_is_the_sharers_only_when_it_moves_away_from_our_resting_pointer() {
+        let mut cursor = CursorState::default();
+        let position = |x: u16| ScreenCursorPosition { counter: 0, shape_id: 1, x, y: 1000, inside: true };
+        cursor.note_own_pointer((10_000, 1000), 1_000);
+        cursor.note_position(&position(10_100), 1_050);
+        assert!(!cursor.owner_moving, "the echo of our own pointer");
+        cursor.note_position(&position(30_000), 1_100);
+        assert!(!cursor.owner_moving, "our pointer moved 100 ms ago: still our hand");
+        cursor.note_position(&position(31_000), 1_400);
+        assert!(cursor.owner_moving, "far from our pointer, which rested 400 ms: the sharer's hand");
+        cursor.note_position(&position(31_000), 1_500);
+        assert!(cursor.owner_moving, "it stays theirs while it rests");
+        cursor.note_own_pointer((12_000, 1000), 1_600);
+        assert!(!cursor.owner_moving, "our pointer moved: ours again");
+    }
+
+    #[test]
+    fn a_cursor_png_is_sound_only_at_cursor_size() {
+        assert!(cursor_png_is_sound(&tiny_cursor_png()));
+        // Negative: not base64, not a PNG, a picture larger than any cursor.
+        assert!(!cursor_png_is_sound("not base64!"));
+        assert!(!cursor_png_is_sound(&B64.encode(b"\x89PNG but not")));
+        assert!(!cursor_png_is_sound(&B64.encode(vec![0_u8; omni_types::CALL_CURSOR_PNG_MAX_BYTES + 1])), "too long");
     }
 
     #[test]

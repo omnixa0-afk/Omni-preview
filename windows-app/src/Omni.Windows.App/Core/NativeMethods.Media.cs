@@ -14,7 +14,45 @@ internal static partial class NativeMethods
         LoadExport(ref omniVoiceStage, nameof(omni_voice_stage));
         LoadExport(ref omniVoiceRead, nameof(omni_voice_read));
         LoadExport(ref omniVideoNoteStage, nameof(omni_video_note_stage));
+        LoadExport(ref omniMediaStreamOpen, nameof(omni_media_stream_open));
+        LoadExport(ref omniMediaStreamRead, nameof(omni_media_stream_read));
+        LoadExport(ref omniMediaStreamClose, nameof(omni_media_stream_close));
     }
+
+    /// The bytes asked for are not here yet: ask again.
+    internal const long MediaStreamNotYet = -2;
+
+    private static OmniMediaReadFileDelegate? omniMediaStreamOpen;
+    private static OmniMediaStreamReadDelegate? omniMediaStreamRead;
+    private static OmniMediaStreamCloseDelegate? omniMediaStreamClose;
+
+    internal static IntPtr omni_media_stream_open(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniMediaStreamOpen!(handle, requestJson);
+    }
+
+    /// Bytes read into `buffer`, 0 at the file's end, `MediaStreamNotYet`, or -1 when they will not come.
+    internal static unsafe long omni_media_stream_read(ulong stream, ulong offset, Span<byte> buffer)
+    {
+        EnsureLoaded();
+        fixed (byte* bytes = buffer)
+        {
+            return omniMediaStreamRead!(stream, offset, (IntPtr)bytes, (nuint)buffer.Length);
+        }
+    }
+
+    internal static void omni_media_stream_close(ulong stream)
+    {
+        EnsureLoaded();
+        omniMediaStreamClose!(stream);
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate long OmniMediaStreamReadDelegate(ulong stream, ulong offset, IntPtr buffer, nuint len);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void OmniMediaStreamCloseDelegate(ulong stream);
 
     private static OmniMediaReadFileDelegate? omniVideoNoteStage;
 

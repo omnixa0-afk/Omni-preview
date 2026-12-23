@@ -286,7 +286,7 @@ impl Storage {
         now_unix_ms: i64,
     ) -> OmniResult<()> {
         // A working key that arrived while the password was not at hand goes under it now.
-        self.adopt_pending_working_key(password_unlock_key, now_unix_ms)?;
+        self.adopt_pending_working_key(Some(password_unlock_key), now_unix_ms)?;
         let (Some(account), Some(device)) = (self.get_local_account()?, self.get_local_device()?)
         else {
             return Ok(());

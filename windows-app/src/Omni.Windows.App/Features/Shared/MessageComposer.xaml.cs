@@ -1,4 +1,4 @@
-﻿using Microsoft.UI.Input;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -25,20 +25,8 @@ public sealed partial class MessageComposer : UserControl
         // The microphone follows what the paperclip says of this conversation.
         AttachPart.RegisterPropertyChangedCallback(IsEnabledProperty, (_, _) => UpdateMic());
         Unloaded += (_, _) => CancelVoice();
-        VideoNoteLivePart.Loaded += (_, _) => CutLiveCircle();
-        Loaded += (_, _) =>
-        {
-            RecordKindChanged += ShowRecordKind;
-            ShowRecordKind();
-        };
-        Unloaded += (_, _) => RecordKindChanged -= ShowRecordKind;
-        // A button takes the pointer's events for itself: these see them all the same.
-        RecordPart.AddHandler(PointerPressedEvent, new PointerEventHandler(OnRecordPointerPressed), true);
-        RecordPart.AddHandler(PointerMovedEvent, new PointerEventHandler(OnRecordPointerMoved), true);
-        RecordPart.AddHandler(PointerReleasedEvent, new PointerEventHandler(OnRecordPointerReleased), true);
-        RecordPart.AddHandler(PointerCaptureLostEvent, new PointerEventHandler(OnRecordPointerLost), true);
+        WireRecording();
         SizeChanged += (_, _) => PlaceFloating();
-        ShowRecordKind();
         UpdateMic();
     }
 
@@ -68,40 +56,106 @@ public sealed partial class MessageComposer : UserControl
     public event EventHandler? DraftRemoveRequested;
 
     /// «Сжать как фото» ticked (true) or unticked.
-    public event EventHandler<bool>? DraftAsPhotoChanged;
+    public event EventHandler<bool>? DraftAsMediaChanged;
 
     private bool showingDraft;
 
-    /// The file about to go; a picture that can go as a photo shows itself and the tick.
-    public void ShowDraft(string path, string name, string sizeText, bool photoCandidate, bool asPhoto)
+    /// One of several files taken out of the draft by its own cross: its place in the list.
+    public event EventHandler<int>? DraftFileRemoveRequested;
+
+    /// The files about to go. One file: its name and size, a picture shows itself. Several: «5 фото»
+    /// or «3 файла» with the total, and each file listed with its cross. The tick shows
+    /// when there is a picture or a video among them and covers all of them.
+    internal void ShowDraft(DraftFiles draft)
     {
+        if (draft.IsEmpty)
+        {
+            ClearDraft();
+            return;
+        }
+
         showingDraft = true;
-        DraftNamePart.Text = name;
-        DraftSizePart.Text = sizeText;
-        DraftAsPhotoPart.Visibility = photoCandidate ? Visibility.Visible : Visibility.Collapsed;
-        DraftAsPhotoPart.IsChecked = asPhoto;
-        DraftThumbnailPart.LocalPath = photoCandidate ? path : null;
-        DraftThumbnailPart.Visibility = photoCandidate ? Visibility.Visible : Visibility.Collapsed;
-        DraftFileIconPart.Visibility = photoCandidate ? Visibility.Collapsed : Visibility.Visible;
+        IReadOnlyList<DraftFile> files = draft.Files;
+        DraftFile? picture = files.FirstOrDefault(file => file.PhotoCandidate);
+        DraftNamePart.Text = draft.Title();
+        DraftSizePart.Text = Presentation.MainWindowPresentation.FormatFileSize(draft.TotalSize);
+        DraftAsMediaPart.Visibility = draft.AnyMediaCandidate ? Visibility.Visible : Visibility.Collapsed;
+        DraftAsMediaPart.Content = draft.MediaTickText();
+        DraftAsMediaPart.IsChecked = draft.AsMedia;
+        DraftThumbnailPart.LocalPath = picture?.Path;
+        DraftThumbnailPart.Visibility = picture is not null ? Visibility.Visible : Visibility.Collapsed;
+        DraftFileIconPart.Visibility = picture is not null ? Visibility.Collapsed : Visibility.Visible;
+        DraftRemovePart.SetValue(Microsoft.UI.Xaml.Automation.AutomationProperties.NameProperty,
+            files.Count > 1 ? Loc.T("Убрать все вложения") : Loc.T("Убрать вложение"));
+        ToolTipService.SetToolTip(DraftRemovePart, files.Count > 1 ? Loc.T("Убрать все") : null);
+
+        DraftListPart.Children.Clear();
+        if (files.Count > 1)
+        {
+            for (int index = 0; index < files.Count; index++)
+            {
+                DraftListPart.Children.Add(DraftRow(files[index], index));
+            }
+        }
+        DraftListScrollPart.Visibility = files.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         DraftPart.Visibility = Visibility.Visible;
         showingDraft = false;
         UpdateMic();
+    }
+
+    private Grid DraftRow(DraftFile file, int index)
+    {
+        Grid row = new() { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.Children.Add(new TextBlock
+        {
+            Text = file.Name,
+            FontSize = 12.5,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        TextBlock size = new()
+        {
+            Text = Presentation.MainWindowPresentation.FormatFileSize(file.Size),
+            FontSize = 12,
+            Opacity = 0.7,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(size, 1);
+        row.Children.Add(size);
+        Button remove = new()
+        {
+            Width = 28,
+            Height = 28,
+            Padding = new Thickness(0),
+            Tag = index,
+            Style = (Style)Application.Current.Resources["GhostIconButtonStyle"],
+            Content = new FontIcon { FontSize = 11, Glyph = "\uE711" },
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, Loc.F("Убрать {0}", file.Name));
+        remove.Click += (_, _) => DraftFileRemoveRequested?.Invoke(this, index);
+        Grid.SetColumn(remove, 2);
+        row.Children.Add(remove);
+        return row;
     }
 
     public void ClearDraft()
     {
         DraftPart.Visibility = Visibility.Collapsed;
         DraftThumbnailPart.LocalPath = null;
+        DraftListPart.Children.Clear();
         UpdateMic();
     }
 
     private void OnDraftRemoveClicked(object sender, RoutedEventArgs e) => DraftRemoveRequested?.Invoke(this, EventArgs.Empty);
 
-    private void OnDraftAsPhotoToggled(object sender, RoutedEventArgs e)
+    private void OnDraftAsMediaToggled(object sender, RoutedEventArgs e)
     {
         if (!showingDraft)
         {
-            DraftAsPhotoChanged?.Invoke(this, DraftAsPhotoPart.IsChecked == true);
+            DraftAsMediaChanged?.Invoke(this, DraftAsMediaPart.IsChecked == true);
         }
     }
 
@@ -119,9 +173,36 @@ public sealed partial class MessageComposer : UserControl
 
     public void ClearReply() => ReplyPart.Visibility = Visibility.Collapsed;
 
+    /// Into the message box, the way the focus came (keys or mouse).
+    public void FocusInput(FocusState how) => InputPart.Focus(how);
+
     private void OnReplyDismissClicked(object sender, RoutedEventArgs e) => ReplyDismissed?.Invoke(this, EventArgs.Empty);
 
     public event EventHandler? AttachRequested;
+
+    /// Ctrl+V brought files or a picture (`DroppedFiles.PasteAttaches`): the field typed nothing, the
+    /// conversation attaches them as a drop would.
+    public event EventHandler<global::Windows.ApplicationModel.DataTransfer.DataPackageView>? FilesPasted;
+
+    private void OnInputPaste(object sender, TextControlPasteEventArgs e)
+    {
+        global::Windows.ApplicationModel.DataTransfer.DataPackageView view;
+        try
+        {
+            view = global::Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+        }
+        catch (Exception)
+        {
+            // Another program holds the clipboard open: let the box paste what it can, as it would.
+            return;
+        }
+
+        if (FilesPasted is not null && DroppedFiles.PasteAttaches(view))
+        {
+            e.Handled = true;
+            FilesPasted.Invoke(this, view);
+        }
+    }
 
     // ---- `@` -------------------------------------------------------------------------------------
 
@@ -322,291 +403,6 @@ public sealed partial class MessageComposer : UserControl
 
     private void OnAttachClicked(object sender, RoutedEventArgs e) => AttachRequested?.Invoke(this, EventArgs.Empty);
 
-    // ---- a voice message ---------------------------------------------------------------------------
-
-    private VoiceRecorder? recorder;
-    private DispatcherTimer? recordingTimer;
-
-    /// A recording ready to go; the host stages and sends it.
-    public event EventHandler<VoiceRecording>? VoiceRecorded;
-
-    /// Why there is no recording, in words for a person.
-    public event EventHandler<string>? VoiceFailed;
-
-    private bool Recording => recorder is not null || videoNote is not null || videoNoteStarting;
-
-    private VideoNoteRecorder? videoNote;
-    private bool videoNoteStarting;
-    private bool videoNoteCancelledWhileStarting;
-
-    /// A video message ready to go; the host stages and sends it.
-    public event EventHandler<VideoNoteRecording>? VideoNoteRecorded;
-
-    private void CutLiveCircle()
-    {
-        Microsoft.UI.Composition.Visual visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(VideoNoteLivePart);
-        Microsoft.UI.Composition.Compositor compositor = visual.Compositor;
-        Microsoft.UI.Composition.CompositionRoundedRectangleGeometry circle = compositor.CreateRoundedRectangleGeometry();
-        float side = (float)VideoNoteLivePart.Width;
-        circle.Size = new System.Numerics.Vector2(side, side);
-        circle.CornerRadius = new System.Numerics.Vector2(side / 2, side / 2);
-        visual.Clip = compositor.CreateGeometricClip(circle);
-    }
-
-    /// What the record button makes, the same in every conversation. The window loads and keeps it.
-    internal static bool RecordsVideo { get; set; }
-
-    internal static Action<bool>? SaveRecordsVideo { get; set; }
-
-    private static event Action? RecordKindChanged;
-
-    private void ShowRecordKind()
-    {
-        RecordIconPart.Glyph = RecordsVideo ? "\uE722" : "\uE720";
-        string what = RecordsVideo
-            ? "Записать видеосообщение. Правая кнопка: голосовое"
-            : "Записать голосовое. Правая кнопка: видеосообщение";
-        ToolTipService.SetToolTip(RecordPart, what);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RecordPart, what);
-    }
-
-    // ---- recording by holding, as in Telegram: let go inside the composer and it goes, outside and it is
-    // thrown away, up to the lock and it goes on with the button let go.
-
-    /// A press shorter than this is a click, not a recording.
-    private const int HoldAtLeastMs = 300;
-
-    /// How far over the button the lock is reached, and how far aside the finger may be.
-    private const double LockReach = 72;
-    private const double LockAside = 48;
-
-    private const double FloatingGap = 16;
-    private const double LiveCircleSide = 300;
-
-    private bool holding;
-    private bool holdOutside;
-    private bool pressedByPointer;
-    private long holdStartedAtMs;
-
-    private void OnRecordPointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        if (!e.GetCurrentPoint(RecordPart).Properties.IsLeftButtonPressed)
-        {
-            return;
-        }
-
-        pressedByPointer = true;
-        RecordPart.CapturePointer(e.Pointer);
-        HoldBegin();
-    }
-
-    private void OnRecordPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (!holding)
-        {
-            return;
-        }
-
-        global::Windows.Foundation.Point onButton = e.GetCurrentPoint(RecordPart).Position;
-        if (onButton.Y < -LockReach && Math.Abs(onButton.X - RecordPart.ActualWidth / 2) < LockAside)
-        {
-            HoldLock();
-            return;
-        }
-
-        HoldOutside(IsOutside(e.GetCurrentPoint(this).Position));
-    }
-
-    private void OnRecordPointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (holding)
-        {
-            HoldEnd(IsOutside(e.GetCurrentPoint(this).Position));
-        }
-    }
-
-    // The pointer was taken away (another window, a dialog): nobody chose to send this.
-    private void OnRecordPointerLost(object sender, PointerRoutedEventArgs e)
-    {
-        if (holding)
-        {
-            HoldEnd(outside: true);
-        }
-    }
-
-    private bool IsOutside(global::Windows.Foundation.Point point)
-        => point.X < 0 || point.Y < 0 || point.X > ActualWidth || point.Y > ActualHeight;
-
-    private void HoldBegin()
-    {
-        if (Recording)
-        {
-            return;
-        }
-
-        holding = true;
-        holdOutside = false;
-        holdStartedAtMs = Environment.TickCount64;
-        if (RecordsVideo)
-        {
-            _ = StartVideoNoteAsync();
-        }
-        else
-        {
-            StartVoice();
-        }
-
-        // A recording that could not start has ended already and said why.
-        if (holding)
-        {
-            ShowHold();
-            PlaceFloating();
-        }
-    }
-
-    private void HoldOutside(bool outside)
-    {
-        if (holdOutside != outside)
-        {
-            holdOutside = outside;
-            ShowHints(deaf: false);
-        }
-    }
-
-    private void HoldLock()
-    {
-        holding = false;
-        holdOutside = false;
-        ShowHold();
-        UpdateMic();
-        VoiceSendPart.Focus(FocusState.Programmatic);
-    }
-
-    private void HoldEnd(bool outside)
-    {
-        bool tooShort = Environment.TickCount64 - holdStartedAtMs < HoldAtLeastMs;
-        bool starting = videoNoteStarting;
-        holding = false;
-        if (outside || tooShort || starting)
-        {
-            CancelVoice();
-            if (!outside)
-            {
-                VoiceFailed?.Invoke(this, "Удерживайте кнопку, пока говорите, и отпустите, чтобы отправить.");
-            }
-
-            return;
-        }
-
-        if (videoNote is not null)
-        {
-            _ = FinishVideoNoteAsync();
-        }
-        else
-        {
-            FinishVoice();
-        }
-    }
-
-    private void ShowHold()
-    {
-        RecordHaloPart.Visibility = holding ? Visibility.Visible : Visibility.Collapsed;
-        if (holding)
-        {
-            RecordIconPart.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.White);
-        }
-        else
-        {
-            RecordIconPart.ClearValue(FontIcon.ForegroundProperty);
-        }
-
-        RecordingCancelPart.Visibility = holding ? Visibility.Collapsed : Visibility.Visible;
-        LockPart.Visibility = holding ? Visibility.Visible : Visibility.Collapsed;
-        ShowHints(deaf: false);
-    }
-
-    /// What the strip says: a warning first, then what to do with the held button, else the level.
-    private void ShowHints(bool deaf)
-    {
-        string? warning = holding && holdOutside ? "Отпустите, чтобы удалить"
-            : deaf ? "Микрофон ничего не слышит: проверьте его в настройках"
-            : null;
-        RecordingHintPart.Text = warning ?? string.Empty;
-        RecordingHintPart.Visibility = warning is null ? Visibility.Collapsed : Visibility.Visible;
-        RecordingHoldPart.Visibility = holding && warning is null ? Visibility.Visible : Visibility.Collapsed;
-        RecordingLevelPart.Visibility = !holding && warning is null && recorder is not null ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    // Over the feed: they cover it for as long as the recording goes and do not push it up.
-    private void PlaceFloating()
-    {
-        VideoNoteLivePart.Width = VideoNoteLivePart.Height = Math.Min(LiveCircleSide, VideoNoteSizing.Instance.Limit);
-        Canvas.SetLeft(VideoNoteLivePart, Math.Max(0, (FloatingPart.ActualWidth - VideoNoteLivePart.Width) / 2));
-        Canvas.SetTop(VideoNoteLivePart, -VideoNoteLivePart.Height - FloatingGap);
-        Canvas.SetLeft(LockPart, Math.Max(0, FloatingPart.ActualWidth - LockPart.Width));
-        Canvas.SetTop(LockPart, -LockPart.Height - FloatingGap);
-    }
-
-    /// Test channel: the gesture's steps, as the pointer would make them.
-    internal string HoldForUiTest(string what)
-    {
-        switch (what)
-        {
-            case "begin":
-                HoldBegin();
-                break;
-            case "outside":
-                HoldOutside(true);
-                break;
-            case "inside":
-                HoldOutside(false);
-                break;
-            case "lock":
-                HoldLock();
-                break;
-            case "release":
-                HoldEnd(holdOutside);
-                break;
-            default:
-                return "error: hold <begin|outside|inside|lock|release>";
-        }
-
-        return $"holding={holding} outside={holdOutside} recording={Recording} lock={LockPart.Visibility} cancel={RecordingCancelPart.Visibility} send={VoiceSendPart.Visibility} button={RecordPart.Visibility}";
-    }
-
-    // Pressed with a pointer, the holding above has dealt with it; this is the keyboard: it records until
-    // sent, since no key is held.
-    private void OnRecordClicked(object sender, RoutedEventArgs e)
-    {
-        if (pressedByPointer)
-        {
-            pressedByPointer = false;
-            return;
-        }
-
-        if (RecordsVideo)
-        {
-            _ = StartVideoNoteAsync();
-        }
-        else
-        {
-            StartVoice();
-        }
-    }
-
-    private void OnRecordRightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        e.Handled = true;
-        ToggleRecordKind();
-    }
-
-    private static void ToggleRecordKind()
-    {
-        RecordsVideo = !RecordsVideo;
-        SaveRecordsVideo?.Invoke(RecordsVideo);
-        RecordKindChanged?.Invoke();
-    }
-
     // ---- emoji ---------------------------------------------------------------------------------------
 
     private EmojiPanel? emojiPanel;
@@ -633,13 +429,7 @@ public sealed partial class MessageComposer : UserControl
         InputPart.SelectionStart = start + emoji.Length;
     }
 
-    /// Test channel: the record button's right click; the smiley opened, or an emoji from it pressed.
-    internal string RecordKindForUiTest()
-    {
-        ToggleRecordKind();
-        return $"{(RecordsVideo ? "camera" : "microphone")} glyph={(int)RecordIconPart.Glyph[0]:X} button={RecordPart.Visibility}";
-    }
-
+    /// Test channel: the smiley opened, or an emoji from it pressed.
     internal string EmojiForUiTest(string? emoji)
     {
         if (emoji is null)
@@ -653,317 +443,6 @@ public sealed partial class MessageComposer : UserControl
         return $"text={InputPart.Text}";
     }
 
-    private async Task StartVideoNoteAsync()
-    {
-        if (Recording)
-        {
-            return;
-        }
-
-        if (VoiceRecorder.CallIsOn?.Invoke() == true)
-        {
-            VoiceFailed?.Invoke(this, "Во время звонка видеосообщение не записать.");
-            return;
-        }
-
-        videoNoteStarting = true;
-        videoNoteCancelledWhileStarting = false;
-        RecordingTimePart.Text = "0:00";
-        RecordingHintPart.Visibility = Visibility.Collapsed;
-        RecordingLevelPart.Visibility = Visibility.Collapsed;
-        PlaceFloating();
-        RecordingPart.Visibility = Visibility.Visible;
-        VideoNoteLivePart.Visibility = Visibility.Visible;
-        AttachPart.Visibility = Visibility.Collapsed;
-        InputPart.Visibility = Visibility.Collapsed;
-        UpdateMic();
-        (VideoNoteRecorder? started, string? why) = await VideoNoteRecorder.TryStartAsync(VideoNoteSurfacePart);
-        videoNoteStarting = false;
-        if (started is null || videoNoteCancelledWhileStarting)
-        {
-            started?.Dispose();
-            EndVoiceUi();
-            if (started is null)
-            {
-                VoiceFailed?.Invoke(this, why ?? "Не удалось начать запись.");
-            }
-
-            return;
-        }
-
-        videoNote = started;
-        if (!holding)
-        {
-            VoiceSendPart.Focus(FocusState.Programmatic);
-        }
-
-        recordingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(VoiceRecorder.LevelIntervalMs) };
-        recordingTimer.Tick += OnVideoNoteTick;
-        recordingTimer.Start();
-    }
-
-    private void OnVideoNoteTick(object? sender, object e)
-    {
-        if (videoNote is not { } running)
-        {
-            return;
-        }
-
-        if (!IsOnScreen())
-        {
-            CancelVoice();
-            return;
-        }
-
-        if (VoiceRecorder.CallIsOn?.Invoke() == true)
-        {
-            CancelVoice();
-            VoiceFailed?.Invoke(this, "Запись отменена: начался звонок.");
-            return;
-        }
-
-        RecordingTimePart.Text = Presentation.MainWindowPresentation.FormatVoiceTime(running.ElapsedMs);
-        if (running.ElapsedMs >= VideoNoteRecorder.MaxMs)
-        {
-            _ = FinishVideoNoteAsync();
-        }
-    }
-
-    private async Task FinishVideoNoteAsync()
-    {
-        if (videoNote is not { } running)
-        {
-            return;
-        }
-
-        videoNote = null;
-        recordingTimer?.Stop();
-        VideoNoteRecording? recording = await running.FinishAsync();
-        EndVoiceUi();
-        if (recording is null)
-        {
-            VoiceFailed?.Invoke(this, "Слишком короткая запись.");
-            return;
-        }
-
-        VideoNoteRecorded?.Invoke(this, recording);
-    }
-
-    /// Test channel: the circle's buttons, as a person presses them. `tone` hands the host a coloured
-    /// recording; `check` closes a real one and has the core check it, and nothing is sent.
-    internal async Task<string> VideoNoteForUiTestAsync(string what, double seconds)
-    {
-        switch (what)
-        {
-            case "start":
-                if (RecordPart.Visibility != Visibility.Visible)
-                {
-                    return "error: no record button here";
-                }
-
-                await StartVideoNoteAsync();
-                return videoNote is not null ? "recording" : "not recording";
-            case "cancel":
-                CancelVoice();
-                return "ok";
-            case "send":
-                await FinishVideoNoteAsync();
-                return "ok";
-            case "state":
-                return videoNote is { } running
-                    ? $"recording ms={running.ElapsedMs} bytes={running.BytesSoFar} first_frame={running.HasPreview}"
-                    : $"idle button={RecordPart.Visibility} live={VideoNoteLivePart.Visibility}";
-            case "tone":
-                VideoNoteRecorded?.Invoke(this, await VideoNoteRecorder.ToneAsync(seconds));
-                return "ok";
-            case "check":
-                if (videoNote is not { } checking)
-                {
-                    return "error: not recording";
-                }
-
-                videoNote = null;
-                recordingTimer?.Stop();
-                VideoNoteRecording? recording = await checking.FinishAsync();
-                EndVoiceUi();
-                if (recording is null)
-                {
-                    return "error: nothing recorded";
-                }
-
-                string staged = Core.MediaFiles.StageVideoNote(recording.Video, recording.Preview);
-                File.Delete(staged);
-                return $"checked bytes={recording.Video.Length} first_frame_bytes={recording.Preview.Length}";
-            default:
-                return "error: circle <start|cancel|send|state|tone seconds|check>";
-        }
-    }
-
-    private void UpdateMic()
-    {
-        bool idle = !Recording;
-        EmojiPart.Visibility = idle ? Visibility.Visible : Visibility.Collapsed;
-        bool canAttach = AttachPart.IsEnabled && attachWanted;
-        bool nothingToSend = string.IsNullOrEmpty(InputPart.Text) && DraftPart.Visibility != Visibility.Visible;
-        // Held, the button stays where it is: the finger is on it.
-        RecordPart.Visibility = holding || (idle && canAttach && nothingToSend) ? Visibility.Visible : Visibility.Collapsed;
-        SendPart.Visibility = idle && RecordPart.Visibility != Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
-        VoiceSendPart.Visibility = idle || holding ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private void StartVoice()
-    {
-        if (Recording)
-        {
-            return;
-        }
-
-        if (!VoiceRecorder.TryStart(out VoiceRecorder? started, out string? why))
-        {
-            VoiceFailed?.Invoke(this, why ?? "Не удалось начать запись.");
-            return;
-        }
-
-        recorder = started;
-        RecordingTimePart.Text = "0:00";
-        RecordingHintPart.Visibility = Visibility.Collapsed;
-        RecordingLevelPart.Visibility = Visibility.Visible;
-        RecordingLevelPart.Bars = [];
-        RecordingPart.Visibility = Visibility.Visible;
-        AttachPart.Visibility = Visibility.Collapsed;
-        InputPart.Visibility = Visibility.Collapsed;
-        UpdateMic();
-        if (!holding)
-        {
-            VoiceSendPart.Focus(FocusState.Programmatic);
-        }
-
-        recordingTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(VoiceRecorder.LevelIntervalMs) };
-        recordingTimer.Tick += OnRecordingTick;
-        recordingTimer.Start();
-    }
-
-    private void OnRecordingTick(object? sender, object e)
-    {
-        if (recorder is not { } running)
-        {
-            return;
-        }
-
-        // Another section or conversation took the screen and hid this field. A microphone must not go
-        // on recording behind the person's back.
-        if (!IsOnScreen())
-        {
-            CancelVoice();
-            return;
-        }
-
-        running.SampleLevel();
-        if (VoiceRecorder.CallIsOn?.Invoke() == true)
-        {
-            // A call took the microphone's meaning away: what follows is the call, not this message.
-            CancelVoice();
-            VoiceFailed?.Invoke(this, "Запись отменена: начался звонок.");
-            return;
-        }
-
-        RecordingTimePart.Text = Presentation.MainWindowPresentation.FormatVoiceTime(running.ElapsedMs);
-        RecordingLevelPart.Bars = running.RecentBars();
-        ShowHints(running.HearsNothing);
-        if (running.ElapsedMs >= VoiceRecorder.MaxMs)
-        {
-            FinishVoice();
-        }
-    }
-
-    private bool IsOnScreen()
-    {
-        for (DependencyObject? node = this; node is not null; node = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(node))
-        {
-            if (node is UIElement { Visibility: Visibility.Collapsed })
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private void OnVoiceSendClicked(object sender, RoutedEventArgs e)
-    {
-        if (videoNote is not null)
-        {
-            _ = FinishVideoNoteAsync();
-        }
-        else
-        {
-            FinishVoice();
-        }
-    }
-
-    private void OnVoiceCancelClicked(object sender, RoutedEventArgs e) => CancelVoice();
-
-    private void FinishVoice()
-    {
-        if (recorder is not { } running)
-        {
-            return;
-        }
-
-        VoiceRecording? recording = running.Finish();
-        EndVoiceUi();
-        if (recording is null)
-        {
-            VoiceFailed?.Invoke(this, "Слишком короткая запись.");
-            return;
-        }
-
-        VoiceRecorded?.Invoke(this, recording);
-    }
-
-    /// A recording under way is thrown away: the conversation changed, it was not meant for this one.
-    public void CancelVoice()
-    {
-        if (videoNoteStarting)
-        {
-            videoNoteCancelledWhileStarting = true;
-            return;
-        }
-
-        if (videoNote is { } camera)
-        {
-            camera.Dispose();
-            EndVoiceUi();
-            return;
-        }
-
-        if (recorder is not { } running)
-        {
-            return;
-        }
-
-        running.Dispose();
-        EndVoiceUi();
-    }
-
-    private void EndVoiceUi()
-    {
-        recorder = null;
-        videoNote = null;
-        holding = false;
-        holdOutside = false;
-        ShowHold();
-        RecordingCancelPart.Visibility = Visibility.Visible;
-        VideoNoteLivePart.Visibility = Visibility.Collapsed;
-        recordingTimer?.Stop();
-        recordingTimer = null;
-        RecordingPart.Visibility = Visibility.Collapsed;
-        AttachPart.Visibility = attachWanted ? Visibility.Visible : Visibility.Collapsed;
-        InputPart.Visibility = Visibility.Visible;
-        UpdateMic();
-        InputPart.Focus(FocusState.Programmatic);
-    }
-
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (Recording && e.Key == VirtualKey.Escape)
@@ -971,42 +450,11 @@ public sealed partial class MessageComposer : UserControl
             e.Handled = true;
             CancelVoice();
         }
-    }
-
-    /// Test channel: the recording's buttons, as a person presses them; `tone` hands the host a recording
-    /// made of a tone, for machines with no microphone.
-    internal string VoiceForUiTest(string what, double seconds)
-    {
-        switch (what)
+        else if (e.Key == VirtualKey.Escape && ReplyPart.Visibility == Visibility.Visible)
         {
-            case "start":
-                if (RecordPart.Visibility != Visibility.Visible)
-                {
-                    return "error: no microphone button here";
-                }
-
-                StartVoice();
-                return Recording ? "recording" : "not recording";
-            case "cancel":
-                CancelVoice();
-                return "ok";
-            case "send":
-                FinishVoice();
-                return "ok";
-            case "state":
-                return Recording
-                    ? $"recording ms={recorder!.ElapsedMs} packets={recorder.PacketCount} deaf={recorder.HearsNothing} hint={RecordingHintPart.Visibility}"
-                    : $"idle mic={RecordPart.Visibility} send={SendPart.Visibility}";
-            case "tone":
-                if (VoiceRecorder.ToneRecording(seconds) is not { } tone)
-                {
-                    return "error: no encoder";
-                }
-
-                VoiceRecorded?.Invoke(this, tone);
-                return "ok";
-            default:
-                return "error: voice <start|cancel|send|state|tone seconds>";
+            // Esc drops the answer first, as its cross does; the next Esc leaves the box.
+            e.Handled = true;
+            ReplyDismissed?.Invoke(this, EventArgs.Empty);
         }
     }
 

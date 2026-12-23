@@ -70,6 +70,11 @@ internal static class HelperMode
             }
 
             string kind = args[flagIndex + 1];
+            if (string.Equals(kind, ElevationConsent.CheckKind, StringComparison.Ordinal))
+            {
+                return ElevationConsent.RunCheck();
+            }
+
             string[] helperArgs = args.Skip(flagIndex + 2).ToArray();
             string argsJson = JsonSerializer.Serialize(
                 helperArgs,

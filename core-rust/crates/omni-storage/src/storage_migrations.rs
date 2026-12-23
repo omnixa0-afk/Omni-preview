@@ -3,7 +3,7 @@
 /// they do not know (an Oct 3 build re-created `group_ops`, and the next start dropped the MLS
 /// groups' rows on it; docs/bugs/old-build-wiped-groups.md). Bump it with any migration a build
 /// before it must not run over.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 5;
 const SCHEMA_VERSION_KEY: &str = "schema_version";
 
 /// Node address (hex) the expired base bootstrap relay's identity was pinned to; the
@@ -31,6 +31,31 @@ impl Storage {
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// Whether the peer book's primary key already includes the transport column. The old schema
+    /// keyed `(node_address, dial_addr)` only, so this is the migration's one-time gate.
+    fn peer_book_key_includes_transport(&self) -> OmniResult<bool> {
+        if !self.table_exists("mesh_peer_book")? {
+            return Ok(false);
+        }
+        let mut statement = self
+            .connection
+            .prepare("PRAGMA table_info(mesh_peer_book)")
+            .map_err(map_sqlite_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+            })
+            .map_err(map_sqlite_error)?;
+        let mut includes_transport = false;
+        for row in rows {
+            let (name, primary_key_position) = row.map_err(map_sqlite_error)?;
+            if name == "transport" {
+                includes_transport = primary_key_position > 0;
+            }
+        }
+        Ok(includes_transport)
     }
 
     pub(crate) fn table_exists(&self, table_name: &str) -> OmniResult<bool> {
@@ -125,12 +150,6 @@ impl Storage {
                 remote_delivered_at_unix_ms INTEGER,
                 created_at_unix_ms INTEGER NOT NULL,
                 updated_at_unix_ms INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS inbound_dedup (
-                message_id TEXT PRIMARY KEY NOT NULL,
-                dialog_key TEXT NOT NULL,
-                first_seen_unix_ms INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS delivery_receipts (
@@ -494,7 +513,7 @@ impl Storage {
 
             -- Newest verified session bootstrap seen from each remote device, in that device's clock:
             -- an older one is a replay, the same one a re-delivery. On disk, so a restart does not
-            -- reopen the door to replays (it was an in-memory registry until 2026-10-18).
+            -- reopen the tcp_listener to replays (it was an in-memory registry until 2026-10-18).
             CREATE TABLE IF NOT EXISTS inbound_bootstrap_marks (
                 remote_account_id TEXT NOT NULL,
                 remote_device_id TEXT NOT NULL,
@@ -1077,7 +1096,6 @@ impl Storage {
                 [],
             )
             .map_err(map_sqlite_error)?;
-        self.ensure_table_column("inbound_dedup", "profile_id", "TEXT")?;
         self.ensure_table_column("delivery_receipts", "profile_id", "TEXT")?;
         self.ensure_table_column("contacts", "profile_id", "TEXT")?;
         self.ensure_table_column("contact_dialog_links", "profile_id", "TEXT")?;
@@ -1226,20 +1244,6 @@ impl Storage {
         self.connection
             .execute(
                 "
-                UPDATE inbound_dedup
-                SET profile_id = COALESCE(
-                    NULLIF(profile_id, ''),
-                    (SELECT profile_id FROM local_account WHERE singleton = 1 LIMIT 1),
-                    (SELECT pr.profile_id FROM profile_registry pr ORDER BY pr.created_at_unix_ms ASC LIMIT 1)
-                )
-                WHERE profile_id IS NULL OR profile_id = ''
-                ",
-                [],
-            )
-            .map_err(map_sqlite_error)?;
-        self.connection
-            .execute(
-                "
                 UPDATE delivery_receipts
                 SET profile_id = COALESCE(
                     NULLIF(profile_id, ''),
@@ -1291,11 +1295,10 @@ impl Storage {
                 [],
             )
             .map_err(map_sqlite_error)?;
+        // `inbound_dedup` was written on every incoming message and read by nothing: a repeat is
+        // stopped by the message's own id in `messages` (storage-growth.md, stage 1, 2026-12-21).
         self.connection
-            .execute(
-                "CREATE INDEX IF NOT EXISTS idx_inbound_dedup_profile_dialog ON inbound_dedup(profile_id, dialog_key, first_seen_unix_ms)",
-                [],
-            )
+            .execute("DROP TABLE IF EXISTS inbound_dedup", [])
             .map_err(map_sqlite_error)?;
         self.connection
             .execute(
@@ -1621,6 +1624,13 @@ impl Storage {
                 PRIMARY KEY (feed_id, seq)
             );
 
+            CREATE TABLE IF NOT EXISTS durable_done (
+                feed_id BLOB NOT NULL,
+                seq INTEGER NOT NULL,
+                expires_at_unix_secs INTEGER NOT NULL,
+                PRIMARY KEY (feed_id, seq)
+            ) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS durable_feed_seq (
                 peer BLOB PRIMARY KEY NOT NULL,
                 seq INTEGER NOT NULL
@@ -1654,12 +1664,31 @@ impl Storage {
             CREATE TABLE IF NOT EXISTS mesh_peer_book (
                 node_address BLOB NOT NULL,
                 dial_addr TEXT NOT NULL,
+                transport TEXT NOT NULL DEFAULT 'udp',
                 observed_at_unix_ms INTEGER NOT NULL,
                 expires_at_unix_ms INTEGER NOT NULL,
-                PRIMARY KEY (node_address, dial_addr)
+                PRIMARY KEY (node_address, dial_addr, transport)
             );
             ",
         )?;
+        // Pre-1.0 and this is a 48 h cache, so the transport in the primary key is a drop-and-recreate,
+        // not a row conversion: the old table cannot hold the same socket once as UDP and once as TCP.
+        if !self.peer_book_key_includes_transport()? {
+            self.execute_migration_batch(
+                "recreate_mesh_peer_book_keyed_by_transport",
+                "
+                DROP TABLE IF EXISTS mesh_peer_book;
+                CREATE TABLE mesh_peer_book (
+                    node_address BLOB NOT NULL,
+                    dial_addr TEXT NOT NULL,
+                    transport TEXT NOT NULL DEFAULT 'udp',
+                    observed_at_unix_ms INTEGER NOT NULL,
+                    expires_at_unix_ms INTEGER NOT NULL,
+                    PRIMARY KEY (node_address, dial_addr, transport)
+                );
+                ",
+            )?;
+        }
 
         // User-managed registry of network ENTRY nodes (bootstrap / relay) — the persistent list the
         // mesh dials when LAN + invite don't reach. The mechanism supports exactly one removable "base"
@@ -1687,7 +1716,7 @@ impl Storage {
         )?;
 
         // NO base bootstrap node is seeded right now: the project relay VPS EXPIRED (dead — every fresh
-        // profile logged `relay TCP carrier bind failed → UDP-only` and wasted a dial timeout). The
+        // profile logged `relay TCP transport bind failed → UDP-only` and wasted a dial timeout). The
         // base-node MECHANISM is intact (this table, `source = 'base'`, GUI add/remove, the seed
         // structure) — when a live relay lands, re-add a seed batch here pointing at it (endpoint +
         // pinned identity + tcp_endpoint), mirroring what was removed 2026-07-24. "Works with an empty
@@ -1704,7 +1733,7 @@ impl Storage {
             ),
         )?;
 
-        // R1a connection-quality ladder: a relay carries the SEPARATE TLS-over-TCP bridge address
+        // R1a connection-quality ladder: a relay carries the SEPARATE TLS-over-TCP listener address
         // (`tcp_endpoint`, rung 0 — the rock-solid carrier that survives a UDP-hostile path like a UDP-dropping carrier;
         // distinct from the UDP/QUIC `endpoint` = rung 1) plus an optional `cert_spki_pin` (the SPKI
         // hash that pins the outer TLS for the R2 active-probe-grade fronting). Now part of the CREATE
@@ -1765,7 +1794,7 @@ impl Storage {
             )?;
         }
 
-        // (The base node's TCP-carrier endpoint seed was removed with the expired VPS above — re-add it
+        // (The base node's TCP-transport endpoint seed was removed with the expired VPS above — re-add it
         // alongside the base-node re-seed when a live relay lands.)
 
         // Rendezvous courier providers (R7 invite-provider-list): the persistent URL set the helper fans
@@ -2089,13 +2118,75 @@ impl Storage {
                 contact_id TEXT NOT NULL,
                 granted_mode TEXT,
                 granted_changed_at_unix_ms INTEGER,
-                received_mode TEXT,
-                received_changed_at_unix_ms INTEGER,
                 last_session_at_unix_ms INTEGER,
                 PRIMARY KEY (profile_id, contact_id)
             );
+
+            CREATE TABLE IF NOT EXISTS remote_access_offers (
+                profile_id TEXT NOT NULL,
+                contact_id TEXT NOT NULL,
+                remote_device_id TEXT NOT NULL,
+                mode TEXT,
+                level TEXT NOT NULL,
+                said_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, contact_id, remote_device_id)
+            );
             ",
         )?;
+        // What a contact may do here (remote-control-v2.md §1).
+        self.ensure_table_column("contact_remote_access", "granted_level", "TEXT")?;
+        // What a contact lets us do is each of its devices' own word (2026-12-23): it was one per
+        // contact, not saying whose. Every device says it again on its next link.
+        for column in ["received_mode", "received_changed_at_unix_ms", "received_level"] {
+            if self.table_column_exists("contact_remote_access", column)? {
+                self.execute_migration_batch(
+                    &format!("contact_remote_access_drop_column_{column}"),
+                    &format!("ALTER TABLE contact_remote_access DROP COLUMN {column};"),
+                )?;
+            }
+        }
+        // The proxy through a contact's device (friend-exit-proxy.md, stage 2): grants per device,
+        // with mode and revision (a revoked one keeps its row), and this device's way out.
+        self.execute_migration_batch(
+            "create_exit_grant_tables",
+            "
+            CREATE TABLE IF NOT EXISTS exit_grants (
+                profile_id TEXT NOT NULL,
+                remote_account_id TEXT NOT NULL,
+                remote_device_id TEXT NOT NULL,
+                mode TEXT NOT NULL CHECK (mode IN ('ask', 'unattended')),
+                revision INTEGER NOT NULL,
+                changed_at_unix_ms INTEGER NOT NULL,
+                revoked_at_unix_ms INTEGER,
+                PRIMARY KEY (profile_id, remote_account_id, remote_device_id)
+            );
+            CREATE TABLE IF NOT EXISTS exit_settings (
+                profile_id TEXT PRIMARY KEY,
+                way TEXT NOT NULL CHECK (way IN ('direct', 'local_socks5')),
+                socks_port INTEGER,
+                paused INTEGER NOT NULL DEFAULT 0,
+                limit_mbit INTEGER,
+                changed_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS exit_offers (
+                profile_id TEXT NOT NULL,
+                remote_account_id TEXT NOT NULL,
+                remote_device_id TEXT NOT NULL,
+                mode TEXT CHECK (mode IS NULL OR mode IN ('ask', 'unattended')),
+                said_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, remote_account_id, remote_device_id)
+            );
+            CREATE TABLE IF NOT EXISTS exit_local_proxy (
+                profile_id TEXT PRIMARY KEY,
+                port INTEGER NOT NULL,
+                system_proxy INTEGER NOT NULL DEFAULT 0,
+                couriers_via_exit INTEGER NOT NULL DEFAULT 0
+            );
+            DROP TABLE IF EXISTS friend_exit;
+            ",
+        )?;
+        // The owner's speed cap for the exit (friend-exit-proxy.md, stage 3).
+        self.ensure_table_column("exit_settings", "limit_mbit", "INTEGER")?;
         self.ensure_table_column("groups", "newcomers_told", "TEXT")?;
         // The group's picture (its sha256; the bytes are a file in the profile media, see
         // storage_groups.rs). Set by an admin in the group's MLS meta.
@@ -2225,6 +2316,156 @@ impl Storage {
         if !self.table_column_exists("message_replies", "profile_id")? {
             self.execute_migration_batch("message_keys_per_profile", include_str!("message_keys_per_profile.sql"))?;
         }
+        // Which devices confirmed a line and that a line came from a history copy live with the line:
+        // the trigger left them behind when a chat was cleared or a contact forgotten (2026-12-21,
+        // docs/decisions/storage-growth.md §1.2). Rebuilt once, and what was left behind goes.
+        let follows: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'message_children_follow_message'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?;
+        if follows.is_some_and(|sql| !sql.contains("history_imports")) {
+            self.execute_migration_batch(
+                "message_children_follow_message_receipts_imports",
+                "
+                DROP TRIGGER message_children_follow_message;
+                CREATE TRIGGER message_children_follow_message AFTER DELETE ON messages BEGIN
+                    DELETE FROM message_replies WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM message_mentions WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM message_pins WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM message_reactions WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM group_message_arrivals WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM message_device_receipts WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                    DELETE FROM history_imports WHERE message_id = OLD.id AND profile_id = OLD.profile_id;
+                END;
+                DELETE FROM message_device_receipts WHERE NOT EXISTS (
+                    SELECT 1 FROM messages m WHERE m.id = message_device_receipts.message_id
+                        AND m.profile_id IS message_device_receipts.profile_id);
+                DELETE FROM history_imports WHERE NOT EXISTS (
+                    SELECT 1 FROM messages m WHERE m.id = history_imports.message_id
+                        AND m.profile_id IS history_imports.profile_id);
+                ",
+            )?;
+        }
+        // The profile-scoping migration rebuilds this table.
+        self.ensure_table_column(
+            "message_attachments",
+            "auto_download_suppressed",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // The album the file was sent in (docs/decisions/multi-file-messages.md); NULL = alone.
+        // After the profile-scoping rebuild, which keeps only the columns it lists.
+        self.ensure_table_column("message_attachments", "album_id", "TEXT")?;
+        self.ensure_table_column("message_attachments", "album_index", "INTEGER")?;
+        self.ensure_table_column("message_attachments", "album_count", "INTEGER")?;
+        if !self.table_column_exists("message_attachments", "requested_save_path")? {
+            self.execute_migration_batch(
+                "split_attachment_paths",
+                "
+                ALTER TABLE message_attachments ADD COLUMN requested_save_path TEXT;
+                ALTER TABLE message_attachments ADD COLUMN local_source_path TEXT;
+
+                -- Which meaning a row's one path had is told by the message's direction, not by
+                -- the row's state: a received copy served on (blob = saved copy) or revoked looks
+                -- like an outgoing row by state.
+                UPDATE message_attachments
+                SET requested_save_path = local_saved_path, local_saved_path = NULL
+                WHERE (state IN ('requested', 'downloading', 'waiting_for_reconnect', 'paused', 'verifying')
+                       OR temp_download_path IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = message_attachments.message_id
+                                  AND m.profile_id IS message_attachments.profile_id AND m.direction = 'outgoing');
+
+                -- Ours: the path was the file we sent from (an unmanaged blob is that file itself).
+                -- An older row may name an exported copy instead; it stays the saved copy as well.
+                UPDATE message_attachments
+                SET local_source_path = CASE
+                        WHEN local_blob_managed = 0 THEN COALESCE(local_blob_path, local_saved_path)
+                        ELSE local_saved_path
+                    END,
+                    local_saved_path = CASE
+                        WHEN state = 'preparing' OR local_blob_path = local_saved_path THEN NULL
+                        ELSE local_saved_path
+                    END
+                WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = message_attachments.message_id
+                              AND m.profile_id IS message_attachments.profile_id AND m.direction = 'outgoing');
+                ",
+            )?;
+        }
+        // The local proxy has no password any more (friend-exit-proxy.md, stage 4): recreate its
+        // table without the column, keeping the port an application was set up for.
+        if !self.table_column_exists("exit_local_proxy", "system_proxy")? {
+            self.execute_migration_batch(
+                "exit_local_proxy_without_password",
+                "
+                CREATE TABLE exit_local_proxy_new (
+                    profile_id TEXT PRIMARY KEY,
+                    port INTEGER NOT NULL,
+                    system_proxy INTEGER NOT NULL DEFAULT 0,
+                    couriers_via_exit INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO exit_local_proxy_new (profile_id, port)
+                SELECT profile_id, port FROM exit_local_proxy;
+                DROP TABLE exit_local_proxy;
+                ALTER TABLE exit_local_proxy_new RENAME TO exit_local_proxy;
+                ",
+            )?;
+        }
+        // Whether the web couriers go out through the exit while connected (off unless the user chose it).
+        self.ensure_table_column("exit_local_proxy", "couriers_via_exit", "INTEGER NOT NULL DEFAULT 0")?;
+        // The rules of A's local proxy (proxy-rules-on-the-client.md, stage 3d): the ordered list, and
+        // «Всё остальное» next to the port (NULL — never saved, the default list applies).
+        self.ensure_table_column("exit_local_proxy", "proxy_rules_otherwise", "TEXT")?;
+        // Whether the proxy is on at all (Settings → «Для опытных», docs/decisions/proxy-full.md): off
+        // by default, for old profiles too.
+        self.ensure_table_column("exit_local_proxy", "feature_enabled", "INTEGER NOT NULL DEFAULT 0")?;
+        self.execute_migration_batch(
+            "create_proxy_rules",
+            "
+            CREATE TABLE IF NOT EXISTS proxy_rules (
+                profile_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                name TEXT,
+                entries TEXT NOT NULL,
+                action TEXT NOT NULL CHECK (action IN ('via_friend', 'direct', 'block')),
+                PRIMARY KEY (profile_id, position)
+            );
+            ",
+        )?;
+        // Notifications (docs/decisions/notifications.md): general settings and each chat's own.
+        self.execute_migration_batch(
+            "create_notification_settings",
+            "
+            CREATE TABLE IF NOT EXISTS notification_settings (
+                profile_id TEXT PRIMARY KEY,
+                private_chats INTEGER NOT NULL,
+                groups INTEGER NOT NULL,
+                calls INTEGER NOT NULL,
+                preview TEXT NOT NULL,
+                message_sound TEXT NOT NULL,
+                incoming_call_sound TEXT NOT NULL,
+                outgoing_call_sound TEXT NOT NULL,
+                sound_when_open INTEGER NOT NULL,
+                group_message_sound TEXT NOT NULL,
+                group_incoming_call_sound TEXT NOT NULL,
+                group_outgoing_call_sound TEXT NOT NULL,
+                popups INTEGER NOT NULL,
+                sounds INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notification_chat_settings (
+                profile_id TEXT NOT NULL,
+                dialog_key TEXT NOT NULL,
+                muted_until_unix_ms INTEGER,
+                sound TEXT,
+                PRIMARY KEY (profile_id, dialog_key)
+            );
+            ",
+        )?;
+
         self.purge_legacy_contact_artifacts()?;
         self.move_legacy_profile_meta()?;
 

@@ -14,7 +14,7 @@ static CALL_DATAGRAMS_UNOPENED: AtomicU64 = AtomicU64::new(0);
 
 /// Outbound counterpart of the inbound media counters, reported at the same cadence and naming the
 /// LANE the batch took (mesh link vs legacy transport). Together the three counters localize a
-/// silent call: nothing sent ⇒ capture/shell side; sent but nothing received ⇒ the carrier; received
+/// silent call: nothing sent ⇒ capture/shell side; sent but nothing received ⇒ the transport; received
 /// but dropped ⇒ the media approval gate.
 /// Timestamp + total at the previous sampled line, so each line can state the RATE over the
 /// window it samples instead of only the one batch that happened to trip it.
@@ -315,44 +315,14 @@ impl OmniApp {
         route: &RealtimeMediaRoute,
         payload: &[u8],
     ) -> OmniResult<()> {
-        let dialog_key = route.dialog_key.as_str();
-        // Group call (G9): a `group:<id>` dialog routes into the peer-SFU media
-        // path (seal per-sender + fan-out to targets), NOT the 1:1 mesh/legacy
-        // path. Approval here is group membership + a live call, enforced inside
-        // send_group_media_batch (it drops if there's no active call).
-        if let Some(group_id) = group_id_from_dialog_key(dialog_key) {
-            return self.send_group_media_batch(group_id, vec![payload.to_vec()]);
-        }
-        if let Some((group_id, sender_tag)) = group_feedback_from_dialog_key(dialog_key) {
-            return self.send_group_feedback(group_id, &sender_tag, payload);
-        }
-        if !dialog_has_active_media_negotiation(&route.db_path, dialog_key) {
-            return Err(OmniError::InvalidInput(
-                "realtime media requires an active negotiation with an approved contact"
-                    .to_string(),
-            ));
-        }
-        // Media rides the peer's verified mesh link; without one there is nowhere to send it.
-        let (Some(node), Some(runtime)) = (route.mesh_node, self.mesh_runtime()) else {
-            return Err(OmniError::Transport(format!(
-                "no mesh link for realtime media in dialog '{dialog_key}'"
-            )));
-        };
-        if !runtime.has_link(&node) {
-            return Err(OmniError::Transport(format!(
-                "no mesh link for realtime media in dialog '{dialog_key}'"
-            )));
-        }
-        // End-to-end: sealed with the call's key, so a relay on the path carries ciphertext it can
-        // neither read nor alter (docs/decisions/call-media-e2e.md). No keys, no send.
-        let sealed = seal_direct_call_datagram(&route.db_path, dialog_key, payload)?;
-        runtime
-            .send_media(node, &sealed)
-            .map_err(|error| OmniError::Transport(format!("mesh media send failed: {error}")))?;
-        trace_media_datagram_out(dialog_key, "mesh", payload.len());
-        Ok(())
+        send_realtime_media_on(route, self.mesh_runtime(), payload)
     }
 
+    /// The call's media send path for one dialog, to hold for the whole call: what
+    /// [`Self::send_realtime_media_packet`] does, without the app (`RealtimeMediaSender`).
+    pub fn realtime_media_sender(&self, dialog_key: &str) -> OmniResult<RealtimeMediaSender> {
+        Ok(RealtimeMediaSender { route: self.realtime_media_route(dialog_key)?, mesh: Arc::clone(&self.mesh) })
+    }
 
     /// Wire (or, with `None`, unwire) the media engine that receives this dialog's inbound media.
     /// Unwiring returns only when no delivery is in flight.
@@ -364,6 +334,147 @@ impl OmniApp {
         self.realtime_media_inbound.set(dialog_key.as_ref(), sink)
     }
 
+    /// The app's inbound media sinks, to hold for a whole call: the call conductor (omni-ffi) wires
+    /// and unwires through it without the app's lock, as the send path does with
+    /// [`RealtimeMediaSender`].
+    pub fn realtime_media_inbound_handle(&self) -> RealtimeMediaInboundHandle {
+        RealtimeMediaInboundHandle(Arc::clone(&self.realtime_media_inbound))
+    }
+}
+
+/// See [`OmniApp::realtime_media_inbound_handle`].
+#[derive(Clone)]
+pub struct RealtimeMediaInboundHandle(Arc<RealtimeMediaInboundSinks>);
+
+impl RealtimeMediaInboundHandle {
+    /// See [`OmniApp::set_realtime_media_inbound_sink`]: unwiring returns only when no delivery is
+    /// in flight.
+    pub fn set(&self, dialog_key: &str, sink: Option<RealtimeMediaInboundSink>) -> OmniResult<()> {
+        self.0.set(dialog_key, sink)
+    }
+
+    /// Unwire the dialog's sink only if it is still `owner` (the very sink its call wired): a late
+    /// unwire of an old call never removes a newer call's sink. Returns only when no delivery is in
+    /// flight. Never fails: a poisoned registry is still unwired. True when it removed `owner`.
+    pub fn unset_if(&self, dialog_key: &str, owner: &RealtimeMediaInboundSink) -> bool {
+        let dialog_key = normalize_dialog_key(dialog_key);
+        let mut sinks = self
+            .0
+            .by_dialog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let is_owner = sinks
+            .get(&dialog_key)
+            .is_some_and(|wired| Arc::ptr_eq(wired, owner));
+        if is_owner {
+            sinks.remove(&dialog_key);
+        }
+        is_owner
+    }
+
+    /// A sink is wired for the dialog.
+    pub fn is_wired(&self, dialog_key: &str) -> bool {
+        let dialog_key = normalize_dialog_key(dialog_key);
+        self.0
+            .by_dialog
+            .read()
+            .map(|sinks| sinks.contains_key(&dialog_key))
+            .unwrap_or(false)
+    }
+}
+
+/// One call's media send path, held by the call's media for the whole call: the route resolved once
+/// and the app's mesh slot (a mesh restarted mid-call is picked up). A send needs neither the app nor
+/// its FFI handle, so the media engine's threads may send while the app is busy or going.
+#[derive(Clone)]
+pub struct RealtimeMediaSender {
+    route: RealtimeMediaRoute,
+    mesh: Arc<Mutex<Option<Arc<MeshRuntime>>>>,
+}
+
+impl RealtimeMediaSender {
+    fn mesh(&self) -> Option<Arc<MeshRuntime>> {
+        self.mesh.lock().ok().and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
+    /// See [`OmniApp::send_realtime_media_packet`].
+    pub fn send(&self, payload: &[u8]) -> OmniResult<()> {
+        send_realtime_media_on(&self.route, self.mesh(), payload)
+    }
+
+    /// Whether the call's path to the peer answers right now: `Some(false)` when every path to it
+    /// is silent, `None` when there is no path or the route is not a 1:1 mesh one. What the media
+    /// engine is told as «network down / up» (docs/decisions/media-on-a-flaky-path.md). Touches no
+    /// storage, like the send path.
+    pub fn path_answering(&self) -> Option<bool> {
+        self.mesh()?.peer_path_answering(&self.route.mesh_node?)
+    }
+
+    pub fn dialog_key(&self) -> &str {
+        &self.route.dialog_key
+    }
+
+    /// The same path for the RTCP of one group sender's receivers: back to that sender only.
+    /// `None` when this is not a group call's path.
+    pub fn for_group_sender(&self, sender_tag: &[u8; 8]) -> Option<Self> {
+        let group_id = group_id_from_dialog_key(&self.route.dialog_key)?;
+        Some(Self {
+            route: RealtimeMediaRoute {
+                db_path: self.route.db_path.clone(),
+                dialog_key: format!("group:{group_id}{GROUP_FEEDBACK_KEY_MARK}{}", hex::encode(sender_tag)),
+                mesh_node: None,
+            },
+            mesh: Arc::clone(&self.mesh),
+        })
+    }
+
+    /// Our microphone's level for a group call's active-speaker forwarding (see
+    /// `note_own_group_audio_level`); nothing in a 1:1 call.
+    pub fn report_audio_level(&self, level: f32) {
+        if let Some(group_id) = group_id_from_dialog_key(&self.route.dialog_key) {
+            crate::app_group_calls::note_own_group_audio_level(&self.route.db_path, group_id, level);
+        }
+    }
+}
+
+fn send_realtime_media_on(route: &RealtimeMediaRoute, mesh: Option<Arc<MeshRuntime>>, payload: &[u8]) -> OmniResult<()> {
+    let dialog_key = route.dialog_key.as_str();
+    // Group call (G9): a `group:<id>` dialog routes into the peer-SFU media
+    // path (seal per-sender + fan-out to targets), NOT the 1:1 mesh/legacy
+    // path. Approval here is group membership + a live call, enforced inside
+    // send_group_media_batch (it drops if there's no active call).
+    if let Some(group_id) = group_id_from_dialog_key(dialog_key) {
+        return crate::app_group_calls::send_group_media_batch_on(&route.db_path, mesh, group_id, vec![payload.to_vec()]);
+    }
+    if let Some((group_id, sender_tag)) = group_feedback_from_dialog_key(dialog_key) {
+        return crate::app_group_calls::send_group_feedback_on(&route.db_path, mesh, group_id, &sender_tag, payload);
+    }
+    if !dialog_has_active_media_negotiation(&route.db_path, dialog_key) {
+        return Err(OmniError::InvalidInput(
+            "realtime media requires an active negotiation with an approved contact"
+                .to_string(),
+        ));
+    }
+    // Media rides the peer's verified mesh link; without one there is nowhere to send it.
+    let (Some(node), Some(runtime)) = (route.mesh_node, mesh) else {
+        return Err(OmniError::Transport(format!(
+            "no mesh link for realtime media in dialog '{dialog_key}'"
+        )));
+    };
+    if !runtime.has_link(&node) {
+        return Err(OmniError::Transport(format!(
+            "no mesh link for realtime media in dialog '{dialog_key}'"
+        )));
+    }
+    // End-to-end: sealed with the call's key, so a relay on the path carries ciphertext it can
+    // neither read nor alter (docs/decisions/call-media-e2e.md). No keys, no send.
+    omni_mesh_runtime::media_order::note_tx(payload);
+    let sealed = seal_direct_call_datagram(&route.db_path, dialog_key, payload)?;
+    runtime
+        .send_media(node, &sealed)
+        .map_err(|error| OmniError::Transport(format!("mesh media send failed: {error}")))?;
+    trace_media_datagram_out(dialog_key, "mesh", payload.len());
+    Ok(())
 }
 
 fn lock_realtime_media_negotiation_registry() -> OmniResult<
@@ -692,6 +803,11 @@ fn select_realtime_video_configuration(
         else {
             continue;
         };
+        // Why not a better codec, for the developer: the call shows only a setting's reason.
+        omni_app_trace_log(
+            "media/codec-choice",
+            &format!("sender={} codec={:?} why={}", sender.capabilities_id, choice.codec, choice.why),
+        );
         streams.push(RealtimeVideoStreamV1 {
             sender_capabilities_id: sender.capabilities_id.clone(),
             codec: choice.codec,
@@ -699,7 +815,7 @@ fn select_realtime_video_configuration(
             width,
             height,
             fps,
-            // The codec's efficiency, then the two ends' levels from Settings → Calls → «Битрейт».
+            // The codec's efficiency, then the two ends' levels from Settings → Calls → «Трафик видео».
             target_bitrate_bps: target_realtime_video_bitrate_bps(width, height, fps, sender.content) / 100
                 * omni_types::video_codec_bitrate_percent(choice.codec)
                 / 100
@@ -1138,33 +1254,38 @@ pub(crate) fn reselect_group_media(db_path: &str, dialog_key: &str) {
     }
 
     // Self-negotiate against a stand-in for "everybody else": it DECODES exactly the codec we send
-    // (it was picked because every watcher decodes it) and SENDS H.264 — the receiver every sender
-    // gets until its stream shows its own codec (receivers are built per sender from the RTP payload
-    // type). Standing in with our own passport, as before, broke a machine that decodes less than its
-    // watchers: the PC lost its whole send direction (live 2026-10-14). And `can_send_video`: any of
-    // them may own a camera. Standing in with our own flag made a camera-less member pick audio-only —
-    // it then could neither decode the others' video nor share its screen (live pass 2026-10-04,
+    // (it was picked because every watcher decodes it) and SENDS what we start each sender's receiver
+    // with, until their stream shows its own codec (receivers are built per sender from the RTP
+    // payload type): H.264, or what we do decode on a machine without it. With H.264 alone such a
+    // machine agreed on no incoming video and never built a receiver for anyone
+    // (docs/bugs/group-member-without-h264-saw-no-video.md). Standing in with our own passport, as
+    // before, broke a machine that decodes less than its watchers: the PC lost its whole send
+    // direction (live 2026-10-14). And `can_send_video`: any of them may own a camera. Standing in
+    // with our own flag made a camera-less member pick audio-only — it then could neither decode the
+    // others' video nor share its screen (live pass 2026-10-04,
     // docs/bugs/group-call-joiner-saw-no-video.md).
-    let side = |hardware: bool| omni_types::RealtimeVideoCodecSideV1 { hardware, max_width: 0, max_height: 0, max_fps: 0 };
+    let side = || omni_types::RealtimeVideoCodecSideV1 { hardware: true, max_width: 0, max_height: 0, max_fps: 0 };
+    let we_decode = |codec: omni_types::RealtimeVideoCodec| {
+        full.codecs.iter().any(|entry| entry.codec == codec && entry.decode.is_some())
+    };
+    let h264 = omni_types::RealtimeVideoCodec::H264;
     let mut others = full.clone();
     others.capabilities_id = format!("{}-others", full.capabilities_id);
     others.codec_ceiling = None;
-    others.codecs = vec![omni_types::RealtimeVideoCodecCapabilityV1 {
-        codec: chosen,
-        payload_type: omni_types::default_video_payload_type(chosen),
-        encode: (chosen == omni_types::RealtimeVideoCodec::H264).then(|| side(true)),
-        decode: Some(side(true)),
-        implementation: None,
-    }];
-    if chosen != omni_types::RealtimeVideoCodec::H264 {
-        others.codecs.push(omni_types::RealtimeVideoCodecCapabilityV1 {
-            codec: omni_types::RealtimeVideoCodec::H264,
-            payload_type: omni_types::default_video_payload_type(omni_types::RealtimeVideoCodec::H264),
-            encode: Some(side(true)),
-            decode: None,
-            implementation: None,
-        });
-    }
+    others.codecs = omni_types::ALL_VIDEO_CODECS
+        .into_iter()
+        .filter_map(|codec| {
+            let sends = if we_decode(h264) { codec == h264 } else { we_decode(codec) };
+            let decodes = codec == chosen;
+            (sends || decodes).then(|| omni_types::RealtimeVideoCodecCapabilityV1 {
+                codec,
+                payload_type: omni_types::default_video_payload_type(codec),
+                encode: sends.then(side),
+                decode: decodes.then(side),
+                implementation: None,
+            })
+        })
+        .collect();
     if let Some(video) = others.video.as_mut() {
         video.can_send_video = true;
     }
@@ -1173,6 +1294,21 @@ pub(crate) fn reselect_group_media(db_path: &str, dialog_key: &str) {
     negotiation.remote_capabilities = Some(others);
     negotiation.updated_at_unix_ms = now;
     refresh_realtime_media_selection(dialog_key, negotiation, now);
+    // The stand-in decodes one codec, so it cannot say why this one: the watchers can.
+    let shortfall = omni_types::group_video_codec_reason(&full, &watcher_refs, chosen, &shape);
+    omni_app_trace_log(
+        "media/codec-choice",
+        &format!("group={dialog_key} codec={chosen:?} why={}", shortfall.why),
+    );
+    if let Some(video) = negotiation.selected.as_mut().and_then(|selected| selected.video.as_mut()) {
+        for stream in &mut video.streams {
+            stream.reason = if stream.sender_capabilities_id == full.capabilities_id {
+                shortfall.note.clone()
+            } else {
+                String::new()
+            };
+        }
+    }
 }
 
 pub(crate) fn group_id_from_dialog_key(dialog_key: &str) -> Option<&str> {

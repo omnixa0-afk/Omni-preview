@@ -235,7 +235,12 @@ struct ConnectionState {
     remote_account_id: Option<String>,
     remote_prekey_bundle: Option<PrekeyBundleV1>,
     initiated_locally: bool,
+    /// Which link this is ([`DialogConnectionSnapshot::link`]).
+    link: u64,
 }
+
+/// Numbers links, across the whole process.
+static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct SharedState {
     transport_mode: TransportMode,
@@ -291,14 +296,6 @@ pub trait PeerCarrier: Send + Sync {
     /// so durable never preempts a live path. See docs/decisions/mesh-durable-delivery.md.
     fn hold_durable(&self, dialog_key: &str, envelope: &WireEnvelopeV1) -> bool;
 
-    /// Drop our cached mesh Link to the peer of `dialog_key` — the escalation for a PHANTOM link
-    /// (`has_link` reports it up, but the peer receives nothing because a mobile carrier killed the
-    /// UDP flow). While the phantom entry persists, live sends AND the durable reconcile both go into
-    /// the void, and the auto-connect/rendezvous re-dial skips (it thinks we're linked). Dropping it
-    /// forces a fresh dial, over which the durable-backstopped frame finally reconciles. Called only
-    /// after a message stays unconfirmed well past the durable backstop — a strong phantom signal.
-    /// Returns `true` if a link entry was actually dropped. See docs/decisions/delivery-reliability-model.md.
-    fn drop_phantom_link(&self, dialog_key: &str) -> bool;
 
     /// Attempt to open a BULK stream for `dialog_key` over the alternate carrier — the lane for
     /// attachment transfer. `NotConnected` (not an error) when there is no route, so the caller
@@ -346,6 +343,9 @@ pub struct DialogConnectionSnapshot {
     pub remote_account_id: Option<String>,
     pub remote_device_id: Option<String>,
     pub initiated_locally: bool,
+    /// The link's number. A peer that comes back gets a new one, also when nobody saw it go: what is
+    /// told once per link is remembered against this, not against having seen the link down.
+    pub link: u64,
 }
 
 fn lock_mutex_recover<'a, T>(mutex: &'a Mutex<T>, context: &str) -> MutexGuard<'a, T> {
@@ -415,6 +415,7 @@ fn dialog_connection_snapshot_from_connection(connection: &ConnectionState) -> D
             .as_ref()
             .map(|bundle| bundle.device.device_id.clone()),
         initiated_locally: connection.initiated_locally,
+        link: connection.link,
     }
 }
 

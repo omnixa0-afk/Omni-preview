@@ -127,6 +127,8 @@ public sealed class ScreenControlContractTests
         // The guard's hooks see every input; what SendInput puts in (ours, from any viewer) carries
         // the injected flag and must not count as local — or the sharer's machine would pause its
         // own remote control forever. One pixel right and back: the cursor ends where it was.
+        // Checked by the classification count, not by ShouldYield: a real mouse moved during the
+        // test is local input and would make ShouldYield true on its own.
         using var guard = new Omni.Windows.App.Features.Calls.LocalInputGuard();
         guard.Arm();
         Assert.True(guard.IsArmed);
@@ -135,8 +137,7 @@ public sealed class ScreenControlContractTests
         Input back = new() { Type = 0, Mouse = new MouseInput { Dx = -1, Flags = 0x0001 } };
         Assert.Equal(2u, SendInput(2, new[] { there, back }, System.Runtime.InteropServices.Marshal.SizeOf<Input>()));
         Thread.Sleep(300);
-        Assert.True(guard.EventsSeen > 0, "the hook saw the injected move");
-        Assert.False(guard.ShouldYield(Environment.TickCount64));
+        Assert.True(guard.InjectedEventsSeen >= 2, "both injected moves were seen and classified as injected");
 
         // Negative half: disarmed, the hooks are gone.
         guard.Disarm();
@@ -163,4 +164,13 @@ public sealed class ScreenControlContractTests
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    [Fact]
+    public void KeyInput_types_a_character_whatever_the_layout_and_presses_physical_keys_by_scan_code()
+    {
+        Assert.Equal(((ushort)0, (ushort)'ы', 0x0004u), ScreenControlInjector.KeyInput(0xE7, 'ы', false, down: true));
+        Assert.Equal(((ushort)0, (ushort)'ы', 0x0006u), ScreenControlInjector.KeyInput(0xE7, 'ы', false, down: false));
+        Assert.Equal(((ushort)0, (ushort)0x1E, 0x0008u), ScreenControlInjector.KeyInput(0x41, 0x1E, false, down: true));
+        Assert.Equal(((ushort)0x25, (ushort)0, 0x0003u), ScreenControlInjector.KeyInput(0x25, 0, true, down: false));
+    }
 }

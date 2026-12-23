@@ -53,6 +53,72 @@ internal sealed partial class RustBridge
         ThrowIfRustError(payload, operation);
     }
 
+    /// Clears a chat on this device up to a time (null: up to now); `forBoth` (a 1:1 chat) also asks the
+    /// other side to.
+    public void ClearChat(string dialogKey, long? upToUnixMs, bool forBoth)
+    {
+        const string operation = "chat_clear";
+        string payload = CallRaw(
+            () => NativeMethods.omni_chat_clear(
+                handle,
+                JsonSerializer.Serialize(
+                    new ChatClearRequest(dialogKey, forBoth, upToUnixMs),
+                    OmniJsonSerializerContext.Default.ChatClearRequest)),
+            operation);
+        ThrowIfRustError(payload, operation);
+    }
+
+    /// What [`DeleteChatFiles`] would take.
+    internal ChatFilesView GetChatFilesSummary(string dialogKey, long? upToUnixMs, long? atLeastBytes)
+        => CallJson(
+            () => NativeMethods.omni_chat_files_summary(
+                handle,
+                JsonSerializer.Serialize(
+                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes),
+                    OmniJsonSerializerContext.Default.ChatFilesRequest)),
+            OmniJsonSerializerContext.Default.ChatFilesView,
+            "chat_files_summary");
+
+    /// Deletes a chat's files kept here; the messages stay.
+    public void DeleteChatFiles(string dialogKey, long? upToUnixMs, long? atLeastBytes)
+    {
+        const string operation = "chat_files_delete";
+        string payload = CallRaw(
+            () => NativeMethods.omni_chat_files_delete(
+                handle,
+                JsonSerializer.Serialize(
+                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes),
+                    OmniJsonSerializerContext.Default.ChatFilesRequest)),
+            operation);
+        ThrowIfRustError(payload, operation);
+    }
+
+    /// What the storage screen shows.
+    internal StorageOverviewView GetStorageOverview()
+        => CallJson(
+            () => NativeMethods.omni_storage_overview(handle),
+            OmniJsonSerializerContext.Default.StorageOverviewView,
+            "storage_overview");
+
+    /// What [`SetRetention`] would delete right away.
+    internal RetentionPreviewView PreviewRetention(RetentionChange change)
+        => CallJson(
+            () => NativeMethods.omni_storage_retention_preview(
+                handle, JsonSerializer.Serialize(change, OmniJsonSerializerContext.Default.RetentionChange)),
+            OmniJsonSerializerContext.Default.RetentionPreviewView,
+            "storage_retention_preview");
+
+    /// Changes how long messages or received files are kept; what is past the new term goes at once.
+    internal void SetRetention(RetentionChange change)
+    {
+        const string operation = "storage_retention_set";
+        string payload = CallRaw(
+            () => NativeMethods.omni_storage_retention_set(
+                handle, JsonSerializer.Serialize(change, OmniJsonSerializerContext.Default.RetentionChange)),
+            operation);
+        ThrowIfRustError(payload, operation);
+    }
+
     /// Pins or unpins a message for its whole conversation.
     public void PinMessage(string messageId, bool pinned)
     {
@@ -121,6 +187,17 @@ internal sealed partial class RustBridge
             OmniJsonSerializerContext.Default.ChatMessageRecord,
             "send_attachment");
 
+    /// Several files at once: albums of up to 12, photos apart from files, the caption with the first.
+    public List<ChatMessageRecord> SendAttachments(string peerSelector, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
+        => CallJson(
+            () => NativeMethods.omni_chat_send_attachments(
+                handle,
+                JsonSerializer.Serialize(
+                    new SendAttachmentsRequest(peerSelector, body, new List<OutgoingFile>(files), "e2ee_media", replyTo),
+                    OmniJsonSerializerContext.Default.SendAttachmentsRequest)),
+            OmniJsonSerializerContext.Default.ListChatMessageRecord,
+            "send_attachments");
+
     public ChatMessageRecord RequestAttachmentDownload(string messageId, string savePath)
         => CallJson(
             () => NativeMethods.omni_chat_request_attachment_download(
@@ -130,6 +207,39 @@ internal sealed partial class RustBridge
                     OmniJsonSerializerContext.Default.AttachmentDownloadRequest)),
             OmniJsonSerializerContext.Default.ChatMessageRecord,
             "request_attachment_download");
+
+    public ChatMessageRecord PauseAttachmentDownload(string messageId)
+        => CallJson(
+            () => NativeMethods.omni_chat_pause_attachment_download(
+                handle,
+                JsonSerializer.Serialize(new MessageIdRequest(messageId), OmniJsonSerializerContext.Default.MessageIdRequest)),
+            OmniJsonSerializerContext.Default.ChatMessageRecord,
+            "pause_attachment_download");
+
+    /// A photo, voice or video message that is not here, to its place in the chat.
+    public ChatMessageRecord FetchShownAttachment(string messageId)
+        => CallJson(
+            () => NativeMethods.omni_chat_fetch_shown_attachment(
+                handle,
+                JsonSerializer.Serialize(new MessageIdRequest(messageId), OmniJsonSerializerContext.Default.MessageIdRequest)),
+            OmniJsonSerializerContext.Default.ChatMessageRecord,
+            "fetch_shown_attachment");
+
+    public ChatMessageRecord ResumeAttachmentDownload(string messageId)
+        => CallJson(
+            () => NativeMethods.omni_chat_resume_attachment_download(
+                handle,
+                JsonSerializer.Serialize(new MessageIdRequest(messageId), OmniJsonSerializerContext.Default.MessageIdRequest)),
+            OmniJsonSerializerContext.Default.ChatMessageRecord,
+            "resume_attachment_download");
+
+    public ChatMessageRecord CancelAttachmentDownload(string messageId)
+        => CallJson(
+            () => NativeMethods.omni_chat_cancel_attachment_download(
+                handle,
+                JsonSerializer.Serialize(new MessageIdRequest(messageId), OmniJsonSerializerContext.Default.MessageIdRequest)),
+            OmniJsonSerializerContext.Default.ChatMessageRecord,
+            "cancel_attachment_download");
 
     public ChatMessageRecord RevokeAttachmentAccess(string messageId)
         => CallJson(
@@ -208,6 +318,7 @@ internal sealed partial class RustBridge
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
             networkInventoryEventsSubscribed = true;
         }
+        NetworkMoves.Seed();
     }
 
     private void UnsubscribeNetworkInventoryEvents()
@@ -237,6 +348,7 @@ internal sealed partial class RustBridge
         {
             isNetworkInventoryDirty = true;
         }
+        NetworkMoves.Changed();
     }
 
     private static IReadOnlyList<NetworkInterfaceSnapshot> ReadCurrentNetworkInventory()

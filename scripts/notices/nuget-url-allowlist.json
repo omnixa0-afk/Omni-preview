@@ -1,0 +1,14 @@
+{
+  "comment": "NuGet packages that publish only a licenseUrl may pass only when listed here with checked-in license text under scripts/notices/. An entry: \"package.id.lower\": { \"reason\": \"...\", \"license\": \"...\", \"licenseFiles\": [\"licenses/Some.txt\"] }. Anything not listed fails the notices generation.",
+  "packages": {
+    "microsoft.windows.sdk.net.ref": {
+      "reason": "Package publishes only licenseUrl https://aka.ms/WinSDKLicenseURL; the CsWinRT runtime is MIT and the Windows SDK projection is covered by the license text fetched from that URL into licenses/Windows-SDK-license.txt.",
+      "license": "MIT (CsWinRT) / Microsoft Windows SDK license",
+      "licenseFiles": [
+        "licenses/MIT.txt",
+        "licenses/Windows-SDK-license.txt"
+      ],
+      "source": "Text fetched 2026-12-04 from https://aka.ms/WinSDKLicenseURL (EULAID WIN10SDK.RTM.AUG_2018_en-US), RTF converted to plain text by hand. When the Microsoft.Windows.SDK.NET.Ref version changes, re-fetch the URL and compare the EULAID and text."
+    }
+  }
+}

@@ -1,5 +1,5 @@
-//! TCP hole punch between two nodes behind NATs: one side listens on its door and keeps a pinhole
-//! open towards the other with low-TTL SYNs, the other connects from its door's port to the
+//! TCP hole punch between two nodes behind NATs: one side listens on its TCP listener and keeps a pinhole
+//! open towards the other with low-TTL SYNs, the other connects from its TCP listener's port to the
 //! listener's published address. Measured on a real pair: data flows only when exactly one side
 //! answers SYN-ACK, so there is no simultaneous open here. See docs/decisions/tcp-hole-punch.md.
 //!
@@ -7,8 +7,8 @@
 //! in it; the roles are computed the same way on both, without an exchange, and swap every epoch so
 //! that a pair whose NATs carry only one direction gets to try the other.
 //!
-//! A NAT may give the door's port the same external port for every destination and still hand out
-//! a NEW one once the port has been idle a while (stand 2026-11-09: the laptop's CGNAT moved the door
+//! A NAT may give the TCP listener's port the same external port for every destination and still hand out
+//! a NEW one once the port has been idle a while (stand 2026-11-09: the laptop's CGNAT moved the TCP listener
 //! from one port to another within four minutes). So the own address is asked again the moment a
 //! window opens and every 15 s while one runs — those queries and the window's own traffic keep the
 //! mapping alive meanwhile — and a window takes the peer's address from each fresh beacon, not only
@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use omni_net_primitives::tcp_punch::{
-    connect_from_door_port, send_pinhole_syn, tcp_stun_probe_from_port,
+    connect_from_tcp_listen_port, send_pinhole_syn, tcp_stun_probe_from_port,
 };
-use omni_network::{CarrierPreference, Network};
+use omni_network::{TransportPreference, Network};
 use parking_lot::Mutex;
 
 use crate::{register_link, LinkMap, MeshCallbacks, MeshLinkQuality, MeshNodeAddress};
@@ -51,7 +51,7 @@ const PUNCHED_HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
 /// Re-learn our punch address this often when no window runs (a NAT may remap).
 const REPROBE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// … and this often while a window runs: the address the peer is given must be the one the NAT uses
-/// now. It also keeps that address: a full connection from the door's port renews the mapping, which
+/// now. It also keeps that address: a full connection from the TCP listener's port renews the mapping, which
 /// the listener's low-TTL SYNs may not reach. Measured on a CGNAT line (2026-11-09): a TCP mapping
 /// idle 20 s kept its port, idle 40 s got a new one.
 const REPROBE_WHILE_PUNCHING: Duration = Duration::from_secs(15);
@@ -61,9 +61,9 @@ const STUN_QUERY_LIMIT: Duration = Duration::from_secs(4);
 /// Which side of the punch a node takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpPunchRole {
-    /// Listens on its door and sends pinhole SYNs to the peer.
+    /// Listens on its TCP listener and sends pinhole SYNs to the peer.
     Listener,
-    /// Connects from its door's port to the peer's punch address.
+    /// Connects from its TCP listener's port to the peer's punch address.
     Dialer,
 }
 
@@ -91,11 +91,11 @@ pub enum TcpPunchStart {
     Extended,
     /// Already linked directly: nothing to punch.
     AlreadyLinked,
-    /// No door listener this run.
-    NoDoor,
+    /// No TCP listener listener this run.
+    NoTcpListener,
     /// We have no punch address of our own (the peer could not reach us or be reached from it).
     NoOwnAddress,
-    /// Direct links are off (relay-only privacy, or QUIC-only carrier).
+    /// Direct links are off (relay-only privacy, or QUIC-only transport).
     NotAllowed,
 }
 
@@ -108,7 +108,7 @@ struct Window {
 /// The punch state of one mesh: our own punch address and the running windows.
 #[derive(Default)]
 pub(crate) struct TcpPunchState {
-    /// Our door's external TCP address, when two STUN servers agree on it.
+    /// Our TCP listener's external TCP address, when two STUN servers agree on it.
     pub(crate) own_address: Mutex<Option<SocketAddr>>,
     /// Peer → its running window.
     windows: Mutex<HashMap<MeshNodeAddress, Window>>,
@@ -118,6 +118,8 @@ pub(crate) struct TcpPunchState {
     published: Mutex<Option<SocketAddr>>,
     /// Own-address probes finished so far: lets a caller wait for the one a new window asked for.
     pub(crate) probes: std::sync::atomic::AtomicU64,
+    /// The manual network-adapter pin: punch sockets leave through the chosen adapter only.
+    pub(crate) egress: omni_net_primitives::egress_pin::EgressPin,
 }
 
 impl TcpPunchState {
@@ -140,7 +142,7 @@ impl TcpPunchState {
         self.windows.lock().get(peer).copied()
     }
 
-    fn close_window(&self, peer: &MeshNodeAddress) {
+    pub(crate) fn close_window(&self, peer: &MeshNodeAddress) {
         self.windows.lock().remove(peer);
     }
 
@@ -149,7 +151,7 @@ impl TcpPunchState {
     }
 
     /// The punch address to put in our beacons. A beacon whose content changed is posted to the
-    /// couriers at once, and behind a CGNAT the door's port changes every few minutes while it is idle
+    /// couriers at once, and behind a CGNAT the TCP listener's port changes every few minutes while it is idle
     /// (stand 2026-11-09: a new port after 40 s): handing out every fresh port would turn each
     /// rendezvous sweep of an unlinked contact into a publication. So the port follows the NAT only
     /// while a window runs — that is when the peer needs it, and the window asks again and republishes
@@ -218,9 +220,10 @@ impl Tally {
 pub(crate) struct TcpPunchWindow {
     pub(crate) network: Arc<Network>,
     pub(crate) links: LinkMap,
+    pub(crate) tasks: Arc<crate::dial::DialTasks>,
     pub(crate) callbacks: MeshCallbacks,
     pub(crate) state: Arc<TcpPunchState>,
-    pub(crate) door_port: u16,
+    pub(crate) tcp_listen_port: u16,
     pub(crate) local: MeshNodeAddress,
     pub(crate) peer: MeshNodeAddress,
 }
@@ -228,7 +231,7 @@ pub(crate) struct TcpPunchWindow {
 impl TcpPunchWindow {
     /// Run until the peer is linked directly or the window ends. Never blocks the caller: spawned.
     pub(crate) async fn run(self) {
-        let Self { network, links, callbacks, state, door_port, local, peer } = self;
+        let Self { network, links, callbacks, state, tasks, tcp_listen_port, local, peer } = self;
         let mut tally = Tally::default();
         let mut ttl_turn = 0usize;
         let mut last_role = None;
@@ -239,7 +242,7 @@ impl TcpPunchWindow {
             };
             let punch = window.punch;
             if last_punch != Some(punch) {
-                punch_trace(&format!("window peer={peer:?} punch={punch} door_port={door_port}"));
+                punch_trace(&format!("window peer={peer:?} punch={punch} tcp_listen_port={tcp_listen_port}"));
                 last_punch = Some(punch);
             }
             if linked_directly(&network, &links, &peer) {
@@ -247,7 +250,7 @@ impl TcpPunchWindow {
                 punch_trace(&format!("window peer={peer:?} ended: linked ({})", tally.describe()));
                 return;
             }
-            if Instant::now() >= window.until || network.carrier_preference() == CarrierPreference::Quic {
+            if Instant::now() >= window.until || network.transport_preference() == TransportPreference::Quic {
                 state.close_window(&peer);
                 punch_trace(&format!("window peer={peer:?} ended without a link ({})", tally.describe()));
                 return;
@@ -265,11 +268,11 @@ impl TcpPunchWindow {
                 TcpPunchRole::Listener => {
                     let ttl = PINHOLE_TTLS[ttl_turn % PINHOLE_TTLS.len()];
                     ttl_turn += 1;
-                    match send_pinhole_syn(door_port, punch, ttl, PINHOLE_HOLD).await {
+                    match send_pinhole_syn(tcp_listen_port, punch, ttl, PINHOLE_HOLD, &state.egress).await {
                         Ok(false) => tally.holes += 1,
                         // The peer's SYN met ours: a simultaneous open, over which this scheme's NATs
                         // carry no data (the measured rule). Dropped; the peer's next connect is
-                        // accepted by the door instead.
+                        // accepted by the TCP listener instead.
                         Ok(true) => punch_trace(&format!(
                             "window peer={peer:?} pinhole socket connected (simultaneous open) — closed"
                         )),
@@ -288,17 +291,17 @@ impl TcpPunchWindow {
                         continue;
                     }
                     tally.connects += 1;
-                    match connect_from_door_port(door_port, punch, DIAL_ATTEMPT).await {
+                    match connect_from_tcp_listen_port(tcp_listen_port, punch, DIAL_ATTEMPT, &state.egress).await {
                         Ok(stream) => {
                             tally.connected += 1;
                             punch_trace(&format!(
                                 "window peer={peer:?} TCP connected {} -> {punch}; QUIC handshake",
                                 stream.local_addr().map(|a| a.to_string()).unwrap_or_default()
                             ));
-                            let dial = network.dial_over_punched(peer, punch, stream, door_port);
+                            let dial = network.dial_over_punched(peer, punch, stream, tcp_listen_port);
                             match tokio::time::timeout(PUNCHED_HANDSHAKE_LIMIT, dial).await {
                                 Ok(Ok(link)) => {
-                                    register_link(link, &links, &callbacks, true);
+                                    register_link(link, &links, &callbacks, &tasks, true);
                                     state.close_window(&peer);
                                     punch_trace(&format!(
                                         "window peer={peer:?} LINKED over the punch ({})",
@@ -327,20 +330,20 @@ impl TcpPunchWindow {
     }
 }
 
-/// Keep `state.own_address` current: STUN over TCP from the door's port on a network change, at once
+/// Keep `state.own_address` current: STUN over TCP from the TCP listener's port on a network change, at once
 /// when a window opens, every [`REPROBE_WHILE_PUNCHING`] while one runs and every [`REPROBE_EVERY`]
 /// otherwise. Published only when two servers saw exactly the same public address — the NAT gives
-/// the door's port one mapping for every destination, so a peer can use it.
+/// the TCP listener's port one mapping for every destination, so a peer can use it.
 pub(crate) async fn keep_own_address(
     network: Arc<Network>,
     state: Arc<TcpPunchState>,
-    door_port: u16,
+    tcp_listen_port: u16,
     every: Duration,
 ) {
     let mut last_lan = None;
     let mut probed_at: Option<Instant> = None;
     loop {
-        if network.carrier_preference() == CarrierPreference::Quic {
+        if network.transport_preference() == TransportPreference::Quic {
             *state.own_address.lock() = None;
             probed_at = None;
         } else {
@@ -350,14 +353,14 @@ pub(crate) async fn keep_own_address(
                 last_lan = lan;
                 probed_at = Some(Instant::now());
                 let servers = resolve_tcp_stun_servers().await;
-                let probe = tcp_stun_probe_from_port(door_port, &servers, STUN_QUERY_LIMIT).await;
+                let probe = tcp_stun_probe_from_port(tcp_listen_port, &servers, STUN_QUERY_LIMIT, &state.egress).await;
                 let agreed = omni_net_primitives::stun::tcp_punch_consensus(&probe.answers)
                     .filter(|addr| omni_net_primitives::is_public_ip(addr.ip()));
                 let before = std::mem::replace(&mut *state.own_address.lock(), agreed);
                 state.probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if before != agreed || agreed.is_none() {
                     punch_trace(&format!(
-                        "own address door_port={door_port} servers={} asked={} answers={:?} -> {}",
+                        "own address tcp_listen_port={tcp_listen_port} servers={} asked={} answers={:?} -> {}",
                         servers.len(),
                         probe.asked,
                         probe.answers,
@@ -422,7 +425,7 @@ mod tests {
     }
 
     /// A second start for the same peer extends the running window instead of spawning another, and
-    /// re-aims it at the address of the fresh beacon (the peer's NAT moved its door).
+    /// re-aims it at the address of the fresh beacon (the peer's NAT moved its TCP listener).
     #[test]
     fn a_second_start_extends_and_reaims_the_window() {
         let state = TcpPunchState::default();

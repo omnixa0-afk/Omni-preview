@@ -8,9 +8,9 @@
 // owner moved away from.
 
 /// One account-level event, to one dialog, over the established session with the device behind it.
-/// Two devices of one account may be linked without ever having talked (nothing to copy yet), so
-/// there may be no session to carry it: for our own devices that starts one and the event goes on a
-/// later pass.
+/// Two devices may be linked with no session between them: they never talked (a contact's second
+/// computer, a new device of ours), or the one that was to replace a broken session was sent while
+/// there was no link, and lost. That starts one, and the event goes on a later pass.
 fn send_account_event_to_dialog(
     storage: &Storage,
     transport: &TransportManager,
@@ -20,22 +20,8 @@ fn send_account_event_to_dialog(
     kind: SecurityPayloadKind,
     waits: &str,
 ) -> OmniResult<()> {
-    if let (Some(account), Some(device_id)) = (
-        storage.get_local_account()?,
-        storage.remote_device_for_dialog(dialog_key)?,
-    ) {
-        let own_account_id = account.descriptor.account_id;
-        if remote_account_id == &own_account_id
-            && established_session_with_own_device(
-                storage,
-                transport,
-                &own_account_id,
-                &device_id,
-                dialog_key,
-                waits,
-            )?
-            .is_none()
-        {
+    if let Some(device_id) = storage.remote_device_for_dialog(dialog_key)? {
+        if established_session_with_device(storage, transport, remote_account_id, &device_id, dialog_key, waits)?.is_none() {
             return Err(OmniError::Transport(
                 "no established session with that device yet: its bootstrap is on the way".to_string(),
             ));
@@ -77,8 +63,7 @@ fn send_account_key_move_to_dialog(
 }
 
 /// Hand the move (without the key) to every device of every approved contact, once per live link
-/// (`told` remembers what went out; a dialog without a live link forgets it, so a new link tells
-/// again). Hearing it twice is harmless: a contact applies a version once and does not pass it on.
+/// (`told` remembers what went out on which link, so a new link tells again). Hearing it twice is harmless: a contact applies a version once and does not pass it on.
 /// Returns how many sends went out. `except_dialog` is the dialog the move came from.
 fn tell_contacts_about_key_move(
     storage: &Storage,
@@ -108,14 +93,9 @@ fn tell_contacts_about_key_move(
             if except_dialog == Some(device_dialog.dialog_key.as_str()) {
                 continue;
             }
-            let prefix = format!("{}|", device_dialog.dialog_key);
-            if transport
-                .connection_snapshot_for_dialog(&device_dialog.dialog_key)
-                .is_none()
-            {
-                told.retain(|key| !key.starts_with(&prefix));
+            let Some(prefix) = told_on_this_link(transport, told, &device_dialog.dialog_key) else {
                 continue;
-            }
+            };
             let key = format!("{prefix}{tag}");
             if told.contains(&key) {
                 continue;
@@ -274,6 +254,7 @@ impl OmniApp {
         password: Option<&str>,
     ) -> OmniResult<AccountKeyMoveSummary> {
         let _ = self.ensure_runtime_profile_active("move_account_to_new_working_key")?;
+        self.refuse_while_controlled_with_limited_access("moving the account to a new key")?;
         let _session_guard = lock_app_session_guard(&self.session_lock)?;
         let keep: Vec<DeviceId> = keep.iter().map(|id| DeviceId(id.trim().to_string())).collect();
         let (key_move, _seed) = self.storage.move_local_account_to_new_working_key(

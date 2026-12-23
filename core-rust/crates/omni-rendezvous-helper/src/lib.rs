@@ -563,17 +563,11 @@ pub fn run(args: Vec<String>) -> i32 {
     // configurable via `OMNI_RENDEZVOUS_PROVIDERS` (comma-separated URLs, addable like relays). The URL
     // SCHEME picks the courier: `http(s)://` = ntfy HTTP pub/sub, `ws(s)://` = a Nostr relay — two
     // DIFFERENT protocols by default, so one host going down can't take out the rendezvous plane.
-    let providers: Providers = Arc::new(
-        omni_rendezvous::parse_provider_urls(std::env::var("OMNI_RENDEZVOUS_PROVIDERS").ok())
-            .into_iter()
-            .filter_map(|entry| {
-                let (url, courier_use) = omni_rendezvous::parse_courier_entry(&entry);
-                // A courier a contact named reaches public addresses only (V-13).
-                let public_only = courier_use == omni_rendezvous::CourierUse::PairOnly;
-                channel_for_url(url, public_only).map(|channel| GatedProvider::for_entry(&entry, channel))
-            })
-            .collect(),
-    );
+    // Friend-exit (friend-proxy-by-consent.md, Phase D2): the profile goes out to the internet
+    // through a friend — the web couriers tunnel through the core's loopback entry given here.
+    let proxy = std::env::var("OMNI_RENDEZVOUS_PROXY").ok().and_then(|url| omni_rendezvous_providers::EgressProxy::parse(&url));
+    let entries = omni_rendezvous::parse_provider_urls(std::env::var("OMNI_RENDEZVOUS_PROVIDERS").ok());
+    let providers = providers_for_entries(&entries, proxy.as_ref());
 
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -589,24 +583,117 @@ pub fn run(args: Vec<String>) -> i32 {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| addr.clone());
     eprintln!("omni-rendezvous-helper listening on {bound}");
+    let token: Arc<str> = omni_rendezvous::helper_ipc::process_helper_token().into();
+    serve_listener(listener, CourierSet::shared(entries.join(","), providers), Arc::new(std::sync::RwLock::new(token)));
+    0
+}
+
+/// The couriers for `entries` (URLs with their use marks, `omni_rendezvous::courier_entry`); an entry
+/// no courier can serve here (Mainline without its engine) is left out.
+fn providers_for_entries(entries: &[String], proxy: Option<&omni_rendezvous_providers::EgressProxy>) -> Providers {
+    Arc::new(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let (url, courier_use) = omni_rendezvous::parse_courier_entry(entry);
+                // A courier a contact named reaches public addresses only (V-13).
+                let public_only = courier_use == omni_rendezvous::CourierUse::PairOnly;
+                channel_for_url(url, public_only, proxy).map(|channel| GatedProvider::for_entry(entry, channel))
+            })
+            .collect(),
+    )
+}
+
+/// The courier set this process serves, and the entries it was made from. A desktop helper gets it
+/// once, at start; the Android courier — a service the app binds, outliving the app process — gets the
+/// profile's set from the app over the channel (`couriers`), and again whenever it changes.
+struct CourierSet {
+    entries: String,
+    providers: Providers,
+}
+
+type SharedCourierSet = Arc<std::sync::RwLock<CourierSet>>;
+
+impl CourierSet {
+    fn shared(entries: String, providers: Providers) -> SharedCourierSet {
+        Arc::new(std::sync::RwLock::new(Self { entries, providers }))
+    }
+}
+
+/// `couriers <entry>,<entry>,…` (or `-` for none) — serve this set from now on, as given: what the user
+/// turned off stops at once, and an entry no courier serves here is left out. The same set keeps its
+/// couriers (and what they learned: quotas, pauses). Only the Android courier is sent it; it has no
+/// friend-exit proxy (a desktop helper gets its proxy and set at start).
+fn handle_couriers(entries: Option<&str>, set: &SharedCourierSet) -> String {
+    let Some(entries) = entries.filter(|entries| !entries.is_empty()) else {
+        return "ERR couriers: no entries".to_string();
+    };
+    if set.read().unwrap_or_else(|poison| poison.into_inner()).entries == entries {
+        return "OK same".to_string();
+    }
+    let list: Vec<String> = entries.split(',').map(str::trim).filter(|entry| !entry.is_empty() && *entry != "-").map(String::from).collect();
+    let providers = providers_for_entries(&list, None);
+    let count = providers.len();
+    *set.write().unwrap_or_else(|poison| poison.into_inner()) = CourierSet { entries: entries.to_string(), providers };
+    format!("OK {count}")
+}
+
+/// The token a client must prove. On Android the app process can restart while the courier
+/// process lives on; the new app process brings a new token, which replaces the old one here.
+type CurrentToken = Arc<std::sync::RwLock<Arc<str>>>;
+
+/// The Android courier listener of this process: its port and the token it accepts now.
+#[cfg(target_os = "android")]
+static ANDROID_COURIER: std::sync::Mutex<Option<(u16, CurrentToken)>> = std::sync::Mutex::new(None);
+
+/// Called only in the Android courier process. It starts with the built-in TLS providers; the app then
+/// gives it the profile's set (`couriers`), the same one a desktop helper is started with.
+#[cfg(target_os = "android")]
+pub fn start_android(token: &str) -> std::io::Result<u16> {
+    if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let mut running = ANDROID_COURIER.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some((port, current)) = running.as_ref() {
+        // One listener per courier process: a restarted app process gets the same port, and from
+        // now on only its token is accepted.
+        *current.write().unwrap_or_else(|poison| poison.into_inner()) = token.into();
+        return Ok(*port);
+    }
+    // The built-in set until the app sends the profile's own (`couriers`).
+    let entries: Vec<String> = omni_rendezvous::DEFAULT_RENDEZVOUS_PROVIDERS.iter()
+        .filter(|url| url.starts_with("wss://") || url.starts_with("https://"))
+        .map(|url| url.to_string())
+        .collect();
+    let set = CourierSet::shared(entries.join(","), providers_for_entries(&entries, None));
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let current: CurrentToken = Arc::new(std::sync::RwLock::new(token.into()));
+    let serving = Arc::clone(&current);
+    std::thread::Builder::new().name("omni-courier".into())
+        .spawn(move || serve_listener(listener, set, serving))?;
+    *running = Some((port, current));
+    Ok(port)
+}
+
+fn serve_listener(listener: TcpListener, providers: SharedCourierSet, current: CurrentToken) {
     let _ = helper_started();
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         // A place before a thread: connections that never prove the token are bounded (pass 20).
         let Some(slot) = omni_rendezvous::helper_ipc::reserve_auth_slot() else { continue };
         let providers = Arc::clone(&providers);
-        std::thread::spawn(move || serve(stream, &providers, slot));
+        let token = Arc::clone(&current.read().unwrap_or_else(|poison| poison.into_inner()));
+        std::thread::spawn(move || serve(stream, &providers, slot, &token));
     }
-    0
 }
 
-fn serve(stream: TcpStream, providers: &Providers, slot: omni_rendezvous::helper_ipc::AuthSlot) {
+fn serve(stream: TcpStream, set: &SharedCourierSet, slot: omni_rendezvous::helper_ipc::AuthSlot, token: &str) {
     let Ok(read_half) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
     let mut writer = stream;
     // Only a client holding the token the core gave us (V-21), within a few seconds (pass 20);
     // requests bounded (V-12).
-    let token = omni_rendezvous::helper_ipc::process_helper_token();
     if !omni_rendezvous::helper_ipc::accept_tcp_client(&writer, &mut reader, token, slot) {
         return;
     }
@@ -626,7 +713,13 @@ fn serve(stream: TcpStream, providers: &Providers, slot: omni_rendezvous::helper
             let _ = writeln!(writer, "OK bye");
             break;
         }
-        let response = handle_line(trimmed, providers);
+        let response = match trimmed.strip_prefix("couriers") {
+            Some(entries) if entries.is_empty() || entries.starts_with(' ') => handle_couriers(Some(entries.trim()), set),
+            _ => {
+                let providers = Arc::clone(&set.read().unwrap_or_else(|poison| poison.into_inner()).providers);
+                handle_line(trimmed, &providers)
+            }
+        };
         if writeln!(writer, "{response}").is_err() {
             break;
         }
@@ -1178,13 +1271,28 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 ///
 /// `public_only` (a courier a contact named): the web couriers connect to public addresses only and
 /// follow no redirect, whatever the name resolves to at the time (V-13).
-fn channel_for_url(url: &str, public_only: bool) -> Option<Box<dyn RendezvousChannel + Send + Sync>> {
+///
+/// `proxy` (friend-exit): the web couriers tunnel through it. The BT-DHT leg does not — it is UDP,
+/// and the friend lets out TLS to port 443 only.
+fn channel_for_url(
+    url: &str,
+    public_only: bool,
+    proxy: Option<&omni_rendezvous_providers::EgressProxy>,
+) -> Option<Box<dyn RendezvousChannel + Send + Sync>> {
     if url.starts_with("ws://") || url.starts_with("wss://") {
         let channel = NostrChannel::with_relay(url);
-        Some(Box::new(if public_only { channel.public_only() } else { channel }))
+        let channel = if public_only { channel.public_only() } else { channel };
+        Some(Box::new(match proxy {
+            Some(proxy) => channel.via_proxy(proxy.clone()),
+            None => channel,
+        }))
     } else if url.starts_with("http://") || url.starts_with("https://") {
         let channel = NtfyChannel::with_base(url);
-        Some(Box::new(if public_only { channel.public_only() } else { channel }))
+        let channel = if public_only { channel.public_only() } else { channel };
+        Some(Box::new(match proxy {
+            Some(proxy) => channel.via_proxy(proxy.clone()),
+            None => channel,
+        }))
     } else if url.starts_with("dht://") {
         // The Mainline engine runs in the separate `omni-dht-helper` process; its loopback endpoint
         // arrives via `OMNI_DHT_HELPER_ENDPOINT`. Without it we DON'T construct the courier — N-of-many
@@ -1211,11 +1319,40 @@ mod tests {
     // The provider-list parse + default set are tested at their single source of truth
     // (`omni_rendezvous::parse_provider_urls`); the helper only maps a URL to a courier.
 
+    // The Android courier starts with the built-in set and takes the profile's from the app: a new
+    // set replaces it, the same one keeps its couriers, one it cannot serve leaves it with none.
+    #[test]
+    fn the_courier_set_is_replaced_by_the_one_the_app_sends() {
+        let first = vec!["https://ntfy.sh".to_string()];
+        let set = CourierSet::shared(first.join(","), providers_for_entries(&first, None));
+        let kept = Arc::clone(&set.read().unwrap().providers);
+
+        assert_eq!(handle_couriers(Some("https://ntfy.sh"), &set), "OK same");
+        assert!(Arc::ptr_eq(&kept, &set.read().unwrap().providers));
+
+        let read_only = omni_rendezvous::courier_entry("wss://offchain.pub", omni_rendezvous::CourierUse::ReadOnly);
+        assert_eq!(handle_couriers(Some(&format!("https://ntfy.example,{read_only}")), &set), "OK 2");
+        let providers = Arc::clone(&set.read().unwrap().providers);
+        assert_eq!(providers.len(), 2);
+        assert!(providers[1].read_only && !providers[0].read_only);
+
+        assert!(handle_couriers(Some(""), &set).starts_with("ERR"));
+        assert!(Arc::ptr_eq(&providers, &set.read().unwrap().providers), "a malformed line changes nothing");
+
+        // What the user turned off stops: a set with nothing this process can serve is served as empty.
+        assert_eq!(handle_couriers(Some("dht://mainline,ftp://nope"), &set), "OK 0");
+        assert!(set.read().unwrap().providers.is_empty());
+        assert_eq!(handle_couriers(Some("-"), &set), "OK 0");
+    }
+
     #[test]
     fn url_scheme_picks_the_courier() {
-        assert!(channel_for_url("https://ntfy.sh", false).is_some());
-        assert!(channel_for_url("wss://offchain.pub", true).is_some());
-        assert!(channel_for_url("ftp://nope", false).is_none());
+        assert!(channel_for_url("https://ntfy.sh", false, None).is_some());
+        assert!(channel_for_url("wss://offchain.pub", true, None).is_some());
+        assert!(channel_for_url("ftp://nope", false, None).is_none());
+        let proxy = omni_rendezvous_providers::EgressProxy::parse("http://omni:x@127.0.0.1:1").unwrap();
+        assert!(channel_for_url("https://ntfy.sh", false, Some(&proxy)).is_some());
+        assert!(channel_for_url("wss://offchain.pub", true, Some(&proxy)).is_some());
     }
 
     /// A fake provider that counts its calls and either always succeeds or always errors — enough to

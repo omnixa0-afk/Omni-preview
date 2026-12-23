@@ -913,9 +913,9 @@ pub(super) fn advance(storage: &Storage, group: &GroupRecord, members: &[GroupMe
             }
             for version in taken.iter().rev().filter(|v| me.as_deref() != Some(v.author_account.as_str())) {
                 let line = if repo == super::tasks::TASKS_REPO {
-                    format!("{} · задачи: {}", version.author_name, version.message)
+                    omni_types::ui_text("{0} · задачи: {1}", &[&version.author_name, &version.message])
                 } else {
-                    format!("{} · {repo}: новая версия — «{}»", version.author_name, version.message)
+                    omni_types::ui_text("{0} · {1}: новая версия — «{2}»", &[&version.author_name, repo, &version.message])
                 };
                 super::say_in_feed(storage, &group.group_id, None, Some(repo), &line, current_unix_ms())?;
             }
@@ -982,7 +982,7 @@ pub(super) fn files_tick(db_path: &str, mesh: &Arc<MeshRuntime>, group: &GroupRe
     let nodes = linked_nodes(mesh, group, members);
     let (db, mesh, record, thread_key) = (db_path.to_string(), Arc::clone(mesh), record.clone(), key.clone());
     let spawned = std::thread::Builder::new().name("omni-workspace-files".to_string()).spawn(move || {
-        let open = |node: MeshNodeAddress| mesh.open_bulk_stream(node).map_err(|e| OmniError::Transport(format!("content stream to the member: {e}")));
+        let open = |node: MeshNodeAddress, tag: [u8; 4]| mesh.open_bulk_stream(node, tag).map_err(|e| OmniError::Transport(format!("content stream to the member: {e}"))).map(omni_mesh_runtime::OpenedBulkStream::into_stream);
         let outcome = (|| {
             let storage = Storage::open(&db)?;
             files_work(&storage, &record.group_id, &record.repo, &nodes, &open)
@@ -1441,9 +1441,9 @@ pub(crate) fn process_download(
             // The status outlives the dialog, so it names the file and where it went.
             let request: serde_json::Value = serde_json::from_str(&original_request).unwrap_or_default();
             let field = |name: &str| request.get(name).and_then(|s| s.as_str()).unwrap_or("").to_owned();
-            storage.set_workspace_file_local(&record.group_id, &record.repo, "download_status", &format!("Скачан {} → {}", field("path"), field("target")))?;
+            storage.set_workspace_file_local(&record.group_id, &record.repo, "download_status", &omni_types::ui_text("Скачан {0} → {1}", &[&field("path"), &field("target")]))?;
         }
-        Err(error) => storage.set_workspace_file_local(&record.group_id, &record.repo, "download_status", &format!("Ожидает загрузки: {error}"))?,
+        Err(error) => storage.set_workspace_file_local(&record.group_id, &record.repo, "download_status", &omni_types::ui_text("Ожидает загрузки: {0}", &[&error.to_string()]))?,
     }
     Ok(())
 }

@@ -19,16 +19,16 @@ public sealed partial class WorkspacesSectionControl
 
     private FrameworkElement ProjectRow(WorkspaceRepoState repo)
     {
-        (string Chip, string Tone)? state = !repo.Here ? ("Не здесь", "Neutral") : repo.Files ? FilesState(repo) : CodeState(repo);
+        (string Chip, string Tone)? state = !repo.Here ? (Loc.T("Не здесь"), "Neutral") : repo.Files ? FilesState(repo) : CodeState(repo);
         string last = repo.Files
-            ? repo.Main is null ? "Версий ещё нет." : (repo.Recent ?? new()).FirstOrDefault() is { } latest
-                ? $"в.{repo.Version} · «{Shorten(latest.Subject, 70)}» · {latest.Author} · {MainWindowPresentation.FormatMessageTime(latest.AtUnixMs)}"
-                : $"в.{repo.Version}"
+            ? repo.Main is null ? Loc.T("Версий ещё нет.") : (repo.Recent ?? new()).FirstOrDefault() is { } latest
+                ? Loc.F("в.{0} · «{1}» · {2} · {3}", repo.Version, Shorten(latest.Subject, 70), latest.Author, MainWindowPresentation.FormatMessageTime(latest.AtUnixMs))
+                : Loc.F("в.{0}", repo.Version)
             : repo.Main is { } main
                 ? $"main · «{Shorten(main.Subject, 70)}» · {main.Author} · {MainWindowPresentation.FormatMessageTime(main.AtUnixMs)}"
-                : "main ещё нет.";
-        string? extra = repo.Files && repo.Waiting.Count > 0 ? $"предложений: {repo.Waiting.Count}"
-            : !repo.Files && repo.Branches.Count > 0 ? $"веток: {repo.Branches.Count}" : null;
+                : Loc.T("main ещё нет.");
+        string? extra = repo.Files && repo.Waiting.Count > 0 ? Loc.F("предложений: {0}", repo.Waiting.Count)
+            : !repo.Files && repo.Branches.Count > 0 ? Loc.F("веток: {0}", repo.Branches.Count) : null;
 
         Grid body = new() { ColumnSpacing = 12 };
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -65,7 +65,7 @@ public sealed partial class WorkspacesSectionControl
         // The one thing a row asks for at once, inside it before the chevron: laid over the row, not put
         // in it (a button inside the row's button would press both); the text keeps clear of it.
         Button? urgent = !repo.Files && repo.Here && repo.WorkPath is not null && repo.MainBehind > 0
-            ? PlainButton("Забрать", false, () => _ = PullAsync(repo.Repo))
+            ? PlainButton(Loc.T("Забрать"), false, () => _ = PullAsync(repo.Repo))
             : null;
         if (urgent is null) return row;
         text.Margin = new Thickness(0, 0, 96, 0);
@@ -82,26 +82,26 @@ public sealed partial class WorkspacesSectionControl
     private static (string, string)? FilesState(WorkspaceRepoState repo)
     {
         WorkspaceFilesSync sync = repo.Sync ?? new WorkspaceFilesSync(new(), new(), 0, 0, null);
-        if (!string.IsNullOrEmpty(sync.Problem)) return ("Не обновляется", "Critical");
-        if (repo.Own is { State: "rejected" }) return ("Не принята", "Critical");
-        if (repo.Conflicts is { Count: > 0 }) return ("Расхождение", "Caution");
-        if (sync.WaitingChanged.Count > 0) return ("Пересечение", "Caution");
-        if (repo.ChangedCount > 0) return ($"Есть изменения · {repo.ChangedCount}", "Caution");
-        if (repo.Own is not null) return ("Ждёт принятия", "Accent");
-        if (sync.WaitingOpen.Count > 0) return ("Ждёт файла", "Caution");
-        if (repo.WorkPath is null) return ("Без папки", "Neutral");
-        if (sync.ContentMissingBytes > 0) return ("Не всё здесь", "Caution");
+        if (!string.IsNullOrEmpty(sync.Problem)) return (Loc.T("Не обновляется"), "Critical");
+        if (repo.Own is { State: "rejected" }) return (Loc.T("Не принята"), "Critical");
+        if (repo.Conflicts is { Count: > 0 }) return (Loc.T("Расхождение"), "Caution");
+        if (sync.WaitingChanged.Count > 0) return (Loc.T("Пересечение"), "Caution");
+        if (repo.ChangedCount > 0) return (Loc.F("Есть изменения · {0}", repo.ChangedCount), "Caution");
+        if (repo.Own is not null) return (Loc.T("Ждёт принятия"), "Accent");
+        if (sync.WaitingOpen.Count > 0) return (Loc.T("Ждёт файла"), "Caution");
+        if (repo.WorkPath is null) return (Loc.T("Без папки"), "Neutral");
+        if (sync.ContentMissingBytes > 0) return (Loc.T("Не всё здесь"), "Caution");
         if (repo.Main is null) return null;
-        return repo.FolderCurrent ? ("Актуально", "Success") : ("Обновляется", "Accent");
+        return repo.FolderCurrent ? (Loc.T("Актуально"), "Success") : (Loc.T("Обновляется"), "Accent");
     }
 
     private static (string, string)? CodeState(WorkspaceRepoState repo)
     {
-        if (repo.Forks.Count > 0) return ("main спорный", "Critical");
-        if (repo.WorkPath is not null && repo.MainBehind > 0) return ($"main отстаёт · {repo.MainBehind}", "Caution");
-        if (repo.Waiting.Count > 0) return ("Ждёт одобрения", "Accent");
-        if (repo.WorkPath is null) return ("Без папки", "Neutral");
-        return repo.Main is null ? null : ("Актуально", "Success");
+        if (repo.Forks.Count > 0) return (Loc.T("main спорный"), "Critical");
+        if (repo.WorkPath is not null && repo.MainBehind > 0) return (Loc.F("main отстаёт · {0}", repo.MainBehind), "Caution");
+        if (repo.Waiting.Count > 0) return (Loc.T("Ждёт одобрения"), "Accent");
+        if (repo.WorkPath is null) return (Loc.T("Без папки"), "Neutral");
+        return repo.Main is null ? null : (Loc.T("Актуально"), "Success");
     }
 
     /// A code project's page in the projects' place: its name (its buttons on the places' strip), then main,

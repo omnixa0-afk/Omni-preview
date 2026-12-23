@@ -64,40 +64,58 @@ fn mesh_connection_privacy_mode_set_impl(
     require_handle(handle)?.inner.set_connection_privacy_mode(mode)
 }
 
-fn mesh_carrier_policy_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+fn mesh_transport_policy_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
     // R1a connection-quality ladder (axis A): tcp / auto / quic.
     let result = (|| -> OmniResult<String> {
         Ok(require_handle(handle)?
             .inner
-            .carrier_policy()
+            .transport_policy()
             .as_db_value()
             .to_string())
     })();
     to_result_payload(result)
 }
 
-fn mesh_carrier_policy_set_impl(
+fn mesh_transport_policy_set_impl(
     handle: *mut OmniAppHandle,
     policy: *const c_char,
 ) -> OmniResult<()> {
-    let policy = parse_utf8_arg(policy, "carrier policy")?;
-    let policy = omni_types::CarrierPolicy::from_db_value(&policy)?;
-    require_handle(handle)?.inner.set_carrier_policy(policy)
+    let policy = parse_utf8_arg(policy, "transport policy")?;
+    let policy = omni_types::TransportPolicy::from_db_value(&policy)?;
+    require_handle(handle)?.inner.set_transport_policy(policy)
 }
 
-fn mesh_direct_tcp_port_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
-    // Fixed direct-TCP front-door port for a reliable relay-less inbound path. "0" = ephemeral/UPnP.
+fn mesh_tls_server_name_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+    // TLS server name (db-value): `standard` | `random` | `custom:<host>`.
+    let result = (|| -> OmniResult<String> {
+        Ok(require_handle(handle)?.inner.tls_server_name().to_db_value())
+    })();
+    to_result_payload(result)
+}
+
+fn mesh_tls_server_name_set_impl(handle: *mut OmniAppHandle, name: *const c_char) -> OmniResult<()> {
+    let name = parse_utf8_arg(name, "server name")?;
+    let name = omni_types::TlsServerName::from_db_value(&name)?;
+    require_handle(handle)?.inner.set_tls_server_name(name)
+}
+
+fn mesh_tcp_listen_port_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+    // Fixed direct-TCP listener port for a reliable relay-less inbound path. "0" = ephemeral/UPnP.
     let result = (|| -> OmniResult<String> {
         Ok(require_handle(handle)?
             .inner
-            .direct_tcp_bind_port()
+            .tcp_listen_port()
             .map(|p| p.to_string())
             .unwrap_or_else(|| "0".to_string()))
     })();
     to_result_payload(result)
 }
 
-fn mesh_direct_tcp_port_set_impl(
+fn mesh_tcp_listener_status_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+    to_result_payload(require_handle(handle).map(|app| app.inner.mesh_tcp_listener_status()))
+}
+
+fn mesh_tcp_listen_port_set_impl(
     handle: *mut OmniAppHandle,
     port: *const c_char,
 ) -> OmniResult<()> {
@@ -108,7 +126,7 @@ fn mesh_direct_tcp_port_set_impl(
     })?;
     require_handle(handle)?
         .inner
-        .set_direct_tcp_bind_port(Some(port_val))
+        .set_tcp_listen_port(Some(port_val))
 }
 
 fn mesh_generate_reach_token_impl(handle: *mut OmniAppHandle) -> *mut c_char {
@@ -309,4 +327,118 @@ fn network_node_relay_bundle_import_impl(
             .map(|count| count as i64)
     })();
     to_result_payload(result)
+}
+
+/// Android reports live interfaces on connectivity events. Never pin sockets
+/// from this list. Routing and the LAN candidate remain separate decisions.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn omni_android_adapters(json: *const c_char) -> i32 {
+    #[derive(serde::Deserialize)]
+    struct Interface {
+        name: String,
+        addresses: Vec<std::net::Ipv4Addr>,
+        hardware: bool,
+        gateway: bool,
+    }
+    catch_unwind(|| {
+        let Ok(text) = parse_utf8_arg(json, "interfaces") else { return 0 };
+        let Ok(list) = serde_json::from_str::<Vec<Interface>>(&text) else { return 0 };
+        let adapters = list.into_iter().map(|item| omni_app::NetworkAdapter {
+            id: item.name.clone(),
+            name: item.name,
+            description: String::new(),
+            // These are LAN hints only. No manual interface pin or metric is supplied.
+            index_v4: 0,
+            index_v6: 0,
+            up: true,
+            addresses: item.addresses.into_iter().map(std::net::IpAddr::V4).collect(),
+            hardware: item.hardware,
+            ipv4_gateway: item.gateway,
+            ipv4_metric: 0,
+        }).collect();
+        omni_net_primitives::adapters::replace_platform_adapters(adapters);
+        1
+    }).unwrap_or(0)
+}
+
+/// The device moved to another network: every running profile looks for its unlinked contacts now.
+/// The mesh keeps its socket, port and links (see `omni_app::network_moved`).
+#[no_mangle]
+pub extern "C" fn omni_mesh_network_moved() {
+    // Only a counter and a trace line: nothing to report back if it ever panicked.
+    let _ = catch_unwind(omni_app::network_moved);
+}
+
+/// The «Сетевой адаптер» picker: the choice, where it stands, and the adapters the system has now.
+#[derive(serde::Serialize)]
+struct NetworkAdaptersView {
+    /// `auto` or `adapter`.
+    choice: &'static str,
+    /// The chosen adapter's id and name (empty for `auto`).
+    choice_id: String,
+    choice_name: String,
+    /// `auto`, `active`, `missing`, `fixed` or `off` (no mesh).
+    status: &'static str,
+    /// The adapter name the status is about (`active` / `missing`).
+    status_name: String,
+    /// The IPv4 the mesh names as ours now (empty: none).
+    status_ipv4: String,
+    adapters: Vec<NetworkAdapterView>,
+}
+
+#[derive(serde::Serialize)]
+struct NetworkAdapterView {
+    id: String,
+    name: String,
+    description: String,
+    up: bool,
+    ipv4: String,
+}
+
+fn mesh_network_adapters_get_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+    let result = (|| -> OmniResult<NetworkAdaptersView> {
+        let app = &require_handle(handle)?.inner;
+        let (choice, choice_id, choice_name) = match app.network_adapter_choice() {
+            omni_app::AdapterChoice::Adapter { id, name } => ("adapter", id, name),
+            _ => ("auto", String::new(), String::new()),
+        };
+        let ip = |v4: Option<std::net::Ipv4Addr>| v4.map(|v4| v4.to_string()).unwrap_or_default();
+        let (status, status_name, status_ipv4) = match app.network_adapter_status() {
+            None => ("off", String::new(), String::new()),
+            Some(omni_app::AdapterStatus::Fixed) => ("fixed", String::new(), String::new()),
+            Some(omni_app::AdapterStatus::Auto { ipv4 }) => ("auto", String::new(), ip(ipv4)),
+            Some(omni_app::AdapterStatus::Active { name, ipv4 }) => ("active", name, ip(ipv4)),
+            Some(omni_app::AdapterStatus::Missing { name }) => ("missing", name, String::new()),
+        };
+        let adapters = app
+            .network_adapters()?
+            .into_iter()
+            .map(|adapter| NetworkAdapterView {
+                ipv4: ip(adapter.primary_ipv4()),
+                id: adapter.id,
+                name: adapter.name,
+                description: adapter.description,
+                up: adapter.up,
+            })
+            .collect();
+        Ok(NetworkAdaptersView { choice, choice_id, choice_name, status, status_name, status_ipv4, adapters })
+    })();
+    to_result_payload(result)
+}
+
+/// Empty `id` — «Авто»; otherwise only that adapter (`name` is shown while it is gone).
+fn mesh_network_adapter_set_impl(
+    handle: *mut OmniAppHandle,
+    id: *const c_char,
+    name: *const c_char,
+) -> OmniResult<()> {
+    let id = parse_utf8_arg(id, "adapter id")?;
+    let name = parse_utf8_arg(name, "adapter name")?;
+    let choice = if id.trim().is_empty() {
+        omni_app::AdapterChoice::Auto
+    } else {
+        omni_app::AdapterChoice::Adapter { id: id.trim().to_string(), name: name.trim().to_string() }
+    };
+    require_handle(handle)?.inner.set_network_adapter_choice(choice)
 }

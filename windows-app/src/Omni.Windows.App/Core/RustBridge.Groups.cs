@@ -71,6 +71,20 @@ internal sealed partial class RustBridge
         ThrowIfRustError(payload, operation);
     }
 
+    /// Several files at once: albums of up to 12, photos apart from files, the caption with the first.
+    public void SendGroupAttachments(string groupId, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
+    {
+        const string operation = "groups_send_attachments";
+        string payload = CallRaw(
+            () => NativeMethods.omni_groups_send_attachments(
+                handle,
+                JsonSerializer.Serialize(
+                    new SendGroupAttachmentsRequest(groupId, body, new List<OutgoingFile>(files), replyTo),
+                    OmniJsonSerializerContext.Default.SendGroupAttachmentsRequest)),
+            operation);
+        ThrowIfRustError(payload, operation);
+    }
+
     /// Invite contacts (their 1:1 dialog keys) — any member may.
     public void InviteToGroup(string groupId, IReadOnlyList<string> dialogKeys)
     {
@@ -253,31 +267,6 @@ internal sealed partial class RustBridge
         ThrowIfRustError(payload, operation);
     }
 
-    // Our microphone level (the capture's smoothed RMS) for the core's active-speaker gating: it rides
-    // our frames and ranks us at forwarders. Called on the group call's tick.
-    public void SetGroupCallAudioLevel(string groupId, float level)
-    {
-        const string operation = "groups_set_call_audio_level";
-        string payload = CallRaw(
-            () => NativeMethods.omni_groups_set_call_audio_level(
-                handle,
-                JsonSerializer.Serialize(
-                    new SetGroupCallAudioLevelRequest(groupId, level),
-                    OmniJsonSerializerContext.Default.SetGroupCallAudioLevelRequest)),
-            operation);
-        ThrowIfRustError(payload, operation);
-    }
-
-    public RealtimeMediaNegotiationSnapshot PublishGroupMediaCapabilities(RealtimeMediaCapabilities capabilities)
-        => CallJson(
-            () => NativeMethods.omni_groups_publish_media_capabilities(
-                handle,
-                JsonSerializer.Serialize(
-                    new PublishRealtimeMediaCapabilitiesRequest(capabilities),
-                    OmniJsonSerializerContext.Default.PublishRealtimeMediaCapabilitiesRequest)),
-            OmniJsonSerializerContext.Default.RealtimeMediaNegotiationSnapshot,
-            "groups_publish_media_capabilities");
-
     // --- request DTOs (match omni-ffi requests_groups.rs) ---
     internal sealed record CreateGroupRequest(
         [property: JsonPropertyName("name")] string Name);
@@ -300,6 +289,12 @@ internal sealed partial class RustBridge
         [property: JsonPropertyName("reply_to")] string? ReplyTo = null,
         [property: JsonPropertyName("as_voice")] bool AsVoice = false,
         [property: JsonPropertyName("as_video_note")] bool AsVideoNote = false);
+
+    internal sealed record SendGroupAttachmentsRequest(
+        [property: JsonPropertyName("group_id")] string GroupId,
+        [property: JsonPropertyName("body")] string Body,
+        [property: JsonPropertyName("files")] List<OutgoingFile> Files,
+        [property: JsonPropertyName("reply_to")] string? ReplyTo = null);
 
     internal sealed record InviteToGroupRequest(
         [property: JsonPropertyName("group_id")] string GroupId,
@@ -326,10 +321,6 @@ internal sealed partial class RustBridge
         [property: JsonPropertyName("group_id")] string GroupId,
         [property: JsonPropertyName("member_pub")] string MemberPub,
         [property: JsonPropertyName("admin")] bool Admin);
-
-    internal sealed record SetGroupCallAudioLevelRequest(
-        [property: JsonPropertyName("group_id")] string GroupId,
-        [property: JsonPropertyName("level")] float Level);
 
     internal sealed record SetGroupCallMediaStateRequest(
         [property: JsonPropertyName("group_id")] string GroupId,
@@ -358,7 +349,9 @@ internal sealed record GroupSummary(
     // Members' lines this device has not read.
     [property: JsonPropertyName("unread_count")] int UnreadCount = 0,
     // The group has git repositories (docs/decisions/omni-workspace-git.md).
-    [property: JsonPropertyName("is_workspace")] bool IsWorkspace = false);
+    [property: JsonPropertyName("is_workspace")] bool IsWorkspace = false,
+    // Its notifications are muted now (docs/decisions/notifications.md).
+    [property: JsonPropertyName("muted")] bool Muted = false);
 
 internal sealed record GroupCallNotice(
     [property: JsonPropertyName("group_id")] string GroupId,

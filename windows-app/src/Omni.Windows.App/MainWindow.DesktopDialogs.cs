@@ -11,6 +11,7 @@ public sealed partial class MainWindow
     private const int OfnPathMustExist = 0x00000800;
     private const int OfnFileMustExist = 0x00001000;
     private const int OfnExplorer = 0x00080000;
+    private const int OfnAllowMultiSelect = 0x00000200;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private sealed class OpenFileName
@@ -66,7 +67,7 @@ public sealed partial class MainWindow
         nint handle = WindowNative.GetWindowHandle(this);
         if (handle == IntPtr.Zero)
         {
-            throw new InvalidOperationException("Не удалось определить активное окно приложения.");
+            throw new InvalidOperationException(Loc.T("Не удалось определить активное окно приложения."));
         }
 
         return handle;
@@ -76,7 +77,7 @@ public sealed partial class MainWindow
     {
         if (filters.Count == 0)
         {
-            return "Все файлы (*.*)\0*.*\0\0";
+            return Loc.T("Все файлы (*.*)\0*.*\0\0");
         }
 
         StringBuilder builder = new();
@@ -102,7 +103,7 @@ public sealed partial class MainWindow
         string result = fileBuffer.TrimEnd('\0');
         if (string.IsNullOrWhiteSpace(result))
         {
-            throw new InvalidOperationException("Диалог выбора файла не вернул путь.");
+            throw new InvalidOperationException(Loc.T("Диалог выбора файла не вернул путь."));
         }
 
         return result;
@@ -130,7 +131,51 @@ public sealed partial class MainWindow
             : CommDlgExtendedError() == 0
                 ? null
                 : throw new InvalidOperationException(
-                    $"Диалог выбора файла завершился с кодом ошибки 0x{CommDlgExtendedError():X4}.");
+                    Loc.F("Диалог выбора файла завершился с кодом ошибки 0x{0:X4}.", CommDlgExtendedError()));
+    }
+
+    /// Several files at once (the attach button): the paths picked, empty when cancelled.
+    private IReadOnlyList<string> ShowDesktopOpenFilesDialog(
+        string title,
+        IReadOnlyList<DesktopFileDialogFilter> filters,
+        string? initialDirectory = null)
+    {
+        // Room for many long names: the dialog lists them all in this one buffer.
+        const int bufferChars = 1 << 16;
+        OpenFileName dialog = new()
+        {
+            lStructSize = Marshal.SizeOf<OpenFileName>(),
+            hwndOwner = GetRequiredWindowHandle(),
+            lpstrFilter = BuildDialogFilter(filters),
+            lpstrFile = new string('\0', bufferChars),
+            nMaxFile = bufferChars,
+            lpstrInitialDir = NormalizeInitialDirectory(initialDirectory),
+            lpstrTitle = title,
+            Flags = OfnExplorer | OfnHideReadOnly | OfnNoChangeDir | OfnPathMustExist | OfnFileMustExist | OfnAllowMultiSelect,
+        };
+
+        if (!GetOpenFileName(dialog))
+        {
+            return CommDlgExtendedError() == 0
+                ? Array.Empty<string>()
+                : throw new InvalidOperationException(
+                    Loc.F("Диалог выбора файла завершился с кодом ошибки 0x{0:X4}.", CommDlgExtendedError()));
+        }
+
+        return SplitMultiSelectResult(dialog.lpstrFile);
+    }
+
+    /// The multi-select answer: one full path, or the folder followed by the names, `\0` apart.
+    internal static IReadOnlyList<string> SplitMultiSelectResult(string buffer)
+    {
+        int end = buffer.IndexOf("\0\0", StringComparison.Ordinal);
+        string[] parts = (end < 0 ? buffer : buffer[..end]).Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length switch
+        {
+            0 => Array.Empty<string>(),
+            1 => parts,
+            _ => parts.Skip(1).Select(name => Path.Combine(parts[0], name)).ToArray(),
+        };
     }
 
     private string? ShowDesktopSaveFileDialog(
@@ -161,6 +206,6 @@ public sealed partial class MainWindow
             : CommDlgExtendedError() == 0
                 ? null
                 : throw new InvalidOperationException(
-                    $"Диалог сохранения файла завершился с кодом ошибки 0x{CommDlgExtendedError():X4}.");
+                    Loc.F("Диалог сохранения файла завершился с кодом ошибки 0x{0:X4}.", CommDlgExtendedError()));
     }
 }

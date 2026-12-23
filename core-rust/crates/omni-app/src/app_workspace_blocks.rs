@@ -138,11 +138,11 @@ pub(crate) fn remove_list(published: &Path, oid: &str) {
     let _ = std::fs::remove_file(list_path(published, oid));
 }
 
-/// After the magic: one length byte, `<group_id>:<repo>`, the object id (64 bytes), the op, and for a
-/// run its offset and length (u64 LE each). The answer: one byte (0 — here, 1 — not here); for the
-/// list its length (u32 LE) and bytes, for a run exactly its bytes.
+/// One length byte, `<group_id>:<repo>`, the object id (64 bytes), the op, and for a run its offset
+/// and length (u64 LE each). The answer: one byte (0 — here, 1 — not here); for the list its length
+/// (u32 LE) and bytes, for a run exactly its bytes. The service tag `OBLK` is written by the mesh.
 fn encode_blocks_request(group_id: &str, repo: &str, oid: &str, op: u8, offset: u64, len: u64) -> Vec<u8> {
-    let mut request = encode_request(BLOCKS_MAGIC, group_id, repo);
+    let mut request = encode_request(group_id, repo);
     request.extend_from_slice(oid.as_bytes());
     request.push(op);
     request.extend_from_slice(&offset.to_le_bytes());
@@ -369,7 +369,7 @@ pub(crate) fn fetch_by_blocks(
 /// The block list of `oid` from `node`, if it has the object and speaks blocks.
 fn ask_list(group_id: &str, repo: &str, oid: &str, size: u64, node: MeshNodeAddress, open: &OpenStream) -> Option<BlockList> {
     let rt = runtime().ok()?;
-    let BulkStream { mut send, mut recv } = open(node).ok()?;
+    let BulkStream { mut send, mut recv } = open(node, BLOCKS_MAGIC).ok()?;
     let bytes = rt
         .block_on(async {
             send.write_all(&encode_blocks_request(group_id, repo, oid, OP_LIST, 0, 0)).await?;
@@ -457,7 +457,7 @@ fn fetch_run(
 ) -> Result<u64, (Option<(usize, usize)>, OmniError)> {
     let whole = Some((start, end));
     let rt = runtime().map_err(|e| (whole, e))?;
-    let BulkStream { mut send, mut recv } = open(node).map_err(|e| (whole, e))?;
+    let BulkStream { mut send, mut recv } = open(node, BLOCKS_MAGIC).map_err(|e| (whole, e))?;
     let (offset, _) = list.span(start);
     let (last, last_len) = list.span(end - 1);
     let len = last + last_len - offset;
@@ -499,17 +499,15 @@ mod tests {
 
     /// Holders by node: each serves the objects named by id in its folder, as `serve_blocks_stream`
     /// does past its gate, and counts the runs it gave.
-    fn holders(dirs: Vec<(MeshNodeAddress, PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>) -> impl Fn(MeshNodeAddress) -> OmniResult<BulkStream> + Sync {
-        move |node| {
+    fn holders(dirs: Vec<(MeshNodeAddress, PathBuf, std::sync::Arc<std::sync::atomic::AtomicUsize>)>) -> impl Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<BulkStream> + Sync {
+        move |node, _tag| {
             let (_, dir, runs) = dirs.iter().find(|(n, _, _)| *n == node).cloned().expect("a known node");
             let (a, b) = tokio::io::duplex(1 << 20);
             let (a_recv, a_send) = tokio::io::split(a);
-            let (mut b_recv, b_send) = tokio::io::split(b);
+            let (b_recv, b_send) = tokio::io::split(b);
             std::thread::spawn(move || {
                 let rt = runtime().unwrap();
-                let mut magic = [0_u8; 4];
-                rt.block_on(b_recv.read_exact(&mut magic)).unwrap();
-                assert_eq!(magic, BLOCKS_MAGIC);
+                let mut b_recv = b_recv;
                 let request = read_blocks_request(&mut b_recv, &rt).unwrap();
                 if request.op == OP_RANGE {
                     runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

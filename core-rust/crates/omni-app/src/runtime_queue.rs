@@ -1,7 +1,7 @@
 const CONTACT_PRESENCE_RECENTLY_AFTER_MS: i64 = 40_000;
 const CONTACT_PRESENCE_OFFLINE_AFTER_MS: i64 = 90_000;
 const CONTACT_PRESENCE_SKIP_WHEN_RECENT_ACTIVITY_MS: i64 = 10_000;
-/// Пол по частоте проб, когда мы НЕ ЗНАЕМ, слышат ли нас. Такт очереди 250 мс, так что без пола
+/// Пол по частоте проб, когда мы НЕ ЗНАЕМ, слышат ли нас. Такт очереди — 1 с, так что без пола
 /// «пробуй, пока не знаешь» превратилось бы в поток. Совпадает с тактом keepalive'а открытого
 /// диалога — быстрее пробовать нечего, круг всё равно длится десятки миллисекунд.
 const CONTACT_PRESENCE_PROBE_MIN_INTERVAL_MS: i64 = OPEN_CHAT_KEEPALIVE_INTERVAL_MS;
@@ -39,7 +39,7 @@ struct QueueWorkerState {
     // "dialog|device" of the revocations already handed to a contact's device on its current link.
     revocations_told_to_contacts: std::collections::HashSet<String>,
     // Per dialog of a device we talk to: the courier set we told it on its current link.
-    courier_sets_told: std::collections::HashMap<String, u64>,
+    courier_sets_told: std::collections::HashMap<String, (u64, u64)>,
     // The live links and our courier generation at the last courier pass: a new link or a changed
     // set is told at once, not at the next reconcile.
     courier_pass_key: u64,
@@ -53,6 +53,8 @@ struct QueueWorkerState {
     own_devices_ready: std::collections::HashSet<String>,
     // `RECONCILE_REQUESTS` at the last pass this worker made for a request.
     reconcile_requests_seen: u64,
+    // Deletions, clears, pins and reactions the other side has not said it took.
+    action_retries: crate::app_message_actions::ActionRetries,
     // Downloads that were requested and have not moved a byte since, keyed by message_id.
     stalled_downloads: std::collections::HashMap<String, StalledDownloadWatch>,
 }
@@ -77,11 +79,15 @@ fn run_queue_worker(
     // keeps failing — and used to do so in silence. Said once per change.
     let mut last_tick_error: Option<String> = None;
     loop {
-        match stop_rx.recv_timeout(QUEUE_WORKER_POLL_INTERVAL) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
+        match stop_rx.recv_timeout(maintenance::interval(QUEUE_WORKER_POLL_INTERVAL, 5)) {
+            Err(RecvTimeoutError::Disconnected) => return,
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
         }
 
+        if maintenance::background() && (call_occupies_link_for_profile(&db_path)
+            || app_group_calls::group_call_in_progress(&db_path).is_some()) {
+            maintenance::interactive();
+        }
         crate::tick_cost::begin();
         let error = process_queue_tick(&storage, &transport, &session_lock, &mut worker_state)
             .err()
@@ -201,6 +207,10 @@ fn process_queue_tick(
             now,
         )?;
         crate::tick_cost::mark("stalled-downloads");
+        if let Err(error) = crate::app_message_actions::resend_unsent_chat_actions(storage, transport, &mut worker_state.action_retries, now) {
+            omni_app_trace_log("chat/action", &format!("sending again failed: {error}"));
+        }
+        crate::tick_cost::mark("chat-actions");
 
         if matches!(
             snapshot.state,
@@ -401,6 +411,9 @@ fn process_pending_for_dialog_due_by(
     }
 
     // One message that cannot be attempted (a storage error) must not hold back the ones behind it.
+    if !pending.is_empty() {
+        maintenance::pending();
+    }
     for item in pending {
         if let Err(error) = attempt_send_existing_message(storage, transport, &item.message_id) {
             omni_app_trace_log(
@@ -686,17 +699,6 @@ fn process_contact_presence_tick(
         return Ok(());
     };
 
-    // ИЗМЕРЕНИЕ. Отметить состояние — да. Рвать связь — нет: раньше здесь стоял
-    // `transport.disconnect()`, который к тому же бил по АКТИВНОМУ соединению, а не обязательно по
-    // тому контакту, чей presence протух. Ошибка измерения немедленно наносила ущерб, ущерб менял
-    // измерение — петля, из которой и рождался флаппинг.
-    // См. docs/decisions/reachability-belongs-to-the-session.md, риск 1.
-    // ВОССТАНОВЛЕНИЕ висит на ДОКАЗАТЕЛЬСТВЕ, а не на состоянии presence. Сначала оно стояло под
-    // переходом в offline — и оказалось почти недостижимым: «активность» освежается входящим
-    // трафиком, поэтому пир, который нас не слышит, но сам шлёт, держал бы нас «в сети» вечно. Та
-    // же подмена, что и в остальных находках этих суток, только этажом выше.
-    maybe_recover_dead_outbound_leg(transport, &db_path, dialog_key, now_unix_ms);
-
     if contact_should_transition_offline(&contact, now_unix_ms) {
         storage.record_contact_presence_offline(&contact.contact_id, now_unix_ms)?;
         return Ok(());
@@ -707,7 +709,7 @@ fn process_contact_presence_tick(
     // сторона переставала пробовать вовсе: замер 2026-08-13 (75 с живого линка) — 8 проб у одной
     // ноды и НОЛЬ у другой, то есть у второй не появлялось доказательств о собственном плече.
     // Устаревшее подтверждение перебивает и срок, и пропуск по активности; пол по частоте держит
-    // `presence_last_sent_at`, иначе такт очереди (250 мс) превратил бы это в поток проб.
+    // `presence_last_sent_at`, иначе такт очереди (1 с) превратил бы это в поток проб.
     let last_activity_at_unix_ms = contact.presence_last_activity_at_unix_ms.unwrap_or_default();
     let last_sent_at_unix_ms = contact.presence_last_sent_at_unix_ms.unwrap_or_default();
     //
@@ -746,33 +748,6 @@ fn process_contact_presence_tick(
     Ok(())
 }
 
-/// ВОССТАНОВЛЕНИЕ — отдельное именованное решение, а не побочный эффект измерения.
-///
-/// Срабатывает только по доказательству (наши пробы не отвечены дольше порога), бьёт ТОЧНО в путь к
-/// этому пиру и не чаще, чем раз в окно проб. Сброс фантомного линка заставляет передозвониться:
-/// пока мёртвая-но-зарегистрированная запись жива, и живая отправка, и durable-сверка льются в
-/// пустоту, а рандеву не дозванивается, считая, что мы уже слинкованы. Тот же механизм уже
-/// применяет очередь отправки (`DROP_PHANTOM_LINK_AFTER_ATTEMPTS`) — здесь он получает второй
-/// вход, для случая, когда очереди нет, а диалог всё равно надо чинить.
-fn maybe_recover_dead_outbound_leg(
-    transport: &TransportManager,
-    db_path: &str,
-    dialog_key: &str,
-    now_unix_ms: i64,
-) {
-    if !session_outbound_leg_is_proven_dead(db_path, dialog_key, now_unix_ms) {
-        return;
-    }
-    if !allow_session_recovery_attempt(db_path, dialog_key, now_unix_ms) {
-        return;
-    }
-    let dropped = transport.drop_phantom_mesh_link_for_dialog_key(dialog_key);
-    omni_app_trace_log(
-        "presence/recovery",
-        &format!("dialog_key={dialog_key} action=drop_phantom_link dropped={dropped}"),
-    );
-}
-
 fn maintain_open_chat_session_leases(
     storage: &Storage,
     transport: &TransportManager,
@@ -801,7 +776,7 @@ fn maintain_open_chat_session_leases(
         }
     }
     // No link for an open chat: nothing to do here. The mesh autoconnect worker keeps EVERY approved
-    // contact dialed (LAN, punch, door, relay, rendezvous). This used to fall back to a direct QUIC
+    // contact dialed (LAN, punch, TCP listener, relay, rendezvous). This used to fall back to a direct QUIC
     // `connect` by IP hints on the pre-mesh transport, whose listener no longer runs — a dial
     // to nowhere every few seconds. docs/decisions/no-friend-tier.md (part 2).
     Ok(())
@@ -844,13 +819,7 @@ fn process_keepalive_for_dialog_connection(
     }
     let last_activity_at_unix_ms = contact.presence_last_activity_at_unix_ms.unwrap_or_default();
     if last_sent_at_unix_ms > last_activity_at_unix_ms {
-        // Промах — это ИЗМЕРЕНИЕ. Раньше он же рвал диалог (`disconnect_dialog`), то есть тишина
-        // сама себя подтверждала: рвём → нечему отвечать → снова тишина. Теперь снос отдан
-        // отдельному решению, которое требует доказательства и бьёт точно в путь.
         storage.record_contact_presence_miss(&contact.contact_id, now_unix_ms)?;
-        if contact_should_transition_recently(&contact, now_unix_ms) {
-            maybe_recover_dead_outbound_leg(transport, db_path, dialog_key, now_unix_ms);
-        }
     }
 
     if connection.remote_account_id.is_none() || connection.remote_device_id.is_none() {
@@ -1048,6 +1017,37 @@ mod stalled_download_tests {
 
 #[cfg(test)]
 mod runtime_queue_unit_tests {
+    /// A revived link moves a retrying message off its backoff and resends a sent one that got no
+    /// receipt; it leaves delivered, in-flight and just-sent messages alone.
+    #[test]
+    fn a_revived_link_moves_only_what_waits_needlessly() {
+        use super::{waits_past_revival, REVIVAL_RESEND_AFTER_MS};
+        use omni_types::{MessageStatus, OutboundQueueRecord};
+        let now = 1_000_000;
+        let item = |status, next: Option<i64>, last: Option<i64>, delivered: Option<i64>| OutboundQueueRecord {
+            message_id: "m".into(),
+            dialog_key: "d".into(),
+            status,
+            attempt_count: 4,
+            next_attempt_unix_ms: next,
+            last_attempt_unix_ms: last,
+            last_failure_kind: None,
+            last_failure_message: None,
+            remote_delivered_at_unix_ms: delivered,
+            created_at_unix_ms: 0,
+            updated_at_unix_ms: 0,
+        };
+        assert!(waits_past_revival(&item(MessageStatus::Retrying, Some(now + 30_000), None, None), now));
+        assert!(!waits_past_revival(&item(MessageStatus::Retrying, Some(now), None, None), now), "already due");
+        assert!(waits_past_revival(&item(MessageStatus::Sent, None, Some(now - 5_000), None), now));
+        assert!(
+            !waits_past_revival(&item(MessageStatus::Sent, None, Some(now - REVIVAL_RESEND_AFTER_MS + 1), None), now),
+            "just sent: its receipt may still come over the path that is back"
+        );
+        assert!(!waits_past_revival(&item(MessageStatus::Sent, None, Some(now - 5_000), Some(now - 1)), now), "delivered");
+        assert!(!waits_past_revival(&item(MessageStatus::Sending, None, Some(now - 5_000), None), now), "in flight");
+    }
+
     use super::*;
 
     fn sent_queue_item(dialog_key: &str) -> omni_types::OutboundQueueRecord {
@@ -1209,6 +1209,56 @@ fn promote_overdue_sent_messages(
     })
 }
 
+/// Make a dialog's waiting messages due now: its link answers again after silence. A retrying
+/// message waits no longer for its backoff; a sent one that has no receipt yet, sent at least
+/// `REVIVAL_RESEND_AFTER_MS` ago (into the silent path, most likely), goes again now instead of
+/// after the receipt wait. A message being sent right now is left alone. Returns how many moved.
+fn bring_queue_forward(storage: &Storage, dialog_key: &str, now: i64) -> OmniResult<usize> {
+    let moved: Vec<_> = storage
+        .outbound_queue_snapshot()?
+        .items
+        .into_iter()
+        .filter(|item| item.dialog_key == dialog_key && waits_past_revival(item, now))
+        .collect();
+    if moved.is_empty() {
+        return Ok(0);
+    }
+    storage.with_immediate_transaction("bring_queue_forward", |storage| {
+        for item in &moved {
+            let (kind, reason) = match (item.status, item.last_failure_kind) {
+                (MessageStatus::Retrying, Some(kind)) => {
+                    (kind, item.last_failure_message.clone().unwrap_or_default())
+                }
+                _ => (
+                    QueueFailureKind::AckTimeout,
+                    "the link answers again; sending at once".to_string(),
+                ),
+            };
+            storage.mark_queue_retry(&item.message_id, kind, &reason, now, now)?;
+        }
+        Ok(())
+    })?;
+    Ok(moved.len())
+}
+
+/// A sent message younger than this may still get its receipt over the path that just came back.
+const REVIVAL_RESEND_AFTER_MS: i64 = 1_000;
+
+/// Does this message wait for something a revived link makes needless? Pure + unit-tested.
+fn waits_past_revival(item: &omni_types::OutboundQueueRecord, now: i64) -> bool {
+    if item.remote_delivered_at_unix_ms.is_some() {
+        return false;
+    }
+    match item.status {
+        MessageStatus::Retrying => item.next_attempt_unix_ms.is_some_and(|next| next > now),
+        MessageStatus::Sent => item
+            .last_attempt_unix_ms
+            .unwrap_or(item.updated_at_unix_ms)
+            <= now - REVIVAL_RESEND_AFTER_MS,
+        _ => false,
+    }
+}
+
 fn attempt_send_existing_message(
     storage: &Storage,
     transport: &TransportManager,
@@ -1292,30 +1342,6 @@ fn attempt_send_existing_message(
             let updated_at = current_unix_ms();
             let _ = storage.mark_queue_attempt_started(message_id, updated_at)?;
             let attempt_count = storage.queue_attempt_count_for_message(message_id)?;
-            // Phantom-link escalation from the DEFER path. The keepalive-wait gate in
-            // `send_existing_message` holds the message here (before the real send) while the
-            // open lease has a live carrier snapshot but no confirmed keepalive round-trip. On an
-            // asymmetric link (mobile UDP flow killed one-way) that keepalive can NEVER confirm, so
-            // the message would defer forever and never reach the send-path phantom-drop. The
-            // attempt counter still advances one-per-tick across both paths, so dropping the
-            // dead-but-registered Link exactly once at the same threshold clears the phantom
-            // carrier snapshot: the next tick no longer defers (no snapshot ⇒ gate falls through to
-            // the real send + durable backstop), and the auto-connect / rendezvous re-dial rebuilds
-            // a FRESH path over which the durable-held frame reconciles. See
-            // docs/decisions/delivery-reliability-model.md.
-            if attempt_count == DROP_PHANTOM_LINK_AFTER_ATTEMPTS {
-                let existing = storage.get_message(message_id)?;
-                let dropped =
-                    transport.drop_phantom_mesh_link_for_dialog_key(&existing.dialog_key);
-                omni_app_trace_log(
-                    "queue/phantom_drop",
-                    &format!(
-                        "message={message_id} dialog_key={} attempts={attempt_count} \
-                         dropped={dropped} path=deferred_keepalive",
-                        existing.dialog_key
-                    ),
-                );
-            }
             storage.mark_queue_retry(
                 message_id,
                 QueueFailureKind::NoActiveSession,
@@ -1348,29 +1374,47 @@ fn attempt_send_attachment_download_request(
     transport: &TransportManager,
     message_id: &str,
 ) -> OmniResult<AttachmentRuntimeInfo> {
+    attempt_send_attachment_download_request_from(storage, transport, message_id, None)
+}
+
+/// As above, and where the file is being played from: a transfer already running goes on from there
+/// (docs/decisions/media-messages.md §7).
+pub(crate) fn attempt_send_attachment_download_request_from(
+    storage: &Storage,
+    transport: &TransportManager,
+    message_id: &str,
+    play_from_bytes: Option<i64>,
+) -> OmniResult<AttachmentRuntimeInfo> {
     let requested_at_unix_ms = current_unix_ms();
     let runtime = storage
         .get_attachment_runtime_info(message_id)?
         .ok_or_else(|| OmniError::Storage(format!("attachment '{}' was not found", message_id)))?;
+    if !runtime.attachment.state.is_active_download() || runtime.dialog_key.starts_with("group:") {
+        return Ok(runtime);
+    }
     settle_live_attachment_receive_writer(storage, &runtime);
     let (runtime, resume_offset_bytes) =
         storage.attachment_download_resume(&runtime.attachment.message_id, requested_at_unix_ms)?;
-    // A group's file is pulled from its holder by the mesh tick (`app_group_attachments`); there is
-    // no 1:1 session to ask over.
-    if runtime.dialog_key.starts_with("group:") {
-        return Ok(runtime);
-    }
     let transfer_id = runtime.active_transfer_id.clone().ok_or_else(|| {
         OmniError::Storage("attachment download request is missing its active transfer id".to_string())
     })?;
-    let payload = omni_types::WirePayloadV1::LogicalEvent(
-        omni_types::LogicalEventEnvelopeV1::attachment_download_request(
+    // Blocks past the resume offset, left by a player that jumped ahead: not sent again.
+    let have = storage.attachment_received_blocks(&runtime.attachment.message_id)?.have;
+    let first_missing = have.iter().position(|here| !*here).unwrap_or(have.len());
+    let have_blocks_hex = have[first_missing..]
+        .contains(&true)
+        .then(|| hex::encode(crate::app_group_attachments::pack_blocks(&have)));
+    let payload = omni_types::WirePayloadV1::LogicalEvent(omni_types::LogicalEventEnvelopeV1 {
+        logical_version: omni_types::OMNI_LOGICAL_EVENT_VERSION_V1,
+        payload: omni_types::LogicalEventPayloadV1::AttachmentDownloadRequest(omni_types::AttachmentDownloadRequestV1 {
             transfer_id,
-            runtime.attachment.message_id.clone(),
+            message_id: runtime.attachment.message_id.clone(),
             resume_offset_bytes,
             requested_at_unix_ms,
-        ),
-    );
+            play_from_bytes,
+            have_blocks_hex,
+        }),
+    });
     // Where the request goes: a device of ours, the dialog the file came on, or another device of
     // the contact (below).
     let source_dialog: String;
@@ -1439,7 +1483,7 @@ fn attempt_send_attachment_download_request(
     omni_app_trace_log(
         "attachment/download-request",
         &format!(
-            "dialog_key={} transfer={} message={} sent resume_offset={resume_offset_bytes} to={source_dialog}",
+            "dialog_key={} transfer={} message={} sent resume_offset={resume_offset_bytes} play_from={play_from_bytes:?} to={source_dialog}",
             runtime.dialog_key,
             runtime.active_transfer_id.as_deref().unwrap_or("?"),
             runtime.attachment.message_id,
@@ -1911,20 +1955,20 @@ fn catch_up_own_device_counted(
     Ok(sent)
 }
 
-/// The established session with one of our own devices. When there is none yet, this starts one —
+/// The established session with a device — one of ours, or a contact's. When there is none yet, this starts one —
 /// its bootstrap goes out now (at most once per reissue window) — and returns `None`: the caller
 /// tries again on a later pass. `waits` names, for the trace, what is waiting for the session.
-fn established_session_with_own_device(
+fn established_session_with_device(
     storage: &Storage,
     transport: &TransportManager,
-    own_account_id: &AccountId,
+    account_id: &AccountId,
     device_id: &DeviceId,
     device_dialog_key: &str,
     waits: &str,
 ) -> OmniResult<Option<omni_crypto::SessionRecord>> {
     let now_unix_ms = current_unix_ms();
     let session = storage.get_session_record(&omni_crypto::SessionAddress {
-        remote_account_id: own_account_id.clone(),
+        remote_account_id: account_id.clone(),
         remote_device_id: device_id.clone(),
     })?;
     match session {
@@ -1934,10 +1978,14 @@ fn established_session_with_own_device(
         Some(session) if now_unix_ms - session.updated_at_unix_ms < SESSION_BOOTSTRAP_REISSUE_AFTER_MS => {
             Ok(None)
         }
-        _ => {
-            let Some(bundle) = storage.get_remote_prekey_bundle(own_account_id, device_id)? else {
+        waiting => {
+            let Some(mut bundle) = storage.get_remote_prekey_bundle(account_id, device_id)? else {
                 return Ok(None);
             };
+            // A bootstrap sent again takes no other one-time key: their supply is finite.
+            if waiting.is_some() {
+                bundle.one_time_prekey = None;
+            }
             let (session, bootstrap, _observed_at) =
                 bootstrap_session_for_remote_bundle(storage, &bundle, now_unix_ms)?;
             let envelope = omni_messaging::wrap_session_bootstrap(bootstrap)?;
@@ -1946,7 +1994,7 @@ fn established_session_with_own_device(
                 return Err(error);
             }
             omni_app_trace_log(
-                "own_devices/copy",
+                "session/start",
                 &format!("device={} session bootstrap sent ({waits})", device_id.0),
             );
             Ok(None)
@@ -1967,7 +2015,7 @@ fn send_sent_transcript_to_own_device(
     let (_profile, local_account, _device) = active_profile_context(storage)?;
     let own_account_id = local_account.descriptor.account_id;
     let now_unix_ms = current_unix_ms();
-    let Some(session) = established_session_with_own_device(
+    let Some(session) = established_session_with_device(
         storage,
         transport,
         &own_account_id,
@@ -2046,6 +2094,7 @@ fn catch_up_contact_device_since(
             &format!("device={} held: the account's revocations are not read yet", device_id.0),
         );
         hold_contact_catch_up(&storage.db_path().to_string_lossy(), device_dialog_key, device_id);
+        crate::revocation_read_wanted();
         return Ok(());
     }
     let chat_dialog_key = storage.chat_dialog_key_for(device_dialog_key)?;
@@ -2224,6 +2273,7 @@ fn send_existing_message_to_device(
                 existing.id, target.device_id
             ),
         );
+        crate::revocation_read_wanted();
         return Ok(SendExistingMessageOutcome::HeldUntilRevocationsRead);
     }
     let current_session = match &target.device_id {
@@ -2462,21 +2512,6 @@ fn finish_encrypted_send(
     if attempts_so_far == DURABLE_BACKSTOP_AFTER_ATTEMPTS {
         let _ = transport.hold_durable_for_dialog_key(device_dialog_key, envelope);
     }
-    // Phantom-link escalation: still unconfirmed well past the durable backstop ⇒ the mesh Link is
-    // almost certainly dead-but-registered (mobile UDP flow killed), so BOTH the live send and the
-    // durable reconcile above are pouring into the void. Drop the Link ONCE so the auto-connect /
-    // rendezvous re-dial (which otherwise skips a "linked" peer) rebuilds a FRESH path, over which
-    // the durable-held frame reconciles. A genuinely-live link just coalesces back on the next dial.
-    if attempts_so_far == DROP_PHANTOM_LINK_AFTER_ATTEMPTS {
-        let dropped = transport.drop_phantom_mesh_link_for_dialog_key(device_dialog_key);
-        omni_app_trace_log(
-            "queue/phantom_drop",
-            &format!(
-                "message={} dialog_key={device_dialog_key} attempts={attempts_so_far} dropped={dropped}",
-                existing.id
-            ),
-        );
-    }
     storage.record_contact_presence_activity(contact_id, current_unix_ms())?;
     Ok(SendExistingMessageOutcome::Sent)
 }
@@ -2495,6 +2530,10 @@ fn bootstrap_session_for_remote_bundle(
     bundle: &omni_crypto::PrekeyBundle,
     now_unix_ms: i64,
 ) -> OmniResult<(omni_crypto::SessionRecord, SessionBootstrapMessageV1, i64)> {
+    #[cfg(test)]
+    if answers_no_session_bootstraps(&storage.db_path().to_string_lossy()) {
+        return Err(OmniError::Transport("this profile opens no sessions (test)".to_string()));
+    }
     let (_profile, local_account, local_device) = active_profile_context(storage)?;
     let local_identity_key = storage
         .get_local_identity_key(&local_account.descriptor.account_id)?

@@ -111,6 +111,25 @@ internal sealed class ChatThreadListItem : INotifyPropertyChanged
     public Visibility GroupMarkVisibility => IsGroup ? Visibility.Visible : Visibility.Collapsed;
 
     private bool isWorkspace;
+    private bool isMuted;
+
+    /// Its notifications are muted (docs/decisions/notifications.md): a crossed speaker by the time.
+    public bool IsMuted
+    {
+        get => isMuted;
+        internal set
+        {
+            if (isMuted != value)
+            {
+                isMuted = value;
+                OnPropertyChanged();
+                OnPropertyChanged(nameof(MutedMark));
+            }
+        }
+    }
+
+    /// The crossed speaker and a gap before the time, or nothing.
+    public string MutedMark => isMuted ? " " : string.Empty;
 
     /// A group with git repositories (docs/decisions/omni-workspace-ux.md: a group row with a mark).
     public bool IsWorkspace
@@ -233,6 +252,7 @@ internal sealed class ChatThreadListItem : INotifyPropertyChanged
             source.avatarSeed,
             source.UnreadCount);
         IsWorkspace = source.IsWorkspace;
+        IsMuted = source.IsMuted;
     }
 
     internal void ApplyFrom(

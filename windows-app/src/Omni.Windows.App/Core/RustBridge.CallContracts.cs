@@ -29,8 +29,11 @@ internal sealed record CallHistoryEvent(
 internal sealed record RemoteControlSession(
     [property: JsonPropertyName("role")] string Role,
     [property: JsonPropertyName("phase")] string Phase,
-    [property: JsonPropertyName("answer_deadline_unix_ms")] long? AnswerDeadlineUnixMs)
+    [property: JsonPropertyName("answer_deadline_unix_ms")] long? AnswerDeadlineUnixMs,
+    [property: JsonPropertyName("level")] string Level = "limited")
 {
+    /// The owner raised this contact to full access (docs/decisions/remote-control-v2.md §1).
+    public bool IsFull => Level == "full";
     public bool IsOwner => Role == "owner";
     public bool IsController => Role == "controller";
     public bool IsApproved => Phase == "approved";
@@ -61,69 +64,6 @@ internal sealed record CallInboxSnapshot(
     [property: JsonPropertyName("incoming_calls")] IReadOnlyList<CallSummary> IncomingCalls,
     [property: JsonPropertyName("updated_at_unix_ms")] long UpdatedAtUnixMs);
 
-/// <summary>One half of what this machine does with a codec (encode or decode), as probed.</summary>
-internal sealed record RealtimeVideoCodecSide(
-    [property: JsonPropertyName("hardware")] bool Hardware,
-    [property: JsonPropertyName("max_width")] uint MaxWidth = 0,
-    [property: JsonPropertyName("max_height")] uint MaxHeight = 0,
-    [property: JsonPropertyName("max_fps")] uint MaxFps = 0);
-
-/// <summary>
-/// A codec line of the capability passport: encodes it? decodes it? in hardware? The core picks the
-/// codec per direction from both passports (docs/decisions/per-pair-video-codec-selection.md).
-/// </summary>
-internal sealed record RealtimeVideoCodecCapability(
-    [property: JsonPropertyName("codec")] string Codec,
-    [property: JsonPropertyName("payload_type")] byte PayloadType,
-    [property: JsonPropertyName("encode")] RealtimeVideoCodecSide? Encode,
-    [property: JsonPropertyName("decode")] RealtimeVideoCodecSide? Decode,
-    [property: JsonPropertyName("implementation")] string? Implementation);
-
-/// <summary>
-/// The video format range this peer supports — NOT just what its camera does. Both
-/// peers constrain it because whoever receives has to decode it, so a machine with
-/// no camera still has a say; <c>CanSendVideo</c> is the part that is about the
-/// camera. See the Rust <c>RealtimeVideoProfileCapabilityV1</c>.
-/// </summary>
-internal sealed record RealtimeVideoProfileCapability(
-    [property: JsonPropertyName("min_width")] uint MinWidth,
-    [property: JsonPropertyName("min_height")] uint MinHeight,
-    [property: JsonPropertyName("min_fps")] uint MinFps,
-    [property: JsonPropertyName("preferred_width")] uint PreferredWidth,
-    [property: JsonPropertyName("preferred_height")] uint PreferredHeight,
-    [property: JsonPropertyName("preferred_fps")] uint PreferredFps,
-    [property: JsonPropertyName("max_width")] uint MaxWidth,
-    [property: JsonPropertyName("max_height")] uint MaxHeight,
-    [property: JsonPropertyName("max_fps")] uint MaxFps,
-    [property: JsonPropertyName("pixel_formats")] IReadOnlyList<string> PixelFormats,
-    [property: JsonPropertyName("can_send_video")] bool CanSendVideo);
-
-/// <summary>
-/// What this peer brings to a call. Audio needs no negotiation, so every field here
-/// is about video and every one may say "none": empty <c>Codecs</c> and/or a null
-/// <c>Video</c> is how a machine without a camera or a hardware encoder announces
-/// itself — and it MUST still announce itself, because this is also what brings the
-/// call's audio up on both sides.
-/// </summary>
-internal sealed record RealtimeMediaCapabilities(
-    [property: JsonPropertyName("dialog_key")] string DialogKey,
-    [property: JsonPropertyName("codecs")] IReadOnlyList<RealtimeVideoCodecCapability> Codecs,
-    [property: JsonPropertyName("video")] RealtimeVideoProfileCapability? Video,
-    [property: JsonPropertyName("max_datagram_bytes")] uint MaxDatagramBytes,
-    [property: JsonPropertyName("supports_rtcp_feedback")] bool SupportsRtcpFeedback,
-    [property: JsonPropertyName("sent_at_unix_ms")] long SentAtUnixMs,
-    // "mains" | "battery": software decoding on a battery is the expensive kind.
-    [property: JsonPropertyName("power")] string Power = "mains",
-    // "low" | "medium" | "high": software encoding only when the processor is idle enough.
-    [property: JsonPropertyName("cpu_load")] string CpuLoad = "medium",
-    // The user's ceiling (Settings → Calls → Кодек), null = Auto.
-    [property: JsonPropertyName("codec_ceiling")] string? CodecCeiling = null,
-    // Settings → Calls → Битрейт: "economy" | "auto" | "max", scales both directions' ceiling.
-    [property: JsonPropertyName("bitrate_level")] string BitrateLevel = "auto",
-    // "camera" | "screen": what this machine sends now; its direction's codec is chosen for it.
-    [property: JsonPropertyName("content")] string Content = "camera");
-
-/// <summary>The codec of one direction of a call, labelled by its sender's announcement.</summary>
 /// <summary>One direction of a call: codec and format of its own (docs/decisions/per-direction-video-format.md).</summary>
 internal sealed record RealtimeVideoStream(
     [property: JsonPropertyName("sender_capabilities_id")] string SenderCapabilitiesId,
@@ -164,8 +104,7 @@ internal sealed record RealtimeMediaSelection(
 internal sealed record RealtimeMediaNegotiationSnapshot(
     [property: JsonPropertyName("dialog_key")] string DialogKey,
     [property: JsonPropertyName("status")] string Status,
-    [property: JsonPropertyName("local_capabilities")] RealtimeMediaCapabilities? LocalCapabilities,
-    [property: JsonPropertyName("remote_capabilities")] RealtimeMediaCapabilities? RemoteCapabilities,
+    [property: JsonPropertyName("remote_capabilities")] System.Text.Json.JsonElement? RemoteCapabilities,
     [property: JsonPropertyName("selected")] RealtimeMediaSelection? Selected,
     [property: JsonPropertyName("diagnostic")] string? Diagnostic,
     [property: JsonPropertyName("updated_at_unix_ms")] long UpdatedAtUnixMs,
@@ -188,9 +127,6 @@ internal sealed partial class RustBridge
     internal sealed record SetLocalMicMutedRequest(
         [property: JsonPropertyName("call_id")] string CallId,
         [property: JsonPropertyName("is_muted")] bool IsMuted);
-
-    internal sealed record PublishRealtimeMediaCapabilitiesRequest(
-        [property: JsonPropertyName("capabilities")] RealtimeMediaCapabilities Capabilities);
 
     internal sealed record RealtimeMediaDialogRequest(
         [property: JsonPropertyName("dialog_key")] string DialogKey);

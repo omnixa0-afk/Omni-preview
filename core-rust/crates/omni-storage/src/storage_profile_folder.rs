@@ -20,15 +20,18 @@ pub enum ProfileFolder {
     WorkspaceTasks,
     /// Scratch: plain copies of media handed to outside programs (`tmp/open`).
     Scratch,
+    /// The proxy's geoip / geosite lists, fetched for the rules (`app_proxy_lists`).
+    ProxyLists,
 }
 
 impl ProfileFolder {
-    pub const ALL: [ProfileFolder; 5] = [
+    pub const ALL: [ProfileFolder; 6] = [
         ProfileFolder::Attachments,
         ProfileFolder::ProfileMedia,
         ProfileFolder::Workspaces,
         ProfileFolder::WorkspaceTasks,
         ProfileFolder::Scratch,
+        ProfileFolder::ProxyLists,
     ];
 
     fn name(self) -> &'static str {
@@ -38,6 +41,7 @@ impl ProfileFolder {
             ProfileFolder::Workspaces => "workspaces",
             ProfileFolder::WorkspaceTasks => "workspace-tasks",
             ProfileFolder::Scratch => "tmp",
+            ProfileFolder::ProxyLists => "proxy-lists",
         }
     }
 
@@ -68,6 +72,13 @@ fn profile_folder_of(db_path: &Path) -> OmniResult<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| OmniError::Storage("the profile database has no folder".to_string()))
+}
+
+impl Storage {
+    /// The room on the disk the profile lives on; `None` where this platform does not tell.
+    pub fn profile_disk_space(&self) -> OmniResult<Option<DiskSpace>> {
+        disk_space(&profile_folder_of(self.db_path())?)
+    }
 }
 
 /// Remove every folder of [`ProfileFolder`] and every backup being packed, for the profile database

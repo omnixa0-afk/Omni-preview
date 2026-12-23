@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -34,7 +36,7 @@ public sealed partial class SettingsSectionControl : UserControl
     /// Another page came on screen.
     internal event Action? SectionShown;
 
-    /// Open a section by its tag (profile, devices, privacy, network, calls, general, advanced).
+    /// Open a section by its tag (profile, devices, privacy, network, notifications, calls, storage, general, advanced).
     internal void ShowSection(string tag)
     {
         foreach (object item in SettingsNavList.Items)
@@ -50,12 +52,9 @@ public sealed partial class SettingsSectionControl : UserControl
     private void ShowSelectedSection()
     {
         string tag = CurrentSection;
-        foreach (FrameworkElement section in new FrameworkElement[]
-                 {
-                     SettingsSection_profile, SettingsSection_devices, SettingsSection_privacy,
-                     SettingsSection_network, SettingsSection_calls, SettingsSection_general,
-                     SettingsSection_advanced,
-                 })
+        // Every page is a child of the content grid named after its tag: a new page needs no list here.
+        foreach (FrameworkElement section in ((Grid)SettingsContentBorder.Child).Children.OfType<FrameworkElement>()
+                     .Where(child => child.Name.StartsWith("SettingsSection_", StringComparison.Ordinal)))
         {
             section.Visibility = section.Name == $"SettingsSection_{tag}" ? Visibility.Visible : Visibility.Collapsed;
         }

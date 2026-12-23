@@ -2,6 +2,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Onboarding.OnboardingShellControl"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
   xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -140,14 +141,7 @@
             FontSize="30"
             LineHeight="38"
             FontWeight="SemiBold"
-            Text="Переписка и звонки — напрямую между людьми."
-            TextWrapping="WrapWholeWords" />
-          <TextBlock
-            MaxWidth="560"
-            FontSize="16"
-            LineHeight="25"
-            Opacity="0.72"
-            Text="Без телефона и почты: ваш аккаунт — это ключ, который живёт на ваших устройствах."
+            Text="{l:Tr Text='Мессенджер для Вас'}"
             TextWrapping="WrapWholeWords" />
         </StackPanel>
       </Border>
@@ -163,6 +157,7 @@
         <Border
           x:Name="OnboardingFormCard"
           MaxWidth="860"
+          XYFocusKeyboardNavigation="Enabled"
           Padding="56"
           HorizontalAlignment="Center"
           Background="{ThemeResource OmniBgPanelBrush}"
@@ -176,13 +171,13 @@
                 FontSize="46"
                 LineHeight="52"
                 FontWeight="SemiBold"
-                Text="Добро пожаловать" />
+                Text="{l:Tr Text='Добро пожаловать'}" />
               <TextBlock
                 x:Name="OnboardingSubtitleTextBlock"
                 FontSize="17"
                 LineHeight="25"
                 Opacity="0.72"
-                Text="Создайте профиль — или верните свой на этот компьютер."
+                Text="{l:Tr Text='Создайте профиль — или верните свой на этот компьютер.'}"
                 TextWrapping="WrapWholeWords" />
             </StackPanel>
 
@@ -235,7 +230,7 @@
                   HorizontalAlignment="Stretch"
                   FontSize="17"
                   FontWeight="SemiBold"
-                  Content="Создать профиль"
+                  Content="{l:Tr Text='Создать профиль'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
                 <Border
                   Height="1"
@@ -262,7 +257,7 @@
                     MinHeight="48"
                     HorizontalAlignment="Stretch"
                     FontWeight="SemiBold"
-                    Content="У меня есть фраза восстановления" />
+                    Content="{l:Tr Text='У меня есть фраза восстановления'}" />
                   <Button
                     x:Name="ImportAccountButton"
                     Grid.Row="1"
@@ -271,7 +266,7 @@
                     MinHeight="48"
                     HorizontalAlignment="Stretch"
                     FontWeight="SemiBold"
-                    Content="Восстановить из резервной копии" />
+                    Content="{l:Tr Text='Восстановить из резервной копии'}" />
                 </Grid>
                 <!-- A failed start has its own panel with its own retry (BootRecoveryPanel). -->
                 <Button
@@ -281,7 +276,7 @@
                   MinWidth="0"
                   Padding="14,6"
                   HorizontalAlignment="Stretch"
-                  Content="Повторить запуск" />
+                  Content="{l:Tr Text='Повторить запуск'}" />
               </StackPanel>
             </StackPanel>
 
@@ -291,14 +286,14 @@
               Spacing="16">
               <TextBlock
                 Opacity="0.72"
-                Text="Локальную базу этого окна не удалось подготовить. Можно удалить локальные данные и начать заново."
+                Text="{l:Tr Text='Локальную базу этого окна не удалось подготовить. Можно удалить локальные данные и начать заново.'}"
                 TextWrapping="WrapWholeWords" />
               <Border
                 Padding="12"
                 Background="{ThemeResource OmniBgElevatedBrush}"
                 CornerRadius="12">
                 <TextBlock
-                  Text="Это удалит локальные данные только у текущего окна. После очистки приложение предложит создать новый профиль."
+                  Text="{l:Tr Text='Это удалит локальные данные только у текущего окна. После очистки приложение предложит создать новый профиль.'}"
                   TextWrapping="WrapWholeWords" />
               </Border>
               <StackPanel
@@ -306,11 +301,11 @@
                 Spacing="12">
                 <Button
                   x:Name="BootRecoveryResetButton"
-                  Content="Удалить локальные данные и начать заново"
+                  Content="{l:Tr Text='Удалить локальные данные и начать заново'}"
                   Style="{StaticResource DangerButtonStyle}" />
                 <Button
                   x:Name="BootRecoveryRetryButton"
-                  Content="Повторить запуск" />
+                  Content="{l:Tr Text='Повторить запуск'}" />
               </StackPanel>
             </StackPanel>
 
@@ -347,11 +342,11 @@
                 Spacing="12">
                 <Button
                   x:Name="OpenSavedProfileButton"
-                  Content="Войти"
+                  Content="{l:Tr Text='Войти'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
                 <Button
                   x:Name="DeleteSavedProfileFromChooserButton"
-                  Content="Удалить с устройства"
+                  Content="{l:Tr Text='Удалить с устройства'}"
                   Style="{StaticResource DangerButtonStyle}" />
               </StackPanel>
               <StackPanel
@@ -359,13 +354,13 @@
                 Spacing="12">
                 <Button
                   x:Name="CreateNewProfileFromChooserButton"
-                  Content="Новый профиль" />
+                  Content="{l:Tr Text='Новый профиль'}" />
                 <Button
                   x:Name="RestoreProfileFromChooserButton"
-                  Content="У меня есть фраза восстановления" />
+                  Content="{l:Tr Text='У меня есть фраза восстановления'}" />
                 <Button
                   x:Name="ImportProfileFromChooserButton"
-                  Content="Восстановить из резервной копии" />
+                  Content="{l:Tr Text='Восстановить из резервной копии'}" />
               </StackPanel>
             </StackPanel>
 
@@ -376,16 +371,16 @@
               <TextBlock
                 x:Name="UnlockProfileTitleTextBlock"
                 FontWeight="SemiBold"
-                Text="Вход в сохранённый профиль" />
+                Text="{l:Tr Text='Вход в сохранённый профиль'}" />
               <StackPanel Spacing="6">
-                <TextBlock Text="Пароль" />
+                <TextBlock Text="{l:Tr Text='Пароль'}" />
                 <PasswordBox x:Name="UnlockPasswordBox" />
                 <Button
                   x:Name="UnlockWithPasswordButton"
-                  Content="Войти" />
+                  Content="{l:Tr Text='Войти'}" />
               </StackPanel>
               <StackPanel Spacing="6">
-                <TextBlock Text="Фраза восстановления" />
+                <TextBlock Text="{l:Tr Text='Фраза восстановления'}" />
                 <TextBox
                   x:Name="UnlockMnemonicTextBox"
                   AcceptsReturn="True"
@@ -393,11 +388,11 @@
                   TextWrapping="Wrap" />
                 <Button
                   x:Name="UnlockWithMnemonicButton"
-                  Content="Войти по фразе" />
+                  Content="{l:Tr Text='Войти по фразе'}" />
               </StackPanel>
               <Button
                 x:Name="BackToChooserButton"
-                Content="Назад" />
+                Content="{l:Tr Text='Назад'}" />
             </StackPanel>
 
             <StackPanel
@@ -406,15 +401,15 @@
               Spacing="16">
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Ваше имя"
+                  Header="{l:Tr Text='Ваше имя'}"
                   x:Name="CreateDisplayNameTextBox" MaxLength="64"
-                  PlaceholderText="Например, Алексей" />
+                  PlaceholderText="{l:Tr Text='Например, Алексей'}" />
               </StackPanel>
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Название устройства"
+                  Header="{l:Tr Text='Название устройства'}"
                   x:Name="CreateDeviceLabelTextBox" MaxLength="64"
-                  PlaceholderText="Например, Домашний ноутбук" />
+                  PlaceholderText="{l:Tr Text='Например, Домашний ноутбук'}" />
               </StackPanel>
               <StackPanel
                 x:Name="CreateActionsPanel"
@@ -422,11 +417,11 @@
                 <Button
                   x:Name="CreateAccountExecuteButton"
                   AutomationProperties.AutomationId="CreateAccountExecuteButton"
-                  Content="Создать"
+                  Content="{l:Tr Text='Создать'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
                 <Button
                   x:Name="BackToWelcomeFromCreateButton"
-                  Content="Назад" />
+                  Content="{l:Tr Text='Назад'}" />
               </StackPanel>
             </StackPanel>
 
@@ -435,7 +430,7 @@
               Visibility="Collapsed"
               Spacing="16">
               <TextBlock
-                Text="Выберите файл копии и введите фразу — на компьютер вернутся переписка, файлы и контакты."
+                Text="{l:Tr Text='Выберите файл копии и введите фразу — на компьютер вернутся переписка, файлы и контакты.'}"
                 TextWrapping="WrapWholeWords" />
               <Border
                 Padding="12"
@@ -444,10 +439,10 @@
                 <StackPanel Spacing="6">
                   <TextBlock
                     FontWeight="SemiBold"
-                    Text="Выбранная резервная копия" />
+                    Text="{l:Tr Text='Выбранная резервная копия'}" />
                   <TextBlock
                     x:Name="ImportAccountFileNameTextBlock"
-                    Text="Файл не выбран." />
+                    Text="{l:Tr Text='Файл не выбран.'}" />
                   <TextBlock
                     x:Name="ImportAccountFileSummaryTextBlock"
                     TextWrapping="WrapWholeWords" />
@@ -455,11 +450,11 @@
               </Border>
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Фраза восстановления"
+                  Header="{l:Tr Text='Фраза восстановления'}"
                   x:Name="ImportAccountMnemonicTextBox"
                   AcceptsReturn="True"
                   MinHeight="88"
-                  PlaceholderText="Введите фразу восстановления"
+                  PlaceholderText="{l:Tr Text='Введите фразу восстановления'}"
                   TextWrapping="Wrap" />
               </StackPanel>
               <StackPanel
@@ -467,19 +462,19 @@
                 Spacing="12">
                 <Button
                   x:Name="ChooseImportAccountFileButton"
-                  Content="Выбрать файл копии…" />
+                  Content="{l:Tr Text='Выбрать файл копии…'}" />
                 <Button
                   x:Name="ImportAccountExecuteButton"
-                  Content="Восстановить"
+                  Content="{l:Tr Text='Восстановить'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
               </StackPanel>
               <Button
                 x:Name="BackToWelcomeFromImportButton"
-                Content="Назад" />
+                Content="{l:Tr Text='Назад'}" />
               <TextBlock
                 x:Name="ImportAccountStatusTextBlock"
                 Opacity="0.8"
-                Text="Выберите резервную копию и введите фразу восстановления."
+                Text="{l:Tr Text='Выберите резервную копию и введите фразу восстановления.'}"
                 TextWrapping="WrapWholeWords" />
             </StackPanel>
 
@@ -488,7 +483,7 @@
               Visibility="Collapsed"
               Spacing="16">
               <TextBlock
-                Text="Запишите слова на бумагу или сохраните в файл — и храните отдельно от этого компьютера. Показать их снова можно в «Настройках → Профиль»."
+                Text="{l:Tr Text='Запишите слова на бумагу или сохраните в файл — и храните отдельно от этого компьютера. Показать их снова можно в «Настройках → Профиль».'}"
                 TextWrapping="WrapWholeWords" />
               <Border
                 Padding="12"
@@ -501,16 +496,16 @@
               </Border>
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Фраза восстановления"
+                  Header="{l:Tr Text='Фраза восстановления'}"
                   x:Name="RecoveryPhraseTextBox"
                   IsReadOnly="True"
                   TextWrapping="Wrap" />
               </StackPanel>
-              <Expander Header="Технические данные для сохранения">
+              <Expander Header="{l:Tr Text='Технические данные для сохранения'}">
                 <StackPanel Spacing="8">
                   <TextBlock
                     Opacity="0.72"
-                    Text="Этот блок нужен только если вы хотите сохранить полное техническое представление профиля вместе с фразой восстановления."
+                    Text="{l:Tr Text='Этот блок нужен только если вы хотите сохранить полное техническое представление профиля вместе с фразой восстановления.'}"
                     TextWrapping="WrapWholeWords" />
                   <TextBox
                     x:Name="RecoveryPayloadTextBox"
@@ -529,11 +524,11 @@
                 Spacing="12">
                 <Button
                   x:Name="SaveRecoveryToFileButton"
-                  Content="Сохранить в файл" />
+                  Content="{l:Tr Text='Сохранить в файл'}" />
                 <Button
                   x:Name="RecoveryContinueButton"
                   AutomationProperties.AutomationId="RecoveryContinueButton"
-                  Content="Фраза сохранена — продолжить"
+                  Content="{l:Tr Text='Фраза сохранена — продолжить'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
               </StackPanel>
             </StackPanel>
@@ -543,36 +538,36 @@
               Visibility="Collapsed"
               Spacing="16">
               <TextBlock
-                Text="24 английских слова, которые вы сохранили при создании профиля."
+                Text="{l:Tr Text='24 английских слова, которые вы сохранили при создании профиля.'}"
                 TextWrapping="WrapWholeWords" />
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Ваше имя"
+                  Header="{l:Tr Text='Ваше имя'}"
                   x:Name="RestoreDisplayNameTextBox" MaxLength="64"
-                  PlaceholderText="Например, Алексей" />
+                  PlaceholderText="{l:Tr Text='Например, Алексей'}" />
               </StackPanel>
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Фраза восстановления"
+                  Header="{l:Tr Text='Фраза восстановления'}"
                   x:Name="RestoreRecoveryPhraseTextBox"
-                  PlaceholderText="Введите фразу восстановления" />
+                  PlaceholderText="{l:Tr Text='Введите фразу восстановления'}" />
               </StackPanel>
               <StackPanel Spacing="8">
                 <TextBox
-                  Header="Название устройства"
+                  Header="{l:Tr Text='Название устройства'}"
                   x:Name="RestoreDeviceLabelTextBox" MaxLength="64"
-                  PlaceholderText="Например, Рабочий ПК" />
+                  PlaceholderText="{l:Tr Text='Например, Рабочий ПК'}" />
               </StackPanel>
               <StackPanel
                 x:Name="RestoreActionsPanel"
                 Spacing="12">
                 <Button
                   x:Name="RestoreAccountExecuteButton"
-                  Content="Восстановить"
+                  Content="{l:Tr Text='Восстановить'}"
                   Style="{StaticResource AccentPrimaryButtonStyle}" />
                 <Button
                   x:Name="BackToWelcomeFromRestoreButton"
-                  Content="Назад" />
+                  Content="{l:Tr Text='Назад'}" />
               </StackPanel>
               <Border
                 Padding="12"

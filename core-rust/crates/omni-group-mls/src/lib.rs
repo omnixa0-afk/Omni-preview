@@ -44,6 +44,14 @@ pub const OMNI_GROUP_META_EXTENSION: u16 = 0xff0a;
 /// arriving just after it (store-and-forward reorders freely) still opens.
 const MAX_PAST_EPOCHS: usize = 8;
 
+/// How many places late a member's line may come and still open: a member that was away gets the backlog at
+/// once, in any order, and the library's five lost the rest for good. A skipped line's key is kept this long.
+const OUT_OF_ORDER_LINES: u32 = 256;
+
+/// How far past the last heard line the next one may be: kept lines are limited, so after a long absence
+/// most may be gone, and with the library's thousand that member stayed unheard until the next epoch.
+const SKIPPED_LINES: u32 = 20_000;
+
 /// How far ahead of ours a message may say its epoch is and still wait for it. Its epoch is read
 /// before anything about it is checked: one "from" epoch 2^63 waited forever and took the place of
 /// honest ones (blind audit 2026-11-13, pass 19). A gap wider than this is repaired by rejoining.
@@ -386,9 +394,26 @@ impl<'c, C: Codec> Engine<'c, C> {
     }
 
     fn load(&self, group_id: &[u8]) -> Result<MlsGroup> {
-        MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
+        let mut group = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
             .map_err(mls)?
-            .ok_or(GroupError::UnknownGroup)
+            .ok_or(GroupError::UnknownGroup)?;
+        // The group keeps the settings it was made with; one from before a change of ours takes them here.
+        if group.configuration().sender_ratchet_configuration() != &Self::line_window() {
+            group.set_configuration(self.provider.storage(), &Self::join_config()).map_err(mls)?;
+        }
+        Ok(group)
+    }
+
+    fn line_window() -> SenderRatchetConfiguration {
+        SenderRatchetConfiguration::new(OUT_OF_ORDER_LINES, SKIPPED_LINES)
+    }
+
+    fn join_config() -> MlsGroupJoinConfig {
+        MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .max_past_epochs(MAX_PAST_EPOCHS)
+            .sender_ratchet_configuration(Self::line_window())
+            .build()
     }
 
     /// The group context: our meta extension, declared REQUIRED so every member must support it.
@@ -495,6 +520,7 @@ impl<'c, C: Codec> Engine<'c, C> {
             .with_group_id(GroupId::from_slice(group_id))
             .use_ratchet_tree_extension(true)
             .max_past_epochs(MAX_PAST_EPOCHS)
+            .sender_ratchet_configuration(Self::line_window())
             .with_capabilities(Self::capabilities())
             .with_group_context_extensions(Self::context_extensions(&meta)?)
             .build(&self.provider, &self.signer, self.credential()?)
@@ -820,10 +846,7 @@ impl<'c, C: Codec> Engine<'c, C> {
             MlsMessageBodyIn::Welcome(welcome) => welcome,
             _ => return Err(GroupError::Invalid("not a Welcome".into())),
         };
-        let config = MlsGroupJoinConfig::builder()
-            .use_ratchet_tree_extension(true)
-            .max_past_epochs(MAX_PAST_EPOCHS)
-            .build();
+        let config = Self::join_config();
         // Opening the Welcome needs the KeyPackage it was made for: one that is not for us fails here,
         // before anything is touched.
         let processed = ProcessedWelcome::new_from_welcome(&self.provider, &config, welcome).map_err(mls)?;

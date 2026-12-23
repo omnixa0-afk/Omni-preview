@@ -7,48 +7,48 @@ internal static partial class MainWindowPresentation
     public static string MapCallState(string state, string direction)
         => (state ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "calling" => "Звоним",
-            "ringing" when string.Equals(direction, "incoming", StringComparison.OrdinalIgnoreCase) => "Входящий звонок",
-            "ringing" => "Ждём ответа",
-            "connecting" => "Подключаем медиа",
-            "active" => "Разговор идёт",
-            "reconnecting" => "Соединение восстанавливается",
-            "ended" => "Звонок завершён",
-            _ => "Состояние звонка неизвестно",
+            "calling" => Loc.T("Звоним"),
+            "ringing" when string.Equals(direction, "incoming", StringComparison.OrdinalIgnoreCase) => Loc.T("Входящий звонок"),
+            "ringing" => Loc.T("Ждём ответа"),
+            "connecting" => Loc.T("Подключаем медиа"),
+            "active" => Loc.T("Разговор идёт"),
+            "reconnecting" => Loc.T("Соединение восстанавливается"),
+            "ended" => Loc.T("Звонок завершён"),
+            _ => Loc.T("Состояние звонка неизвестно"),
         };
 
     public static string MapCallOutcome(string? outcome)
         => (outcome ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "completed" => "Завершён",
-            "declined" => "Отклонён",
-            "busy" => "Занято",
-            "missed" => "Пропущен",
-            "cancelled" => "Отменён",
-            "connection_lost" => "Соединение потеряно",
-            "failed" => "Ошибка звонка",
-            _ => "Без итога",
+            "completed" => Loc.T("Завершён"),
+            "declined" => Loc.T("Отклонён"),
+            "busy" => Loc.T("Занято"),
+            "missed" => Loc.T("Пропущен"),
+            "cancelled" => Loc.T("Отменён"),
+            "connection_lost" => Loc.T("Соединение потеряно"),
+            "failed" => Loc.T("Ошибка звонка"),
+            _ => Loc.T("Без итога"),
         };
 
     public static string MapCallDeclineReason(string? reason)
         => (reason ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "declined" => "Отклонён",
-            "busy" => "Занято",
-            "not_available" => "Недоступен",
-            "security_blocked" => "Заблокирован защитой",
-            "already_in_call" => "Уже в другом звонке",
+            "declined" => Loc.T("Отклонён"),
+            "busy" => Loc.T("Занято"),
+            "not_available" => Loc.T("Недоступен"),
+            "security_blocked" => Loc.T("Заблокирован защитой"),
+            "already_in_call" => Loc.T("Уже в другом звонке"),
             _ => string.Empty,
         };
 
     public static string MapCallNetworkQuality(string? quality)
         => (quality ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "good" => "Сеть: хорошая",
-            "fair" => "Сеть: средняя",
-            "poor" => "Сеть: слабая",
-            "recovering" => "Сеть: восстанавливается",
-            _ => "Сеть: —",
+            "good" => Loc.T("Сеть: хорошая"),
+            "fair" => Loc.T("Сеть: средняя"),
+            "poor" => Loc.T("Сеть: слабая"),
+            "recovering" => Loc.T("Сеть: восстанавливается"),
+            _ => Loc.T("Сеть: —"),
         };
 
     public static string BuildCallPartySummary(IReadOnlyList<CallParticipantSummary> participants)
@@ -58,11 +58,11 @@ internal static partial class MainWindowPresentation
             .Select(participant =>
                 !string.IsNullOrWhiteSpace(participant.DisplayName)
                     ? participant.DisplayName!
-                    : participant.AccountId)
+                    : Loc.F("Без имени · {0}", ShortAccountId(participant.AccountId)))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         return remoteLabels.Count == 0
-            ? "Собеседник"
+            ? Loc.T("Собеседник")
             : string.Join(", ", remoteLabels);
     }
 
@@ -91,13 +91,13 @@ internal static partial class MainWindowPresentation
         bool outgoing = string.Equals(history.Direction, "outgoing", StringComparison.OrdinalIgnoreCase);
         string stateText = (history.Outcome ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "missed" => "Пропущенный звонок",
-            "cancelled" => "Отменённый звонок",
-            "declined" => "Отклонённый звонок",
-            "busy" => outgoing ? "Исходящий звонок • Занято" : "Входящий звонок • Занято",
-            "connection_lost" => (outgoing ? "Исходящий звонок" : "Входящий звонок") + " • связь прервалась",
-            "failed" => "Звонок не удался",
-            _ => outgoing ? "Исходящий звонок" : "Входящий звонок",
+            "missed" => Loc.T("Пропущенный звонок"),
+            "cancelled" => Loc.T("Отменённый звонок"),
+            "declined" => Loc.T("Отклонённый звонок"),
+            "busy" => outgoing ? Loc.T("Исходящий звонок • Занято") : Loc.T("Входящий звонок • Занято"),
+            "connection_lost" => (outgoing ? Loc.T("Исходящий звонок") : Loc.T("Входящий звонок")) + Loc.T(" • связь прервалась"),
+            "failed" => Loc.T("Звонок не удался"),
+            _ => outgoing ? Loc.T("Исходящий звонок") : Loc.T("Входящий звонок"),
         };
         string declineText = MapCallDeclineReason(history.DeclineReason);
         string durationText = history.DurationSeconds.HasValue && history.ConnectedAtUnixMs.HasValue
@@ -127,21 +127,21 @@ internal static partial class MainWindowPresentation
         {
             string from = DateTimeOffset.FromUnixTimeMilliseconds(connected).ToLocalTime().ToString("HH:mm");
             string to = DateTimeOffset.FromUnixTimeMilliseconds(ended).ToLocalTime().ToString("HH:mm");
-            return $"Сеанс управления {from}–{to}";
+            return Loc.F("Сеанс управления {0}–{1}", from, to);
         }
 
         bool weAsked = string.Equals(history.Direction, "outgoing", StringComparison.OrdinalIgnoreCase);
         string outcome = history.DeclineReason == "security_blocked"
-            ? "доступ не выдан"
+            ? Loc.T("доступ не выдан")
             : history.Outcome switch
             {
                 // Who asked reads it differently: the asker got no answer; the owner missed a request.
-                "missed" or "timeout" => weAsked ? "нет ответа" : "запрос пропущен",
-                "declined" => weAsked ? "отклонён" : "вы отклонили",
-                "cancelled" => weAsked ? "отменён" : "отменён собеседником",
+                "missed" or "timeout" => weAsked ? Loc.T("нет ответа") : Loc.T("запрос пропущен"),
+                "declined" => weAsked ? Loc.T("отклонён") : Loc.T("вы отклонили"),
+                "cancelled" => weAsked ? Loc.T("отменён") : Loc.T("отменён собеседником"),
                 _ => MapCallOutcome(history.Outcome).ToLowerInvariant(),
             };
-        return $"Сеанс управления: {outcome}";
+        return Loc.F("Сеанс управления: {0}", outcome);
     }
 }
 

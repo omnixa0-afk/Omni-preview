@@ -25,10 +25,12 @@ internal sealed class LocalInputGuard : IDisposable
     private Thread? hookThread;
     private uint hookThreadId;
     private long lastLocalInputMs = long.MinValue / 2;
-    private long eventsSeen;
+    private long injectedEventsSeen;
 
-    /// Every input event the hooks saw, physical or injected (diagnostics; proves the hooks are live).
-    internal long EventsSeen => Interlocked.Read(ref eventsSeen);
+    /// Input events the hooks saw and classified as injected (SendInput), which never count as the
+    /// sharer's own hand. Physical input does not move it, so it shows the classification on a
+    /// machine where someone is using the mouse at the same time.
+    internal long InjectedEventsSeen => Interlocked.Read(ref injectedEventsSeen);
 
     /// Win32 error of the last failed hook install; 0 when both hooks are in.
     internal int InstallError { get; private set; }
@@ -131,10 +133,13 @@ internal sealed class LocalInputGuard : IDisposable
         // `flags` sits at a different offset in the two structs (MSLLHOOKSTRUCT 12, KBDLLHOOKSTRUCT 8).
         if (code >= 0 && info != IntPtr.Zero)
         {
-            Interlocked.Increment(ref eventsSeen);
             int offset = injectedFlag == MouseInjectedFlag ? MouseFlagsOffset : KeyboardFlagsOffset;
             uint flags = (uint)Marshal.ReadInt32(info, offset);
-            if ((flags & injectedFlag) == 0)
+            if ((flags & injectedFlag) != 0)
+            {
+                Interlocked.Increment(ref injectedEventsSeen);
+            }
+            else
             {
                 NoteLocalInput(Environment.TickCount64);
             }

@@ -12,11 +12,18 @@ pub enum AttachmentTransferState {
     Requested,
     Downloading,
     WaitingForReconnect,
+    Paused,
     Verifying,
     Downloaded,
     Revoked,
     Unavailable,
     Failed,
+}
+
+impl AttachmentTransferState {
+    pub fn is_active_download(self) -> bool {
+        matches!(self, Self::Requested | Self::Downloading | Self::WaitingForReconnect)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +131,7 @@ pub struct AttachmentRecord {
     pub local_serving_enabled: bool,
     #[serde(default)]
     pub remote_holder_available: bool,
+    /// The path recorded after a local copy was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_saved_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +152,9 @@ pub struct AttachmentRecord {
     /// Opening it starts a program or a script (by its name): the shell asks first (V-18).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub opens_as_program: bool,
+    /// The album this file is in; the chat draws the album's files as one message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<AttachmentAlbumV1>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -161,6 +172,9 @@ pub enum AttachmentPresentationKindV1 {
     Voice,
     /// A round video message: a short MP4 played in the bubble.
     VideoNote,
+    /// A video: the file as it was picked, shown by a frame of it and played in the app, also while it
+    /// still downloads (docs/decisions/media-messages.md §7).
+    Video,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +194,22 @@ pub struct AttachmentPresentationV1 {
     /// A voice message's outline: up to 64 bars, 0..255.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waveform_b64: Option<String>,
+}
+
+/// The most files one album carries; more go as further albums (docs/decisions/multi-file-messages.md).
+pub const ATTACHMENT_ALBUM_MAX_FILES: usize = 12;
+
+/// Files sent together and shown as one message: each file is still a message of its own (its own
+/// transfer, download, revoke, delete), these say which album it is in and where.
+/// docs/decisions/multi-file-messages.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentAlbumV1 {
+    /// 32 hex digits, random, the same for every file of the album.
+    pub id: String,
+    /// The file's place in the album, from 0.
+    pub index: u8,
+    /// How many files the album has, 2..=12.
+    pub count: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +235,9 @@ pub struct AttachmentOfferV1 {
     /// The message this one answers, in the same conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// The album this file was sent in, if it was sent with others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<AttachmentAlbumV1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +246,14 @@ pub struct AttachmentDownloadRequestV1 {
     pub message_id: String,
     pub resume_offset_bytes: i64,
     pub requested_at_unix_ms: i64,
+    /// The file is being played from this byte: send that first. For a transfer already running this
+    /// only says where to go on from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_from_bytes: Option<i64>,
+    /// Blocks past the resume offset that are here already, a bit each from the file's first (lowest
+    /// bit first), as hex; absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have_blocks_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

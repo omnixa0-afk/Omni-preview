@@ -27,7 +27,10 @@
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>  // IDXGISwapChain2 + DXGI_MATRIX_3X2_F (composition-scale compensation)
 #include <wrl/client.h>
+
+#include "omni_d3d11_device.h"
 
 namespace omni_media {
 
@@ -39,47 +42,29 @@ public:
         if (device_) {
             return true;
         }
+        if (uses_shared_device_) {
+            // On a device made elsewhere and between devices (the new one not taken yet): a private
+            // device here would draw the shared device's frames on the wrong one.
+            return false;
+        }
 
-        // Device selection (task #85 energy + #87 user choice): pick the GPU the receive path
-        // (HW H.264 DXVA decode + swapchain compositing) runs on. Fallback chain:
-        //   0) the user's explicitly chosen adapter (preferred_adapter_vendor_id_, 0 = Auto),
-        //   1) Auto = the INTEGRATED GPU's media engine (Intel 0x8086) — the iGPU draws far less
-        //      power than waking the discrete GPU (NVDEC/3D) for a 1:1 720p call,
-        //   2) default HW adapter with video support, 3) default HW (no video → SW decode), 4) WARP.
-        // Vendor-neutral: we only bias the *adapter*; the codec stays MF/DXVA on whatever it exposes.
-        D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0;
-        const UINT video_flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        HRESULT hr = E_FAIL;
-        if (preferred_adapter_vendor_id_ != 0) {
-            hr = CreateDeviceOnVendorAdapter(preferred_adapter_vendor_id_, video_flags, &feature_level);
+        // Device selection (task #85 energy + #87 user choice) lives in CreateVideoD3D11Device, shared
+        // with OmniD3D11Device (the session's device under webrtc::Call).
+        return SUCCEEDED(CreateVideoD3D11Device(preferred_adapter_vendor_id_, device_, context_));
+    }
+
+    // Use a device made elsewhere (OmniD3D11Device) instead of making one. Whatever was made on the
+    // previous device, the swapchain included, goes first.
+    bool UseDevice(ID3D11Device* device)
+    {
+        ReleaseDevice();
+        uses_shared_device_ = true;
+        if (device == nullptr) {
+            return false;
         }
-        if (FAILED(hr)) {
-            hr = CreateDeviceOnVendorAdapter(0x8086u, video_flags, &feature_level);
-        }
-        if (FAILED(hr)) {
-            hr = ::D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, video_flags, nullptr, 0,
-                D3D11_SDK_VERSION, device_.GetAddressOf(), &feature_level, context_.GetAddressOf());
-        }
-        if (FAILED(hr)) {
-            hr = ::D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                D3D11_SDK_VERSION, device_.GetAddressOf(), &feature_level, context_.GetAddressOf());
-        }
-        if (FAILED(hr)) {
-            hr = ::D3D11CreateDevice(
-                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                D3D11_SDK_VERSION, device_.GetAddressOf(), &feature_level, context_.GetAddressOf());
-        }
-        if (SUCCEEDED(hr) && device_) {
-            // The decoder MFT decodes on its own thread; D3D11 must be multithread-protected.
-            Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
-            if (SUCCEEDED(device_.As(&multithread)) && multithread) {
-                multithread->SetMultithreadProtected(TRUE);
-            }
-        }
-        (void)feature_level;
-        return SUCCEEDED(hr);
+        device_ = device;
+        device->GetImmediateContext(context_.GetAddressOf());
+        return context_ != nullptr;
     }
 
     // Task #87: set the user's chosen receive-path GPU (PCI vendor id; 0 = Auto). No effect once
@@ -90,34 +75,6 @@ public:
     // decoded NV12 texture is rendered without a cross-device copy. Null until Initialize().
     ID3D11Device* device() const { return device_.Get(); }
     bool HasSwapChain() const { return swap_chain_ != nullptr; }
-
-    // Task #85: create the device on the first non-software DXGI adapter with the given PCI vendor
-    // id (0x8086 = Intel). Lets Initialize() prefer the integrated GPU's media engine for energy.
-    // D3D_DRIVER_TYPE_UNKNOWN is mandatory when an explicit adapter is supplied. Returns a failure
-    // HRESULT when no such adapter exists so the caller falls back to the default adapter / WARP.
-    HRESULT CreateDeviceOnVendorAdapter(UINT vendor_id, UINT flags, D3D_FEATURE_LEVEL* feature_level)
-    {
-        Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
-            return E_FAIL;
-        }
-        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-        for (UINT i = 0;
-             factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) != DXGI_ERROR_NOT_FOUND;
-             ++i) {
-            DXGI_ADAPTER_DESC1 desc = {};
-            if (FAILED(adapter->GetDesc1(&desc))) {
-                continue;
-            }
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || desc.VendorId != vendor_id) {
-                continue;
-            }
-            return ::D3D11CreateDevice(
-                adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
-                D3D11_SDK_VERSION, device_.GetAddressOf(), feature_level, context_.GetAddressOf());
-        }
-        return E_FAIL;
-    }
 
     // Clears an offscreen BGRA render target to (r,g,b,255) and reads it back (B,G,R,A).
     bool RenderSolidAndReadback(
@@ -263,6 +220,27 @@ public:
         return true;
     }
 
+    // Composition-scale compensation for a SwapChainPanel (2026-11-21): scale_x/scale_y is the
+    // inverse of the panel's CompositionScale (1.0 at 100%, 0.8 at 125%). The panel lays its content
+    // out in DIPs and applies its DPI scale to the swapchain on top, so a backbuffer sized in
+    // physical pixels is drawn `scale` times too large and the right/bottom of the picture is
+    // clipped. The matrix brings the pixel-sized backbuffer back to DIPs
+    // (backbuffer * matrix == the panel's DIP size), so the picture stays crisp and whole.
+    bool SetMatrixTransform(float scale_x, float scale_y)
+    {
+        if (!swap_chain_ || !(scale_x > 0.0f) || !(scale_y > 0.0f)) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IDXGISwapChain2> swap_chain2;
+        if (FAILED(swap_chain_.As(&swap_chain2))) {
+            return false;
+        }
+        DXGI_MATRIX_3X2_F matrix = {};
+        matrix._11 = scale_x;
+        matrix._22 = scale_y;
+        return SUCCEEDED(swap_chain2->SetMatrixTransform(&matrix));
+    }
+
     // Renders an I420 frame to the swapchain backbuffer (fitted whole, see FitViewport) and Presents.
     bool RenderI420ToSwapChain(
         const uint8_t* y, int y_stride,
@@ -304,6 +282,25 @@ public:
             return false;
         }
         return ReadbackBgra(backbuffer.Get(), swap_chain_width_, swap_chain_height_, out, out_len);
+    }
+
+    /// The device was created and has since been removed (GPU hang/reset, driver update). A removed
+    /// device stays removed: everything made on it fails from then on.
+    bool DeviceLost() const { return device_ && FAILED(device_->GetDeviceRemovedReason()); }
+
+    /// Drop the device and everything made on it; the next Initialize() creates a new one. The
+    /// swapchain goes too — it belonged to the dead device.
+    void ReleaseDevice()
+    {
+        swap_chain_.Reset();
+        swap_chain_width_ = 0;
+        swap_chain_height_ = 0;
+        sampler_.Reset();
+        nv12_pixel_shader_.Reset();
+        pixel_shader_.Reset();
+        vertex_shader_.Reset();
+        context_.Reset();
+        device_.Reset();
     }
 
     void DetachSwapChain()
@@ -645,6 +642,7 @@ private:
     }
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    bool uses_shared_device_ = false;  // UseDevice was called: never make a private device after that
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;

@@ -63,10 +63,6 @@ struct SessionReachabilityEntry {
     round_trip_ms: Option<i64>,
     probes_sent: u64,
     probes_answered: u64,
-    /// Когда мы в последний раз ПЫТАЛИСЬ чинить путь к этому пиру (сбрасывали фантомный линк).
-    /// Нужен, чтобы восстановление не превратилось в машину churn'а: у очереди свой такт 250 мс,
-    /// и без этой отметки снос повторялся бы четыре раза в секунду.
-    recovery_attempted_at_unix_ms: Option<i64>,
     /// Ответы, для которых своей пробы уже не нашлось (вытеснена лимитом или просрочена, либо это
     /// pong на bootstrap-сигнал, который мы пробой не регистрируем). Круг они всё равно доказывают,
     /// но RTT по ним не считается — счётчик нужен, чтобы на живой сверке (шаг 2) было видно, как
@@ -287,12 +283,8 @@ fn session_acknowledgement(db_path: &str, session_key: &str) -> Option<SessionAc
     })
 }
 
-/// На этот диалог поднялся НОВЫЙ линк: пробы, оставшиеся без ответа на прежнем (или пока линка не
-/// было вовсе), про новый ничего не доказывают. Без сброса восстановление «мёртвого исходящего
-/// плеча» срабатывало через доли секунды после подъёма свежего здорового линка по улике, накопленной
-/// за время обрыва, и уводило его на TCP-дверь (живьём 2026-10-06: `dial/race won` по UDP, через
-/// 280 мс `drop_phantom ... routed_over_door` по `unanswered@79431ms`). Подтверждения и счётчики
-/// не трогаем: это история, а не улика.
+/// Restart the application delivery probe window when a new link comes up. Previous
+/// acknowledgements and lifetime counters still describe the session's history.
 fn restart_session_probe_window_for_dialog(db_path: &str, dialog_key: &str) {
     let Some(session_key) = session_key_for_dialog(db_path, dialog_key) else {
         return;
@@ -326,7 +318,7 @@ fn note_session_outbound_progress_for_dialog(db_path: &str, dialog_key: &str, no
 fn outbound_progress_is_recent(entry: &SessionReachabilityEntry, now_unix_ms: i64) -> bool {
     entry
         .outbound_progress_at_unix_ms
-        .is_some_and(|at| now_unix_ms.saturating_sub(at) < SESSION_ACK_DEAD_MS)
+        .is_some_and(|at| now_unix_ms.saturating_sub(at) < SESSION_ACK_OVERDUE_MS)
 }
 
 /// Контакт забыт — вместе с его сессиями исчезает и всё, что мы знали об их достижимости.
@@ -417,10 +409,8 @@ pub(crate) struct SessionDeliveryAssessment {
 /// — одна-две потери подряд не должны ронять вердикт.
 const SESSION_ACK_FRESH_MS: i64 = 3 * OPEN_CHAT_KEEPALIVE_INTERVAL_MS;
 
-/// Столько без единого ответа при уходящих пробах — исходящее плечо считается мёртвым, что бы ни
-/// говорила несущая. Совпадает с `CHAT_SESSION_KEEPALIVE_STALE_AFTER_MS` не случайно: это тот же
-/// порог «давно не слышали», только выведенный из доказательства, а не из факта открытого диалога.
-const SESSION_ACK_DEAD_MS: i64 = 4 * OPEN_CHAT_KEEPALIVE_INTERVAL_MS;
+/// A probe this old without an application acknowledgement makes delivery unconfirmed.
+const SESSION_ACK_OVERDUE_MS: i64 = 4 * OPEN_CHAT_KEEPALIVE_INTERVAL_MS;
 
 fn session_delivery_evidence(
     acknowledgement: Option<&SessionAcknowledgement>,
@@ -441,7 +431,7 @@ fn session_delivery_evidence(
         .oldest_unanswered_probe_at_unix_ms
         .map(|at| now_unix_ms.saturating_sub(at).max(0));
     if let Some(age_ms) = unanswered_age_ms {
-        if age_ms >= SESSION_ACK_DEAD_MS {
+        if age_ms >= SESSION_ACK_OVERDUE_MS {
             return SessionDeliveryEvidence::ProbesUnanswered { age_ms };
         }
     }
@@ -477,9 +467,8 @@ fn assess_session_delivery(
         SessionDeliveryEvidence::PeerAcknowledged { age_ms } if age_ms < SESSION_ACK_FRESH_MS => {
             SessionDeliveryVerdict::DeliverNow
         }
-        // Плечо доказано мёртвым — `has_link` тут не аргумент. Ровно этот случай дал 496
-        // `outcome=sent` при нулевом входящем.
-        SessionDeliveryEvidence::ProbesUnanswered { age_ms } if age_ms >= SESSION_ACK_DEAD_MS => {
+        // An overdue receipt sends delivery through the durable fallback while we wait for the peer.
+        SessionDeliveryEvidence::ProbesUnanswered { age_ms } if age_ms >= SESSION_ACK_OVERDUE_MS => {
             fallback
         }
         // Доказательств нет или они в серой зоне — отвечает способность несущей. «Не знаю» НЕ
@@ -535,9 +524,8 @@ fn session_acknowledgement_age_for_remote_account(
         .map(|at| now_unix_ms.saturating_sub(at).max(0))
 }
 
-/// Доказано ли, что мы не достучимся до контакта: НИ ОДНО из его устройств не отвечает на пробы
-/// дольше порога. Если хоть одно отвечает — контакт достижим.
-fn session_outbound_leg_is_proven_dead_for_remote_account(
+/// Whether every known device has overdue application probes for this contact.
+fn session_delivery_unconfirmed_for_remote_account(
     db_path: &str,
     remote_account_id: &str,
     now_unix_ms: i64,
@@ -573,65 +561,15 @@ fn session_outbound_leg_is_proven_dead_for_remote_account(
             probes_answered: entry.probes_answered,
             uncorrelated_answers: entry.uncorrelated_answers,
         };
-        let dead = matches!(
+        let overdue = matches!(
             session_delivery_evidence(Some(&acknowledgement), now_unix_ms),
-            SessionDeliveryEvidence::ProbesUnanswered { age_ms } if age_ms >= SESSION_ACK_DEAD_MS
+            SessionDeliveryEvidence::ProbesUnanswered { age_ms } if age_ms >= SESSION_ACK_OVERDUE_MS
         );
-        if !dead {
+        if !overdue {
             return false;
         }
     }
     saw_session
-}
-
-/// Доказано ли, что наше исходящее плечо мертво. Это единственное основание чинить путь: «на канале
-/// тихо» им не является — тишина бывает и на исправной связи.
-fn session_outbound_leg_is_proven_dead(db_path: &str, dialog_key: &str, now_unix_ms: i64) -> bool {
-    let Some(session_key) = session_key_for_dialog(db_path, dialog_key) else {
-        return false;
-    };
-    let progressing = lock_session_reachability_registry().ok().is_some_and(|registry| {
-        registry
-            .get(db_path)
-            .and_then(|profile| profile.sessions.get(&session_key))
-            .is_some_and(|entry| outbound_progress_is_recent(entry, now_unix_ms))
-    });
-    if progressing {
-        return false;
-    }
-    let Some(acknowledgement) = session_acknowledgement(db_path, &session_key) else {
-        return false;
-    };
-    matches!(
-        session_delivery_evidence(Some(&acknowledgement), now_unix_ms),
-        SessionDeliveryEvidence::ProbesUnanswered { age_ms } if age_ms >= SESSION_ACK_DEAD_MS
-    )
-}
-
-/// Разрешено ли сейчас пытаться чинить путь к этому пиру. Разрешение выдаётся не чаще, чем раз в
-/// `SESSION_ACK_DEAD_MS`: между попытками должно уместиться целое окно проб, иначе мы будем сносить
-/// путь быстрее, чем успеваем понять, ожил ли он.
-fn allow_session_recovery_attempt(db_path: &str, dialog_key: &str, now_unix_ms: i64) -> bool {
-    let Some(session_key) = session_key_for_dialog(db_path, dialog_key) else {
-        return false;
-    };
-    let Ok(mut registry) = lock_session_reachability_registry() else {
-        return false;
-    };
-    let Some(entry) = registry
-        .get_mut(db_path)
-        .and_then(|profile| profile.sessions.get_mut(&session_key))
-    else {
-        return false;
-    };
-    let too_soon = entry
-        .recovery_attempted_at_unix_ms
-        .is_some_and(|at| now_unix_ms.saturating_sub(at) < SESSION_ACK_DEAD_MS);
-    if too_soon {
-        return false;
-    }
-    entry.recovery_attempted_at_unix_ms = Some(now_unix_ms);
-    true
 }
 
 /// Вердикт по диалогу: находит сессию, которой диалог принадлежит, и печатает `session/verdict`

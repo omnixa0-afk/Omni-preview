@@ -112,6 +112,11 @@ impl Storage {
         updated_at_unix_ms: i64,
     ) -> OmniResult<ChatMessageRecord> {
         let existing = self.get_message_by_id(message_id)?;
+        // A receipt that landed after the caller read the queue already took the row out: putting
+        // it back as «retrying» would resend a delivered message and show it undelivered.
+        if existing.status == MessageStatus::Delivered {
+            return Ok(existing);
+        }
         let queue_metadata = self.queue_metadata_for_message(message_id)?;
         self.update_message_status(message_id, MessageStatus::Retrying, updated_at_unix_ms)?;
         self.upsert_outbound_queue(
@@ -892,7 +897,8 @@ impl Storage {
         })
     }
 
-    fn get_remote_device_label(
+    /// What another device calls itself, by its newest prekey bundle.
+    pub fn get_remote_device_label(
         &self,
         remote_account_id: &AccountId,
         remote_device_id: &DeviceId,

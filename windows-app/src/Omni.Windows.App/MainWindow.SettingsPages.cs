@@ -61,16 +61,26 @@ public sealed partial class MainWindow
                 ReadForPage(page, "settings.backup_reminder", RefreshBackupReminder);
                 break;
             case "privacy":
+                ReadForPage(page, "settings.connection_privacy", RefreshConnectionPrivacySelection);
                 ReadForPage(page, "settings.discoverability", RefreshDiscoverabilitySettings);
                 ReadForPage(page, "settings.publish_plans", RefreshPublishPlansAsync);
                 break;
             case "network":
+                ReadForPage(page, "settings.network_adapter_missing", RefreshNetworkAdapterMissingNotice);
                 ReadForPage(page, "settings.rendezvous", RefreshRendezvousProviders);
                 ReadForPage(page, "settings.network_nodes", RefreshNetworkNodes);
                 ReadForPage(page, "settings.publish_plans", RefreshPublishPlansAsync);
                 ReadForPage(page, "settings.public_relay_role", LoadPublicRelayRole);
                 ReadForPage(page, "settings.pinned_relay", LoadPinnedRelayAsync);
                 ReadForPage(page, "settings.dht_status", StartDhtStatusPolling);
+                break;
+            case "notifications":
+                ReadForPage(page, "settings.notifications", () => Features.Notifications.NotificationSettingsPage.Fill(
+                    SettingsNotificationsPage, rustBridge, saved => { notificationSettings = saved; UpdateCallSurfaces(); }));
+                break;
+            case "storage":
+                ReadForPage(page, "settings.storage", () => Features.Settings.StoragePage.Fill(
+                    SettingsStoragePage, rustBridge, ChatNameForDialogKey, Content.XamlRoot));
                 break;
             case "calls":
                 // The capability probe (MF/QSV/NVENC) and camera enumeration (MF sensor stack) stay off
@@ -81,15 +91,27 @@ public sealed partial class MainWindow
                 ReadForPage(page, "settings.audio_devices", RefreshAudioDevicePickers);
                 break;
             case "advanced":
+                ReadForPage(page, "settings.transport_policy", RefreshTransportPolicySelection);
+                ReadForPage(page, "settings.network_adapter", RefreshNetworkAdapterPicker);
+                ReadForPage(page, "settings.tls_server_name", RefreshTlsServerNameSelection);
+                ReadForPage(page, "settings.tcp_listen_port", RefreshTcpListenPortField);
+                ReadForPage(page, "settings.tcp_listener_status", RefreshTcpListenerState);
                 ReadForPage(page, "settings.congestion", () => RefreshCongestionStatusText(LoadPersistedCongestionMode()));
                 ReadForPage(page, "settings.rendezvous", RefreshRendezvousProviders);
                 ReadForPage(page, "settings.dht_bootstrap", RefreshDhtBootstrap);
                 ReadForPage(page, "settings.dht_entry_node", RefreshDhtEntryNode);
                 ReadForPage(page, "settings.self_seed", UpdateSelfSeedAddress);
                 ReadForPage(page, "settings.dht_status", StartDhtStatusPolling);
+                ReadForPage(page, "settings.proxy_feature", RefreshProxyFeatureToggle);
                 break;
         }
     }
+
+    /// <summary>A chat's name in the chat list by the core's dialog key (a group's is «group:» + its id).</summary>
+    private string? ChatNameForDialogKey(string dialogKey)
+        => chatThreadItems.FirstOrDefault(item =>
+                item.DialogKey == dialogKey || (item.GroupId is { } groupId && dialogKey == "group:" + groupId))
+            ?.Title;
 
     private void ReadForPage(string page, string operation, System.Action read)
         => DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>

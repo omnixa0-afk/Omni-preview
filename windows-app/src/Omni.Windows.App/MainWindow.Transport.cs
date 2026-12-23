@@ -31,7 +31,7 @@ public sealed partial class MainWindow
             windowState.SelectedContactId = null;
             selectedContactCard = null;
             lastQueueDiagnosticsSnapshot = null;
-            TransportDiagnosticsTextBlock.Text = "Транспорт не инициализирован.";
+            TransportDiagnosticsTextBlock.Text = Loc.T("Транспорт не инициализирован.");
             return;
         }
 
@@ -132,19 +132,19 @@ public sealed partial class MainWindow
             text = node.Kind switch
             {
                 "online_reachable" => node.Endpoints is { Count: > 0 }
-                    ? $"В сети · контакты дозвонятся напрямую: {string.Join(", ", node.Endpoints)}"
-                    : "В сети · контакты дозвонятся напрямую",
-                "online_behind_nat" => "В сети · напрямую к вам не попасть — контакты дойдут через других",
-                "connecting" => "Подключаюсь к сети…",
-                "isolated" => "Изолированы · нет ни локальной сети, ни внешнего адреса",
-                "not_started" => "Сеть не запущена",
-                _ => "Состояние сети неизвестно",
+                    ? Loc.F("В сети · контакты дозвонятся напрямую: {0}", string.Join(", ", node.Endpoints))
+                    : Loc.T("В сети · контакты дозвонятся напрямую"),
+                "online_behind_nat" => Loc.T("В сети · напрямую к вам не попасть — контакты дойдут через других"),
+                "connecting" => Loc.T("Подключаюсь к сети…"),
+                "isolated" => Loc.T("Изолированы · нет ни локальной сети, ни внешнего адреса"),
+                "not_started" => Loc.T("Сеть не запущена"),
+                _ => Loc.T("Состояние сети неизвестно"),
             };
         }
         catch (Exception)
         {
             // Mesh not started yet / transient — keep an honest neutral line.
-            text = "Состояние сети недоступно";
+            text = Loc.T("Состояние сети недоступно");
         }
 
         return text;

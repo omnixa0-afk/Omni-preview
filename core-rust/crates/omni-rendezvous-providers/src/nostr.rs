@@ -36,6 +36,8 @@ pub struct NostrChannel {
     relay_url: String,
     /// Connect only to a public address — a courier someone else named (V-13).
     public_only: bool,
+    /// Go out through this HTTP CONNECT proxy (friend-exit).
+    proxy: Option<crate::EgressProxy>,
     /// Connections opened so far ([`RendezvousChannel::connections_opened`]).
     connections: Arc<AtomicU64>,
     /// The relay connection, started on first use (`nostr_link`).
@@ -50,7 +52,7 @@ impl NostrChannel {
 
     /// Point at a specific relay (`wss://…` or `ws://…`) — user/operator-addable, like every provider.
     pub fn with_relay(relay_url: impl Into<String>) -> Self {
-        Self { relay_url: relay_url.into(), public_only: false, connections: Arc::default(), link: OnceLock::new() }
+        Self { relay_url: relay_url.into(), public_only: false, proxy: None, connections: Arc::default(), link: OnceLock::new() }
     }
 
     /// The same relay, reached only at a public address (checked where the name is resolved): for
@@ -60,12 +62,19 @@ impl NostrChannel {
         self
     }
 
+    /// The same relay, reached through `proxy` (friend-exit); the name is resolved at the far end.
+    pub fn via_proxy(mut self, proxy: crate::EgressProxy) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
+
     /// The relay's connection, started the first time this courier is used.
     fn link(&self) -> &RelayLink {
         self.link.get_or_init(|| {
             RelayLink::start(LinkConfig {
                 url: self.relay_url.clone(),
                 public_only: self.public_only,
+                proxy: self.proxy.clone(),
                 timings: TIMINGS,
                 connections: Arc::clone(&self.connections),
             })
@@ -306,6 +315,8 @@ mod tests {
             node: [3u8; 20],
             reflexive: vec!["198.51.100.9:7777".into()],
             tcp_direct: vec![],
+            local: vec![],
+            local_tcp: vec![],
             tcp_punch: None,
             nat_type: NatType::Public,
             ts_ms: now,

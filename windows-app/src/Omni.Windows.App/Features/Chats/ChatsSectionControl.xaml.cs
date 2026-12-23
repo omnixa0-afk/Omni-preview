@@ -28,7 +28,7 @@ public sealed partial class ChatsSectionControl : UserControl
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(ChatComposerBorder.Input, "MessageInputTextBox");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(ChatComposerBorder.SendButton, "SendButton");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(ChatComposerBorder.AttachButton, "AttachmentMenuButton");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ChatHeaderGrid.IdentityButton, "Профиль контакта");
+        Loc.Bind(ChatHeaderGrid, () => Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ChatHeaderGrid.IdentityButton, Loc.T("Профиль контакта")));
         GroupConversationHost.BackRequested += () => BackToListRequested?.Invoke(this, EventArgs.Empty);
         GroupInviteCardHost.BackRequested += () => BackToListRequested?.Invoke(this, EventArgs.Empty);
     }
@@ -95,6 +95,11 @@ public sealed partial class ChatsSectionControl : UserControl
 
     private void OnMessageSelectionToggled(object? sender, Shared.MessageRow row) => MessageSelectionToggled?.Invoke(sender, row);
 
+    /// «Скачать все» on an album: the host saves its files into one folder.
+    public event EventHandler<Shared.MessageRow>? AlbumDownloadRequested;
+
+    private void OnAlbumDownloadRequested(object? sender, Shared.MessageRow head) => AlbumDownloadRequested?.Invoke(sender, head);
+
     private void OnMessageDeleteRequested(object? sender, Shared.MessageRow row) => MessageDeleteRequested?.Invoke(sender, row);
 
     /// A tap on a photo in a bubble (Tag = the message id): the host opens it on the whole window.
@@ -108,6 +113,17 @@ public sealed partial class ChatsSectionControl : UserControl
 
     private void OnAttachmentPhotoSaveClicked(object sender, RoutedEventArgs e)
         => AttachmentPhotoSaveClicked?.Invoke(sender, e);
+
+    /// The download button on a video in the thread.
+    internal event EventHandler<Shared.MessageRow>? AttachmentDownloadToggled;
+
+    private void OnAttachmentDownloadToggled(object? sender, Shared.MessageRow row)
+        => AttachmentDownloadToggled?.Invoke(this, row);
+
+    internal event EventHandler<Shared.MessageRow>? AttachmentDownloadCancelled;
+
+    private void OnAttachmentDownloadCancelled(object? sender, Shared.MessageRow row)
+        => AttachmentDownloadCancelled?.Invoke(this, row);
 
     // Raised when the user taps "back" from an open conversation in the narrow
     // master-detail layout. The host (MainWindow) closes the current chat, which

@@ -5,8 +5,8 @@ use std::ptr;
 use omni_app::OmniApp;
 use omni_protocol::PrekeyBundleV1;
 use omni_types::{
-    AttachmentDownloadRequest, ListMessagesPageRequest,
-    ListMessagesRequest, OmniError, OmniResult, SendAttachmentRequest, SendTextRequest,
+    AttachmentDownloadRequest, ListMessagesPageRequest, ListMessagesRequest, OmniError, OmniResult,
+    SendAttachmentRequest, SendTextRequest,
 };
 
 #[cfg(feature = "dev-tools")]
@@ -79,7 +79,10 @@ fn set_last_init_error(message: Option<String>) {
 }
 
 fn last_init_error() -> Option<String> {
-    last_init_error_slot().lock().ok().and_then(|slot| slot.clone())
+    last_init_error_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
 }
 
 #[no_mangle]
@@ -183,10 +186,13 @@ pub extern "C" fn omni_app_free(handle: *mut OmniAppHandle) {
         let Some(serializer) = retire_live_handle(handle) else {
             return;
         };
+        // The call's conductor stops before anything takes the core's lock: its loops may be
+        // waiting for that lock, and its stop waits for them (docs/decisions/call-media-in-core.md).
+        // Retired first, so no start can register a new one for this app after this.
+        call_media_release_app((*handle).media_app_id);
         // The embedded daemon lets go first (waiting for a dispatch in flight).
         requests_daemon::release_daemon_handle(handle);
-        // So does the media send path: a packet in flight finishes, later ones find no app
-        // (code audit 2026-11-09, OMNI-01).
+        // So does the media send path: the app's packet targets go, a late packet reaches nothing.
         release_media_app((*handle).media_app_id);
         // Then the call in flight finishes: it holds the app's lock (blind audit 2026-11-10). Taken
         // after the daemon let go — a dispatch holds the daemon's lock, then this one.
@@ -197,6 +203,8 @@ pub extern "C" fn omni_app_free(handle: *mut OmniAppHandle) {
         // allocation per core opened, a few per process.
         std::ptr::drop_in_place(std::ptr::addr_of_mut!((*handle).inner));
         drop(in_flight);
+        // The core's last lines (its shutdown) reach the trace before the shell exits the process.
+        omni_net_primitives::trace::flush_trace(std::time::Duration::from_secs(2));
     }));
 }
 
@@ -267,7 +275,9 @@ pub extern "C" fn omni_transport_set_congestion_control(mode: *const c_char) -> 
 pub extern "C" fn omni_transport_apply_congestion_control_now(
     handle: *mut OmniAppHandle,
 ) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| apply_congestion_control_now_impl(handle))) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        apply_congestion_control_now_impl(handle)
+    })) {
         Ok(Ok(closed)) => to_plain_c_string(&format!("closed={closed}")),
         Ok(Err(error)) => to_plain_c_string(&format!("error: {error}")),
         Err(_) => to_plain_c_string("error: panic crossed FFI boundary"),
@@ -288,7 +298,7 @@ include!("ffi_exports_account_contacts.rs");
 
 include!("ffi_exports_calls.rs");
 
-include!("ffi_exports_realtime_media.rs");
+include!("ffi_exports_call_media.rs");
 
 include!("ffi_exports_mesh.rs");
 
@@ -297,6 +307,10 @@ include!("ffi_exports_groups.rs");
 include!("ffi_exports_workspace.rs");
 
 include!("ffi_exports_screen_control.rs");
+
+include!("ffi_exports_exit.rs");
+
+include!("ffi_exports_notifications.rs");
 
 include!("ffi_exports_discoverability.rs");
 
@@ -320,3 +334,5 @@ pub extern "C" fn omni_string_free(ptr: *mut c_char) {
 include!("exports_impl.rs");
 
 include!("tests.rs");
+
+include!("tests_call_media.rs");

@@ -251,8 +251,10 @@ impl ScreenControlReceiver {
 
 /// How long a discrete event keeps riding later batches: the redundancy window. The viewer sends a
 /// batch at least every [`SCREEN_CONTROL_KEEPALIVE_MS`], so an event lost in one batch reaches the
-/// sharer in one of the next two.
-pub const SCREEN_CONTROL_REDUNDANCY_MS: i64 = 250;
+/// sharer in one of the next ten. A second rather than a quarter: losses on a relayed path come in
+/// bursts of a second or two (live 2026-12-19), and an event lost past the window makes the sharer
+/// release every held key and button. [`SCREEN_CONTROL_MAX_EVENTS`] still bounds the batch.
+pub const SCREEN_CONTROL_REDUNDANCY_MS: i64 = 1_000;
 /// The viewer's keep-alive cadence while controlling, even with nothing new to say.
 pub const SCREEN_CONTROL_KEEPALIVE_MS: i64 = 100;
 
@@ -288,8 +290,77 @@ impl ScreenControlOutbox {
     }
 }
 
+/// 1:1 cursor datagram, sharer → controller (docs/decisions/remote-cursor.md): while the controller
+/// drives the screen, the cursor is not in the picture, and its position comes here —
+/// MAGIC(2) ‖ counter(8) ‖ shape_id(4) ‖ x(2) ‖ y(2) ‖ flags(1). Sealed like the call's media; no
+/// signature: only the two ends of the call hold the seal, and a position moves nothing but a picture.
+pub const SCREEN_CURSOR_MAGIC: [u8; 2] = [0x43, 0x50]; // "CP"
+const SCREEN_CURSOR_LEN: usize = 2 + 8 + 4 + 2 + 2 + 1;
+const CURSOR_FLAG_INSIDE: u8 = 0x01;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenCursorPosition {
+    /// Rises with every datagram of the call; an older one than the last seen is dropped.
+    pub counter: u64,
+    /// The shape this position is drawn with (`CallCursorShapeV1::shape_id`); 0 = none yet.
+    pub shape_id: u32,
+    /// 0..=65535 across the shared monitor.
+    pub x: u16,
+    pub y: u16,
+    /// False while the cursor is on another monitor than the shared one.
+    pub inside: bool,
+}
+
+impl ScreenCursorPosition {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SCREEN_CURSOR_LEN);
+        out.extend_from_slice(&SCREEN_CURSOR_MAGIC);
+        out.extend_from_slice(&self.counter.to_be_bytes());
+        out.extend_from_slice(&self.shape_id.to_be_bytes());
+        out.extend_from_slice(&self.x.to_be_bytes());
+        out.extend_from_slice(&self.y.to_be_bytes());
+        out.push(if self.inside { CURSOR_FLAG_INSIDE } else { 0 });
+        out
+    }
+
+    /// `None` for anything that is not a cursor datagram (e.g. RTP, screen control) or is malformed.
+    pub fn parse(datagram: &[u8]) -> Option<Self> {
+        let body = datagram.strip_prefix(&SCREEN_CURSOR_MAGIC)?;
+        if body.len() != SCREEN_CURSOR_LEN - 2 {
+            return None;
+        }
+        Some(Self {
+            counter: u64::from_be_bytes(body[0..8].try_into().ok()?),
+            shape_id: u32::from_be_bytes(body[8..12].try_into().ok()?),
+            x: u16::from_be_bytes(body[12..14].try_into().ok()?),
+            y: u16::from_be_bytes(body[14..16].try_into().ok()?),
+            inside: body[16] & CURSOR_FLAG_INSIDE != 0,
+        })
+    }
+
+    /// Whether `datagram` is a cursor datagram at all (well formed or not): it never goes to media.
+    pub fn is_cursor_datagram(datagram: &[u8]) -> bool {
+        datagram.starts_with(&SCREEN_CURSOR_MAGIC)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_cursor_position_round_trips_and_nothing_else_parses_as_one() {
+        let position = ScreenCursorPosition { counter: 7, shape_id: 3, x: 65535, y: 12, inside: true };
+        let wire = position.encode();
+        assert_eq!(ScreenCursorPosition::parse(&wire), Some(position));
+        let outside = ScreenCursorPosition { inside: false, ..position };
+        assert_eq!(ScreenCursorPosition::parse(&outside.encode()), Some(outside));
+        // Negative: truncated, too long, RTP, a screen-control batch.
+        assert_eq!(ScreenCursorPosition::parse(&wire[..wire.len() - 1]), None);
+        assert_eq!(ScreenCursorPosition::parse(&[wire.as_slice(), &[0]].concat()), None);
+        assert_eq!(ScreenCursorPosition::parse(&[0x80, 0x60, 0, 1]), None);
+        assert_eq!(ScreenCursorPosition::parse(&wrap_screen_control(&[0; 80])), None);
+        assert!(!ScreenCursorPosition::is_cursor_datagram(&[0x80, 0x60]));
+    }
     use super::*;
 
     fn key(vk: u16, down: bool) -> ScreenInputEvent {

@@ -19,16 +19,15 @@ internal static partial class MainWindowPresentation
     public static string MapTrustState(string trustState)
         => trustState.ToLowerInvariant() switch
         {
-            "verified" => "Проверен",
-            "reverifyneeded" or "reverify_needed" => "Нужно перепроверить",
-            "identitychanged" or "identity_changed" => "Идентичность изменилась",
-            _ => "Не проверен",
+            "verified" => Loc.T("Проверен"),
+            "reverifyneeded" or "reverify_needed" => Loc.T("Нужно перепроверить"),
+            "identitychanged" or "identity_changed" => Loc.T("Идентичность изменилась"),
+            _ => Loc.T("Не проверен"),
         };
 
     public static string FormatTimestamp(long unixMs)
         => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss");
 
-    private static readonly System.Globalization.CultureInfo Russian = System.Globalization.CultureInfo.GetCultureInfo("ru-RU");
 
     /// A date as a person says it: «сегодня в 23:17», «вчера в 9:05», «12 октября», «3 марта 2025».
     /// For what people read; FormatTimestamp (with seconds) stays for Diagnostics.
@@ -38,15 +37,15 @@ internal static partial class MainWindowPresentation
         DateTime today = (now ?? DateTimeOffset.Now).ToLocalTime().Date;
         if (at.Date == today)
         {
-            return $"сегодня в {at:H:mm}";
+            return Loc.F("сегодня в {0:H:mm}", at);
         }
 
         if (at.Date == today.AddDays(-1))
         {
-            return $"вчера в {at:H:mm}";
+            return Loc.F("вчера в {0:H:mm}", at);
         }
 
-        return at.Year == today.Year ? at.ToString("d MMMM", Russian) : at.ToString("d MMMM yyyy", Russian);
+        return Loc.DayMonth(at.DateTime, withYear: at.Year != today.Year);
     }
 
     // Compact chat-bubble timestamp: time-of-day for today, day + time for older messages.
@@ -63,28 +62,21 @@ internal static partial class MainWindowPresentation
     public static string FormatBubbleTime(long unixMs)
         => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().ToString("HH:mm");
 
-    private static readonly string[] GenitiveMonths =
-    [
-        "января", "февраля", "марта", "апреля", "мая", "июня",
-        "июля", "августа", "сентября", "октября", "ноября", "декабря",
-    ];
-
     /// The header over the first message of a day: «Сегодня», «Вчера», «8 октября», «8 октября 2025».
     public static string FormatDayHeader(long unixMs, DateTime today)
     {
         DateTime day = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().Date;
         if (day == today.Date)
         {
-            return "Сегодня";
+            return Loc.T("Сегодня");
         }
 
         if (day == today.Date.AddDays(-1))
         {
-            return "Вчера";
+            return Loc.T("Вчера");
         }
 
-        string date = $"{day.Day} {GenitiveMonths[day.Month - 1]}";
-        return day.Year == today.Year ? date : $"{date} {day.Year}";
+        return Loc.DayMonth(day, withYear: day.Year != today.Year);
     }
 
     /// What picks a contact's avatar colour (AvatarPalette): the account id — the same on every
@@ -189,14 +181,14 @@ internal static partial class MainWindowPresentation
         if (!string.IsNullOrWhiteSpace(contact.RemoteAccountId) &&
             string.IsNullOrWhiteSpace(contact.RemoteInstanceId))
         {
-            return "Сохранён локально";
+            return Loc.T("Сохранён локально");
         }
 
         // An approved contact's status is its presence alone: "В контактах" in front of it said
         // nothing on a screen that lists contacts (maintainers, 2026-10-10: «один статус»).
         if (!contact.HasMet)
         {
-            return "Ещё не встречались";
+            return Loc.T("Ещё не встречались");
         }
 
         return MapContactPresenceState(contact, nowUnixMs, linkedAccountIds);
@@ -211,15 +203,9 @@ internal static partial class MainWindowPresentation
     /// </summary>
     public static string ContactTitle(ContactSnapshot contact)
     {
-        string? petname = contact.Petname?.Trim();
-        // Also its first characters: contacts back from a passport mark were named so before 2026-10-13.
-        bool placeholder = string.IsNullOrEmpty(petname)
-            || string.Equals(petname, contact.RemoteAccountId, StringComparison.Ordinal)
-            || (petname.StartsWith("acct-", StringComparison.Ordinal)
-                && contact.RemoteAccountId?.StartsWith(petname, StringComparison.Ordinal) == true);
-        if (!placeholder)
+        if (LocalName(contact) is { } localName)
         {
-            return petname!;
+            return localName;
         }
 
         if (!string.IsNullOrWhiteSpace(contact.PublicDisplayName))
@@ -228,8 +214,20 @@ internal static partial class MainWindowPresentation
         }
 
         return contact.RemoteAccountId is { Length: > 0 } accountId
-            ? $"Без имени · {ShortAccountId(accountId)}"
-            : "Без имени";
+            ? Loc.F("Без имени · {0}", ShortAccountId(accountId))
+            : Loc.T("Без имени");
+    }
+
+    /// <summary>Our own name for the contact; null while the core's placeholder stands in for it.</summary>
+    public static string? LocalName(ContactSnapshot contact)
+    {
+        string? petname = contact.Petname?.Trim();
+        // Also its first characters: contacts back from a passport mark were named so before 2026-10-13.
+        bool placeholder = string.IsNullOrEmpty(petname)
+            || string.Equals(petname, contact.RemoteAccountId, StringComparison.Ordinal)
+            || (petname.StartsWith("acct-", StringComparison.Ordinal)
+                && contact.RemoteAccountId?.StartsWith(petname, StringComparison.Ordinal) == true);
+        return placeholder ? null : petname;
     }
 
     /// «acct-e929d200…» → «e929…».
@@ -301,7 +299,7 @@ internal static partial class MainWindowPresentation
     {
         if (card is null)
         {
-            return "Выберите контакт слева или отправьте запрос на новый контакт.";
+            return Loc.T("Выберите контакт слева или отправьте запрос на новый контакт.");
         }
 
         _ = nowUnixMs;
@@ -315,17 +313,17 @@ internal static partial class MainWindowPresentation
         if (!string.IsNullOrWhiteSpace(contact.PublicDisplayName) &&
             !string.Equals(contact.PublicDisplayName, contact.Petname, StringComparison.Ordinal))
         {
-            lines.Add($"Называет себя «{contact.PublicDisplayName}»");
+            lines.Add(Loc.F("Называет себя «{0}»", contact.PublicDisplayName));
         }
 
         if (contact.RemovedAtUnixMs.HasValue)
         {
-            lines.Add($"Удалён {FormatHumanDate(contact.RemovedAtUnixMs.Value)}");
+            lines.Add(Loc.F("Удалён {0}", FormatHumanDate(contact.RemovedAtUnixMs.Value)));
         }
 
         if (lines.Count == 0)
         {
-            lines.Add("Аккаунт");
+            lines.Add(Loc.T("Аккаунт"));
         }
 
         return string.Join('\n', lines);
@@ -342,11 +340,11 @@ internal static partial class MainWindowPresentation
         return (card.TrustState ?? string.Empty).ToLowerInvariant() switch
         {
             "verified" => card.Verification.LastVerifiedAtUnixMs is long at
-                ? $"Ключи сверены {FormatHumanDate(at)}"
-                : "Ключи сверены вручную",
-            "reverifyneeded" or "reverify_needed" => "Нужно сверить ключи заново",
-            "identitychanged" or "identity_changed" => "Ключ собеседника сменился",
-            _ => "Ключи не сверены",
+                ? Loc.F("Ключи сверены {0}", FormatHumanDate(at))
+                : Loc.T("Ключи сверены вручную"),
+            "reverifyneeded" or "reverify_needed" => Loc.T("Нужно сверить ключи заново"),
+            "identitychanged" or "identity_changed" => Loc.T("Ключ собеседника сменился"),
+            _ => Loc.T("Ключи не сверены"),
         };
     }
 
@@ -361,9 +359,9 @@ internal static partial class MainWindowPresentation
         return (card.TrustState ?? string.Empty).ToLowerInvariant() switch
         {
             "verified" => string.Empty,
-            "reverifyneeded" or "reverify_needed" => "Прошлая сверка больше не действует — сверьте ещё раз.",
-            "identitychanged" or "identity_changed" => "Это может быть новое устройство собеседника — или подмена. Сверьте ключи, прежде чем доверять.",
-            _ => "Переписка и так зашифрована. Сверка ключей защищает от подмены собеседника — это по желанию.",
+            "reverifyneeded" or "reverify_needed" => Loc.T("Прошлая сверка больше не действует — сверьте ещё раз."),
+            "identitychanged" or "identity_changed" => Loc.T("Это может быть новое устройство собеседника — или подмена. Сверьте ключи, прежде чем доверять."),
+            _ => Loc.T("Переписка и так зашифрована. Сверка ключей защищает от подмены собеседника — это по желанию."),
         };
     }
 
@@ -371,16 +369,17 @@ internal static partial class MainWindowPresentation
     {
         if (account is null)
         {
-            return "Локальный профиль ещё не создан.";
+            return Loc.T("Локальный профиль ещё не создан.");
         }
 
         // One quiet line. The account id is the core's, not the person's: their address is the Omni-ID
         // («Приватность»), and the id itself is in the data for manual checking (Diagnostics →
         // «Инструменты») — owner, 2026-10-13: settings remade by a UI/UX pass.
-        string created = DateTimeOffset.FromUnixTimeMilliseconds(account.CreatedAtUnixMs)
+        DateTime createdAt = DateTimeOffset.FromUnixTimeMilliseconds(account.CreatedAtUnixMs)
             .ToLocalTime()
-            .ToString("d MMMM yyyy", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"));
-        return $"Профиль «{account.Descriptor.DisplayName}» создан {created}.";
+            .DateTime;
+        string created = Loc.DayMonth(createdAt, withYear: true);
+        return Loc.F("Профиль «{0}» создан {1}.", account.Descriptor.DisplayName, created);
     }
 
     public static string BuildRecoverySummary(
@@ -390,15 +389,15 @@ internal static partial class MainWindowPresentation
     {
         if (account is null)
         {
-            return "Фраза восстановления станет доступна после создания или восстановления профиля.";
+            return Loc.T("Фраза восстановления станет доступна после создания или восстановления профиля.");
         }
 
         // Only why the buttons may be grey — what the phrase is for is the row's own line.
         return !string.IsNullOrWhiteSpace(passwordProtectionErrorText)
-            ? $"Не удалось узнать, задан ли пароль: {passwordProtectionErrorText}"
+            ? Loc.F("Не удалось узнать, задан ли пароль: {0}", passwordProtectionErrorText)
             : passwordProtectionSummary?.Enabled == true
                 ? string.Empty
-                : "Чтобы открыть фразу, задайте пароль.";
+                : Loc.T("Чтобы открыть фразу, задайте пароль.");
     }
 
     public static string BuildPasswordProtectionSummaryText(
@@ -407,18 +406,18 @@ internal static partial class MainWindowPresentation
     {
         if (!string.IsNullOrWhiteSpace(passwordProtectionErrorText))
         {
-            return $"Не удалось узнать, задан ли пароль: {passwordProtectionErrorText}";
+            return Loc.F("Не удалось узнать, задан ли пароль: {0}", passwordProtectionErrorText);
         }
 
         if (passwordProtectionSummary is null || !passwordProtectionSummary.Enabled)
         {
-            return "Не задан. Пароль защищает от того, кто сядет за компьютер, но не от вредоносной программы.";
+            return Loc.T("Не задан. Пароль защищает от того, кто сядет за компьютер, но не от вредоносной программы.");
         }
 
         // Not the key-derivation parameters (Argon2 memory, iterations): they told the person nothing.
         // It is asked after «Выйти», not at every start: a profile left signed in opens by itself
         // (QA 2026-10-17 — the old «спрашивает его при запуске» promised what a restart did not do).
-        return "Задан — ключ аккаунта и фраза под ним. Omni спросит пароль после «Выйти»; если не выходить, профиль на этом компьютере открывается сам.";
+        return Loc.T("Задан — ключ аккаунта и фраза под ним. Omni спросит пароль после «Выйти»; если не выходить, профиль на этом компьютере открывается сам.");
     }
 
     private static string BuildCompactContactStatus(
@@ -435,19 +434,19 @@ internal static partial class MainWindowPresentation
 
         if (relationshipState == "declined")
         {
-            return "Отклонён";
+            return Loc.T("Отклонён");
         }
 
         if (relationshipState == "approved" &&
             !string.IsNullOrWhiteSpace(contact.RemoteAccountId) &&
             string.IsNullOrWhiteSpace(contact.RemoteInstanceId))
         {
-            return "Сохранён локально";
+            return Loc.T("Сохранён локально");
         }
 
         if (!contact.HasMet)
         {
-            return "Ещё не встречались";
+            return Loc.T("Ещё не встречались");
         }
 
         return MapContactPresenceState(contact, nowUnixMs, linkedAccountIds);
@@ -460,7 +459,7 @@ internal static partial class MainWindowPresentation
         // visible on the card, not only inside the actions menu. See friend-proxy-by-consent.md.
         if (contact.FriendRelayConsent)
         {
-            parts.Add("Маршрут через меня");
+            parts.Add(Loc.T("Маршрут через меня"));
         }
 
         return string.Join(" • ", parts);
@@ -568,14 +567,14 @@ internal static partial class MainWindowPresentation
         // сейчас и при этом непроверенным. Термин из модели доверия (см. CONTRIBUTING.md, Invariants).
         if (!contact.HasMet)
         {
-            return "Ещё не встречались";
+            return Loc.T("Ещё не встречались");
         }
 
         return kind switch
         {
-            ContactPresenceDotKind.Live => "В сети",
-            ContactPresenceDotKind.Recent => "Недавно в сети",
-            _ => "Не в сети",
+            ContactPresenceDotKind.Live => Loc.T("В сети"),
+            ContactPresenceDotKind.Recent => Loc.T("Недавно в сети"),
+            _ => Loc.T("Не в сети"),
         };
     }
 
@@ -590,10 +589,10 @@ internal static partial class MainWindowPresentation
     public static string MapRelationshipState(string? relationshipState)
         => relationshipState?.Trim().ToLowerInvariant() switch
         {
-            "approved" => "В контактах",
-            "pending" => "Запрос",
-            "declined" => "Отклонён",
-            null or "" => "Неизвестно",
+            "approved" => Loc.T("В контактах"),
+            "pending" => Loc.T("Запрос"),
+            "declined" => Loc.T("Отклонён"),
+            null or "" => Loc.T("Неизвестно"),
             _ => relationshipState,
         };
 
@@ -603,24 +602,24 @@ internal static partial class MainWindowPresentation
     private static string BuildPendingContactStatus(ContactSnapshot contact, ContactConnectionDto? connection = null)
         => contact.PendingRequestDirection?.Trim().ToLowerInvariant() switch
         {
-            "incoming" => "Входящий запрос",
+            "incoming" => Loc.T("Входящий запрос"),
             "outgoing" => connection switch
             {
                 { CannotReachReason: "no_common_address_family" } =>
-                    $"Запрос не доставлен: {FormatAddressFamilyGap(connection.AddressFamilyGap)}",
-                { Request: "delivered" } => "Запрос доставлен, ждём ответа",
-                { Request: "waiting_for_link" } => "Запрос ждёт связи с контактом",
-                _ => "Запрос создан",
+                    Loc.F("Запрос не доставлен: {0}", FormatAddressFamilyGap(connection.AddressFamilyGap)),
+                { Request: "delivered" } => Loc.T("Запрос доставлен, ждём ответа"),
+                { Request: "waiting_for_link" } => Loc.T("Запрос ждёт связи с контактом"),
+                _ => Loc.T("Запрос создан"),
             },
-            _ => "Ожидает подтверждения",
+            _ => Loc.T("Ожидает подтверждения"),
         };
 
     // Our published addresses and the contact's share no family: IPv6 and IPv4 never meet without a
     // relay in between (the case behind docs/bugs/contact-request-said-sent-without-a-link.md).
     public static string FormatAddressFamilyGap(AddressFamilyGapDto? gap)
         => gap is null
-            ? "нет общего типа адресов (IPv4 / IPv6) — нужен релей"
-            : $"у вас только {gap.Ours}, у контакта только {gap.Theirs} — нужен релей";
+            ? Loc.T("нет общего типа адресов (IPv4 / IPv6) — нужен релей")
+            : Loc.F("у вас только {0}, у контакта только {1} — нужен релей", Loc.Core(gap.Ours), Loc.Core(gap.Theirs));
 
     private static bool IsAccountDialogAwaitingFirstConnection(
         ChatSecuritySummary? summary,

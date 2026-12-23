@@ -91,23 +91,29 @@ const DIAL_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// factor). The peer book holds at most `MAX_PEER_ADVERTISED_ADDRESSES` per interface anyway.
 const DIAL_CONCURRENCY: usize = 8;
 
+/// Per-candidate cap for a LOCAL (private or loopback) dial address. The rendezvous beacon now
+/// carries the peer's LAN endpoints after the public ones; an address on a FOREIGN network is
+/// usually silent and would otherwise hold the UDP leg for the full QUIC handshake timeout
+/// (~10 s). 3 s is ample for a real LAN/hotspot handshake (sub-second) and well under the default,
+/// so a dead local candidate is bounded without ever delaying a working public one.
+const LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long an AutoNAT dial-back request waits for its probe before counting as a
 /// verifier failure (toward the `Unreachable` verdict). Generous: covers the
 /// verifier's fresh dial + round-trip.
 const DIAL_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a door-carried connection migrated back to UDP gets to prove itself (identity challenge)
-/// before it returns to its door. Well under the QUIC idle timeout, so a dead UDP leg costs a few
-/// seconds of queued traffic, never the connection.
-const MIGRATE_BACK_PROOF_TIMEOUT: Duration = Duration::from_secs(6);
-/// Pause after a failed migrate-back, doubling up to the cap. Short enough that a UDP leg which
-/// recovers (the common case: a passing outage) is back on UDP within minutes.
-const MIGRATE_BACK_FIRST_PAUSE: Duration = Duration::from_secs(180);
-const MIGRATE_BACK_MAX_PAUSE: Duration = Duration::from_secs(1800);
-
-/// Task 3 — how long a verifier waits for its TCP-connect-back to a peer's front door before
-/// reporting it unreachable. See docs/decisions/tcp-direct-peer-fallback.md.
+/// Limit for the verifier's TCP connect and TLS handshake together.
 const TCP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Also allow time for the request and result to cross the existing UDP path.
+const TCP_CONFIRM_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn probe_tcp_listener(candidate: SocketAddr) -> bool {
+    matches!(
+        timeout(TCP_CONFIRM_TIMEOUT, crate::tcp_hop_interface::probe_tcp_hop(candidate)).await,
+        Ok(Ok(()))
+    )
+}
 
 /// Cap on Data frames buffered per neighbor while its identity is still being
 /// verified (mutual handshake in flight). Bounds memory against a peer that
@@ -173,19 +179,24 @@ const MAX_DURABLE_FRAMES: usize = 8192;
 /// Per-`from` cap on stored durable frames, so one source can't monopolise the
 /// global budget (fairness — extends TM-005/008 to the durable layer).
 const MAX_DURABLE_FRAMES_PER_SOURCE: usize = 512;
+/// How many handled frames are remembered past their place in the store (`durable_done`).
+const MAX_DURABLE_DONE: usize = 4 * MAX_DURABLE_FRAMES;
 /// How many durable frames may be on their way through the app at once (see `durable_in_flight`).
 const DURABLE_IN_FLIGHT_MAX: usize = 4096;
 
 /// A durable frame handed to the app and not settled yet — handled, or given up on. Dropped, it is
 /// settled: a frame cannot keep its place in [`DURABLE_IN_FLIGHT_MAX`] whatever becomes of it on the
 /// way (a queue it waits in, a pause before it is offered again, an answer never given).
-pub struct DurableInFlight(Arc<std::sync::atomic::AtomicUsize>);
+pub struct DurableInFlight(Arc<std::sync::atomic::AtomicUsize>, Arc<tokio::sync::Notify>);
 
 impl Drop for DurableInFlight {
     fn drop(&mut self) {
-        let _ = self.0.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |frames| {
+        let before = self.0.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |frames| {
             Some(frames.saturating_sub(1))
         });
+        if before == Ok(DURABLE_IN_FLIGHT_MAX) {
+            self.1.notify_one();
+        }
     }
 }
 /// Longest a durable frame lives, counted from its origin's send time; a frame's own `ttl_secs` can
@@ -264,9 +275,79 @@ enum PunchRole {
     Listener,
 }
 
+/// How our side's NAT maps outgoing flows, as STUN classified it. The app knows it (its STUN
+/// consensus, the peer's beacon) and the network asks through [`Network::set_nat_facts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NatMapping {
+    #[default]
+    Unknown,
+    /// The same public port towards everyone (a public address, a cone NAT): the port a relay saw
+    /// is the one a peer can aim at.
+    Stable,
+    /// A new public port per destination (a symmetric NAT): the port a relay saw is good only
+    /// towards the relay. The IP is still right.
+    PerDestination,
+}
+
+/// The two sides' NAT mappings for one punch: ours and the peer's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PunchNat {
+    pub own: NatMapping,
+    pub peer: NatMapping,
+}
+
+/// The app's answer to «what NATs are we and this peer behind».
+pub type NatFacts = Arc<dyn Fn(&NodeAddress) -> PunchNat + Send + Sync>;
+
+/// The role in a punch, from both NATs, or `None` when it cannot work.
+///
+/// - Our mapping is per destination and theirs is not: we dial. Our dial leaves through a fresh
+///   port, but it lands on their stable one, the port the relay saw.
+/// - Theirs is per destination and ours is not: we listen. Their port as the relay saw it is wrong
+///   for us, so a dial there is lost; our probe towards their IP is what lets their dial in (a NAT
+///   that filters by address passes it, one that filters by address and port does not).
+/// - Both per destination: neither side knows a port the other will use. No punch.
+/// - Otherwise both ports are right: the lower address dials.
+///
+/// Both sides read the same facts (each its own STUN, the other's beacon), so they agree on roles;
+/// a stale beacon may make both dial or both listen once, and the next attempt reads fresher facts.
+fn plan_punch(local: &NodeAddress, peer: &NodeAddress, nat: PunchNat) -> Option<PunchRole> {
+    match (nat.own, nat.peer) {
+        (NatMapping::PerDestination, NatMapping::PerDestination) => None,
+        (NatMapping::PerDestination, _) => Some(PunchRole::Dialer),
+        (_, NatMapping::PerDestination) => Some(PunchRole::Listener),
+        _ => Some(decide_punch_role(local, peer)),
+    }
+}
+
+/// The first pause after a punch that did not give a direct link, doubled after each next one.
+const PUNCH_RETRY_FIRST: Duration = Duration::from_secs(30);
+/// The longest pause between punches of one peer. A peer whose NAT will not open is asked again
+/// this often, not every sweep (every announce interval, to every neighbour).
+const PUNCH_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Punches of one peer since its last direct link: how many, and when the next may go.
+struct PunchRetry {
+    tries: u32,
+    next: Instant,
+}
+
+impl PunchRetry {
+    fn pause_after(tries: u32) -> Duration {
+        PUNCH_RETRY_FIRST
+            .saturating_mul(1u32 << tries.saturating_sub(1).min(16))
+            .min(PUNCH_RETRY_MAX)
+    }
+}
+
 /// Hole-punch attempts a `PunchSync` may have under way at once: each is a connection to an endpoint
 /// another node named.
 const PUNCH_ATTEMPTS_AT_ONCE: usize = 8;
+
+/// How soon the same LAN addresses of a relayed peer are dialed again (`punch_upgrade_peer`). Two homes
+/// on the same private range are common, and the peer's address in ours then belongs to nobody or to
+/// another machine; without a pause every sweep spent a silent attempt on it.
+const SAME_SEGMENT_RETRY: Duration = Duration::from_secs(120);
 
 /// One hole-punch attempt under way, counted in `Network::punch_attempts` until dropped.
 struct PunchAttempt(Arc<std::sync::atomic::AtomicUsize>);
@@ -303,36 +384,70 @@ fn decide_punch_role(local: &NodeAddress, peer: &NodeAddress) -> PunchRole {
 const FRIEND_RELAY_WINDOW_MS: u64 = 60_000;
 const FRIEND_RELAY_MAX_CARRIES_PER_WINDOW: usize = 600;
 
-/// Friend-exit (Axis 2, Phase D) per-origin anti-abuse: even a consented friend caps, per window,
-/// how many DISTINCT destinations it will egress toward for one origin AND the total bytes it
-/// egresses for that origin — a consented peer still can't turn our uplink into an open,
-/// unbounded proxy. See docs/decisions/friend-proxy-by-consent.md (Phase D).
+/// Friend-exit (Axis 2, Phase D1) per-origin anti-abuse. A proxy moves many bytes, so there is NO
+/// speed cap by default (the owner may set one per exit); instead the NEW-destination rate is
+/// bounded — a consented peer still can't turn our uplink into an open proxy. Repeats of a
+/// destination inside the window are free. The owner's cap is a SPEED (Mbit/s): a token bucket per
+/// origin at that rate, with a burst of about one second. See
+/// docs/decisions/friend-proxy-by-consent.md (Phase D1).
 const FRIEND_EXIT_WINDOW_MS: u64 = 60_000;
-const FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW: usize = 64;
-const FRIEND_EXIT_MAX_BYTES_PER_WINDOW: u64 = 32 * 1024 * 1024;
+/// How many new destinations one origin may open per window (a browser's many hosts included).
+const FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW: usize = 512;
 
-/// Per-origin friend-exit accounting within the current sliding window: which destinations we have
-/// egressed toward (for the distinct-destination cap) and the running byte total, each stamped with
-/// timestamps for lazy window expiry. A destination is an opaque key (the egress leg decides its
-/// shape — host:port, mesh node, etc.); Phase D1 only counts. See friend-proxy-by-consent.md.
-#[derive(Default)]
-struct FriendExitWindow {
-    /// (destination-key → last-seen ms) within the window — its len is the distinct-destination count.
-    destinations: HashMap<Vec<u8>, u64>,
-    /// (bytes, at-ms) egress records within the window; summed for the byte cap, GC'd by age.
-    bytes: Vec<(u64, u64)>,
+/// How one friend-exit admission ended. `Wait` asks the caller to sleep that long and ask again: a
+/// chunk over the owner's speed budget paces the stream instead of cutting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendExitAdmission {
+    Allow,
+    Wait(std::time::Duration),
+    Reject,
 }
 
-/// Mesh ping-liveness (prompt link-DOWN). A verified neighbour silent for
-/// `LIVENESS_PING_AFTER` gets a `Ping`; a live peer answers `Pong` (or sends any
-/// frame) and stays marked alive — so an idle-but-alive link never churns (the
-/// failure mode that killed the QUIC keepalive/idle-timeout approach: keepalive
-/// resets the idle timer, a short idle alone tears down live-idle links). A peer
-/// that stays silent past `LIVENESS_DEAD_AFTER` (≈3 missed pings) is declared dead
-/// and pruned (→ `peer_down`), surfacing offline far faster than the QUIC idle
-/// timeout — so the next message falls through to durable without a process
-/// restart. App-level, independent of QUIC internals. See
-/// docs/decisions/headless-omni-node.md §"prompt link-down detection".
+/// Per-origin friend-exit accounting: which destinations were opened within the window (for the
+/// new-destination rate) and a token bucket carrying the owner's speed cap. Only an OPEN (0 bytes)
+/// touches the destination rate; per-chunk byte admissions use the bucket alone, so an established
+/// stream that went idle is never "new" again. The bucket refills on the injected (monotonic) clock.
+/// See friend-proxy-by-consent.md (Phase D1).
+#[derive(Default)]
+struct FriendExitWindow {
+    /// (destination-key → last-seen ms) within the window; receives an entry only when it was new.
+    destinations: HashMap<Vec<u8>, u64>,
+    /// Bytes the owner's speed cap still allows; capped at about one second of the rate.
+    tokens: u64,
+    /// When the bucket was last refilled (ms, the injected monotonic clock).
+    last_refill_ms: u64,
+    initialized: bool,
+}
+
+impl FriendExitWindow {
+    /// Forget destinations not seen in the window, so the map stays bounded by the rate.
+    fn purge_destinations(&mut self, window_start: u64) {
+        self.destinations.retain(|_, seen| *seen >= window_start);
+    }
+
+    /// Refill the bucket to `now_ms` at `rate` bytes per second (no-op for no cap).
+    fn refill(&mut self, now_ms: u64, rate: u64) {
+        if rate == 0 {
+            return;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.tokens = rate;
+            self.last_refill_ms = now_ms;
+            return;
+        }
+        if now_ms <= self.last_refill_ms {
+            return;
+        }
+        let elapsed = now_ms - self.last_refill_ms;
+        let added = (u128::from(elapsed) * u128::from(rate) / 1_000) as u64;
+        self.tokens = self.tokens.saturating_add(added).min(rate);
+        self.last_refill_ms = now_ms;
+    }
+}
+
+/// Mesh probes for hops without transport liveness and for peers reached through a relay.
+/// QUIC and TCP have their own keepalive and report connection loss to the mesh.
 const LIVENESS_TICK: Duration = Duration::from_secs(4);
 const LIVENESS_PING_AFTER: Duration = Duration::from_secs(5);
 const LIVENESS_DEAD_AFTER: Duration = Duration::from_secs(17);
@@ -343,7 +458,7 @@ const LIVENESS_DEAD_AFTER: Duration = Duration::from_secs(17);
 /// the ping, instead of carrying frames into nowhere until `LIVENESS_DEAD_AFTER`. A live spare
 /// (simultaneous open) answers and stays. See docs/bugs/receipt-after-restart-fails-to-decrypt.md.
 const SUPERSEDED_PROBE_WINDOW: Duration = Duration::from_secs(2);
-/// R1a fail-back window: how long a direct-UDP path stays demoted below the direct-TCP door after a
+/// R1a fail-back window: how long a direct-UDP path stays demoted below the direct-TCP listener after a
 /// delivery failure over it. Long enough to ride out a sustained mobile UDP cut, short enough that a
 /// UDP path that recovers (network change / roam) climbs back to preferred without a restart.
 const UDP_DEMOTE_DURATION: Duration = Duration::from_secs(120);
@@ -362,6 +477,29 @@ const PEER_PING_HOP_LIMIT: u8 = 6;
 /// may still come back — inside `RELAY_PEER_DEAD_AFTER`).
 const PEER_PING_REMEMBERED: usize = 5;
 
+/// When `frame` expires in UNIX seconds: its send time plus its ttl, capped like
+/// [`durable_lifetime`]. Eviction orders by this, not by the `Instant` derived from it, so a
+/// frame dated in the same second keeps its arrival order even when the clock ticks between
+/// sends.
+fn durable_expiry_unix(frame: &DurableDataFrame) -> u64 {
+    let ttl = u64::from(frame.ttl_secs).min(MAX_DURABLE_TTL_SECS);
+    frame.sent_at_unix_secs.saturating_add(ttl)
+}
+
+/// A held durable frame with what expiry and eviction need.
+struct HeldFrame {
+    frame: DurableDataFrame,
+    /// When the frame expires as an `Instant`, for GC.
+    expires_at: Instant,
+    /// Expiry in UNIX seconds (`sent_at + min(ttl, MAX_DURABLE_TTL_SECS)`) — the eviction order.
+    expiry_unix: u64,
+    /// Monotonic insertion counter — the tie-breaker among frames expiring in the same second.
+    arrival: u64,
+    /// Whether this node needs the frame itself (our own, addressed to us, or of a group we are
+    /// in) — the rest we only carry for others.
+    needed: bool,
+}
+
 /// Bounded durable-frame store with TTL expiry + global/per-source caps. Keyed by
 /// `(feed, seq)`. `now` and `now_unix` are injected (not read from the clock) so TTL is unit-
 /// testable. Frames reach it verified (signed by `from`, feed owned by `from`), so the per-source
@@ -369,9 +507,9 @@ const PEER_PING_REMEMBERED: usize = 5;
 /// dedup; bounds memory against flooding. См. mesh-durable-delivery.md §DoS.
 #[derive(Default)]
 struct DurableStore {
-    /// Each frame, when it expires, and whether this node needs it itself (our own, addressed to us,
-    /// or of a group we are in) — the rest we only carry for others.
-    frames: HashMap<(FeedId, u64), (DurableDataFrame, Instant, bool)>,
+    frames: HashMap<(FeedId, u64), HeldFrame>,
+    /// Arrival counter handed to each newly stored frame; strictly increasing within this store.
+    next_arrival: u64,
 }
 
 impl DurableStore {
@@ -422,21 +560,34 @@ impl DurableStore {
         {
             return false; // global budget full
         }
-        let from_count = self.frames.values().filter(|(f, _, _)| f.from == from).count();
+        let from_count = self.frames.values().filter(|held| held.frame.from == from).count();
         if from_count >= per_source_cap && !(needed && self.evict_oldest_from(from)) {
             return false; // this source's quota is full
         }
-        self.frames.insert(key, (frame, expires_at, needed));
+        let expiry_unix = durable_expiry_unix(&frame);
+        let arrival = self.next_arrival;
+        self.next_arrival += 1;
+        self.frames.insert(
+            key,
+            HeldFrame {
+                frame,
+                expires_at,
+                expiry_unix,
+                arrival,
+                needed,
+            },
+        );
         true
     }
 
     /// Drop the oldest frame we only carry of the source that holds the most of those. False when we
-    /// carry nothing for anyone.
+    /// carry nothing for anyone. Oldest = earliest expiry in UNIX seconds; ties go to the frame that
+    /// arrived first.
     fn evict_oldest_carried_of_the_largest_source(&mut self) -> bool {
         let mut carried: HashMap<NodeAddress, usize> = HashMap::new();
-        for (frame, _, needed) in self.frames.values() {
-            if !needed {
-                *carried.entry(frame.from).or_default() += 1;
+        for held in self.frames.values() {
+            if !held.needed {
+                *carried.entry(held.frame.from).or_default() += 1;
             }
         }
         let Some((largest, _)) = carried.into_iter().max_by_key(|(_, count)| *count) else {
@@ -445,20 +596,27 @@ impl DurableStore {
         let oldest = self
             .frames
             .iter()
-            .filter(|(_, (f, _, needed))| !needed && f.from == largest)
-            .min_by_key(|(_, (_, expires_at, _))| *expires_at)
+            .filter(|(_, held)| !held.needed && held.frame.from == largest)
+            .min_by_key(|(_, held)| (held.expiry_unix, held.arrival))
             .map(|(key, _)| *key);
         oldest.is_some_and(|key| self.frames.remove(&key).is_some())
     }
 
-    /// Drop the frame of `from` that expires first — with one TTL for all, the oldest. False when
-    /// `from` holds nothing here.
+    /// Drop the frame of `from` that expires first — with one TTL for all, the oldest — among those we
+    /// only carry, and only when there are none among those we need. Oldest = earliest expiry in UNIX
+    /// seconds; ties go to the frame that arrived first. False when `from` holds nothing here.
+    ///
+    /// Carried first: oldest of all, a node's frames to us were the first to go while its frames for
+    /// others filled its quota here. A frame to us was handed to the app and dropped before the app
+    /// was done, so its "handled" mark found no frame, was not kept, and the holder offered the same
+    /// frames again after every restart — 328 of them each time (live 2026-12-21,
+    /// docs/bugs/durable-frames-to-us-pushed-out-by-carried-ones.md).
     fn evict_oldest_from(&mut self, from: NodeAddress) -> bool {
         let oldest = self
             .frames
             .iter()
-            .filter(|(_, (f, _, _))| f.from == from)
-            .min_by_key(|(_, (_, expires_at, _))| *expires_at)
+            .filter(|(_, held)| held.frame.from == from)
+            .min_by_key(|(_, held)| (held.needed, held.expiry_unix, held.arrival))
             .map(|(key, _)| *key);
         oldest.is_some_and(|key| self.frames.remove(&key).is_some())
     }
@@ -470,12 +628,13 @@ impl DurableStore {
     /// about its marks loses only its own mail. Our reconcile marks stay, so another holder's
     /// copy is not fetched back.
     fn drop_delivered_to(&mut self, destination: &NodeAddress, marks: &ReconcileState) {
-        self.frames.retain(|(feed, seq), (frame, _, _)| frame.to != *destination || *seq > marks.high_water(feed));
+        self.frames
+            .retain(|(feed, seq), held| held.frame.to != *destination || *seq > marks.high_water(feed));
     }
 
     /// Drop entries whose TTL has elapsed at `now`.
     fn gc(&mut self, now: Instant) {
-        self.frames.retain(|_, (_, expires_at, _)| *expires_at > now);
+        self.frames.retain(|_, held| held.expires_at > now);
     }
 
     #[cfg(test)]
@@ -484,11 +643,11 @@ impl DurableStore {
     }
 
     fn get(&self, key: &(FeedId, u64)) -> Option<&DurableDataFrame> {
-        self.frames.get(key).map(|(f, _, _)| f)
+        self.frames.get(key).map(|held| &held.frame)
     }
 
     fn frames(&self) -> impl Iterator<Item = &DurableDataFrame> {
-        self.frames.values().map(|(f, _, _)| f)
+        self.frames.values().map(|held| &held.frame)
     }
 
     #[cfg(test)]
@@ -511,10 +670,10 @@ struct PeerRecord {
     /// out-of-band-injected endpoint (rendezvous) where we have no verified announce. Drives role-based
     /// proxy selection (`peer_advertises_dht_proxy`). See docs/decisions/dht-over-peer.md.
     capabilities: u8,
-    /// The port of the peer's TCP front door from its signed announce (0 = none or unknown).
-    door_port: u16,
+    /// The port of the peer's TCP listener from its signed announce (0 = none or unknown).
+    tcp_listen_port: u16,
     /// The announce came straight from the peer (hop 0), not forwarded by a relay, so its advertised
-    /// LAN addresses are the peer's own (`lan_door`).
+    /// LAN addresses are the peer's own (`lan_tcp_listener`).
     heard_direct: bool,
     /// Signed timestamp (unix ms) of the announce this record came from; 0 for an endpoint injected
     /// out-of-band. An older announce does not overwrite a newer one (V-07: a replayed announce put
@@ -525,10 +684,9 @@ struct PeerRecord {
 /// Role of an in-flight challenge we are awaiting a response to, keyed by
 /// the neighbor (QUIC connection) it was sent over.
 enum ChallengeRole {
-    /// We initiated the connection via `dial`; on success hand the verified
-    /// peer's inbox channels back to the waiting caller so it can build a Link.
+    /// The dialer commits the path after receiving the proven identity.
     Dialer {
-        waker: oneshot::Sender<Result<VerifiedLinkChannels, NetworkError>>,
+        waker: Option<oneshot::Sender<Result<NodeAddress, NetworkError>>>,
     },
     /// We are the responder challenging the dialer back (mutual auth). On
     /// success we synthesize an incoming Link and hand it to `accept`.
@@ -538,9 +696,6 @@ enum ChallengeRole {
 /// Receiver halves of a freshly-verified Link's inbound channels: the
 /// reliable frame plane (chat/data) and the unreliable datagram plane (media).
 struct VerifiedLinkChannels {
-    /// The identity the neighbour proved (for a dial at a bare address — `NodeAddress::ANY` — the one
-    /// learned from its key).
-    peer: NodeAddress,
     inbox_rx: mpsc::Receiver<Vec<u8>>,
     datagram_rx: mpsc::Receiver<Vec<u8>>,
 }
@@ -551,6 +706,70 @@ struct OutboundChallenge {
     /// NodeAddress the responder must prove control of.
     expected: NodeAddress,
     role: ChallengeRole,
+    observed: Option<ObservedAddressFrame>,
+    have: Option<AntiEntropyHaveFrame>,
+}
+
+/// Owns an adopted connection until its verified path is committed.
+struct AdoptedDialGuard {
+    challenges: Arc<SyncMutex<HashMap<NeighborId, OutboundChallenge>>>,
+    pending_data: Arc<SyncMutex<PendingDataFrames>>,
+    iface: InterfaceHandle,
+    neighbor: NeighborId,
+    nonce: [u8; CHALLENGE_NONCE_BYTES],
+    armed: bool,
+}
+
+impl Drop for AdoptedDialGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut challenges = self.challenges.lock();
+        if let Some(challenge) = challenges.get(&self.neighbor) {
+            if challenge.nonce != self.nonce {
+                return;
+            }
+            challenges.remove(&self.neighbor);
+            self.pending_data.lock().remove(&self.neighbor);
+        }
+        self.iface.close_neighbor(&self.neighbor);
+    }
+}
+
+type DialWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type DialSpawner = Box<dyn Fn(DialWork) + Send + Sync>;
+type UdpUpgradeRequest = (NodeAddress, tokio::time::Instant, (u64, u64));
+
+const TCP_LISTENER_HINT_LIMIT: usize = 256;
+const TCP_LISTENER_HINT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Verified discovery hints shared by mesh instances within one active profile.
+#[derive(Clone, Debug, Default)]
+pub struct TcpListenerHints(Arc<SyncMutex<HashMap<NodeAddress, (SocketAddr, Instant)>>>);
+
+impl TcpListenerHints {
+    fn remember(&self, peer: NodeAddress, listener: SocketAddr, now: Instant) {
+        let mut hints = self.0.lock();
+        hints.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < TCP_LISTENER_HINT_TTL);
+        if hints.len() == TCP_LISTENER_HINT_LIMIT && !hints.contains_key(&peer) {
+            if let Some(oldest) = hints.iter().min_by_key(|(_, (_, seen))| *seen).map(|(peer, _)| *peer) {
+                hints.remove(&oldest);
+            }
+        }
+        hints.insert(peer, (listener, now));
+    }
+
+    fn listener(&self, peer: &NodeAddress, now: Instant) -> Option<SocketAddr> {
+        let (listener, seen) = self.0.lock().get(peer).copied()?;
+        (now.saturating_duration_since(seen) < TCP_LISTENER_HINT_TTL).then_some(listener)
+    }
+}
+struct VerifiedHop {
+    peer: NodeAddress,
+    neighbor: NeighborId,
+    iface: InterfaceHandle,
+    have: Option<AntiEntropyHaveFrame>,
 }
 
 /// Per-neighbor buffer of pre-verification Data frames (origin `NodeAddress` + payload).
@@ -559,16 +778,99 @@ type PendingDataFrames = HashMap<NeighborId, Vec<(NodeAddress, Vec<u8>)>>;
 type DhtProxyPending = HashMap<u64, oneshot::Sender<(bool, Vec<u8>)>>;
 
 /// Top-level networking orchestrator.
-/// The carrier of OUR hops — from this node to the next one, a relay or the contact (owner,
-/// 2026-10-11). `Tcp`: TLS-over-TCP only (the relay's TCP carrier, a peer's TCP door) — no raw UDP
-/// dial, no punch, no climb. `Quic`: QUIC/UDP only — no door. `Auto`: both, QUIC preferred. What the
+/// The transport of OUR hops — from this node to the next one, a relay or the contact (owner,
+/// 2026-10-11). `Tcp`: the TLS-over-TCP hop ([`InterfaceKind::Tcp`]) only — no raw UDP dial, no
+/// punch, no climb. `Quic`: QUIC/UDP only — no TCP hop. `Auto`: both, QUIC preferred. What the
 /// next node does onwards is its own setting. See docs/decisions/connection-quality-ladder.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum CarrierPreference {
+pub enum TransportPreference {
     Auto = 0,
     Tcp = 1,
     Quic = 2,
+}
+
+/// External TCP listener reachability for the current candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum TcpListenerStatus {
+    Off,
+    Checking,
+    Closed,
+    Open { address: SocketAddr },
+}
+
+struct TcpReachabilityProbe {
+    nonce: u64,
+    verifier: NeighborId,
+    deadline: Instant,
+    valid_for: Duration,
+}
+
+enum TcpReachabilityVerdict {
+    OpenUntil(Instant),
+    Closed,
+}
+
+#[derive(Default)]
+struct TcpReachability {
+    listener_port: u16,
+    mapped: Option<SocketAddr>,
+    manual: Option<SocketAddr>,
+    pending: Option<TcpReachabilityProbe>,
+    verdict: Option<TcpReachabilityVerdict>,
+}
+
+impl TcpReachability {
+    fn candidate(&self) -> Option<SocketAddr> {
+        self.mapped.or(self.manual).filter(|_| self.listener_port != 0)
+    }
+
+    fn invalidate(&mut self) {
+        self.pending = None;
+        self.verdict = None;
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.pending.as_ref().is_some_and(|probe| now >= probe.deadline) {
+            self.abandon_probe();
+        }
+        if matches!(self.verdict, Some(TcpReachabilityVerdict::OpenUntil(until)) if now >= until) {
+            self.verdict = None;
+        }
+    }
+
+    fn abandon_probe(&mut self) {
+        self.pending = None;
+        if matches!(self.verdict, Some(TcpReachabilityVerdict::OpenUntil(_))) {
+            self.verdict = None;
+        }
+    }
+
+    fn status(&mut self, now: Instant) -> TcpListenerStatus {
+        self.expire(now);
+        match (self.candidate(), &self.verdict) {
+            (None, _) => TcpListenerStatus::Off,
+            (Some(_), None) => TcpListenerStatus::Checking,
+            (Some(_), Some(TcpReachabilityVerdict::Closed)) => TcpListenerStatus::Closed,
+            (Some(address), Some(TcpReachabilityVerdict::OpenUntil(_))) => TcpListenerStatus::Open { address },
+        }
+    }
+
+    fn record_result(&mut self, res: TcpReachabilityResultFrame, verifier: &NeighborId, now: Instant) {
+        self.expire(now);
+        let Some(probe) = self.pending.as_ref() else {
+            return;
+        };
+        if probe.nonce == res.nonce && &probe.verifier == verifier {
+            self.verdict = if res.reachable {
+                now.checked_add(probe.valid_for).map(TcpReachabilityVerdict::OpenUntil)
+            } else {
+                Some(TcpReachabilityVerdict::Closed)
+            };
+            self.pending = None;
+        }
+    }
 }
 
 pub struct Network {
@@ -586,8 +888,19 @@ pub struct Network {
     relay_enabled: bool,
     /// Address book: verified-announce identities → where to dial them.
     peer_book: Arc<SyncMutex<HashMap<NodeAddress, PeerRecord>>>,
+    /// One dial at a time per destination (see [`Network::dial`]): a second dial waits for the first
+    /// and then takes the connection it made. An entry lives while someone holds or waits for it.
+    dial_turns: SyncMutex<HashMap<NodeAddress, Arc<AsyncMutex<()>>>>,
     /// Hole-punch attempts a `PunchSync` started that are still under way ([`PUNCH_ATTEMPTS_AT_ONCE`]).
     punch_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// The same-segment dials of relayed peers (`punch_upgrade_peer`): which addresses of each peer were
+    /// tried and when. The same addresses are tried again only after `SAME_SEGMENT_RETRY`; a peer that
+    /// announces others is tried at once. Entries older than that are dropped on each new attempt.
+    same_segment_tried: SyncMutex<HashMap<NodeAddress, (Vec<SocketAddr>, Instant)>>,
+    /// Punches asked for each relayed peer since its last direct link (`punch_upgrade_peer`).
+    punch_retries: SyncMutex<HashMap<NodeAddress, PunchRetry>>,
+    /// Where the punch reads both sides' NAT mappings; `None` — not known, the lower address dials.
+    nat_facts: SyncMutex<Option<NatFacts>>,
     /// Inbound reliable-Data queues for active Links, keyed by the **end-peer
     /// identity** (`data.from` for inbound, `destination` for outbound) — NOT
     /// the arrival neighbor. Multi-hop: a frame from origin A relayed by
@@ -616,11 +929,6 @@ pub struct Network {
     /// Older direct paths of a peer that just re-verified over a new connection, with the instant
     /// they were pinged. Settled by `superseded_plan`. See `SUPERSEDED_PROBE_WINDOW`.
     superseded_probes: SyncMutex<HashMap<NeighborId, Instant>>,
-    /// Per path-neighbour connection RX-byte count at the previous liveness tick. A connection whose
-    /// RX grew since last tick is alive even if it sent no mesh FRAMES (e.g. a bulk attachment stream
-    /// pouring in) — that refreshes `last_seen` so it isn't pruned as idle. See
-    /// docs/bugs/chat-gated-on-stale-has-link.md.
-    conn_rx_baseline: Arc<SyncMutex<HashMap<NeighborId, u64>>>,
     /// End-to-end last-seen keyed by the PEER's own identity (NOT the path neighbour) — refreshed by a
     /// routed `PeerPong` from that peer or `Data` it originated, and seeded when a relay path to it is
     /// first registered. Drives relay-only-peer liveness: a relay-reached peer is never our path
@@ -673,30 +981,14 @@ pub struct Network {
     /// `PathSet` so adding a better path silently upgrades the live Link's sends.
     /// P2 / docs/decisions/mesh-peer-link-multipath.md.
     peer_paths: Arc<SyncMutex<HashMap<NodeAddress, Arc<SyncMutex<PathSet>>>>>,
-    /// Под каким ключом у пира сейчас стоит туннель в его дверь.
-    ///
-    /// Карта туннелей внутри `MuxRouter` ключуется АДРЕСОМ (quinn знает только адреса), а адрес пира
-    /// меняется вместе с портом при каждом его перезапуске или ремапе NAT. Без этой записи прежний
-    /// туннель некому вытеснить: он остаётся в карте под старым ключом и живёт до конца процесса.
-    /// Единственное место во всём слое, где ресурс ПИРА ключевался адресом, — здесь и лечится.
-    /// См. docs/bugs/dead-doors-retried-forever.md.
-    peer_doors: Arc<SyncMutex<HashMap<NodeAddress, SocketAddr>>>,
-    /// Peer → (no migrate-back attempt before, current pause). A failed migrate-back costs up to
-    /// `MIGRATE_BACK_PROOF_TIMEOUT` of traffic sent into dead UDP; on a carrier that really blocks
-    /// UDP that must not repeat every rendezvous sweep (~90 s) and freeze a call each time.
-    migrate_back_backoff: Arc<SyncMutex<HashMap<NodeAddress, (Instant, Duration)>>>,
     /// AutoNAT reachability state (P2): are we directly dialable from outside?
     /// Confirmed when a verifier we asked dials our candidate address back and
     /// its `DialBackProbe` reaches us. Feeds the relay-vs-direct decision (no
     /// point advertising / preferring direct if nobody can dial us). Distinct
     /// from P1 reflexive (knowing the address) — this proves the address works.
     reachability: Arc<SyncMutex<ReachabilityTracker>>,
-    /// Task 3 — TCP-direct front door confirmation. `pending` holds the in-flight
-    /// `(nonce, candidate)` of a `TcpReachabilityRequest`; `confirmed` is the candidate a verifier's
-    /// TCP-connect-back succeeded for (advertised in the beacon `tcp_direct` only once confirmed —
-    /// validate-before-advertise, the TCP analog of `reachability`). See tcp-direct-peer-fallback.md.
-    pending_tcp_confirm: Arc<SyncMutex<Option<(u64, SocketAddr)>>>,
-    confirmed_tcp_address: Arc<SyncMutex<Option<SocketAddr>>>,
+    /// Candidate, in-flight verifier, and verdict change together under one lock.
+    tcp_reachability: SyncMutex<TcpReachability>,
     /// Durable-delivery store (P4): held DurableData frames keyed by `(feed, seq)`
     /// — ours to deliver-on-recv + others' to store-and-forward until the
     /// destination is reachable. In-memory for now; `omni-storage`-backed (survives
@@ -711,6 +1003,12 @@ pub struct Network {
     /// a group we are in: the mark persists beside the frame (`restore_durable_handled`), so a
     /// restart hands the app only what it has not seen.
     durable_handled: SyncMutex<HashSet<(FeedId, u64)>>,
+    /// Every frame the app has handled, with the UNIX second it expires at: remembered until then, also
+    /// once the store let the frame go (a sender's quota is smaller than a busy week). Persisted, or a
+    /// holder offered those frames again after every restart, and the app read them as a broken session
+    /// (docs/bugs/durable-frames-to-us-pushed-out-by-carried-ones.md). No longer than the frame lives:
+    /// a sender put back from an old copy uses its numbers again.
+    durable_done: SyncMutex<HashMap<(FeedId, u64), u64>>,
     /// Frames of a group the app could not take yet and was no longer offered
     /// (`note_durable_given_up`): handed to it again once another frame of the same group is handled
     /// (`redeliver_given_up_to`) — its epoch may have come. Given up for the run, a group message that
@@ -743,6 +1041,9 @@ pub struct Network {
     /// 256-slot queue and lose the new ones that came while the node was off
     /// (docs/bugs/group-frames-lost-past-the-inbox.md). What it holds is bounded by the durable store.
     durable_inbox_tx: mpsc::UnboundedSender<DurableDataFrame>,
+    // One consumer drains all application queues. notify_one retains a permit
+    // when a producer races the end of a drain, coalescing bursts.
+    app_ready: Arc<tokio::sync::Notify>,
     /// Frames handed to the inbox and not settled by the app yet: in the inbox, in the queue to the
     /// app's wire thread, or waiting to be offered again ([`DurableInFlight`]). Past
     /// [`DURABLE_IN_FLIGHT_MAX`] a new frame for the app is not taken in at all — its holder offers
@@ -796,7 +1097,7 @@ pub struct Network {
     /// UDP hole-punch at the `punch_upgrade_peer` chokepoint (both the periodic sweep AND the
     /// event-driven signal funnel through it) and — via `allows_direct_punch`, which the runtime
     /// forwards to the rendezvous worker — the rendezvous direct-dial (UDP-direct + TCP-direct), so ONE
-    /// setting gates both carriers uniformly. Default `true` (Auto/DirectOnly climb); the app flips it
+    /// setting gates both transports uniformly. Default `true` (Auto/DirectOnly climb); the app flips it
     /// from the persisted privacy mode on mesh-start and on change (no restart). NB: an already-direct
     /// link is untouched — this only stops NEW upgrades. См. docs/decisions/connection-quality-ladder.md
     /// + connection-privacy-modes.md + tcp-direct-peer-fallback.md (follow-up d).
@@ -806,26 +1107,39 @@ pub struct Network {
     /// links already up and refuses a contact who dials us directly (it knows an old address of ours).
     /// Without it «Только через релей» / a pinned relay left a direct link standing (stand 2026-10-14).
     direct_only_with: SyncMutex<Option<std::collections::HashSet<NodeAddress>>>,
+    /// Whether our own traffic may go through other nodes (`false` — «Без посредников»): no route
+    /// through a third node is kept or dialed, and a frame for us that a third node forwarded is
+    /// dropped. Whether WE forward for others is `relay_enabled`, a separate matter.
+    allow_routes: std::sync::atomic::AtomicBool,
     /// Identities we hold no direct connection with whatever else allows it: blocked contacts (the
     /// app's choice, `refuse_direct_with`). Their direct link is closed and their dial refused, so
     /// they neither relay for us nor we for them; traffic with them that must flow (a group both are
     /// in) goes through other nodes.
     refused_direct: SyncMutex<std::collections::HashSet<NodeAddress>>,
-    /// The carrier of our own hops ([`CarrierPreference`]), as `CarrierPreference as u8`. Set at
-    /// mesh-start from the profile's carrier policy.
-    carrier_preference: std::sync::atomic::AtomicU8,
+    /// The transport of our own hops ([`TransportPreference`]), as `TransportPreference as u8`. Set at
+    /// mesh-start from the profile's transport policy.
+    transport_preference: std::sync::atomic::AtomicU8,
+    /// Which server-name policy the outbound TLS hops were opened under. Bumped when the user's
+    /// server name changes; a direct path records the epoch at registration, so a change can close
+    /// exactly the hops we opened with the old name ([`close_stale_server_name_paths`](Self::close_stale_server_name_paths)).
+    server_name_epoch: std::sync::atomic::AtomicU64,
+    // Serializes policy changes, shutdown, and verification commits.
+    registration_stopped: SyncMutex<bool>,
+    dial_spawner: SyncMutex<Option<DialSpawner>>,
+    direct_path_changes: tokio::sync::watch::Sender<u64>,
+    udp_upgrade_requests: SyncMutex<Option<mpsc::UnboundedSender<UdpUpgradeRequest>>>,
+    udp_timeout_cooldown: Duration,
+    verified_hops_tx: mpsc::Sender<VerifiedHop>,
+    verified_hops_rx: AsyncMutex<mpsc::Receiver<VerifiedHop>>,
     /// Our own signed-announce `capabilities` bitfield (e.g. `ANNOUNCE_CAP_DHT_PROXY`) — what roles we
     /// advertise to the mesh. Set once at mesh-start from config (`set_capabilities`), read on every
     /// `announce`. Default 0 (a plain client advertises no roles). See docs/decisions/dht-over-peer.md.
     capabilities: std::sync::atomic::AtomicU8,
-    /// The port of our own TCP front door, advertised in every announce (0 = no door). Set by the
-    /// runtime once the door is listening (`set_door_port`).
-    door_port: std::sync::atomic::AtomicU16,
-    /// Our peers' public doors (from their beacons), handed over with the last carrier switch: in
-    /// TCP mode `dial` reaches a peer over one when it has no LAN door (`door_for_dial`).
-    door_hints: SyncMutex<HashMap<NodeAddress, SocketAddr>>,
+    /// Our peers' advertised TCP listeners, shared across mesh restarts for the active profile.
+    /// A dial can fall back to one when the peer has no known LAN TCP listener.
+    tcp_listener_hints: TcpListenerHints,
     /// Our own private IPv4 address on the LAN, from the addresses we last announced. A peer's
-    /// announced private address is its LAN door only inside this /24 (`lan_door`).
+    /// announced private address is its LAN TCP listener only inside this /24 (`lan_tcp_listener`).
     own_lan_v4: SyncMutex<Option<std::net::Ipv4Addr>>,
     /// Per-friend consent for **friend-proxy** carriage (Axis 2): origins this node has explicitly
     /// opted in to relay/proxy for. Advertising `ANNOUNCE_CAP_FRIEND_RELAY` says "willing"; this set
@@ -842,13 +1156,15 @@ pub struct Network {
     /// separate `ANNOUNCE_CAP_FRIEND_EXIT` bit. See docs/decisions/friend-proxy-by-consent.md.
     exit_consent: SyncMutex<std::collections::HashSet<NodeAddress>>,
     /// Friend-exit per-origin serve log — per window, the distinct destinations egressed toward and
-    /// the total bytes egressed for each origin, for the distinct-destination + byte caps
-    /// ([`FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW`], [`FRIEND_EXIT_MAX_BYTES_PER_WINDOW`]). Node-global
-    /// (a flooder can't reset by switching profiles), self-bounded by the window + lazy GC. See
-    /// friend-proxy-by-consent.md (Phase D).
+    /// the total bytes egressed for each origin, for the distinct-destination rate and the optional
+    /// owner speed cap. Node-global (a flooder can't reset by switching profiles), self-bounded by
+    /// the window + lazy GC. See friend-proxy-by-consent.md (Phase D1).
     friend_exit_serve_log: SyncMutex<HashMap<NodeAddress, FriendExitWindow>>,
+    /// The owner's per-exit speed cap, as bytes per second; 0 means none. Set from
+    /// `exit_settings.limit_mbit` (omni-app).
+    friend_exit_rate_limit: std::sync::atomic::AtomicU64,
     /// Event-driven AutoNAT wake (Phase B). Fired when a neighbour is freshly VERIFIED — the moment a
-    /// new WAN UDP verifier (the relay's UDP carrier) may have appeared — so the self-reachability loop
+    /// new WAN UDP verifier (the relay's UDP transport) may have appeared — so the self-reachability loop
     /// can `request_dial_back` IMMEDIATELY instead of waiting up to a full `announce_interval`. The
     /// periodic loop stays the backstop (a UPnP mapping that maps later, a NAT remap, or a
     /// responder-role verifier whose path registers after verification). `Notify` coalesces a burst to
@@ -1106,6 +1422,7 @@ impl Network {
         let (dht_boot_request_tx, dht_boot_request_rx) = mpsc::channel(64);
         let (relay_upgrade_tx, relay_upgrade_rx) = mpsc::unbounded_channel();
         let (bulk_stream_tx, bulk_stream_rx) = mpsc::channel(32);
+        let (verified_hops_tx, verified_hops_rx) = mpsc::channel(256);
         Self {
             identity,
             local_address,
@@ -1114,6 +1431,9 @@ impl Network {
             relay_enabled: true,
             peer_book: Arc::new(SyncMutex::new(HashMap::new())),
             punch_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            same_segment_tried: SyncMutex::new(HashMap::new()),
+            punch_retries: SyncMutex::new(HashMap::new()),
+            nat_facts: SyncMutex::new(None),
             link_inboxes: Arc::new(SyncMutex::new(HashMap::new())),
             link_datagram_inboxes: Arc::new(SyncMutex::new(HashMap::new())),
             verified_neighbors: Arc::new(SyncMutex::new(HashMap::new())),
@@ -1121,7 +1441,6 @@ impl Network {
             bulk_rx: Arc::new(AsyncMutex::new(bulk_stream_rx)),
             last_seen: Arc::new(SyncMutex::new(HashMap::new())),
             superseded_probes: SyncMutex::new(HashMap::new()),
-            conn_rx_baseline: Arc::new(SyncMutex::new(HashMap::new())),
             peer_last_seen: Arc::new(SyncMutex::new(HashMap::new())),
             peer_ping_nonce: Arc::new(SyncMutex::new(HashMap::new())),
             peer_ping_sent: Arc::new(SyncMutex::new(HashMap::new())),
@@ -1133,20 +1452,19 @@ impl Network {
             path_control_quota: Arc::new(SyncMutex::new(HashMap::new())),
             reflexive_observations: Arc::new(SyncMutex::new(HashMap::new())),
             peer_paths: Arc::new(SyncMutex::new(HashMap::new())),
-            peer_doors: Arc::new(SyncMutex::new(HashMap::new())),
-            migrate_back_backoff: Arc::new(SyncMutex::new(HashMap::new())),
             reachability: Arc::new(SyncMutex::new(ReachabilityTracker::default())),
-            pending_tcp_confirm: Arc::new(SyncMutex::new(None)),
-            confirmed_tcp_address: Arc::new(SyncMutex::new(None)),
+            tcp_reachability: SyncMutex::new(TcpReachability::default()),
             durable_store: Arc::new(SyncMutex::new(DurableStore::new())),
             durable_reconcile: Arc::new(SyncMutex::new(ReconcileEngine::new())),
             durable_handled: SyncMutex::new(HashSet::new()),
+            durable_done: SyncMutex::new(HashMap::new()),
             durable_given_up: SyncMutex::new(HashSet::new()),
             durable_waiting: SyncMutex::new(std::collections::BTreeSet::new()),
             group_subscriptions: Arc::new(SyncMutex::new(HashMap::new())),
             durable_carriers: Arc::new(SyncMutex::new(None)),
             peer_interests: Arc::new(SyncMutex::new(HashMap::new())),
             durable_inbox_tx,
+            app_ready: Arc::new(tokio::sync::Notify::new()),
             durable_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             durable_inbox_rx: AsyncMutex::new(durable_inbox_rx),
             peer_down_tx,
@@ -1163,16 +1481,26 @@ impl Network {
             relay_upgrade_rx: AsyncMutex::new(relay_upgrade_rx),
             allow_direct_punch: std::sync::atomic::AtomicBool::new(true),
             direct_only_with: SyncMutex::new(None),
+            allow_routes: std::sync::atomic::AtomicBool::new(true),
             refused_direct: SyncMutex::new(std::collections::HashSet::new()),
-            carrier_preference: std::sync::atomic::AtomicU8::new(CarrierPreference::Auto as u8),
+            transport_preference: std::sync::atomic::AtomicU8::new(TransportPreference::Auto as u8),
+            server_name_epoch: std::sync::atomic::AtomicU64::new(0),
+            registration_stopped: SyncMutex::new(false),
+            dial_spawner: SyncMutex::new(None),
+            direct_path_changes: tokio::sync::watch::channel(0).0,
+            udp_upgrade_requests: SyncMutex::new(None),
+            udp_timeout_cooldown: UDP_DEMOTE_DURATION,
+            verified_hops_tx,
+            dial_turns: SyncMutex::new(HashMap::new()),
+            verified_hops_rx: AsyncMutex::new(verified_hops_rx),
             capabilities: std::sync::atomic::AtomicU8::new(0),
-            door_port: std::sync::atomic::AtomicU16::new(0),
-            door_hints: SyncMutex::new(HashMap::new()),
+            tcp_listener_hints: TcpListenerHints::default(),
             own_lan_v4: SyncMutex::new(None),
             relay_consent: SyncMutex::new(std::collections::HashSet::new()),
             friend_relay_serve_log: SyncMutex::new(HashMap::new()),
             exit_consent: SyncMutex::new(std::collections::HashSet::new()),
             friend_exit_serve_log: SyncMutex::new(HashMap::new()),
+            friend_exit_rate_limit: std::sync::atomic::AtomicU64::new(0),
             autonat_trigger: tokio::sync::Notify::new(),
             outbound_challenges: Arc::new(SyncMutex::new(HashMap::new())),
             pending_data: Arc::new(SyncMutex::new(HashMap::new())),
@@ -1203,6 +1531,21 @@ impl Network {
             return;
         }
         *started = true;
+
+        // After installing a canonical inbox, the dial returns its Link without suspending.
+        let net = Arc::clone(self);
+        self.background_tasks.lock().push(tokio::spawn(async move {
+            let mut verified = net.verified_hops_rx.lock().await;
+            while let Some(VerifiedHop { peer, neighbor, iface, have }) = verified.recv().await {
+                if net.verified_neighbors.lock().contains_key(&neighbor) {
+                    net.probe_superseded_direct_paths(peer, &neighbor).await;
+                    net.send_anti_entropy_have(&neighbor, &iface, &peer).await;
+                    if let Some(have) = have {
+                        net.handle_anti_entropy_have(have, &neighbor, &iface).await;
+                    }
+                }
+            }
+        }));
 
         for iface in &self.interfaces {
             let net = Arc::clone(self);
@@ -1253,58 +1596,12 @@ impl Network {
         self.background_tasks.lock().push(handle);
     }
 
-    /// Ping verified neighbours that have gone quiet and prune those silent past
-    /// `LIVENESS_DEAD_AFTER` (→ `peer_down`). App-level liveness independent of the
-    /// QUIC idle timeout — a live peer answers `Pong` (or any frame) so it never
-    /// churns, while a vanished peer is declared down within ~`LIVENESS_DEAD_AFTER`
-    /// and the next message falls through to durable without a process restart.
+    /// Probe hops without their own liveness and measure end-to-end reachability through relays.
     async fn liveness_loop(self: Arc<Self>) {
         let mut tick = tokio::time::interval(LIVENESS_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            // Connection-level liveness. A bulk attachment stream (and any non-frame traffic) rides a
-            // peer's quinn connection but never reaches the mesh-frame path that refreshes `last_seen`,
-            // so a peer quiet on FRAMES while a large download pours in over the SAME connection looks
-            // idle → `liveness_plan` prunes its direct path → `has_link` goes false → chat is blocked
-            // (`no_mesh_link`) on a demonstrably-live link. Refresh `last_seen` for any path-neighbour
-            // whose connection RX grew since the last tick; a dead peer's RX doesn't grow, so it still
-            // prunes at `LIVENESS_DEAD_AFTER`. See docs/bugs/chat-gated-on-stale-has-link.md.
-            {
-                let candidates: Vec<(NeighborId, InterfaceHandle)> = {
-                    let paths = self.peer_paths.lock();
-                    let mut m: HashMap<NeighborId, InterfaceHandle> = HashMap::new();
-                    for set in paths.values() {
-                        for path in &set.lock().paths {
-                            m.entry(path.neighbor.clone())
-                                .or_insert_with(|| path.iface.clone());
-                        }
-                    }
-                    m.into_iter().collect()
-                };
-                let current: Vec<(NeighborId, u64)> = candidates
-                    .iter()
-                    .filter_map(|(neighbor, iface)| {
-                        iface
-                            .connection_rx_bytes(neighbor)
-                            .map(|rx| (neighbor.clone(), rx))
-                    })
-                    .collect();
-                let mut baseline = self.conn_rx_baseline.lock();
-                let active = Self::rx_active_neighbours(&current, &baseline);
-                baseline.clear();
-                for (neighbor, rx) in &current {
-                    baseline.insert(neighbor.clone(), *rx);
-                }
-                drop(baseline);
-                if !active.is_empty() {
-                    let now = Instant::now();
-                    let mut seen = self.last_seen.lock();
-                    for neighbor in &active {
-                        seen.insert(neighbor.clone(), now);
-                    }
-                }
-            }
             let now = Instant::now();
             let (to_ping, to_prune) = self.liveness_plan(now);
             // Say what this tick decided, in the SAME sink the app writes to. Until now the direct-
@@ -1331,7 +1628,7 @@ impl Network {
                 };
                 let ping_ids: Vec<NeighborId> =
                     to_ping.iter().map(|(neighbor, _)| neighbor.clone()).collect();
-                crate::tcp_transport::tcp_trace(
+                crate::tcp_trace::tcp_trace(
                     "mesh/liveness",
                     &format!(
                         "ping={} prune={} dead_after={}s pinging=[{}] pruning=[{}]",
@@ -1354,7 +1651,7 @@ impl Network {
             }
             let superseded = self.superseded_plan(now);
             if !superseded.is_empty() {
-                crate::tcp_transport::tcp_trace(
+                crate::tcp_trace::tcp_trace(
                     "mesh/superseded-prune",
                     &format!("silent after the probe: {superseded:?}"),
                 );
@@ -1406,7 +1703,7 @@ impl Network {
             guard
                 .paths
                 .iter()
-                .filter(|p| matches!(p.quality, PathQuality::Direct) && &p.neighbor != fresh)
+                .filter(|p| matches!(p.quality, PathQuality::Direct) && &p.neighbor != fresh && !p.iface.owns_liveness())
                 .map(|p| (p.neighbor.clone(), p.iface.clone()))
                 .collect()
         };
@@ -1425,7 +1722,7 @@ impl Network {
         if older.is_empty() {
             return;
         }
-        crate::tcp_transport::tcp_trace(
+        crate::tcp_trace::tcp_trace(
             "mesh/superseded-probe",
             &format!("peer={peer:?} fresh={fresh:?} probing={}", older.len()),
         );
@@ -1475,6 +1772,9 @@ impl Network {
             let paths = self.peer_paths.lock();
             for set in paths.values() {
                 for path in &set.lock().paths {
+                    if path.iface.owns_liveness() {
+                        continue;
+                    }
                     candidates
                         .entry(path.neighbor.clone())
                         .or_insert_with(|| path.iface.clone());
@@ -1491,15 +1791,12 @@ impl Network {
                     continue; // not yet tracked (just added) — alive by default
                 };
                 let idle = now.saturating_duration_since(last);
-                // A QuicOverTcp carrier (direct-TCP door / TCP-relay) has its OWN liveness — the
-                // byte-pipe's break+reconnect detection, plus path removal on send-failure — so it must
-                // NOT be pruned on inbound-idle. On an asymmetric mobile link the peer answers over UDP,
-                // so the TCP carrier legitimately sees no inbound yet must persist; pruning it at
-                // DEAD_AFTER caused the churn (prune@17s → re-dial → a FRESH quinn peer per bridge
-                // reconnect → never a stable data-carrying connection, so laptop→PC never delivered).
-                // We DO still ping it when quiet — that keeps the byte-pipe warm so the carrier's
-                // idle-reset can't tear it down. See docs/decisions/tcp-direct-peer-fallback.md.
-                let is_tcp_carrier = iface.kind() == InterfaceKind::QuicOverTcp;
+                // A `Tcp` hop has its OWN liveness — its session keepalive and close detection,
+                // plus path removal on send-failure — so it must NOT be pruned on inbound-idle. On
+                // an asymmetric mobile link the peer may answer over UDP while the TCP hop sees no
+                // inbound; pruning it at DEAD_AFTER caused churn (prune → re-dial → a fresh peer per
+                // reconnect). We still ping it when quiet so the session stays warm.
+                let is_tcp_carrier = iface.kind().rides_tcp();
                 if idle >= LIVENESS_DEAD_AFTER && !is_tcp_carrier {
                     to_prune.push(neighbor);
                 } else if idle >= LIVENESS_PING_AFTER {
@@ -1508,22 +1805,6 @@ impl Network {
             }
         }
         (to_ping, to_prune)
-    }
-
-    /// Given each path-neighbour's CURRENT connection RX-byte count and the PREVIOUS tick's
-    /// `baseline`, return the neighbours whose connection received new bytes since the last tick —
-    /// i.e. the connection is alive (carrying a bulk stream or any traffic) and `last_seen` should be
-    /// refreshed so mesh-frame idle alone doesn't prune it. Pure (baseline read-only); the caller
-    /// stores the new counts. See docs/bugs/chat-gated-on-stale-has-link.md.
-    fn rx_active_neighbours(
-        current: &[(NeighborId, u64)],
-        baseline: &HashMap<NeighborId, u64>,
-    ) -> Vec<NeighborId> {
-        current
-            .iter()
-            .filter(|(neighbor, rx)| baseline.get(neighbor).is_some_and(|&prev| *rx > prev))
-            .map(|(neighbor, _)| neighbor.clone())
-            .collect()
     }
 
     /// Plan end-to-end liveness for RELAY-ONLY peers — peers whose best path is `Relay` with no Direct
@@ -1614,6 +1895,7 @@ impl Network {
         self.peer_ping_nonce.lock().remove(&peer);
         self.peer_ping_sent.lock().remove(&peer);
         let _ = self.peer_down_tx.try_send(peer);
+        self.app_ready.notify_one();
     }
 
     /// Broadcast our announce через все interfaces. Используется как
@@ -1643,7 +1925,7 @@ impl Network {
             now_ms,
             DEFAULT_ANNOUNCE_TTL_SECONDS,
             self.capabilities.load(std::sync::atomic::Ordering::Relaxed),
-            self.door_port.load(std::sync::atomic::Ordering::Relaxed),
+            self.announced_tcp_listen_port(),
         );
         let frame = NetworkFrame::Announce(announce);
         let bytes = frame.encode_to_wire();
@@ -1710,6 +1992,36 @@ impl Network {
         if destination == self.local_address {
             return Err(NetworkError::DialSelf);
         }
+        self.in_dial_turn(destination, || self.dial_in_turn(destination)).await
+    }
+
+    /// Run a direct dial to `destination` in its turn: one at a time per destination, across every
+    /// way in (`dial`, `dial_udp_direct`). Two dials started seconds apart (the dying connection's
+    /// redial, the "network moved" sweep, the rendezvous beacon's addresses) both passed the
+    /// live-connection check before either connected, and both kept their connection: two or three
+    /// QUIC connections to one neighbour (stand 2026-12-21, after every network change; the beacon's
+    /// `dial_udp_direct` still raced `dial` after the turn first went in). The next one waits and
+    /// takes the first one's connection (`reuse_live_direct_link`, first thing in each body).
+    async fn in_dial_turn<T, F, Fut>(&self, destination: NodeAddress, body: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        let turn = Arc::clone(self.dial_turns.lock().entry(destination).or_default());
+        let held = turn.lock().await;
+        let result = body().await;
+        drop(held);
+        {
+            let mut turns = self.dial_turns.lock();
+            // Only the map and this call hold it: nobody waits, the entry goes.
+            if turns.get(&destination).is_some_and(|entry| Arc::ptr_eq(entry, &turn) && Arc::strong_count(entry) == 2) {
+                turns.remove(&destination);
+            }
+        }
+        result
+    }
+
+    async fn dial_in_turn(&self, destination: NodeAddress) -> Result<Link, NetworkError> {
 
         // Connection coalescing (#61): if we ALREADY have a live, verified DIRECT connection to
         // `destination`, reuse it instead of opening a duplicate. A re-dial (the autoconnect /
@@ -1736,12 +2048,12 @@ impl Network {
                 .map(|record| record.advertised_addresses.clone())
                 .unwrap_or_default()
         };
-        // TCP for our hops: the raw-UDP addresses above are refused, so the peer is dialed at its
-        // door — on our LAN the only one it has without UPnP.
-        if self.carrier_preference() == CarrierPreference::Tcp && !self.direct_refused(&destination) {
-            for door in self.doors_for_dial(&destination).into_iter().rev() {
-                if !addresses.contains(&door) && self.register_door_route(destination, door).await {
-                    addresses.insert(0, door);
+        // TCP for our hops: the peer's TCP listener is dialed by the `Tcp` interface at the
+        // announced/registered listener address. No mux route — the address is an ordinary TCP one.
+        if self.transport_preference() == TransportPreference::Tcp && !self.direct_refused(&destination) {
+            for tcp_listener in self.tcp_listeners_for_dial(&destination).into_iter().rev() {
+                if !addresses.contains(&tcp_listener) {
+                    addresses.insert(0, tcp_listener);
                 }
             }
         }
@@ -1749,55 +2061,39 @@ impl Network {
         // and challenge it as a directly-reachable neighbor. If we don't (empty),
         // skip straight to the multi-hop fallback below.
         //
-        // R1a dual-carrier: when a native UDP carrier is present, the TLS-over-TCP relay carrier
-        // reaches ONLY its relay (dialed via the pinned `dial_over_carrier`), never a peer's
-        // advertised endpoint — a direct dial over it would stall on a doomed QUIC-over-TCP handshake
-        // before the UDP/multihop fallback. Skip it for direct dials. When the TCP relay carrier is
-        // the SOLE interface it is NOT skipped — the relay is dialed through here.
-        let skip_tcp_relay_for_direct = self
-            .interfaces
-            .iter()
-            .any(|i| i.kind() == InterfaceKind::QuicOverUdp);
-        let tcp_hops = self.carrier_preference() == CarrierPreference::Tcp;
+        // R1a dual-transport: the campaign for a provider's TCP and UDP transports is pinned with
+        // `dial_over_transport`, never a direct dial. A `Tcp` hop, however, can dial any endpoint, so
+        // it is a direct hop governed by the transport preference like the UDP one.
+        let tcp_hops = self.transport_preference() == TransportPreference::Tcp;
         // Every (interface, endpoint) pair, in preference order: interface-major, the peer-book order
         // within (fresh beacon first, forwards before the STUN address). The order is a preference,
         // not a queue — `race_connect` overlaps the attempts, so a dead endpoint costs one
         // `DIAL_ATTEMPT_DELAY` rather than a whole handshake timeout.
-        let mut candidates: VecDeque<(InterfaceHandle, String)> = self
+        let mut candidates: VecDeque<(InterfaceHandle, String, Option<Duration>)> = self
             .interfaces
             .iter()
-            .filter(|iface| {
-                !(skip_tcp_relay_for_direct && iface.kind() == InterfaceKind::QuicOverTcp)
+            .filter(|iface| match iface.kind() {
+                // A `Tcp` interface is a direct hop, governed by the transport preference.
+                InterfaceKind::Tcp => tcp_hops,
+                _ => !tcp_hops,
             })
             .flat_map(|iface| {
-                // TCP for our hops: over the native socket only to an address its mux routes over a
-                // TCP door (`dial_over_door` registers it first) — never raw UDP.
-                let tcp_only = tcp_hops && iface.kind() == InterfaceKind::QuicOverUdp;
                 addresses
                     .iter()
-                    .filter(move |addr| !tcp_only || iface.peer_on_door(**addr))
-                    .map(move |addr| (Arc::clone(iface), addr.to_string()))
+                    .map(move |addr| (Arc::clone(iface), addr.to_string(), None))
             })
             .collect();
-        let mut last_error: Option<NetworkError> = None;
-        // Why each endpoint gave no connection — `NoAnswer` when nothing else fails. Without it a dial
-        // whose every handshake timed out came out as `NoPathToDestination`, «no address known»,
-        // while the addresses were known and tried.
-        let mut unanswered: Vec<String> = Vec::new();
-        while let Some((iface, neighbor)) = race_connect(&mut candidates, &mut unanswered).await {
-            // The inboxes + link entries were created at the verification point
-            // (handle_challenge_response) so any Data that raced ahead is already buffered.
-            match self
-                .challenge_and_register_direct(&iface, neighbor, destination)
-                .await
-            {
-                Ok(link) => return Ok(link),
-                // Connected, but not to `destination` (a stale endpoint someone else holds now) or the
-                // challenge got lost — remember the error and race the rest.
-                Err(error) => last_error = Some(error),
-            }
+        match self.dial_direct_candidates(destination, &mut candidates).await {
+            Ok(link) => Ok(link),
+            Err(error) => self.dial_relay_fallback(destination).await.ok_or(error),
         }
+    }
 
+    /// Discover or reuse a route after the direct dial finishes.
+    pub async fn dial_relay_fallback(&self, destination: NodeAddress) -> Option<Link> {
+        if *self.registration_stopped.lock() || !self.allows_routes() {
+            return None;
+        }
         // Reactive path discovery (R3): no direct connection worked. Re-flood a PathRequest when we
         // have no known route OR the cached route's next-hop is no longer a verified neighbour — a
         // relay route that aged out (or whose relay link dropped) leaves a STALE path_table entry, and
@@ -1822,8 +2118,29 @@ impl Network {
         // already-verified neighbor (seeded by announce or by the discovery above). Route over it
         // without challenging `destination` — it isn't our neighbor; its identity is E2E-verified
         // above mesh. См. ADR mesh-multihop-identity-delivery.md.
-        if let Some(link) = self.dial_multihop(destination) {
-            return Ok(link);
+        self.dial_multihop(destination)
+    }
+
+    async fn dial_direct_candidates(
+        &self,
+        destination: NodeAddress,
+        candidates: &mut VecDeque<(InterfaceHandle, String, Option<Duration>)>,
+    ) -> Result<Link, NetworkError> {
+        let mut last_error: Option<NetworkError> = None;
+        // Why each endpoint gave no connection — `NoAnswer` when nothing else fails. Without it a dial
+        // whose every handshake timed out came out as `NoPathToDestination`, «no address known»,
+        // while the addresses were known and tried.
+        let mut unanswered: Vec<String> = Vec::new();
+        while let Some((iface, neighbor)) = race_connect(candidates, &mut unanswered).await {
+            match self
+                .challenge_and_register_direct(&iface, neighbor, destination)
+                .await
+            {
+                Ok(link) => return Ok(link),
+                // Connected, but not to `destination` (a stale endpoint someone else holds now) or the
+                // challenge got lost — remember the error and race the rest.
+                Err(error) => last_error = Some(error),
+            }
         }
 
         Err(last_error.unwrap_or_else(|| {
@@ -1833,6 +2150,135 @@ impl Network {
                 NetworkError::NoAnswer { destination, attempts: unanswered.join("; ") }
             }
         }))
+    }
+
+    /// Dial only the supplied UDP endpoints over direct QUIC.
+    /// `Ok(None)`: a live direct QUIC path to `destination` is there already (another dial got it
+    /// while this one waited its turn) — nothing to open, and no second `Link` for the caller to
+    /// register over the one it holds.
+    pub async fn dial_udp_direct(
+        &self,
+        destination: NodeAddress,
+        endpoints: Vec<SocketAddr>,
+    ) -> Result<Option<Link>, NetworkError> {
+        if destination == self.local_address {
+            return Err(NetworkError::DialSelf);
+        }
+        if self.transport_preference() == TransportPreference::Tcp || self.direct_refused(&destination) {
+            return Err(NetworkError::NoPathToDestination(destination));
+        }
+        // The beacon's local candidates are private; a local address that belongs to a FOREIGN
+        // network is usually silent, so bound those attempts well under the QUIC handshake timeout.
+        // Reflexive/forwarded candidates are WAN and keep `None` (the full handshake timeout):
+        // address class separates the two, no extra parameter needed.
+        self.in_dial_turn(destination, || async {
+            // A dial that waited its turn behind one that connected has nothing left to open. Only
+            // QUIC counts: this is also the leg that brings a peer held over TCP back to QUIC.
+            if self.has_live_direct_path(&destination, InterfaceKind::QuicOverUdp) {
+                return Ok(None);
+            }
+            let mut candidates = self.interfaces.iter()
+                .filter(|iface| iface.kind() == InterfaceKind::QuicOverUdp)
+                .flat_map(|iface| endpoints.iter().map(move |addr| {
+                    let deadline = is_local_dial_address(addr.ip()).then_some(LOCAL_DIAL_TIMEOUT);
+                    (Arc::clone(iface), addr.to_string(), deadline)
+                }))
+                .collect();
+            self.dial_direct_candidates(destination, &mut candidates).await.map(Some)
+        })
+        .await
+    }
+
+    /// Use the mesh owner's task tracker for the dial work started by the dispatcher.
+    pub fn set_dial_spawner(&self, spawn: impl Fn(DialWork) + Send + Sync + 'static) {
+        *self.dial_spawner.lock() = Some(Box::new(spawn));
+    }
+
+    fn spawn_dial_work(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Some(spawn) = self.dial_spawner.lock().as_ref() {
+            spawn(Box::pin(work));
+            return;
+        }
+        let stopped = self.registration_stopped.lock();
+        if !*stopped {
+            let mut tasks = self.background_tasks.lock();
+            tasks.retain(|task| !task.is_finished());
+            tasks.push(tokio::spawn(work));
+        }
+    }
+
+    /// Send an event when a peer can upgrade from TCP or gains a fresh UDP address.
+    pub fn observe_direct_paths(
+        &self,
+        requests: mpsc::UnboundedSender<UdpUpgradeRequest>,
+    ) {
+        *self.udp_upgrade_requests.lock() = Some(requests);
+    }
+
+    fn request_udp_upgrade(&self, peer: NodeAddress, fresh_address: bool) {
+        if self.transport_preference() != TransportPreference::Auto {
+            return;
+        }
+        let epoch = {
+            let paths = self.peer_paths.lock();
+            let Some(paths) = paths.get(&peer) else { return };
+            let mut paths = paths.lock();
+            if !paths.udp_upgrade_needed() {
+                return;
+            }
+            if fresh_address {
+                paths.upgrade_epoch += 1;
+            }
+            paths.upgrade_epoch
+        };
+        if fresh_address {
+            self.direct_path_changes.send_modify(|_| {});
+        }
+        if let Some(tx) = self.udp_upgrade_requests.lock().as_ref() {
+            let _ = tx.send((peer, tokio::time::Instant::now(), (*self.direct_path_changes.borrow(), epoch)));
+        }
+    }
+
+    /// The value changes on policy changes. Path changes also wake receivers.
+    pub fn direct_path_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.direct_path_changes.subscribe()
+    }
+
+    /// Identifies the current uninterrupted period when this peer can upgrade from TCP.
+    pub fn udp_upgrade_key(&self, peer: &NodeAddress) -> Option<(u64, u64)> {
+        let stopped = self.registration_stopped.lock();
+        if *stopped || self.transport_preference() != TransportPreference::Auto || self.direct_refused(peer) {
+            return None;
+        }
+        let paths = self.peer_paths.lock();
+        let paths = paths.get(peer)?.lock();
+        paths.udp_upgrade_needed().then(|| (*self.direct_path_changes.borrow(), paths.upgrade_epoch))
+    }
+
+    /// Earliest automatic UDP upgrade while a peer has a usable direct TCP hop.
+    pub fn udp_upgrade_not_before(&self, peer: &NodeAddress) -> Option<Instant> {
+        let paths = self.peer_paths.lock();
+        let paths = paths.get(peer)?.lock();
+        let demotion = paths.udp_demotion?;
+        (demotion.defer_upgrade && demotion.until > Instant::now() && paths.udp_upgrade_needed())
+            .then_some(demotion.until)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_udp_timeout_cooldown_for_test(&mut self, cooldown: Duration) {
+        self.udp_timeout_cooldown = cooldown;
+    }
+
+    pub fn udp_dial_hints(&self, peer: &NodeAddress) -> Vec<SocketAddr> {
+        let mut endpoints = self.peer_book.lock().get(peer)
+            .map(|record| record.advertised_addresses.clone())
+            .unwrap_or_default();
+        let verified = self.peer_paths.lock().get(peer)
+            .and_then(|paths| paths.lock().last_verified_udp_endpoint);
+        if let Some(verified) = verified.filter(|address| !endpoints.contains(address)) {
+            endpoints.push(verified);
+        }
+        endpoints
     }
 
     /// Dial `destination` at caller-supplied `endpoints` learned out-of-band (e.g. via
@@ -1847,84 +2293,136 @@ impl Network {
         destination: NodeAddress,
         endpoints: Vec<SocketAddr>,
     ) -> Result<Link, NetworkError> {
-        {
+        self.remember_udp_dial_hints(destination, endpoints);
+        self.dial(destination).await
+    }
+
+    pub fn remember_udp_dial_hints(&self, destination: NodeAddress, endpoints: Vec<SocketAddr>) {
+        if endpoints.is_empty() {
+            return;
+        }
+        let fresh_address = {
             let mut book = self.peer_book.lock();
+            if !admit_peer_book_entry(&mut book, &destination) {
+                return;
+            }
             let record = book.entry(destination).or_insert_with(|| PeerRecord {
                 pubkey: None,
                 advertised_addresses: Vec::new(),
                 capabilities: 0,
-                door_port: 0,
+                tcp_listen_port: 0,
                 heard_direct: false,
                 announce_timestamp: 0,
             });
+            let before = record.advertised_addresses.clone();
             merge_rendezvous_endpoints(&mut record.advertised_addresses, endpoints);
+            record.advertised_addresses.iter().any(|address| !before.contains(address))
+        };
+        if fresh_address {
+            self.request_udp_upgrade(destination, true);
         }
-        self.dial(destination).await
     }
 
     /// Run the identity challenge against `destination` over `iface`'s freshly-connected `neighbor`
     /// and, on success, register a `Direct` path + return the verified Link. The direct-dial core
     /// shared by [`dial`](Self::dial) (first-success across every interface) and
-    /// [`dial_over_carrier`](Self::dial_over_carrier) (one pinned carrier), so the
+    /// [`dial_over_transport`](Self::dial_over_transport) (one pinned transport), so the
     /// challenge → register → Link-build stay in lock-step. On failure the half-registered outbound
-    /// challenge is cleaned up. Does NOT coalesce onto an existing connection — the carrier-pinned
-    /// caller deliberately wants a fresh per-carrier link.
+    /// challenge is cleaned up. Does NOT coalesce onto an existing connection — the transport-pinned
+    /// caller deliberately wants a fresh per-transport link.
     async fn challenge_and_register_direct(
         &self,
         iface: &InterfaceHandle,
         neighbor: NeighborId,
         destination: NodeAddress,
     ) -> Result<Link, NetworkError> {
-        match self.run_dialer_challenge(iface, &neighbor, destination).await {
-            Ok(channels) => {
-                let paths = self.register_path(
-                    destination,
-                    neighbor.clone(),
-                    Arc::clone(iface),
-                    PathQuality::Direct,
-                    true, // we dialed this connection (outbound)
-                );
-                self.probe_superseded_direct_paths(destination, &neighbor).await;
-                Ok(Link {
-                    local: self.local_address,
-                    destination,
-                    paths,
-                    inbox: AsyncMutex::new(channels.inbox_rx),
-                    datagram_inbox: AsyncMutex::new(channels.datagram_rx),
-                })
-            }
-            Err(error) => {
-                // Clean up any half-registered challenge so a retry isn't blocked.
-                self.outbound_challenges.lock().remove(&neighbor);
-                Err(error)
-            }
-        }
+        let nonce = fresh_challenge_nonce();
+        let mut adoption = AdoptedDialGuard {
+            challenges: Arc::clone(&self.outbound_challenges),
+            pending_data: Arc::clone(&self.pending_data),
+            iface: Arc::clone(iface),
+            neighbor: neighbor.clone(),
+            nonce,
+            armed: true,
+        };
+        let peer = self.run_dialer_challenge(iface, &neighbor, destination, nonce).await?;
+        let link = self.commit_direct_link(iface, &neighbor, peer, nonce, true)?;
+        adoption.armed = false;
+        Ok(link)
     }
 
-    /// Establish a verified DIRECT link to `destination` over ONE SPECIFIC carrier, dialing it at `endpoint`
+    fn commit_direct_link(
+        &self,
+        iface: &InterfaceHandle,
+        neighbor: &NeighborId,
+        peer: NodeAddress,
+        nonce: [u8; CHALLENGE_NONCE_BYTES],
+        initiated_locally: bool,
+    ) -> Result<Link, NetworkError> {
+        let stopped = self.registration_stopped.lock();
+        if *stopped || self.carrier_refused(iface, neighbor) || self.direct_refused(&peer) {
+            return Err(NetworkError::ChallengeRejected("direct path refused at registration".to_string()));
+        }
+        if peer == self.local_address {
+            return Err(NetworkError::DialSelf);
+        }
+        let mut challenges = self.outbound_challenges.lock();
+        if !challenges.get(neighbor).is_some_and(|challenge| challenge.nonce == nonce) {
+            return Err(NetworkError::ChallengeFailed);
+        }
+        if !iface.mark_verified(neighbor) {
+            return Err(NetworkError::ChallengeFailed);
+        }
+        let challenge = challenges.remove(neighbor).expect("the matching challenge is locked");
+        let paths = self.register_path(peer, neighbor.clone(), Arc::clone(iface), PathQuality::Direct, initiated_locally);
+        let channels = self.register_verified_link(neighbor, peer);
+        drop(challenges);
+        if let Some(observed) = challenge.observed {
+            self.handle_observed_address(observed, neighbor);
+        }
+        if iface.kind() == InterfaceKind::Tcp {
+            self.request_udp_upgrade(peer, false);
+        }
+        self.direct_path_changes.send_modify(|_| {});
+        let _ = self.verified_hops_tx.try_send(VerifiedHop {
+            peer,
+            neighbor: neighbor.clone(),
+            iface: Arc::clone(iface),
+            have: challenge.have,
+        });
+        Ok(Link {
+            local: self.local_address,
+            destination: peer,
+            paths,
+            inbox: AsyncMutex::new(channels.inbox_rx),
+            datagram_inbox: AsyncMutex::new(channels.datagram_rx),
+        })
+    }
+
+    /// Establish a verified DIRECT link to `destination` over ONE SPECIFIC transport, dialing it at `endpoint`
     /// — an interface-specific string, as `connect_endpoint` takes it. Two users: the R1a
-    /// connection-quality ladder (the carrier's OWN registry address: the UDP relay endpoint for
-    /// `QuicOverUdp`, the TLS-over-TCP bridge for `QuicOverTcp`). Unlike [`dial`](Self::dial) this
-    /// (a) PINS the carrier (selects the interface by `carrier` kind) rather than taking the first
-    /// interface that connects, and (b) does NOT coalesce onto a link over the OTHER carrier — so a
+    /// connection-quality ladder (the transport's OWN address: the UDP endpoint for
+    /// `QuicOverUdp`, the TCP listener for the `Tcp` hop). Unlike [`dial`](Self::dial) this
+    /// (a) PINS the transport (selects the interface by `transport` kind) rather than taking the first
+    /// interface that connects, and (b) does NOT coalesce onto a link over the OTHER transport — so a
     /// node can hold an A↔R-TCP (rung-0 base) AND an A↔R-UDP (rung-1) link to the SAME relay at once.
     ///
-    /// The two carrier links MUST land DISTINCT `NeighborId`s — which they do precisely because each
+    /// The two transport links MUST land DISTINCT `NeighborId`s — which they do precisely because each
     /// is dialed at its own endpoint (`:8443` TCP vs `:443` UDP). Were they to collide (e.g. both
     /// dialed at `:443`) the relay's `PathSet` (keyed by neighbour) would collapse them into one
-    /// Direct path — the climber would have nothing to add — AND pruning one carrier on its death
+    /// Direct path — the climber would have nothing to add — AND pruning one transport on its death
     /// would tear the other down too (regressing the rung-0 self-heal). The climber
-    /// (`upgrade_relay_carriers`) then registers each relayed peer a path over both A↔R carriers.
+    /// (`upgrade_relay_transports`) then registers each relayed peer a path over both A↔R transports.
     ///
-    /// Returns the verified Link. The dual-carrier autoconnect keeps the TCP base as the relay's
+    /// Returns the verified Link. The dual-transport autoconnect keeps the TCP base as the relay's
     /// canonical link and DISCARDS the UDP one — only the Direct PATH it registered matters; the
     /// identity-keyed inbox is reused, never orphaned (same pattern as `upgrade_relay_links_via_punch`).
     /// See docs/decisions/connection-quality-ladder.md.
-    pub async fn dial_over_carrier(
+    pub async fn dial_over_transport(
         &self,
         destination: NodeAddress,
         endpoint: &str,
-        carrier: InterfaceKind,
+        transport: InterfaceKind,
     ) -> Result<Link, NetworkError> {
         if destination == self.local_address {
             return Err(NetworkError::DialSelf);
@@ -1932,7 +2430,7 @@ impl Network {
         let iface = self
             .interfaces
             .iter()
-            .find(|i| i.kind() == carrier)
+            .find(|i| i.kind() == transport)
             .cloned()
             .ok_or(NetworkError::NoPathToDestination(destination))?;
         let neighbor = iface.connect_endpoint(endpoint).await.map_err(|error| {
@@ -1943,34 +2441,91 @@ impl Network {
     }
 
 
-    /// R1a — do we already hold a path to `peer` over an interface of `carrier` kind? Lets the
-    /// dual-carrier autoconnect skip re-dialing (and re-challenging) a carrier link it already has.
-    pub fn has_carrier_path(&self, peer: &NodeAddress, carrier: InterfaceKind) -> bool {
+    /// R1a — do we already hold a DIRECT path to `peer` over an interface of `transport` kind? Lets
+    /// the dual-transport autoconnect skip re-dialing a transport link it already has. Direct only: a
+    /// relay reached over `Tcp` also makes RELAYED paths to third parties carry a `Tcp` interface,
+    /// and those say nothing about holding the peer's own TCP listener.
+    /// A direct path over `transport` whose neighbour is still verified (not one liveness pruned).
+    fn has_live_direct_path(&self, peer: &NodeAddress, transport: InterfaceKind) -> bool {
+        let Some(set) = self.peer_paths.lock().get(peer).cloned() else {
+            return false;
+        };
+        let neighbors: Vec<NeighborId> = set
+            .lock()
+            .paths
+            .iter()
+            .filter(|p| matches!(p.quality, PathQuality::Direct) && p.iface.kind() == transport)
+            .map(|p| p.neighbor.clone())
+            .collect();
+        let verified = self.verified_neighbors.lock();
+        neighbors.iter().any(|neighbor| verified.contains_key(neighbor))
+    }
+
+    pub fn has_transport_path(&self, peer: &NodeAddress, transport: InterfaceKind) -> bool {
         self.peer_paths
             .lock()
             .get(peer)
-            .map(|set| set.lock().paths.iter().any(|p| p.iface.kind() == carrier))
+            .map(|set| {
+                set.lock()
+                    .paths
+                    .iter()
+                    .any(|p| matches!(p.quality, PathQuality::Direct) && p.iface.kind() == transport)
+            })
             .unwrap_or(false)
     }
 
     /// R1a connection-quality-ladder FAIL-BACK: flag `peer`'s direct-UDP path as degraded so `best()`
-    /// prefers the reliable direct-TCP door for [`UDP_DEMOTE_DURATION`]. Called by the app when a
+    /// prefers the reliable direct-TCP listener for [`UDP_DEMOTE_DURATION`]. Called by the app when a
     /// message stayed undelivered over the (phantom) UDP link — the asymmetric-mobile case where UDP
     /// inbound keeps the path from ever pruning while outbound is dead. Returns whether the peer had a
     /// path set to flag. See docs/decisions/connection-quality-ladder.md + tcp-direct-peer-fallback.md.
     pub fn demote_udp_direct(&self, peer: &NodeAddress) -> bool {
         if let Some(set) = self.peer_paths.lock().get(peer) {
-            set.lock().udp_demoted_until = Some(Instant::now() + UDP_DEMOTE_DURATION);
+            let mut set = set.lock();
+            let now = Instant::now();
+            if !set.udp_demotion.is_some_and(|demotion| {
+                demotion.defer_upgrade && demotion.until > now
+            }) {
+                set.udp_demotion = Some(UdpDemotion {
+                    until: now + UDP_DEMOTE_DURATION,
+                    defer_upgrade: false,
+                });
+            }
             true
         } else {
             false
         }
     }
 
-    /// The Direct-`QuicOverUdp` path for `peer` (its native-UDP carrier + the neighbour/quic address
-    /// quinn dialed it at) — the anchor for switching that peer's ONE connection between UDP and its
-    /// door on the mux. `None` if the peer has no such path yet.
-    /// Every direct path to `peer` over the native UDP carrier.
+    /// Whether accepting an inbound `Tcp` hop should demote `peer`'s direct UDP: only when the peer
+    /// has no DIRECT UDP path right now. A relay accepting a client's rung-0 TCP link has no such
+    /// UDP path to that client, so it demotes — but when the client already holds a direct UDP link,
+    /// demoting would pin the relay to TCP even though UDP is up. A direct UDP path that comes up
+    /// later clears the demotion (see `register_path`).
+    fn should_demote_udp_for_tcp_hop(&self, peer: &NodeAddress) -> bool {
+        self.direct_udp_paths(peer).is_empty()
+    }
+
+    /// Every DIRECT path to `peer` over a native `Tcp` hop.
+    fn direct_tcp_paths(&self, peer: &NodeAddress) -> Vec<PeerPath> {
+        self.peer_paths
+            .lock()
+            .get(peer)
+            .map(|set| {
+                set.lock()
+                    .paths
+                    .iter()
+                    .filter(|p| {
+                        matches!(p.quality, PathQuality::Direct)
+                            && p.iface.kind() == InterfaceKind::Tcp
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every DIRECT path to `peer` over the native UDP transport (the UDP hop being replaced).
     fn direct_udp_paths(&self, peer: &NodeAddress) -> Vec<PeerPath> {
         self.peer_paths
             .lock()
@@ -1980,7 +2535,8 @@ impl Network {
                     .paths
                     .iter()
                     .filter(|p| {
-                        matches!(p.quality, PathQuality::Direct) && p.iface.kind() == InterfaceKind::QuicOverUdp
+                        matches!(p.quality, PathQuality::Direct)
+                            && p.iface.kind() == InterfaceKind::QuicOverUdp
                     })
                     .cloned()
                     .collect()
@@ -1988,44 +2544,27 @@ impl Network {
             .unwrap_or_default()
     }
 
-    fn direct_udp_path(&self, peer: &NodeAddress) -> Option<PeerPath> {
-        self.peer_paths.lock().get(peer).and_then(|set| {
-            set.lock()
-                .paths
-                .iter()
-                .find(|p| {
-                    matches!(p.quality, PathQuality::Direct)
-                        && p.iface.kind() == InterfaceKind::QuicOverUdp
-                })
-                .cloned()
-        })
+    fn tcp_hop_iface(&self) -> Option<InterfaceHandle> {
+        self.interfaces
+            .iter()
+            .find(|iface| iface.kind() == InterfaceKind::Tcp)
+            .cloned()
     }
 
-    /// Meta-B fail-down: route `peer`'s single quinn connection over its direct-TCP door at `door`.
-    /// The connection MIGRATES onto the door (same connection id) — no separate QuicOverTcp
-    /// neighbour, no re-dial. Returns `false` if the peer has no direct-UDP path to migrate (nothing
-    /// is dialed yet) or its quic address is unknown. See [`crate::mux_socket`].
-    /// Запомнить ключ, под которым у `peer` поставлен туннель в дверь, и СНЕСТИ ПРЕЖНИЙ.
-    ///
-    /// Возвращает вытесненный ключ (для теста и трассы). Ничего не вытесняет, если ключ тот же:
-    /// повторная установка на тот же адрес — штатный no-op.
-    fn install_peer_door_key(&self, peer: NodeAddress, key: SocketAddr) -> Option<SocketAddr> {
-        let previous = self.peer_doors.lock().insert(peer, key).filter(|old| *old != key);
-        if let Some(stale) = previous {
-            // Туннель под прежним ключом больше не адресует этого пира: его супервизор иначе будет
-            // дозваниваться в исчезнувшую дверь до конца процесса.
-            for iface in &self.interfaces {
-                iface.route_peer_over_udp(stale);
-            }
-            crate::tcp_transport::tcp_trace(
-                "door/evict",
-                &format!("peer={peer:?} stale_key={stale} replaced_by={key}"),
-            );
+    /// Close every direct `Tcp` hop to `peer` (used when UDP takes over or the user switches back).
+    async fn close_tcp_paths(&self, peer: &NodeAddress) -> bool {
+        let paths = self.direct_tcp_paths(peer);
+        if paths.is_empty() {
+            return false;
         }
-        previous
+        for path in paths {
+            path.iface.close_neighbor(&path.neighbor);
+            self.prune_path(&path.neighbor);
+        }
+        true
     }
 
-    /// What public STUN says about us, asked from the socket of the native-UDP QUIC carrier — the
+    /// What public STUN says about us, asked from the socket of the native-UDP QUIC transport — the
     /// socket peers dial. The first interface whose servers agree wins; without a consensus, the
     /// first probe that was asked at all (so a lone answer or the silence is still reported). `None`
     /// only when no interface can ask.
@@ -2046,150 +2585,123 @@ impl Network {
         first
     }
 
-    pub async fn route_peer_over_door(&self, peer: &NodeAddress, door: SocketAddr) -> io::Result<bool> {
-        // QUIC for our hops: no TCP door.
-        if self.carrier_preference() == CarrierPreference::Quic {
+    /// Fail-over / user switch: make sure `peer` has a live TCP hop, dialing its TCP listener
+    /// at `tcp_listener` if there is none. This no longer migrates a QUIC connection: a TCP hop is
+    /// its own path of kind `Tcp` next to the UDP one.
+    pub async fn route_peer_over_tcp(&self, peer: &NodeAddress, tcp_listener: SocketAddr) -> io::Result<bool> {
+        if self.transport_preference() == TransportPreference::Quic {
             return Ok(false);
         }
-        // Only a connection WE opened can move: in QUIC the client migrates, a server's packets from a
-        // new address are dropped by its client. The mux routes by the peer's address, so a connection
-        // the peer opened to the same address would ride the door too and go silent — it is closed;
-        // the one we keep carries the link. With no connection of our own there is nothing to move.
-        // Live this was the whole failure (two instances on one laptop, 2026-10-17): two connections
-        // after a simultaneous dial, the link on the peer's one, 0 of 20 frames after the move.
-        let udp_paths = self.direct_udp_paths(peer);
-        let Some(own) = udp_paths.iter().find(|path| path.initiated_locally) else {
-            return Ok(false);
-        };
-        let Some(peer_quic) = own.iface.remote_addr(&own.neighbor) else {
-            return Ok(false);
-        };
-        own.iface.route_peer_over_door(peer_quic, door).await?;
-        self.install_peer_door_key(*peer, peer_quic);
-        let same = |addr: SocketAddr| crate::mux_socket::peer_key(addr) == crate::mux_socket::peer_key(peer_quic);
-        for theirs in udp_paths.iter().filter(|path| !path.initiated_locally) {
-            if theirs.iface.remote_addr(&theirs.neighbor).is_some_and(same) {
-                theirs.iface.close_neighbor(&theirs.neighbor).await;
-                self.prune_path(&theirs.neighbor);
+        if self.has_transport_path(peer, InterfaceKind::Tcp) {
+            return Ok(true);
+        }
+        match self.dial_over_tcp_listener(*peer, tcp_listener).await {
+            Ok(_) => {
+                // A change of hop, not a migration: the TCP path is up, so drop the direct UDP
+                // path(s) it replaces. The peer can climb back via `upgrade_peer_to_udp`.
+                for path in self.direct_udp_paths(peer) {
+                    path.iface.close_neighbor(&path.neighbor);
+                    self.prune_path(&path.neighbor);
+                }
+                Ok(true)
+            }
+            Err(error) => {
+                crate::tcp_trace::tcp_trace(
+                    "tcp-hop/route-tcp-listener",
+                    &format!("peer={peer:?} tcp_listener={tcp_listener} failed: {error}"),
+                );
+                Ok(false)
             }
         }
-        Ok(true)
     }
 
-    /// FIRST CONTACT over a peer's TCP front door: dial `peer` when there is no connection yet and
-    /// the door is the only address we can reach (a CGNAT peer on a UDP-hostile carrier).
+    /// FIRST CONTACT (or an explicit user action) over the peer's TCP listeners: race every supplied
+    /// listener with a TLS hop plus the usual identity challenge, and register the first that answers
+    /// as a `Direct` path of kind `Tcp`.
     ///
-    /// [`route_peer_over_door`](Self::route_peer_over_door) cannot do this — it MIGRATES an existing
-    /// UDP path, so it needs one to exist. Here we know the address up front: quinn will address the
-    /// peer AT the door, so we register that route in the mux BEFORE dialing and the handshake
-    /// itself travels the TLS-over-TCP tunnel. The peer's bridge terminates that TLS and feeds the
-    /// framed QUIC straight into its own quinn, so what comes up is an ordinary mesh link whose
-    /// carrier happens to be TCP. See docs/bugs/door-first-contact.md.
-    pub async fn dial_over_door(
+    /// Mirrors [`dial_udp_direct`](Self::dial_udp_direct): a peer's public `tcp_direct` (UPnP) can be
+    /// unreachable from us (no hairpin) while its `local_tcp` works, and a foreign local address is
+    /// usually silent. Local-class listeners get the short `LOCAL_DIAL_TIMEOUT`; public ones keep the
+    /// full connect timeout, so a dead public listener cannot hide a working local one. An empty list
+    /// yields `NoPathToDestination`; callers that need `Ok(false)` check emptiness themselves.
+    pub async fn dial_over_tcp_listeners(
         &self,
         peer: NodeAddress,
-        door: SocketAddr,
+        listeners: Vec<SocketAddr>,
     ) -> Result<Link, NetworkError> {
-        // QUIC for our hops: no TCP door.
-        if self.carrier_preference() == CarrierPreference::Quic {
+        if peer == self.local_address {
+            return Err(NetworkError::DialSelf);
+        }
+        if self.transport_preference() == TransportPreference::Quic || self.direct_refused(&peer) {
             return Err(NetworkError::NoPathToDestination(peer));
         }
-        if !self.register_door_route(peer, door).await {
-            return Err(NetworkError::NoPathToDestination(peer));
-        }
-        self.dial_at_endpoints(peer, vec![door]).await
+        let iface = self
+            .tcp_hop_iface()
+            .ok_or(NetworkError::NoPathToDestination(peer))?;
+        let mut candidates: VecDeque<(InterfaceHandle, String, Option<Duration>)> = listeners
+            .iter()
+            .map(|addr| {
+                let deadline = is_local_dial_address(addr.ip()).then_some(LOCAL_DIAL_TIMEOUT);
+                (Arc::clone(&iface), addr.to_string(), deadline)
+            })
+            .collect();
+        self.dial_direct_candidates(peer, &mut candidates).await
     }
 
-    /// The dialing side of the TCP hole punch, once its connect got through: `stream` is a TCP
-    /// connection from our door's `door_port` to `peer`'s punch address `punch`. Carry it as a door
-    /// tunnel (the peer's end is its ordinary door, which bridges it into its quinn) and dial `peer`
-    /// AT `punch` over it. Success is only the verified link — a connection that carries no data ends
-    /// in a handshake timeout, like any dead path. See docs/decisions/tcp-hole-punch.md.
+    /// FIRST CONTACT (or an explicit user action) over one TCP listener. Thin wrapper over
+    /// [`dial_over_tcp_listeners`](Self::dial_over_tcp_listeners) so `route_peer_over_tcp` and the
+    /// single-listener call sites keep their semantics.
+    pub async fn dial_over_tcp_listener(
+        &self,
+        peer: NodeAddress,
+        tcp_listener: SocketAddr,
+    ) -> Result<Link, NetworkError> {
+        self.dial_over_tcp_listeners(peer, vec![tcp_listener]).await
+    }
+
+    /// Dialing side of the TCP hole punch: `stream` is a TCP connection from our TCP listener's port to the
+    /// peer's punch address. That side is the TLS CLIENT (it dialed); the listener's accepted
+    /// connection goes through `TcpHopInterface::serve` as an ordinary TLS server. `punch` and
+    /// `tcp_listen_port` are informational — the stream already leaves the TCP listener's port.
     pub async fn dial_over_punched(
         &self,
         peer: NodeAddress,
         punch: SocketAddr,
         stream: tokio::net::TcpStream,
-        door_port: u16,
+        tcp_listen_port: u16,
     ) -> Result<Link, NetworkError> {
-        if self.carrier_preference() == CarrierPreference::Quic {
+        if self.transport_preference() == TransportPreference::Quic {
             return Err(NetworkError::NoPathToDestination(peer));
         }
-        let mut stream = Some(stream);
-        let mut routed = false;
-        for iface in &self.interfaces {
-            if iface.kind() != InterfaceKind::QuicOverUdp {
-                continue;
-            }
-            if let Some(stream) = stream.take() {
-                routed = iface.route_peer_over_punched(punch, stream, door_port).is_ok();
-            }
-            break;
-        }
-        if !routed {
-            return Err(NetworkError::NoPathToDestination(peer));
-        }
-        self.install_peer_door_key(peer, punch);
-        self.dial_at_endpoints(peer, vec![punch]).await
+        let _ = (punch, tcp_listen_port);
+        let iface = self
+            .tcp_hop_iface()
+            .ok_or(NetworkError::NoPathToDestination(peer))?;
+        let neighbor = iface
+            .connect_tcp_over(stream)
+            .await
+            .map_err(|error| NetworkError::NoAnswer {
+                destination: peer,
+                attempts: format!("punched stream: {error}"),
+            })?;
+        self.challenge_and_register_direct(&iface, neighbor, peer)
+            .await
     }
 
-    /// Drop the tunnel a punch dial put under `punch` (it connected but no link came up over it), so
-    /// its redials from the door's port do not hold the four-tuple the next punch attempt needs.
-    pub fn forget_punched_route(&self, punch: SocketAddr) {
-        for iface in &self.interfaces {
-            iface.route_peer_over_udp(punch);
-        }
-    }
+    /// No mux route to forget any more: a punched stream that produced no link just closes.
+    pub fn forget_punched_route(&self, _punch: SocketAddr) {}
 
-    /// Route the address `door` through the TLS-over-TCP tunnel to that door, so a dial AT it rides
-    /// TCP. Registered BEFORE the dial: the very first Initial packet must already ride the tunnel,
-    /// otherwise quinn sends it as raw UDP to a TCP port and it disappears. An interface without a
-    /// mux router (pure-TCP relay carrier, multicast) answers Err, so the first Ok is the native-UDP
-    /// QUIC carrier that owns the mux. `false` when no interface can route it.
-    async fn register_door_route(&self, peer: NodeAddress, door: SocketAddr) -> bool {
-        let mut routed = false;
-        for iface in &self.interfaces {
-            if iface.route_peer_over_door(door, door).await.is_ok() {
-                routed = true;
-                break;
-            }
-        }
-        if !routed {
+    /// transport upgrade: try a direct UDP path to `udp`; on success close the peer's TCP hop(s).
+    /// Only ADDS a path after the mutual challenge proves UDP works, so a blocked UDP path leaves
+    /// the TCP hop carrying the link untouched.
+    pub async fn upgrade_peer_to_udp(&self, peer: NodeAddress, udp: SocketAddr) -> bool {
+        if self.transport_preference() == TransportPreference::Tcp
+            || self.udp_upgrade_not_before(&peer).is_some()
+        {
             return false;
         }
-        // Здесь ключ — сама дверь: quinn адресует пира ПО НЕЙ.
-        self.install_peer_door_key(peer, door);
-        crate::tcp_transport::tcp_trace(
-            "door/first-contact",
-            &format!("peer={peer:?} door={door} dialing over door tunnel"),
-        );
-        true
-    }
-
-    /// Carrier UPGRADE for a peer currently carried by its TCP door: try to stand up a direct-UDP
-    /// path to `udp` alongside it. Returns whether the UDP path came up.
-    ///
-    /// Safe by construction, which is the whole point: this only ADDS a path, and only after the
-    /// mutual identity challenge has succeeded over it. If UDP is blocked the connect or the
-    /// challenge fails and nothing changes — the door keeps carrying the link. That is real proof
-    /// the path works, unlike a bare carrier swap in the mux, which happens BELOW quinn and would
-    /// silently black-hole traffic if the new path were dead.
-    ///
-    /// Nothing else has to switch: `path_rank` ranks direct-UDP above direct-TCP, so `send_failover`
-    /// picks the new path on the next send and the door remains as the fallback beneath it.
-    pub async fn upgrade_peer_to_udp(&self, peer: NodeAddress, udp: SocketAddr) -> bool {
-        if self.carrier_preference() == CarrierPreference::Tcp {
-            return false; // our hop stays on the door
-        }
-        if !self.peer_on_door(&peer) {
-            return false; // not on a door — nothing to upgrade
-        }
-        // The door may carry the very connection `udp` names (a Meta-B migration onto the door).
-        // Dialing `udp` then hands back THAT connection, the challenge rides the door and "passes",
-        // and the link stays on TCP while the upgrade reports success. That case needs the real
-        // thing: migrate the connection back to UDP, prove it there, and return to the door if not.
-        if let Some(upgraded) = self.migrate_door_connection_back_to_udp(peer, udp).await {
-            return upgraded;
+        if !self.peer_on_tcp_listener(&peer) {
+            return false;
         }
         for iface in &self.interfaces {
             if iface.kind() != InterfaceKind::QuicOverUdp {
@@ -2203,108 +2715,24 @@ impl Network {
                 .await
                 .is_ok()
             {
-                crate::tcp_transport::tcp_trace(
-                    "door/upgrade-udp",
-                    &format!("peer={peer:?} udp={udp} direct-UDP path is up; door stays as fallback"),
+                self.close_tcp_paths(&peer).await;
+                crate::tcp_trace::tcp_trace(
+                    "tcp-hop/upgrade-udp",
+                    &format!("peer={peer:?} udp={udp} UDP path up; TCP hop closed"),
                 );
                 return true;
             }
         }
-        crate::tcp_transport::tcp_trace(
-            "door/upgrade-udp",
-            &format!("peer={peer:?} udp={udp} FAILED — staying on the door"),
+        crate::tcp_trace::tcp_trace(
+            "tcp-hop/upgrade-udp",
+            &format!("peer={peer:?} udp={udp} FAILED — staying on TCP"),
         );
         false
     }
 
-    /// `None` — `udp` is not the address of a door-carried connection (nothing to migrate). Otherwise
-    /// whether the connection now works over UDP; on failure it is back on its door.
-    async fn migrate_door_connection_back_to_udp(
-        &self,
-        peer: NodeAddress,
-        udp: SocketAddr,
-    ) -> Option<bool> {
-        let same = |a: SocketAddr| a.ip().to_canonical() == udp.ip().to_canonical() && a.port() == udp.port();
-        let path = self.peer_paths.lock().get(&peer).and_then(|set| {
-            set.lock()
-                .paths
-                .iter()
-                // Ours only: a server's address change is dropped by its client (see
-                // `route_peer_over_door`).
-                .find(|p| {
-                    p.initiated_locally
-                        && path_rides_door(p)
-                        && p.iface.remote_addr(&p.neighbor).is_some_and(same)
-                })
-                .cloned()
-        })?;
-        let quic = path.iface.remote_addr(&path.neighbor)?;
-        let door = path.iface.peer_door_of(quic)?;
-        let now = Instant::now();
-        if self
-            .migrate_back_backoff
-            .lock()
-            .get(&peer)
-            .is_some_and(|(not_before, _)| now < *not_before)
-        {
-            return Some(false); // UDP failed recently — stay on the door, no traffic gamble
-        }
-        path.iface.route_peer_over_udp(quic);
-        let proven = matches!(
-            tokio::time::timeout(
-                MIGRATE_BACK_PROOF_TIMEOUT,
-                self.run_dialer_challenge(&path.iface, &path.neighbor, peer),
-            )
-            .await,
-            Ok(Ok(_))
-        );
-        if proven {
-            self.migrate_back_backoff.lock().remove(&peer);
-            self.peer_doors.lock().remove(&peer);
-            crate::tcp_transport::tcp_trace(
-                "door/upgrade-udp",
-                &format!("peer={peer:?} udp={udp} connection migrated back to UDP (proven)"),
-            );
-        } else {
-            self.outbound_challenges.lock().remove(&path.neighbor);
-            let _ = path.iface.route_peer_over_door(quic, door).await;
-            let mut backoff = self.migrate_back_backoff.lock();
-            let pause = backoff
-                .get(&peer)
-                .map(|(_, pause)| (*pause * 2).min(MIGRATE_BACK_MAX_PAUSE))
-                .unwrap_or(MIGRATE_BACK_FIRST_PAUSE);
-            backoff.insert(peer, (Instant::now() + pause, pause));
-            crate::tcp_transport::tcp_trace(
-                "door/upgrade-udp",
-                &format!("peer={peer:?} udp={udp} migrate-back FAILED — back on door {door}"),
-            );
-        }
-        Some(proven)
-    }
-
-    /// Meta-B optimistic upgrade: route `peer` back over the UDP base (migrates back, tears the door
-    /// tunnel down). Returns whether a direct-UDP path with a known quic address was found to switch.
-    pub fn route_peer_over_udp(&self, peer: &NodeAddress) -> bool {
-        // Сносим по ЗАПОМНЕННОМУ ключу, а не по текущему адресу пира. Если адрес успел смениться,
-        // текущий указывает не на тот туннель, и поставленный ранее остался бы жить — та же ошибка,
-        // что и при установке.
-        // Замок СНИМАЕТСЯ до захода в интерфейсы: в `if let` временный объект живёт до конца блока,
-        // то есть замок `peer_doors` держался бы, пока мы берём замок карты дверей внутри mux.
-        // Порядок захвата двух замков — не то, что стоит оставлять на волю формы записи.
-        let installed = self.peer_doors.lock().remove(peer);
-        if let Some(installed) = installed {
-            for iface in &self.interfaces {
-                iface.route_peer_over_udp(installed);
-            }
-        }
-        let Some(path) = self.direct_udp_path(peer) else {
-            return false;
-        };
-        let Some(peer_quic) = path.iface.remote_addr(&path.neighbor) else {
-            return false;
-        };
-        path.iface.route_peer_over_udp(peer_quic);
-        true
+    /// Close the peer's TCP hop path(s) — switch back to UDP or a user choice.
+    pub async fn route_peer_over_udp(&self, peer: &NodeAddress) -> bool {
+        self.close_tcp_paths(peer).await
     }
 
     /// Establish an outbound Link to `destination` over a multi-hop path: resolve
@@ -2315,6 +2743,10 @@ impl Network {
     /// (см. `decide_data_forward`). Returns `None` if there is no known route or
     /// no live verified connection to the next-hop.
     fn dial_multihop(&self, destination: NodeAddress) -> Option<Link> {
+        let stopped = self.registration_stopped.lock();
+        if *stopped {
+            return None;
+        }
         let entry = self.path_table.lookup(&destination, Instant::now())?;
         // Reuse the direct link to the next-hop — it must already be verified.
         let next_hop_identity = *self.verified_neighbors.lock().get(&entry.next_hop_neighbor)?;
@@ -2322,6 +2754,9 @@ impl Network {
             .interfaces
             .iter()
             .find(|i| i.id() == entry.next_hop_interface)?;
+        if self.carrier_refused(iface, &entry.next_hop_neighbor) {
+            return None;
+        }
         // Register the reliable inbox keyed by `destination` so replies route back.
         let channels = self.register_routed_link_channels(destination);
         // `cost == 0` IS NOT A RELAY, and calling it one was a live-observed lie.
@@ -2777,6 +3212,7 @@ impl Network {
                 req.from, req.req_id, req.op
             ));
             let _ = self.dht_proxy_request_tx.try_send(req);
+            self.app_ready.notify_one();
             return;
         }
         if req.hop_limit == 0 || req.from == self.local_address {
@@ -2856,6 +3292,7 @@ impl Network {
             return;
         }
         let _ = self.dht_boot_request_tx.try_send((requester, req.req_id));
+        self.app_ready.notify_one();
     }
 
     /// A neighbour answered our DHT bootstrap seed request (step B): complete the awaiting requester by
@@ -2900,30 +3337,8 @@ impl Network {
         let neighbor = iface.connect_endpoint(&endpoint.to_string()).await.map_err(|error| {
             NetworkError::NoAnswer { destination: NodeAddress::ANY, attempts: format!("{endpoint} {error}") }
         })?;
-        let channels = match self.run_dialer_challenge(&iface, &neighbor, NodeAddress::ANY).await {
-            Ok(channels) => channels,
-            Err(error) => {
-                self.outbound_challenges.lock().remove(&neighbor);
-                return Err(error);
-            }
-        };
-        let peer = channels.peer;
-        if peer == self.local_address {
-            iface.close_neighbor(&neighbor).await;
-            self.prune_path(&neighbor);
-            return Err(NetworkError::DialSelf);
-        }
-        let paths = self.register_path(peer, neighbor, Arc::clone(&iface), PathQuality::Direct, true);
-        Ok((
-            peer,
-            Link {
-                local: self.local_address,
-                destination: peer,
-                paths,
-                inbox: AsyncMutex::new(channels.inbox_rx),
-                datagram_inbox: AsyncMutex::new(channels.datagram_rx),
-            },
-        ))
+        let link = self.challenge_and_register_direct(&iface, neighbor, NodeAddress::ANY).await?;
+        Ok((link.destination(), link))
     }
 
     /// Ask a directly linked `peer` for its relay card; `None` — no direct link, no answer in time, or
@@ -2953,21 +3368,23 @@ impl Network {
 
     /// Initiator half of the mutual challenge: register a pending challenge,
     /// send the request, await the dispatcher signalling the verified result.
-    /// On success returns the inbox channels for the freshly-verified Link.
+    /// On success returns the proven identity.
     async fn run_dialer_challenge(
         &self,
         iface: &InterfaceHandle,
         neighbor: &NeighborId,
         destination: NodeAddress,
-    ) -> Result<VerifiedLinkChannels, NetworkError> {
-        let nonce = fresh_challenge_nonce();
+        nonce: [u8; CHALLENGE_NONCE_BYTES],
+    ) -> Result<NodeAddress, NetworkError> {
         let (waker_tx, waker_rx) = oneshot::channel();
         self.outbound_challenges.lock().insert(
             neighbor.clone(),
             OutboundChallenge {
                 nonce,
                 expected: destination,
-                role: ChallengeRole::Dialer { waker: waker_tx },
+                role: ChallengeRole::Dialer { waker: Some(waker_tx) },
+                observed: None,
+                have: None,
             },
         );
 
@@ -2994,15 +3411,11 @@ impl Network {
             match timeout(CHALLENGE_TIMEOUT, &mut waker_rx).await {
                 Ok(Ok(result)) => return result,
                 // Waker sender dropped (shutdown) — terminal.
-                Ok(Err(_)) => {
-                    self.outbound_challenges.lock().remove(neighbor);
-                    return Err(NetworkError::ChallengeFailed);
-                }
+                Ok(Err(_)) => return Err(NetworkError::ChallengeFailed),
                 // This attempt timed out → re-send (unless out of attempts).
                 Err(_) => {}
             }
         }
-        self.outbound_challenges.lock().remove(neighbor);
         Err(send_err
             .map(NetworkError::ChallengeSend)
             .unwrap_or(NetworkError::ChallengeTimeout))
@@ -3026,7 +3439,14 @@ impl Network {
         }
     }
 
+    /// Fence registration before cancelling work or closing interfaces.
+    pub fn stop_registration(&self) {
+        *self.registration_stopped.lock() = true;
+        self.direct_path_changes.send_modify(|_| {});
+    }
+
     pub fn shutdown(&self) {
+        self.stop_registration();
         for task in self.background_tasks.lock().drain(..) {
             task.abort();
         }
@@ -3072,7 +3492,7 @@ impl Network {
             // PathRequest reverse-route to a neighbour — TTL-bounded, and its next-hop churned by the
             // connection-coalescing re-dial — so the relay stopped forwarding to its own directly-
             // linked peers ~after the pairing burst (the live "chat stops crossing the relay" decay,
-            // not the carrier: the dropped frame rides the SAME verified link as the liveness/pairing frames
+            // not the transport: the dropped frame rides the SAME verified link as the liveness/pairing frames
             // that keep flowing). The seed is liveness-bound: a silent (pruned) neighbour's route
             // ages out by TTL. Cost 0 because that is what it is — `PathEntry::cost` says "0 = direct
             // neighbor", and the destination here IS the neighbour. It used to be 1 ("the minimum,
@@ -3114,7 +3534,11 @@ impl Network {
                         .await;
                 }
                 NetworkFrame::ObservedAddress(observed) => {
-                    self.handle_observed_address(observed, &neighbor);
+                    if let Some(observed) = self.verified_or_buffer(&neighbor, observed, |challenge, frame| {
+                        challenge.observed = Some(frame);
+                    }) {
+                        self.handle_observed_address(observed, &neighbor);
+                    }
                 }
                 NetworkFrame::DialBackRequest(req) => {
                     self.handle_dial_back_request(req, &iface, &neighbor);
@@ -3122,12 +3546,11 @@ impl Network {
                 NetworkFrame::DialBackProbe(probe) => {
                     self.reachability.lock().on_probe(probe.nonce);
                 }
-                // Task 3 — TCP-direct front door confirmation (validate-before-advertise).
                 NetworkFrame::TcpReachabilityRequest(req) => {
                     self.handle_tcp_reachability_request(req, &iface, &neighbor);
                 }
                 NetworkFrame::TcpReachabilityResult(res) => {
-                    self.handle_tcp_reachability_result(res);
+                    self.tcp_reachability.lock().record_result(res, &neighbor, Instant::now());
                 }
                 // Durable delivery (P4): store + deliver-if-ours / hold for S&F.
                 // A subscribed group frame is additionally gossip-pushed once to
@@ -3143,7 +3566,9 @@ impl Network {
                 // Anti-entropy reconciliation (P4-3b): have → offer → request → send. Verified
                 // neighbours only — an unverified connection learns nothing of what we hold.
                 NetworkFrame::AntiEntropyHave(have) => {
-                    if self.verified_neighbors.lock().contains_key(&neighbor) {
+                    if let Some(have) = self.verified_or_buffer(&neighbor, have, |challenge, frame| {
+                        challenge.have = Some(frame);
+                    }) {
                         self.handle_anti_entropy_have(have, &neighbor, &iface).await;
                     }
                 }
@@ -3165,7 +3590,7 @@ impl Network {
                     self.handle_punch_request(req, &neighbor, &iface).await;
                 }
                 NetworkFrame::PunchSync(sync) => {
-                    self.handle_punch_sync(sync, &neighbor, &iface).await;
+                    self.handle_punch_sync(sync, &neighbor).await;
                 }
                 // Liveness probe from a verified neighbour → answer so it keeps us
                 // marked alive. Don't answer unverified neighbours (no free echo).
@@ -3251,6 +3676,61 @@ impl Network {
             || self.multihop_origins.lock().get(origin) == Some(neighbor)
     }
 
+    /// Relay a media datagram toward `to`, never back to `arrival`.
+    ///
+    /// When `to` is our own neighbour, the datagram goes the way our own traffic to it goes: its
+    /// best answering DIRECT path, the next one if a send fails. Before 2026-12-19 it went to the
+    /// routing table's next hop, whatever connection that named — with several connections to one
+    /// peer (three QUIC and a TCP hop on the stand) a stale or lossy one — and a failed send was
+    /// dropped without a trace: the contact behind the relay got 10–25% loss on the very leg that
+    /// carried the relay's own 7 Mbit/s cleanly. A destination further away keeps the table's hop.
+    /// Whether this node forwards for others (the always-on mesh tier): relayed frames, media and
+    /// service streams alike.
+    pub fn relay_enabled(&self) -> bool {
+        self.relay_enabled
+    }
+
+    async fn forward_media_datagram(&self, to: NodeAddress, arrival: &NeighborId, wire: &[u8]) {
+        use crate::media_order::{note_forward, Forward};
+        let set = self.peer_paths.lock().get(&to).cloned();
+        if let Some(set) = set {
+            let prefer_locally_initiated = self.local_address.as_bytes() < to.as_bytes();
+            let direct: Vec<PeerPath> = set
+                .lock()
+                .ranked_preferring(prefer_locally_initiated)
+                .into_iter()
+                .filter(|path| path.quality == PathQuality::Direct && &path.neighbor != arrival)
+                .collect();
+            let mut failed = false;
+            for path in &direct {
+                match path.iface.send_datagram(&path.neighbor, wire).await {
+                    Ok(()) => {
+                        note_forward(if failed { Forward::DirectAfterFailure } else { Forward::Direct });
+                        return;
+                    }
+                    Err(_) => failed = true,
+                }
+            }
+            // Every direct send failed: the table may still know a way through another node.
+        }
+        let Some(entry) = self.path_table.lookup(&to, Instant::now()) else {
+            note_forward(Forward::NoRoute);
+            return;
+        };
+        if &entry.next_hop_neighbor == arrival {
+            note_forward(Forward::NoRoute);
+            return;
+        }
+        let Some(out_iface) = self.interfaces.iter().find(|i| i.id() == entry.next_hop_interface) else {
+            note_forward(Forward::NoRoute);
+            return;
+        };
+        match out_iface.send_datagram(&entry.next_hop_neighbor, wire).await {
+            Ok(()) => note_forward(Forward::Table),
+            Err(_) => note_forward(Forward::Failed),
+        }
+    }
+
     async fn datagram_dispatcher_loop(self: Arc<Self>, iface: InterfaceHandle) {
         loop {
             let (neighbor, bytes) = match iface.recv_datagram().await {
@@ -3286,21 +3766,11 @@ impl Network {
                 // only from a verified neighbour (checked above = anti-open-relay), TTL-bounded
                 // (`forwarded()` drops at hop_limit 0), and never back to the arrival neighbour (loop
                 // guard). The payload stays opaque E2E media — we forward, never read it.
-                if let Some(entry) = self.path_table.lookup(&datagram.to, Instant::now()) {
-                    if entry.next_hop_neighbor != neighbor {
-                        if let Some(forwarded) = datagram.forwarded() {
-                            if let Some(out_iface) = self
-                                .interfaces
-                                .iter()
-                                .find(|i| i.id() == entry.next_hop_interface)
-                            {
-                                let _ = out_iface
-                                    .send_datagram(&entry.next_hop_neighbor, &forwarded.encode())
-                                    .await;
-                            }
-                        }
-                    }
-                }
+                let Some(forwarded) = datagram.forwarded() else {
+                    crate::media_order::note_forward(crate::media_order::Forward::HopLimit);
+                    continue;
+                };
+                self.forward_media_datagram(datagram.to, &neighbor, &forwarded.encode()).await;
             }
         }
     }
@@ -3312,19 +3782,55 @@ impl Network {
     /// without close detection.
     async fn close_dispatcher_loop(self: Arc<Self>, iface: InterfaceHandle) {
         // `recv_closed` erroring = channel closed (interface gone) → terminal, stop the pump.
-        while let Ok(neighbor) = iface.recv_closed().await {
+        while let Ok((neighbor, timed_out)) = iface.recv_closed_with_timeout().await {
             // A dial still waiting for its challenge answer over this connection gets its answer
             // now: the far end closed it (a relay-only node refusing us). Left alone, the dialer
             // re-sent into the dead connection for 4 × 2.5 s before trying a route through a relay —
             // longer than its callers wait (stand 2026-10-14: the contact stayed «searching»).
+            let registration = self.registration_stopped.lock();
+            let udp_timeout = timed_out && iface.kind() == InterfaceKind::QuicOverUdp;
             let pending = self.outbound_challenges.lock().remove(&neighbor);
-            if let Some(OutboundChallenge { role: ChallengeRole::Dialer { waker }, .. }) = pending {
+            self.pending_data.lock().remove(&neighbor);
+            if let Some(OutboundChallenge { role: ChallengeRole::Dialer { waker: Some(waker) }, .. }) = pending {
                 let _ = waker.send(Err(NetworkError::ChallengeRejected(
                     "the far end closed the connection".to_string(),
                 )));
             }
-            self.prune_path(&neighbor);
+            let peer = self.prune_path_after_close(&neighbor, udp_timeout);
+            drop(registration);
+            if let Some(peer) = peer.filter(|_| udp_timeout) {
+                self.recover_timed_out_hop(peer);
+            }
         }
+    }
+
+    /// The transport has declared the hop dead. Prefer a surviving direct hop, or start a TCP
+    /// dial using the last advertised listener while an existing relay path carries traffic.
+    fn recover_timed_out_hop(self: &Arc<Self>, peer: NodeAddress) {
+        if self.transport_preference() != TransportPreference::Auto
+            || self.direct_refused(&peer)
+            || !self.direct_udp_paths(&peer).is_empty()
+        {
+            return;
+        }
+        if self.peer_link_quality(&peer) == Some(LinkQuality::Direct) {
+            return;
+        }
+        let listeners = self.tcp_listeners_for_dial(&peer);
+        if listeners.is_empty() {
+            return;
+        }
+        let net = Arc::clone(self);
+        self.spawn_dial_work(async move {
+            match net.dial_over_tcp_listeners(peer, listeners).await {
+                Ok(link) => {
+                    if let Err(error) = net.incoming_links_tx.send(link).await {
+                        crate::tcp_trace::tcp_trace("net/tcp-recovery", &format!("peer={peer:?} link receiver closed: {error}"));
+                    }
+                }
+                Err(error) => crate::tcp_trace::tcp_trace("net/tcp-recovery", &format!("peer={peer:?} dial failed: {error}")),
+            }
+        });
     }
 
     /// Per-interface bulk pump: hand inbound bulk streams (attachment transfer) to the owner,
@@ -3373,6 +3879,10 @@ impl Network {
     /// destination's PathSet; `best()` could then keep sending into the dead connection and the chat /
     /// media silently stopped crossing the relay. См. docs/bugs/relay-pairing-approval-gap.md.
     fn prune_path(&self, neighbor: &crate::interface::NeighborId) {
+        self.prune_path_after_close(neighbor, false);
+    }
+
+    fn prune_path_after_close(&self, neighbor: &NeighborId, udp_timeout: bool) -> Option<NodeAddress> {
         let own_identity = self.verified_neighbors.lock().remove(neighbor);
         self.last_seen.lock().remove(neighbor);
         // Clear every routing-table entry that forwards over this dead neighbour, too — otherwise
@@ -3384,13 +3894,27 @@ impl Network {
         // (separately) peers that LOST a path but still have a relay fallback — those just dropped to
         // relay-only and should be re-punched toward direct fast, not on the next reconcile tick.
         let mut fell_to_relay: Vec<NodeAddress> = Vec::new();
+        let mut upgrade = None;
         let mut newly_unreachable: Vec<NodeAddress> = {
             let map = self.peer_paths.lock();
             map.iter()
                 .filter_map(|(peer, set)| {
                     let mut guard = set.lock();
+                    let needed = guard.udp_upgrade_needed();
                     if !guard.remove(neighbor) {
                         return None;
+                    }
+                    if Some(*peer) == own_identity && udp_timeout
+                        && self.transport_preference() == TransportPreference::Auto
+                        && !guard.has_direct_transport(InterfaceKind::QuicOverUdp)
+                    {
+                        guard.udp_demotion = Some(UdpDemotion {
+                            until: Instant::now() + self.udp_timeout_cooldown,
+                            defer_upgrade: true,
+                        });
+                    }
+                    if !needed && guard.udp_upgrade_needed() {
+                        upgrade = Some(*peer);
                     }
                     match guard.best() {
                         None => Some(*peer),
@@ -3425,7 +3949,8 @@ impl Network {
         // (stand 2026-10-14, a pinned relay: «will deliver later» with traffic flowing both ways).
         let now = Instant::now();
         newly_unreachable.retain(|peer| {
-            !self
+            // With routes off («Без посредников») such a route is not ours to use: the peer is down.
+            !self.allows_routes() || !self
                 .path_table
                 .lookup(peer, now)
                 .is_some_and(|route| self.verified_neighbors.lock().contains_key(&route.next_hop_neighbor))
@@ -3434,7 +3959,25 @@ impl Network {
         // message falls through to durable instead of a dead link.
         for peer in newly_unreachable {
             let _ = self.peer_down_tx.try_send(peer);
+            self.app_ready.notify_one();
         }
+        if own_identity.is_some() {
+            self.direct_path_changes.send_modify(|_| {});
+        }
+        if let Some(peer) = upgrade {
+            self.request_udp_upgrade(peer, false);
+        }
+        own_identity
+    }
+
+    /// Wake the single application consumer when any of its queues gains work.
+    pub async fn wait_for_app_work(&self) {
+        self.app_ready.notified().await;
+    }
+
+    /// Recalculate the deadline after an asynchronous application reply.
+    pub fn notify_app_retry(&self) {
+        self.app_ready.notify_one();
     }
 
     /// Drain the next peer that became fully unreachable (last path pruned). The app
@@ -3648,10 +4191,11 @@ impl Network {
         peer: &NodeAddress,
         candidate: SocketAddr,
     ) -> io::Result<u64> {
-        // Send over a DIRECT QuicOverUdp path (not `best()`, which may be the TCP-relay base): the
-        // verifier must observe our REAL public source IP for its dial-back anti-amplification guard
-        // to fire, and the TCP bridge would present its loopback instead. No such path ⇒ AutoNAT
-        // can't validate this cycle. См. `verified_wan_peer` + connectivity-upgrade-via-peer-relay.md.
+        // Send over a DIRECT QuicOverUdp path (not `best()`, which may be the TCP hop or a relay):
+        // the verifier must observe our REAL public UDP source IP for its dial-back anti-amplification
+        // guard to fire, and a TCP hop's observed address is its TCP source port, not our UDP mapping.
+        // No such path ⇒ AutoNAT can't validate this cycle. См. `verified_wan_peer` +
+        // connectivity-upgrade-via-peer-relay.md.
         let path = self
             .peer_paths
             .lock()
@@ -3669,7 +4213,7 @@ impl Network {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "no direct UDP path to the dial-back verifier (the TCP bridge presents loopback)",
+                    "no direct UDP path to the dial-back verifier (a TCP hop's observed address is its TCP source port)",
                 )
             })?;
         let nonce = OsRng.next_u64();
@@ -3726,17 +4270,53 @@ impl Network {
         self.reachability.lock().confirmed
     }
 
-    /// Task 3 — ask `peer` (a verified WAN verifier) to TCP-connect to our `candidate` front door
-    /// and report whether it's reachable. The TCP analog of [`request_dial_back`](Self::request_dial_back):
-    /// sent over a DIRECT QuicOverUdp path so the verifier observes our REAL WAN source IP (its
-    /// anti-abuse guard only TCP-probes a candidate whose IP matches the requester). A
-    /// `TcpReachabilityResult{reachable:true}` confirms our front door. Returns the request nonce.
+    /// Ask a verified WAN peer to complete the TCP hop handshake to the current listener candidate.
+    /// The direct path lets the verifier compare the candidate IP to our WAN source IP.
     pub async fn request_tcp_reachability(
         &self,
         peer: &NodeAddress,
         candidate: SocketAddr,
-    ) -> io::Result<u64> {
-        let path = self
+        valid_for: Duration,
+    ) -> io::Result<()> {
+        let path = self.tcp_reachability_path(peer).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no direct WAN path to the TCP-reachability verifier",
+            )
+        })?;
+        let nonce = OsRng.next_u64();
+        {
+            let mut state = self.tcp_reachability.lock();
+            let now = Instant::now();
+            state.expire(now);
+            if !self.tcp_listener_enabled() || state.candidate() != Some(candidate) || state.pending.is_some() {
+                return Ok(());
+            }
+            state.pending = Some(TcpReachabilityProbe {
+                nonce,
+                verifier: path.neighbor.clone(),
+                deadline: now + TCP_CONFIRM_REPLY_TIMEOUT,
+                valid_for,
+            });
+        }
+        let frame =
+            NetworkFrame::TcpReachabilityRequest(TcpReachabilityRequestFrame { nonce, candidate });
+        let wire = frame.encode_to_wire();
+        let result = timeout(TCP_CONFIRM_REPLY_TIMEOUT, path.iface.send_frame(&path.neighbor, &wire))
+            .await
+            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "TCP reachability request send timed out")));
+        if result.is_err() {
+            let mut state = self.tcp_reachability.lock();
+            if state.pending.as_ref().is_some_and(|probe| probe.nonce == nonce) {
+                state.abandon_probe();
+            }
+        }
+        result
+    }
+
+    fn tcp_reachability_path(&self, peer: &NodeAddress) -> Option<PeerPath> {
+        let verified = self.verified_neighbors.lock();
+        self
             .peer_paths
             .lock()
             .get(peer)
@@ -3746,38 +4326,38 @@ impl Network {
                     .iter()
                     .find(|p| {
                         matches!(p.quality, PathQuality::Direct)
-                            && p.iface.kind() == InterfaceKind::QuicOverUdp
+                            && verified.get(&p.neighbor) == Some(peer)
+                            && p.can_verify_tcp_listener()
                     })
                     .cloned()
             })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "no direct UDP path to the TCP-reachability verifier",
-                )
-            })?;
-        let nonce = OsRng.next_u64();
-        *self.pending_tcp_confirm.lock() = Some((nonce, candidate));
-        let frame =
-            NetworkFrame::TcpReachabilityRequest(TcpReachabilityRequestFrame { nonce, candidate });
-        path.iface
-            .send_frame(&path.neighbor, &frame.encode_to_wire())
-            .await?;
-        Ok(nonce)
     }
 
-    /// Handle an inbound `TcpReachabilityRequest`: a peer wants us to confirm its TCP front door is
+    /// Our external IP as observed on the path used for TCP listener checks.
+    pub fn tcp_verifier_observed_ip(&self, verifier: &NodeAddress) -> Option<IpAddr> {
+        let path = self.tcp_reachability_path(verifier)?;
+        self.reflexive_observations.lock().get(&path.neighbor).copied()
+            .filter(|addr| is_tcp_verifier_address(*addr))
+            .map(|addr| unmap_ipv4_mapped(addr).ip())
+    }
+
+    /// Handle an inbound `TcpReachabilityRequest`: a peer wants us to confirm its TCP listener is
     /// reachable. **Anti-abuse:** only probe when `candidate`'s IP matches the source IP the request
     /// arrived from — so we can't be tricked into TCP-scanning a third party (mirrors the UDP
-    /// dial-back guard). TCP-connect (timeout-bounded) and report the result back over the SAME path.
+    /// dial-back guard). Complete the TLS handshake and report the result over the same path.
     fn handle_tcp_reachability_request(
         &self,
         req: TcpReachabilityRequestFrame,
         iface: &InterfaceHandle,
         neighbor: &NeighborId,
     ) {
+        if !matches!(iface.kind(), InterfaceKind::QuicOverUdp | InterfaceKind::Tcp)
+            || !self.verified_neighbors.lock().contains_key(neighbor)
+        {
+            return;
+        }
         match iface.remote_addr(neighbor) {
-            Some(src) if src.ip() == req.candidate.ip() => {}
+            Some(src) if unmap_ipv4_mapped(src).ip() == req.candidate.ip() => {}
             // Mismatched / unknown source — refuse (would be a third-party TCP scanner).
             _ => return,
         }
@@ -3786,13 +4366,7 @@ impl Network {
         let candidate = req.candidate;
         let nonce = req.nonce;
         tokio::spawn(async move {
-            // A bare TCP handshake (no TLS) proves the port forwards + the front door accepts; the
-            // dropped conn is harmless (the bridge's per-conn TLS accept just fails and ends).
-            let reachable =
-                tokio::time::timeout(TCP_CONFIRM_TIMEOUT, tokio::net::TcpStream::connect(candidate))
-                    .await
-                    .map(|r| r.is_ok())
-                    .unwrap_or(false);
+            let reachable = probe_tcp_listener(candidate).await;
             let result = NetworkFrame::TcpReachabilityResult(TcpReachabilityResultFrame {
                 nonce,
                 reachable,
@@ -3801,24 +4375,25 @@ impl Network {
         });
     }
 
-    /// Handle a `TcpReachabilityResult`: if it matches our in-flight request and the verifier could
-    /// connect, our TCP front door is confirmed externally reachable → safe to advertise.
-    fn handle_tcp_reachability_result(&self, res: TcpReachabilityResultFrame) {
-        let mut pending = self.pending_tcp_confirm.lock();
-        if let Some((nonce, candidate)) = *pending {
-            if nonce == res.nonce {
-                *pending = None;
-                if res.reachable {
-                    *self.confirmed_tcp_address.lock() = Some(candidate);
-                }
-            }
+    fn tcp_listener_enabled(&self) -> bool {
+        self.allows_direct_punch() && self.transport_preference() != TransportPreference::Quic
+    }
+
+    pub fn tcp_listener_status(&self) -> TcpListenerStatus {
+        let mut state = self.tcp_reachability.lock();
+        if self.tcp_listener_enabled() {
+            state.status(Instant::now())
+        } else {
+            TcpListenerStatus::Off
         }
     }
 
-    /// The TCP front door a verifier confirmed externally reachable, if any — advertised in the
-    /// beacon `tcp_direct` only once confirmed (validate-before-advertise). See tcp-direct-peer-fallback.md.
+    /// The current externally confirmed TCP listener for beacon publication.
     pub fn confirmed_tcp_address(&self) -> Option<SocketAddr> {
-        *self.confirmed_tcp_address.lock()
+        match self.tcp_listener_status() {
+            TcpListenerStatus::Open { address } => Some(address),
+            _ => None,
+        }
     }
 
     /// Pick a verified neighbour we reach over a **direct QuicOverUdp path to a routable-WAN
@@ -3828,15 +4403,27 @@ impl Network {
     /// **only** when the verifier reaches us over the WAN AND over **UDP**:
     /// - DIRECT, not multi-hop via a relay (a relayed path presents the relay's IP), and
     /// - a WAN address, not a LAN neighbour (which sees our private IP), and
-    /// - **QuicOverUdp, not the TCP bridge** — the bridge tunnels QUIC to the verifier's loopback, so
-    ///   the verifier observes `127.0.0.1` as our source and the guard would reject the dial-back
-    ///   (proven live: AutoNAT over the TCP-bridge carrier falsely concluded "behind NAT" because the
-    ///   relay saw loopback). См. docs/decisions/connectivity-upgrade-via-peer-relay.md.
+    /// - **QuicOverUdp, not the `Tcp` hop** — a TCP hop's observed address is its TCP source port
+    ///   (the peer's socket / a separate NAT mapping), not the UDP mapping the dial-back guard tests,
+    ///   so a verifier reached over TCP would compare the wrong address and the guard would reject
+    ///   the dial-back. См. docs/decisions/connectivity-upgrade-via-peer-relay.md.
     ///
-    /// In practice this is the bootstrap relay reached over its UDP carrier. `None` ⇒ AutoNAT can't
+    /// In practice this is the bootstrap relay reached over its UDP transport. `None` ⇒ AutoNAT can't
     /// run this cycle (we hold no direct UDP WAN peer — e.g. only the TCP relay base), so reachability
     /// stays honestly Unknown rather than a false Unreachable. P2 AutoNAT.
     pub fn verified_wan_peer(&self) -> Option<NodeAddress> {
+        self.verified_wan_peer_for(|path| {
+            path.iface.kind() == InterfaceKind::QuicOverUdp
+                && path.iface.remote_addr(&path.neighbor).is_some_and(|addr| is_enumerable_wan(&addr))
+        })
+    }
+
+    /// IPv4 WAN verifier for an IPv4 TCP listener, including in TCP-only mode.
+    pub fn verified_tcp_wan_peer(&self) -> Option<NodeAddress> {
+        self.verified_wan_peer_for(PeerPath::can_verify_tcp_listener)
+    }
+
+    fn verified_wan_peer_for(&self, eligible_path: impl Fn(&PeerPath) -> bool) -> Option<NodeAddress> {
         let verified = self.verified_neighbors.lock();
         let map = self.peer_paths.lock();
         for (peer, set) in map.iter() {
@@ -3846,11 +4433,8 @@ impl Network {
             let set = set.lock();
             let eligible = set.paths.iter().any(|p| {
                 matches!(p.quality, PathQuality::Direct)
-                    && p.iface.kind() == InterfaceKind::QuicOverUdp
                     && verified.get(&p.neighbor) == Some(peer)
-                    && p.iface
-                        .remote_addr(&p.neighbor)
-                        .is_some_and(|addr| is_enumerable_wan(&addr))
+                    && eligible_path(p)
             });
             if eligible {
                 return Some(*peer);
@@ -3871,7 +4455,7 @@ impl Network {
     /// `peer_link_quality` with an injected `now` (unit-testable). A `Relay` best-path is reported as
     /// reachable ONLY with proven-fresh end-to-end liveness — `peer_last_seen` within
     /// `RELAY_PEER_DEAD_AFTER` (None = grace, just-registered/not-yet-probed). Without this gate a relay
-    /// path re-added by autoconnect re-dial / `upgrade_relay_carriers` between prune ticks would read
+    /// path re-added by autoconnect re-dial / `upgrade_relay_transports` between prune ticks would read
     /// "online via relay" for a dead peer (the relay-presence bug). A `Direct` best-path needs no gate —
     /// per-neighbour `liveness_plan` prunes it promptly. See docs/bugs/relay-presence-false-online-dead-peer.md.
     fn peer_link_quality_at(&self, peer: &NodeAddress, now: Instant) -> Option<LinkQuality> {
@@ -3899,17 +4483,41 @@ impl Network {
         }
     }
 
-    /// The carrier of the current best path to `peer` (R1a connection-quality ladder) — the rung
+    /// The transport of the current best path to `peer` (R1a connection-quality ladder) — the rung
     /// distinguisher that `LinkQuality` alone cannot give: a TCP-relay (rung 0) and a UDP-relay
-    /// (rung 1) are both `Relay { hops: 1 }`, but ride `QuicOverTcp` vs `QuicOverUdp`. None if no
+    /// (rung 1) are both `Relay { hops: 1 }`, but ride the `Tcp` hop vs `QuicOverUdp`. None if no
     /// path. Read-only; used by the climb-verification readout.
-    pub fn peer_best_carrier(&self, peer: &NodeAddress) -> Option<InterfaceKind> {
+    pub fn peer_best_transport(&self, peer: &NodeAddress) -> Option<InterfaceKind> {
         let best = self
             .peer_paths
             .lock()
             .get(peer)
             .and_then(|set| set.lock().best())?;
         Some(best.iface.kind())
+    }
+
+    /// Whether `peer` can be reached right now, for a call riding the paths to it:
+    /// `Some(true)` — some path answers (not silent, or heard within `HEARD_RECENTLY`, or of a
+    /// kind that keeps no answer state); `Some(false)` — every path is silent; `None` — no path.
+    ///
+    /// The «network down / up» a call tells its congestion controller
+    /// (docs/decisions/media-on-a-flaky-path.md): down stops sending into a dead path and keeps
+    /// the rate estimate from being talked down; up comes with the first answer, not after the
+    /// path-choice hysteresis.
+    pub fn peer_path_answering(&self, peer: &NodeAddress) -> Option<bool> {
+        let set = self.peer_paths.lock().get(peer).cloned()?;
+        let answering = set.lock().answering(Instant::now());
+        answering
+    }
+
+    /// The node our best path to `peer` goes through, when it goes through one: the proven identity of
+    /// the neighbour that path rides. `None` for a direct path, no path, or a neighbour not verified.
+    pub fn peer_relay_node(&self, peer: &NodeAddress) -> Option<NodeAddress> {
+        let best = self.peer_paths.lock().get(peer).and_then(|set| set.lock().best())?;
+        if !matches!(best.quality, PathQuality::Relay { .. }) {
+            return None;
+        }
+        self.verified_neighbors.lock().get(&best.neighbor).copied()
     }
 
     /// Факты ЖИВОГО линка с пиром: адрес, по которому мы с ним соединены, и измеренный
@@ -3949,55 +4557,96 @@ impl Network {
         })
     }
 
-    /// Whether `peer`'s direct UDP-carrier connection is currently routed over its TCP door (Meta-B
-    /// mux migration) rather than native UDP. `peer_best_carrier` reports the carrier INTERFACE kind
-    /// (`QuicOverUdp` even when the mux under it rides the door), so it alone reads `direct:udp` on the
-    /// door — a lie the honest readout needs to correct. False if the peer has no direct UDP path or
-    /// isn't on a door. See [`crate::mux_socket`].
-    pub fn peer_on_door(&self, peer: &NodeAddress) -> bool {
-        // The BEST path decides — what traffic actually rides. With a door path and an upgraded
-        // UDP path side by side, "the first direct path" kept answering "on the door".
+    /// Whether the best path to `peer` is a DIRECT native `Tcp` hop (today's "TCP listener"). A `Tcp` hop
+    /// and a UDP path can sit side by side; the BEST path decides what traffic actually rides. Only a
+    /// `Direct` path counts: a relay reached over `Tcp` gives RELAYED paths to third parties a `Tcp`
+    /// interface too, and that is not the peer's own TCP listener.
+    pub fn peer_on_tcp_listener(&self, peer: &NodeAddress) -> bool {
+        // The BEST path decides — what traffic actually rides. A TCP hop and a UDP path can be
+        // side by side; "the first direct path" would lie.
         let best = self
             .peer_paths
             .lock()
             .get(peer)
             .and_then(|set| set.lock().best());
-        best.as_ref().is_some_and(path_rides_door)
+        best.as_ref().is_some_and(|path| {
+            matches!(path.quality, PathQuality::Direct) && path.iface.kind() == InterfaceKind::Tcp
+        })
     }
 
-    /// Whether the best path to `peer` rides a TCP door in either direction: a tunnel we dialed into
-    /// its door ([`peer_on_door`](Self::peer_on_door)), or its connection into OUR door, which our
-    /// quinn sees as a UDP peer at the bridge's socket. For telling the user the carrier: the door's
-    /// owner used to label such a link «QUIC» (stand 2026-11-09, the listening side of a TCP punch).
-    /// `peer_on_door` stays the narrower question — the UDP upgrade migrates only a tunnel we own.
-    pub fn peer_through_a_door(&self, peer: &NodeAddress) -> bool {
-        let best = self
-            .peer_paths
-            .lock()
-            .get(peer)
-            .and_then(|set| set.lock().best());
-        best.as_ref().is_some_and(|path| path_rides_door(path) || path_enters_our_door(path))
+    /// Whether the best path to `peer` is a TCP hop. Both directions are the same kind now — the
+    /// listening side accepted a TLS hop, it did not receive a QUIC connection in disguise.
+    pub fn peer_through_tcp_listener(&self, peer: &NodeAddress) -> bool {
+        self.peer_on_tcp_listener(peer)
     }
 
     /// Snapshot the DIRECT endpoints per peer — the source for the warm-rejoin cache (G3). Each
-    /// Direct path contributes the socket it was reached on, which a restart re-dials straight away instead of
-    /// re-running LAN/UPnP/rendezvous cold. Every Direct path, not just the first: a peer reached
-    /// over two carriers keeps both. Mesh-relay-only peers are skipped — the relay's address is not
-    /// the peer's. Read-only snapshot. See docs/decisions/omni-network-model.md (D7).
-    pub fn snapshot_peer_book(&self) -> Vec<(NodeAddress, String)> {
+    /// Direct path contributes the socket it was reached on AND the transport it was reached over,
+    /// which a restart re-dials straight away instead of re-running LAN/UPnP/rendezvous cold. Every
+    /// Direct path, not just the first: a peer reached over two transports keeps both, and the kind
+    /// keeps a TCP listener out of the UDP dial. Mesh-relay-only peers are skipped — the relay's
+    /// address is not the peer's.
+    ///
+    /// A TCP row is stored only for a path WE dialed: that address is the peer's listener, a valid
+    /// warm-rejoin target. An inbound TCP hop's `remote_addr` is the peer's ephemeral client port, so
+    /// caching it would just redial a port that is gone. UDP keeps both directions — a NAT-assigned
+    /// port is a valid hole-punch target.
+    /// Read-only snapshot. See docs/decisions/omni-network-model.md (D7).
+    pub fn snapshot_peer_book(&self) -> Vec<(NodeAddress, String, InterfaceKind)> {
         let paths = self.peer_paths.lock();
         let mut out = Vec::new();
         for (peer, set) in paths.iter() {
             let set = set.lock();
             for path in set.paths.iter().filter(|p| p.quality == PathQuality::Direct) {
-                if let Some(endpoint) = path.iface.remote_addr(&path.neighbor).map(|addr| addr.to_string()) {
-                    if !out.contains(&(*peer, endpoint.clone())) {
-                        out.push((*peer, endpoint));
+                if path.iface.kind() == InterfaceKind::Tcp && !path.initiated_locally {
+                    continue;
+                }
+                if let Some(endpoint) = path.iface.remote_addr(&path.neighbor) {
+                    // Local-class remotes (RFC1918/loopback) are position-dependent: a path formed
+                    // over one identifies the peer only on the network we are on now. Persisting it
+                    // for the warm-rejoin cache would re-dial a foreign private address after a
+                    // restart, wasting time and evicting public addresses (architect review piece
+                    // 1-fix, priority 4). Skip them; public endpoints keep the logic above.
+                    if is_local_dial_address(endpoint.ip()) {
+                        continue;
+                    }
+                    let entry = (*peer, endpoint.to_string(), path.iface.kind());
+                    if !out.contains(&entry) {
+                        out.push(entry);
                     }
                 }
             }
         }
         out
+    }
+
+    /// Let go of `peer`'s canonical inboxes (both planes): the Link the app no longer holds stops
+    /// reading — its pump ends once the last sender is gone — and the peer's next frame starts a
+    /// fresh incoming Link (and with it a hello), as for a peer that never had one. The connection
+    /// itself stays: it may carry other traffic (forwarding, a group), and nothing is refused.
+    ///
+    /// Without it a Link the app dropped (a contact forgotten) kept its pump: the peer's frames went
+    /// on landing in the old inbox, no new Link was ever made for them (the inbox was "live"), and we
+    /// could not answer — a re-request deadlocked until the connection died (live 2026-12-11).
+    pub fn release_link_channels(&self, peer: &NodeAddress) -> bool {
+        let reliable = self.link_inboxes.lock().remove(peer).is_some();
+        let datagrams = self.link_datagram_inboxes.lock().remove(peer).is_some();
+        reliable || datagrams
+    }
+
+    /// Whether the peer's canonical reliable inbox still has a live receiver (its pump). A `false`
+    /// here means inbound frames for that peer are being black-holed. Diagnostics/tests use it.
+    pub fn canonical_inbox_is_live(&self, peer: &NodeAddress) -> bool {
+        self.link_inboxes
+            .lock()
+            .get(peer)
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
+    /// Number of outbound identity challenges still awaiting a response. Diagnostics/tests use it to
+    /// prove a completed or dropped direct dial left no stale entry.
+    pub fn pending_outbound_challenges(&self) -> usize {
+        self.outbound_challenges.lock().len()
     }
 
     /// Subscribe to a synthetic group destination (G3): frames addressed to it
@@ -4023,12 +4672,12 @@ impl Network {
             .lock()
             .frames
             .values()
-            .filter(|(frame, _, _)| {
-                frame.to == dest
-                    && frame.from != self.local_address
-                    && !self.durable_handled.lock().contains(&(frame.feed_id, frame.seq))
+            .filter(|held| {
+                held.frame.to == dest
+                    && held.frame.from != self.local_address
+                    && !self.durable_handled.lock().contains(&(held.frame.feed_id, held.frame.seq))
             })
-            .map(|(frame, _, _)| frame.clone())
+            .map(|held| held.frame.clone())
             .collect();
         held.sort_by(|a, b| a.feed_id.cmp(&b.feed_id).then(a.seq.cmp(&b.seq)));
         for frame in held {
@@ -4148,10 +4797,14 @@ impl Network {
             if waiting.len() > MAX_DURABLE_FRAMES {
                 waiting.retain(|key| store.frames.contains_key(key));
             }
+            // A slot may have opened between failed reservation and insertion.
+            self.app_ready.notify_one();
             return;
         }
         if self.durable_inbox_tx.send(frame).is_err() {
             self.durable_in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.app_ready.notify_one();
         }
     }
 
@@ -4232,13 +4885,16 @@ impl Network {
             ));
         }
         frame.sign(&self.identity);
+        // Before it is held: a frame no hop takes whole would be stored, pushed and offered by
+        // anti-entropy for its whole TTL, and never arrive.
+        crate::protocol::check_wire_frame_size(&NetworkFrame::DurableData(frame.clone()).encode_to_wire())?;
         let push_targets = self.handle_durable_data(frame.clone());
         if push_targets.is_empty() {
             let group_members = self.group_subscriptions.lock().get(&frame.to).cloned();
             if let Some(members) = group_members {
                 // A group frame pushed to nobody is otherwise silent: the sender's thread shows
                 // the message, the members never get it until anti-entropy (live 2026-10-10).
-                crate::tcp_transport::tcp_trace(
+                crate::tcp_trace::tcp_trace(
                     "group/push-none",
                     &format!("seq={} members={}", frame.seq, members.len()),
                 );
@@ -4267,12 +4923,12 @@ impl Network {
     pub fn try_recv_durable_in_flight(&self) -> Option<(DurableDataFrame, DurableInFlight)> {
         let mut rx = self.durable_inbox_rx.try_lock().ok()?;
         if let Ok(frame) = rx.try_recv() {
-            return Some((frame, DurableInFlight(Arc::clone(&self.durable_in_flight))));
+            return Some((frame, DurableInFlight(Arc::clone(&self.durable_in_flight), Arc::clone(&self.app_ready))));
         }
         if self.durable_waiting.lock().is_empty() || !self.reserve_durable_slot() {
             return None;
         }
-        let slot = DurableInFlight(Arc::clone(&self.durable_in_flight));
+        let slot = DurableInFlight(Arc::clone(&self.durable_in_flight), Arc::clone(&self.app_ready));
         self.next_waiting_durable().map(|frame| (frame, slot))
     }
 
@@ -4309,6 +4965,55 @@ impl Network {
         }
     }
 
+    /// [`Self::note_durable_handled`] for a frame at hand, remembered also when the store has let it go.
+    pub fn note_durable_frame_handled(&self, frame: &DurableDataFrame) {
+        self.note_durable_handled(frame.feed_id, frame.seq);
+        self.remember_durable_done([((frame.feed_id, frame.seq), durable_expiry_unix(frame))]);
+    }
+
+    fn remember_durable_done(&self, frames: impl IntoIterator<Item = ((FeedId, u64), u64)>) {
+        let now = unix_now_secs();
+        let mut done = self.durable_done.lock();
+        done.extend(frames.into_iter().filter(|(_, expires_at)| *expires_at > now));
+        if done.len() > MAX_DURABLE_DONE {
+            done.retain(|_, expires_at| *expires_at > now);
+        }
+        if done.len() > MAX_DURABLE_DONE {
+            // Those that would be forgotten first anyway; a tenth at once, not a sort per frame.
+            let mut by_expiry: Vec<(u64, (FeedId, u64))> = done.iter().map(|(key, at)| (*at, *key)).collect();
+            by_expiry.sort_unstable();
+            for (_, key) in by_expiry.into_iter().take(MAX_DURABLE_DONE / 10) {
+                done.remove(&key);
+            }
+        }
+    }
+
+    /// The handled frames the store no longer holds, `(feed, seq, expires at)`: persisted beside
+    /// `export_durable`, which speaks for the ones it holds.
+    pub fn export_durable_done(&self) -> Vec<(FeedId, u64, u64)> {
+        let now = unix_now_secs();
+        let store = self.durable_store.lock();
+        let mut done = self.durable_done.lock();
+        done.retain(|_, expires_at| *expires_at > now);
+        done.iter()
+            .filter(|(key, _)| store.get(key).is_none())
+            .map(|((feed, seq), expires_at)| (*feed, *seq, *expires_at))
+            .collect()
+    }
+
+    /// Put back what `export_durable_done` gave: these frames are had, and are not taken in again.
+    pub fn restore_durable_done(&self, rows: impl IntoIterator<Item = (FeedId, u64, u64)>) {
+        let now = unix_now_secs();
+        let rows: Vec<_> = rows.into_iter().filter(|(_, _, expires_at)| *expires_at > now).take(MAX_DURABLE_DONE).collect();
+        {
+            let mut reconcile = self.durable_reconcile.lock();
+            for (feed, seq, _) in &rows {
+                reconcile.insert(*feed, *seq);
+            }
+        }
+        self.durable_done.lock().extend(rows.into_iter().map(|(feed, seq, expires_at)| ((feed, seq), expires_at)));
+    }
+
     /// The app could not take this frame yet and it is no longer offered in this run: kept to be
     /// handed over again by [`Self::redeliver_given_up_to`].
     pub fn note_durable_given_up(&self, feed: FeedId, seq: u64) {
@@ -4333,7 +5038,7 @@ impl Network {
             given_up.retain(|key| store.frames.contains_key(key) && !handled.contains(key));
             let mut frames: Vec<DurableDataFrame> = given_up
                 .iter()
-                .filter_map(|key| store.frames.get(key).map(|(frame, _, _)| frame.clone()))
+                .filter_map(|key| store.frames.get(key).map(|held| held.frame.clone()))
                 .filter(|frame| frame.to == *dest)
                 .collect();
             frames.sort_by(|a, b| a.feed_id.cmp(&b.feed_id).then(a.seq.cmp(&b.seq)));
@@ -4380,6 +5085,8 @@ impl Network {
         keys.sort_unstable();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         keys.hash(&mut hasher);
+        // A frame handled after the store let it go changes nothing above.
+        self.durable_done.lock().keys().filter(|key| store.get(key).is_none()).count().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -4419,6 +5126,23 @@ impl Network {
     pub fn import_durable(&self, frames: Vec<DurableDataFrame>) {
         let now = Instant::now();
         let now_unix = unix_now_secs();
+        // Handled in an earlier run, and remembered apart from the frame as those of this run are: newer
+        // frames push it out of the store, and its holder then offered it again at the start after next.
+        let had: Vec<((FeedId, u64), u64)> = {
+            let handled = self.durable_handled.lock();
+            frames
+                .iter()
+                .filter(|frame| frame.to == self.local_address || handled.contains(&(frame.feed_id, frame.seq)))
+                .map(|frame| ((frame.feed_id, frame.seq), durable_expiry_unix(frame)))
+                .collect()
+        };
+        {
+            let mut reconcile = self.durable_reconcile.lock();
+            for ((feed, seq), _) in &had {
+                reconcile.insert(*feed, *seq);
+            }
+        }
+        self.remember_durable_done(had);
         let stored: Vec<DurableDataFrame> = {
             let mut store = self.durable_store.lock();
             frames
@@ -4633,10 +5357,14 @@ impl Network {
                 .filter(|(_, hw)| *hw > 0)
                 .collect()
         };
-        let frame = NetworkFrame::AntiEntropyHave(AntiEntropyHaveFrame {
-            marks,
-            interests: self.own_interests_for(peer_node),
-        });
+        // Both bounded so the frame fits one hop: interests first (one per group we are in, beyond
+        // thousands only), then the marks, sorted so the same ones go every round.
+        let mut interests = self.own_interests_for(peer_node);
+        interests.truncate(crate::protocol::MAX_HAVE_INTERESTS);
+        let mut marks = marks;
+        marks.sort_unstable();
+        marks.truncate(crate::protocol::max_have_marks(interests.len()));
+        let frame = NetworkFrame::AntiEntropyHave(AntiEntropyHaveFrame { marks, interests });
         let _ = iface.send_frame(neighbor, &frame.encode_to_wire()).await;
     }
 
@@ -4676,8 +5404,42 @@ impl Network {
     /// and both the punch loop and the rendezvous worker read it on every attempt (no restart). An
     /// already-direct link is untouched — this only stops NEW upgrades. См. connection-quality-ladder.md.
     pub fn set_allow_direct_punch(&self, allow: bool) {
-        self.allow_direct_punch
-            .store(allow, std::sync::atomic::Ordering::Relaxed);
+        let mut state = self.tcp_reachability.lock();
+        if self.allow_direct_punch.swap(allow, std::sync::atomic::Ordering::Relaxed) != allow {
+            state.invalidate();
+        }
+    }
+
+    /// Let our traffic go through other nodes, or not («Без посредников»). Turning it off drops every
+    /// route through a third node now; a peer left with no direct path goes down, as a dead one does.
+    pub fn set_allow_routes(&self, allow: bool) {
+        // Swept on every `false`, not only on the change: a route registered while the flag was being
+        // turned off is caught by the next call (the app repeats it every tick; one pass over the peers).
+        self.allow_routes.store(allow, std::sync::atomic::Ordering::Relaxed);
+        if allow {
+            return;
+        }
+        let gone: Vec<NodeAddress> = {
+            let map = self.peer_paths.lock();
+            map.iter()
+                .filter(|(peer, _)| **peer != self.local_address)
+                .filter_map(|(peer, set)| {
+                    let mut set = set.lock();
+                    let had = set.best().is_some();
+                    set.paths.retain(|path| path.quality == PathQuality::Direct);
+                    (had && set.best().is_none()).then_some(*peer)
+                })
+                .collect()
+        };
+        for peer in gone {
+            crate::tcp_trace::tcp_trace("net/routes-off", &format!("peer={peer:?} had only routes"));
+            self.prune_relay_only_peer(peer);
+        }
+    }
+
+    /// Whether our traffic may go through other nodes (see [`set_allow_routes`](Self::set_allow_routes)).
+    pub fn allows_routes(&self) -> bool {
+        self.allow_routes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Hold direct connections only with `allowed` (`None` — with anyone). Direct links to anyone
@@ -4696,9 +5458,9 @@ impl Network {
             .map(|(neighbor, peer)| (neighbor.clone(), *peer))
             .collect();
         for (neighbor, peer) in refused {
-            crate::tcp_transport::tcp_trace("net/direct-off", &format!("closing neighbor={neighbor:?} peer={peer:?}"));
+            crate::tcp_trace::tcp_trace("net/direct-off", &format!("closing neighbor={neighbor:?} peer={peer:?}"));
             for iface in &self.interfaces {
-                iface.close_neighbor(&neighbor).await;
+                iface.close_neighbor(&neighbor);
             }
             self.prune_path(&neighbor);
         }
@@ -4725,9 +5487,9 @@ impl Network {
             .map(|(neighbor, peer)| (neighbor.clone(), *peer))
             .collect();
         for (neighbor, peer) in closing {
-            crate::tcp_transport::tcp_trace("net/direct-refused", &format!("closing neighbor={neighbor:?} peer={peer:?}"));
+            crate::tcp_trace::tcp_trace("net/direct-refused", &format!("closing neighbor={neighbor:?} peer={peer:?}"));
             for iface in &self.interfaces {
-                iface.close_neighbor(&neighbor).await;
+                iface.close_neighbor(&neighbor);
             }
             self.prune_path(&neighbor);
         }
@@ -4744,53 +5506,64 @@ impl Network {
             || self.direct_only_with.lock().as_ref().is_some_and(|allowed| !allowed.contains(peer))
     }
 
-    /// A connection at `neighbor` rides a carrier our hops do not use (see [`CarrierPreference`]).
-    /// TCP: the relay's TCP carrier, a door we dialed (the mux routes it), or our own door's bridge.
-    /// Discovery (`Mdns`) carries no link and is never refused.
-    fn carrier_refused(&self, iface: &InterfaceHandle, neighbor: &NeighborId) -> bool {
-        let rides_tcp = match iface.kind() {
-            InterfaceKind::QuicOverTcp => true,
-            InterfaceKind::QuicOverUdp => iface.remote_addr(neighbor).is_some_and(|addr| {
-                iface.peer_on_door(addr) || crate::tcp_transport::is_door_bridge_source(addr)
-            }),
-            InterfaceKind::Mdns => return false,
-        };
-        match self.carrier_preference() {
-            CarrierPreference::Auto => false,
-            CarrierPreference::Tcp => !rides_tcp,
-            CarrierPreference::Quic => rides_tcp,
+    /// A connection at `neighbor` rides a transport our hops do not use (see [`TransportPreference`]).
+    /// TCP: the `Tcp` hop, whether to a peer or a relay. Discovery (`Mdns`) carries no link and is
+    /// never refused.
+    fn carrier_refused(&self, iface: &InterfaceHandle, _neighbor: &NeighborId) -> bool {
+        let rides_tcp = iface.kind().rides_tcp();
+        match self.transport_preference() {
+            TransportPreference::Auto => false,
+            TransportPreference::Tcp => !rides_tcp,
+            TransportPreference::Quic => rides_tcp,
         }
     }
 
-    /// Carry our own hops over this carrier (see [`CarrierPreference`]).
-    pub fn set_carrier_preference(&self, preference: CarrierPreference) {
-        self.carrier_preference
-            .store(preference as u8, std::sync::atomic::Ordering::Relaxed);
+    /// Carry our own hops over this transport (see [`TransportPreference`]).
+    pub fn set_transport_preference(&self, preference: TransportPreference) {
+        let _registration = self.registration_stopped.lock();
+        let mut state = self.tcp_reachability.lock();
+        let previous = self.transport_preference
+            .swap(preference as u8, std::sync::atomic::Ordering::Relaxed);
+        if previous != preference as u8 {
+            if preference == TransportPreference::Quic || previous == TransportPreference::Quic as u8 {
+                state.invalidate();
+            }
+            drop(state);
+            self.direct_path_changes.send_modify(|epoch| *epoch += 1);
+            if preference == TransportPreference::Auto {
+                let peers: Vec<_> = self.peer_paths.lock().keys().copied().collect();
+                for peer in peers {
+                    self.request_udp_upgrade(peer, false);
+                }
+            }
+        }
     }
 
-    /// Change the carrier of our hops on a running network, at once. New dials and inbound
+    /// Change the transport of our hops on a running network, at once. New dials and inbound
     /// connections follow the new preference from here; a direct connection it refuses is closed and
-    /// the autoconnect redials it on the allowed carrier — over the peer's door for TCP
-    /// (`door_for_dial`: its LAN door, else its public door from `doors`), over UDP for QUIC. Returns
+    /// the autoconnect redials it on the allowed transport — over the peer's TCP listener for TCP
+    /// (`tcp_listener_for_dial`: its LAN TCP listener, else its public TCP listener from `TCP listeners`), over UDP for QUIC. Returns
     /// how many connections were closed.
     ///
     /// Nothing is migrated in place, in either direction: a closed link came back over the allowed
-    /// carrier in seconds on the stand, and a call survived it. Both migrations had failed live —
+    /// transport in seconds on the stand, and a call survived it. Both migrations had failed live —
     /// the mux moved the peer's connection too, where we are the server, which its client drops
-    /// (fixed since in `route_peer_over_door` / `migrate_door_connection_back_to_udp`, not yet
+    /// (fixed since in `route_peer_over_tcp` / `migrate_tcp_listener_connection_back_to_udp`, not yet
     /// proven live, so the switch keeps the path that is):
-    /// - back from a door to UDP (`migrate_door_connection_back_to_udp`, laptop Wi-Fi <-> PC,
-    ///   2026-10-17): 0 of 4, a 6 s blackout per door path; closed, the UDP link was back in 0.7 s;
-    /// - from UDP onto a LAN door (`route_peer_over_door`, two instances on one laptop, 2026-10-17):
+    /// - back from a TCP listener to UDP (`migrate_tcp_listener_connection_back_to_udp`, laptop Wi-Fi <-> PC,
+    ///   2026-10-17): 0 of 4, a 6 s blackout per TCP listener path; closed, the UDP link was back in 0.7 s;
+    /// - from UDP onto a LAN TCP listener (`route_peer_over_tcp`, two instances on one laptop, 2026-10-17):
     ///   the peer's quinn flipped between the bridge and the old address, never validated the new
-    ///   path and reset the connection 40 s later; closed, the dial over the door linked in ~2.5 s.
-    pub async fn switch_carrier_preference(
+    ///   path and reset the connection 40 s later; closed, the dial over the TCP listener linked in ~2.5 s.
+    pub async fn switch_transport_preference(
         &self,
-        preference: CarrierPreference,
-        doors: &HashMap<NodeAddress, SocketAddr>,
+        preference: TransportPreference,
+        tcp_listeners: &HashMap<NodeAddress, SocketAddr>,
     ) -> usize {
-        self.set_carrier_preference(preference);
-        *self.door_hints.lock() = doors.clone();
+        for (&peer, &listener) in tcp_listeners {
+            self.remember_tcp_listener(peer, listener);
+        }
+        self.set_transport_preference(preference);
         let direct: Vec<(NodeAddress, PeerPath)> = {
             let map = self.peer_paths.lock();
             map.iter()
@@ -4806,15 +5579,16 @@ impl Network {
         };
         let mut closed = 0;
         for (peer, path) in direct {
+            let _registration = self.registration_stopped.lock();
             if !self.carrier_refused(&path.iface, &path.neighbor) {
                 continue;
             }
-            crate::tcp_transport::tcp_trace(
-                "net/carrier-switch",
+            crate::tcp_trace::tcp_trace(
+                "net/transport-switch",
                 &format!("preference={preference:?} peer={peer:?} neighbor={:?} closing", path.neighbor),
             );
             for iface in &self.interfaces {
-                iface.close_neighbor(&path.neighbor).await;
+                iface.close_neighbor(&path.neighbor);
             }
             self.prune_path(&path.neighbor);
             closed += 1;
@@ -4822,30 +5596,98 @@ impl Network {
         closed
     }
 
-    /// The doors to dial `peer` at in TCP mode, in preference order: its LAN door (a contact on the
-    /// same Wi-Fi is reached without the router; its public door needs a hairpin the router may not
-    /// do), then the public door its beacon advertised. The dial races them, so a LAN door that is
-    /// not ours costs one attempt delay, not the link.
-    fn doors_for_dial(&self, peer: &NodeAddress) -> Vec<SocketAddr> {
-        let mut doors: Vec<SocketAddr> = self.lan_door(peer).into_iter().collect();
-        if let Some(public) = self.door_hints.lock().get(peer).copied() {
-            if !doors.contains(&public) {
-                doors.push(public);
-            }
-        }
-        doors
+    /// Record the latest authenticated discovery hint for direct TCP redial.
+    pub fn remember_tcp_listener(&self, peer: NodeAddress, listener: SocketAddr) {
+        self.tcp_listener_hints.remember(peer, listener, Instant::now());
     }
 
-    /// Whether one of our interfaces is of `kind` — e.g. the relay's TCP carrier, bound only at start.
+    /// The last advertised TCP listener for this peer.
+    pub fn known_tcp_listener(&self, peer: &NodeAddress) -> Option<SocketAddr> {
+        self.tcp_listener_hints.listener(peer, Instant::now())
+    }
+
+    /// Attach the active profile's cache before starting the mesh.
+    pub fn with_tcp_listener_hints(mut self, hints: TcpListenerHints) -> Self {
+        self.tcp_listener_hints = hints;
+        self
+    }
+
+    /// Change the TLS server name on a running network, at once. Bumps the server-name epoch and
+    /// closes every DIRECT path WE opened over a TLS carrier (QUIC or the TCP hop) under an older
+    /// epoch; the autoconnect / warm rejoin redials them with the new name on the next dial. Inbound
+    /// hops and the relay paths over them are left alone: their name was chosen by the peer.
+    ///
+    /// A relay hop we opened is covered through the relay's own direct path — `prune_path` sweeps it
+    /// out of every peer's `PathSet`, so the relayed paths that forward through it go with it and are
+    /// remade by the redial, exactly as in [`switch_transport_preference`](Self::switch_transport_preference).
+    ///
+    /// "Random" is compared as a POLICY, not per draw: two dials under it already get different names
+    /// by design, so a change of the policy itself (Random → Standard/Custom, or back) is what makes
+    /// the old hops stale — a new random draw is not a stale name.
+    pub fn close_stale_server_name_paths(&self) -> usize {
+        let _registration = self.registration_stopped.lock();
+        let epoch = self
+            .server_name_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let direct: Vec<(NodeAddress, PeerPath)> = {
+            let map = self.peer_paths.lock();
+            map.iter()
+                .flat_map(|(peer, set)| {
+                    set.lock()
+                        .paths
+                        .iter()
+                        .filter(|path| matches!(path.quality, PathQuality::Direct))
+                        .map(|path| (*peer, path.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let mut closed = std::collections::HashSet::new();
+        for (peer, path) in direct {
+            if !path.initiated_locally
+                || !path.iface.kind().rides_tls()
+                || path.server_name_epoch == epoch
+                || !closed.insert(path.neighbor.clone())
+            {
+                continue;
+            }
+            crate::tcp_trace::tcp_trace(
+                "net/server-name-switch",
+                &format!("peer={peer:?} neighbor={:?} closing", path.neighbor),
+            );
+            for iface in &self.interfaces {
+                iface.close_neighbor(&path.neighbor);
+            }
+            self.prune_path(&path.neighbor);
+        }
+        closed.len()
+    }
+
+    /// The TCP listeners to dial `peer` at in TCP mode, in preference order: its LAN TCP listener (a contact on the
+    /// same Wi-Fi is reached without the router; its public TCP listener needs a hairpin the router may not
+    /// do), then the public TCP listener its beacon advertised. The dial races them, so a LAN TCP listener that is
+    /// not ours costs one attempt delay, not the link.
+    fn tcp_listeners_for_dial(&self, peer: &NodeAddress) -> Vec<SocketAddr> {
+        let mut tcp_listeners: Vec<SocketAddr> = self.lan_tcp_listener(peer).into_iter().collect();
+        if let Some(public) = self.known_tcp_listener(peer) {
+            if !tcp_listeners.contains(&public) {
+                tcp_listeners.push(public);
+            }
+        }
+        tcp_listeners
+    }
+
+    /// Whether one of our interfaces is of `kind` — e.g. the relay's TCP transport, bound only at start.
     pub fn has_interface(&self, kind: InterfaceKind) -> bool {
         self.interfaces.iter().any(|iface| iface.kind() == kind)
     }
 
-    pub fn carrier_preference(&self) -> CarrierPreference {
-        match self.carrier_preference.load(std::sync::atomic::Ordering::Relaxed) {
-            x if x == CarrierPreference::Tcp as u8 => CarrierPreference::Tcp,
-            x if x == CarrierPreference::Quic as u8 => CarrierPreference::Quic,
-            _ => CarrierPreference::Auto,
+    pub fn transport_preference(&self) -> TransportPreference {
+        match self.transport_preference.load(std::sync::atomic::Ordering::Relaxed) {
+            x if x == TransportPreference::Tcp as u8 => TransportPreference::Tcp,
+            x if x == TransportPreference::Quic as u8 => TransportPreference::Quic,
+            _ => TransportPreference::Auto,
         }
     }
 
@@ -4857,26 +5699,64 @@ impl Network {
             .store(capabilities, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Advertise our TCP front door's port in our announces (0 = no door).
-    pub fn set_door_port(&self, port: u16) {
-        self.door_port.store(port, std::sync::atomic::Ordering::Relaxed);
+    /// Set the local listener port. A new binding needs its own mapping and confirmation.
+    pub fn set_tcp_listen_port(&self, port: u16) {
+        let mut state = self.tcp_reachability.lock();
+        if state.listener_port != port {
+            *state = TcpReachability { listener_port: port, ..TcpReachability::default() };
+        }
     }
 
-    /// `peer`'s TCP front door on our LAN: its announced door port at the address we know it by on
-    /// this segment. Without UPnP the door is never in the beacon, so this is the only door a
-    /// contact on the same Wi-Fi has: what TCP mode needs to reach it at all, and to move a live
-    /// connection onto when the carrier switches to TCP.
+    pub fn set_mapped_tcp_address(&self, address: Option<SocketAddr>) {
+        let mut state = self.tcp_reachability.lock();
+        if state.listener_port != 0 && state.mapped != address {
+            state.mapped = address;
+            state.invalidate();
+            self.autonat_trigger.notify_one();
+        }
+    }
+
+    pub fn mapped_tcp_address(&self) -> Option<SocketAddr> {
+        self.tcp_reachability.lock().mapped
+    }
+
+    pub fn set_manual_tcp_address(&self, address: Option<SocketAddr>) {
+        let mut state = self.tcp_reachability.lock();
+        let previous = state.candidate();
+        state.manual = address;
+        if state.candidate() != previous {
+            state.invalidate();
+        }
+    }
+
+    pub fn tcp_reachability_candidate(&self) -> Option<SocketAddr> {
+        let state = self.tcp_reachability.lock();
+        self.tcp_listener_enabled().then(|| state.candidate()).flatten()
+    }
+
+    /// The local TCP listener port our announce carries. It is the LAN path: a peer on our segment dials
+    /// it at our private address (`lan_tcp_listener`), which needs no reachability from outside, so it
+    /// is announced whenever the listener listens. Only the PUBLIC address waits for the verifier
+    /// (beacon, relay directory: `confirmed_tcp_address`). Gating this on the outside check took TCP on
+    /// a LAN away behind a router without UPnP.
+    fn announced_tcp_listen_port(&self) -> u16 {
+        self.tcp_reachability.lock().listener_port
+    }
+
+    /// `peer`'s TCP listener on our LAN: its announced TCP listener port at the address we know it by on
+    /// this segment. The announce supplies the local port whenever its listener listens (no outside
+    /// check needed on a LAN). TCP mode can use the LAN address for TCP dials and transport switches.
     ///
-    /// The door listens on IPv4 only, so the address is the peer's private IPv4 one, from either:
+    /// The TCP listener listens on IPv4 only, so the address is the peer's private IPv4 one, from either:
     /// - its current direct UDP path, when that is a LAN address (`::ffff:`-mapped included);
     /// - else its own announce, heard straight from it (hop 0, over multicast or a direct link),
     ///   when the address is in our /24.
-    ///   On the stand two instances on one machine linked over its global IPv6, and the door was
+    ///   On the stand two instances on one machine linked over its global IPv6, and the TCP listener was
     ///   only reachable at the LAN IPv4 the announce carries.
-    /// A public IPv4 path is behind a NAT, where the door port means nothing, and an announce a relay
-    /// forwarded may carry another network's LAN addresses; neither gives a door. A door that does
-    /// not answer costs one refused connect, never the link. `None` when the peer announced no door.
-    pub fn lan_door(&self, peer: &NodeAddress) -> Option<SocketAddr> {
+    /// A public IPv4 path is behind a NAT, where the TCP listener port means nothing, and an announce a relay
+    /// forwarded may carry another network's LAN addresses; neither gives a TCP listener. A TCP listener that does
+    /// not answer costs one refused connect, never the link. `None` when the peer announced no TCP listener.
+    pub fn lan_tcp_listener(&self, peer: &NodeAddress) -> Option<SocketAddr> {
         fn private_v4(addr: &SocketAddr) -> Option<std::net::Ipv4Addr> {
             let v4 = match addr.ip() {
                 IpAddr::V4(v4) => v4,
@@ -4884,12 +5764,12 @@ impl Network {
             };
             (!is_enumerable_wan(&SocketAddr::new(IpAddr::V4(v4), addr.port()))).then_some(v4)
         }
-        let (door_port, heard_ip) = {
+        let (tcp_listen_port, heard_ip) = {
             let book = self.peer_book.lock();
             let record = book.get(peer)?;
             // Its announced private address is OUR LAN only inside our /24: a peer linked straight
             // over the internet announces its own home address too (stand 2026-10-17: the laptop
-            // took the PC's 192.168.77.x for a door, and a switch to TCP waited 12.9 s on it).
+            // took the PC's 192.168.77.x for a TCP listener, and a switch to TCP waited 12.9 s on it).
             let own = *self.own_lan_v4.lock();
             let heard_ip = record
                 .heard_direct
@@ -4901,18 +5781,17 @@ impl Network {
                         .find(|ip| ip.is_loopback() || own.is_some_and(|own| same_slash24(own, *ip)))
                 })
                 .flatten();
-            (record.door_port, heard_ip)
+            (record.tcp_listen_port, heard_ip)
         };
-        if door_port == 0 {
+        if tcp_listen_port == 0 {
             return None;
         }
         let linked_ip = self
-            .direct_udp_path(peer)
-            .and_then(|path| path.iface.remote_addr(&path.neighbor))
-            .filter(|addr| !crate::tcp_transport::is_door_bridge_source(*addr))
+            .peer_link_facts(peer)
+            .and_then(|facts| facts.remote)
             .as_ref()
             .and_then(private_v4);
-        linked_ip.or(heard_ip).map(|ip| SocketAddr::new(IpAddr::V4(ip), door_port))
+        linked_ip.or(heard_ip).map(|ip| SocketAddr::new(IpAddr::V4(ip), tcp_listen_port))
     }
 
     /// Whether `peer` advertised the DHT-proxy role in its (verified) announce — the role-based
@@ -5010,6 +5889,13 @@ impl Network {
         self.exit_consent.lock().insert(peer);
     }
 
+    /// Name every node we egress traffic for (see [`consent_to_exit_for`](Self::consent_to_exit_for)).
+    /// The whole set, each time, like [`set_relay_consents`](Self::set_relay_consents): whoever is not
+    /// in it has no consent from the next egress admission.
+    pub fn set_exit_consents(&self, peers: std::collections::HashSet<NodeAddress>) {
+        *self.exit_consent.lock() = peers;
+    }
+
     /// Withdraw a prior [`consent_to_exit_for`](Self::consent_to_exit_for) — effective on the next
     /// egress admission.
     pub fn revoke_exit_consent(&self, peer: &NodeAddress) {
@@ -5043,52 +5929,71 @@ impl Network {
             .map(|(peer, _)| *peer)
     }
 
-    /// Admit (or reject) egressing ONE datagram of `bytes` toward `destination` for `origin` as a
-    /// friend-exit (Axis 2, Phase D): requires prior per-friend consent
-    /// ([`exit_consent_for`](Self::exit_consent_for)) AND, within the sliding window, both the
-    /// distinct-destination cap ([`FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW`]) and the total-byte cap
-    /// ([`FRIEND_EXIT_MAX_BYTES_PER_WINDOW`]). Records the egress on admit. `destination` is an opaque
-    /// key; `now_ms` injected for testability. Public because it is the admission primitive the
-    /// (pending) Phase D2 egress leg calls before it forwards a datagram off-mesh — landed now with
-    /// the consent set so the gate is testable + stable ahead of the leg. See
-    /// docs/decisions/friend-proxy-by-consent.md (Phase D).
+    /// Admit (or pace) egressing `bytes` toward `destination` for `origin` as a friend-exit (Axis 2,
+    /// Phase D1): requires prior per-friend consent ([`exit_consent_for`](Self::exit_consent_for)) AND
+    /// the owner's optional speed cap ([`set_friend_exit_rate_limit`](Self::set_friend_exit_rate_limit);
+    /// none by default). An OPEN (`bytes == 0`) also spends one place of the new-destination rate
+    /// ([`FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW`]; repeats are free); per-chunk byte admissions
+    /// never touch it, so an established stream that went idle is never "new". `destination` is an
+    /// opaque key; `now_ms` is injected for testability (the caller's monotonic clock). Public because
+    /// it is the admission primitive the egress leg calls before it dials and for every chunk. See
+    /// docs/decisions/friend-proxy-by-consent.md (Phase D1).
     pub fn admit_friend_exit(
         &self,
         origin: &NodeAddress,
         destination: &[u8],
         bytes: u64,
         now_ms: u64,
-    ) -> bool {
+    ) -> FriendExitAdmission {
         if !self.exit_consent_for(origin) {
-            return false;
+            return FriendExitAdmission::Reject;
         }
         let window_start = now_ms.saturating_sub(FRIEND_EXIT_WINDOW_MS);
+        let rate = self.friend_exit_rate_limit.load(std::sync::atomic::Ordering::Relaxed);
         let mut log = self.friend_exit_serve_log.lock();
         // Lazy global GC when the map grows large — bound memory across many origins.
         if log.len() > 4096 {
             log.retain(|_, window| {
-                window.destinations.retain(|_, &mut t| t >= window_start);
-                window.bytes.retain(|&(_, t)| t >= window_start);
-                !window.destinations.is_empty() || !window.bytes.is_empty()
+                window.purge_destinations(window_start);
+                !window.destinations.is_empty() || window.tokens > 0
             });
         }
         let window = log.entry(*origin).or_default();
-        window.destinations.retain(|_, &mut t| t >= window_start);
-        window.bytes.retain(|&(_, t)| t >= window_start);
 
-        // A brand-new destination would push us over the distinct-destination cap → reject (an
-        // already-seen destination within the window is free to keep using).
-        let is_new_destination = !window.destinations.contains_key(destination);
-        if is_new_destination && window.destinations.len() >= FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW {
-            return false;
+        // Only an open is a destination admission. A chunk (bytes > 0) belongs to a stream that was
+        // already admitted, so it pays the speed bucket alone however long it went idle.
+        if bytes == 0 {
+            let seen_recently = window.destinations.get(destination).is_some_and(|seen| *seen >= window_start);
+            if !seen_recently {
+                if window.destinations.len() >= FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW {
+                    window.purge_destinations(window_start);
+                }
+                if window.destinations.len() >= FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW {
+                    return FriendExitAdmission::Reject;
+                }
+            }
+            window.destinations.insert(destination.to_vec(), now_ms);
+            return FriendExitAdmission::Allow;
         }
-        let used: u64 = window.bytes.iter().map(|&(b, _)| b).sum();
-        if used.saturating_add(bytes) > FRIEND_EXIT_MAX_BYTES_PER_WINDOW {
-            return false;
+
+        // The speed bucket: take the chunk if the budget allows, else ask the caller to wait until
+        // enough of the rate has refilled. Wait does not spend tokens; the retry after the sleep does.
+        window.refill(now_ms, rate);
+        if rate == 0 || bytes <= window.tokens {
+            if rate != 0 {
+                window.tokens -= bytes;
+            }
+            return FriendExitAdmission::Allow;
         }
-        window.destinations.insert(destination.to_vec(), now_ms);
-        window.bytes.push((bytes, now_ms));
-        true
+        let needed = bytes - window.tokens;
+        let wait_ms = ((u128::from(needed) * 1_000 + u128::from(rate) - 1) / u128::from(rate)) as u64;
+        FriendExitAdmission::Wait(std::time::Duration::from_millis(wait_ms.max(1)))
+    }
+
+    /// The owner's per-exit speed cap as bytes per second; `None` — no cap (the default).
+    pub fn set_friend_exit_rate_limit(&self, bytes_per_second: Option<u64>) {
+        self.friend_exit_rate_limit
+            .store(bytes_per_second.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Friend-proxy responder (Axis 2): a consenting friend carries `carry.payload` toward `carry.to`
@@ -5126,6 +6031,13 @@ impl Network {
         to: NodeAddress,
         payload: Vec<u8>,
     ) -> io::Result<()> {
+        // The friend re-wraps the payload as a Data frame and refuses a longer one when it reads ours.
+        if payload.len() > crate::protocol::MAX_DATA_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("carry payload of {} bytes is over the {}-byte limit", payload.len(), crate::protocol::MAX_DATA_PAYLOAD),
+            ));
+        }
         let frame =
             NetworkFrame::FriendRelayCarry(FriendRelayCarryFrame { to, payload }).encode_to_wire();
         let path = self.peer_paths.lock().get(&friend).and_then(|s| s.lock().best());
@@ -5145,7 +6057,49 @@ impl Network {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub async fn upgrade_relay_links_via_punch(&self) {
+    /// Where the punch learns both sides' NAT mappings (see [`plan_punch`]). The app sets it on start.
+    pub fn set_nat_facts(&self, facts: Option<NatFacts>) {
+        *self.nat_facts.lock() = facts;
+    }
+
+    fn punch_nat(&self, peer: &NodeAddress) -> PunchNat {
+        let facts = self.nat_facts.lock().clone();
+        facts.map(|facts| facts(peer)).unwrap_or_default()
+    }
+
+    /// Whether a punch of `peer` may go now; if so, it is counted and the next one waits longer.
+    /// Returns the try's number.
+    fn take_punch_turn(&self, peer: NodeAddress, now: Instant) -> Option<u32> {
+        let mut retries = self.punch_retries.lock();
+        let retry = retries.entry(peer).or_insert(PunchRetry { tries: 0, next: now });
+        if now < retry.next {
+            return None;
+        }
+        retry.tries = retry.tries.saturating_add(1);
+        retry.next = now + PunchRetry::pause_after(retry.tries);
+        Some(retry.tries)
+    }
+
+    /// Whether another try to take a relayed `peer` direct may go now — a hole punch or a rendezvous
+    /// dial of its beacon endpoints: one budget for both, the punch's pauses (30 s, doubling, up to
+    /// 30 min). A pair that cannot go direct was dialled by rendezvous every sweep, and each failed
+    /// dial left a fresh relayed link and a hello exchange behind it (live 2026-12-21: every 1.5–2
+    /// min). A peer reached directly starts over.
+    pub fn take_direct_upgrade_turn(&self, peer: &NodeAddress) -> bool {
+        let direct = self
+            .peer_paths
+            .lock()
+            .get(peer)
+            .and_then(|set| set.lock().best())
+            .is_some_and(|path| matches!(path.quality, PathQuality::Direct));
+        if direct {
+            self.punch_retries.lock().remove(peer);
+            return true;
+        }
+        self.take_punch_turn(*peer, Instant::now()).is_some()
+    }
+
+    pub async fn upgrade_relay_links_via_punch(self: &Arc<Self>) {
         let relay_only: Vec<NodeAddress> = {
             let map = self.peer_paths.lock();
             map.iter()
@@ -5168,7 +6122,7 @@ impl Network {
     /// `upgrade_relay_links_via_punch` sweep AND the event-driven `next_relay_upgrade` signal, so a
     /// relay link is upgraded within ~`PUNCH_PROBE_GRACE` of forming instead of within a reconcile
     /// interval. См. docs/decisions/mesh-hole-punching.md.
-    pub async fn punch_upgrade_peer(&self, peer: NodeAddress) {
+    pub async fn punch_upgrade_peer(self: &Arc<Self>, peer: NodeAddress) {
         if peer == self.local_address {
             return;
         }
@@ -5180,7 +6134,7 @@ impl Network {
             return;
         }
         // TCP for our hops: a punched path is UDP.
-        if self.carrier_preference() == CarrierPreference::Tcp {
+        if self.transport_preference() == TransportPreference::Tcp {
             return;
         }
         // Re-check at call time: the signal may be stale (the peer went direct between the emit and
@@ -5193,14 +6147,92 @@ impl Network {
                 .unwrap_or(false)
         };
         if !still_relay_only {
+            // Direct again: a later fall back to the relay punches at once.
+            self.punch_retries.lock().remove(&peer);
+            return;
+        }
+        self.dial_same_segment(peer);
+        let Some(try_number) = self.take_punch_turn(peer, Instant::now()) else {
+            return;
+        };
+        let nat = self.punch_nat(&peer);
+        if plan_punch(&self.local_address, &peer, nat).is_none() {
+            omni_net_primitives::trace_line(
+                "net/punch",
+                &format!("request peer={peer} try={try_number} own={:?} peer_nat={:?} -> skipped: both NATs map per destination", nat.own, nat.peer),
+            );
             return;
         }
         // Ask the shared relay to coordinate: its `PunchSync` drives BOTH sides — each opens its
-        // pinhole and the role-elected dialer (`decide_punch_role`) dials through them
-        // (`handle_punch_sync`). No dial here: that would ignore the role and double-dial when both
-        // peers auto-upgrade the same pair (QUIC has no symmetric open). The relay coordinates both
-        // even if only one side initiated (it `PunchSync`s both).
-        self.request_punch(peer).await;
+        // pinhole and the side `plan_punch` names dials through them (`handle_punch_sync`). No dial
+        // here: that would ignore the role and double-dial when both peers auto-upgrade the same
+        // pair (QUIC has no symmetric open). The relay coordinates both even if only one side
+        // initiated (it `PunchSync`s both).
+        let relays = self.request_punch(peer).await;
+        omni_net_primitives::trace_line(
+            "net/punch",
+            &format!("request peer={peer} try={try_number} own={:?} peer_nat={:?} asked={relays}", nat.own, nat.peer),
+        );
+    }
+
+    /// The peer may sit on our own segment. The relay's punch only knows reflexive endpoints, and two
+    /// nodes behind one router share one, which most routers do not loop back. So its private addresses
+    /// in our /24 (its announce carries them, a relayed one too) are dialed straight. Live 2026-12-12:
+    /// laptop and desktop on one LAN talked through a third node on another network, for good.
+    ///
+    /// - One side dials, the one `decide_punch_role` names, as for the punch: both dialing made two
+    ///   connections for one link.
+    /// - In the background, under the punch cap: a silent address holds a dial for `LOCAL_DIAL_TIMEOUT`,
+    ///   and the sweep and the event-driven upgrade go peer by peer.
+    /// - The same addresses again only after `SAME_SEGMENT_RETRY`: two homes on one private range are
+    ///   common. The identity challenge refuses anyone else found at the address.
+    fn dial_same_segment(self: &Arc<Self>, peer: NodeAddress) {
+        if decide_punch_role(&self.local_address, &peer) != PunchRole::Dialer {
+            return;
+        }
+        let addresses = self.same_segment_addresses(&peer);
+        if addresses.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut tried = self.same_segment_tried.lock();
+            tried.retain(|_, (_, at)| now.saturating_duration_since(*at) < SAME_SEGMENT_RETRY);
+            if tried.get(&peer).is_some_and(|(before, _)| *before == addresses) {
+                return;
+            }
+            tried.insert(peer, (addresses.clone(), now));
+        }
+        let Some(attempt) = PunchAttempt::start(&self.punch_attempts) else {
+            self.same_segment_tried.lock().remove(&peer);
+            return;
+        };
+        let this = Arc::clone(self);
+        self.spawn_dial_work(async move {
+            let _ = this.dial_udp_direct(peer, addresses).await;
+            drop(attempt);
+        });
+    }
+
+    /// `peer`'s announced private IPv4 addresses inside our /24: where it can be reached straight when it
+    /// shares our segment. Empty while we know no LAN address of our own.
+    fn same_segment_addresses(&self, peer: &NodeAddress) -> Vec<SocketAddr> {
+        let Some(own) = *self.own_lan_v4.lock() else {
+            return Vec::new();
+        };
+        let book = self.peer_book.lock();
+        let Some(record) = book.get(peer) else {
+            return Vec::new();
+        };
+        record
+            .advertised_addresses
+            .iter()
+            .copied()
+            .filter(|address| match address.ip() {
+                IpAddr::V4(v4) => v4 != own && v4.is_private() && same_slash24(own, v4),
+                IpAddr::V6(_) => false,
+            })
+            .collect()
     }
 
     /// Await the next peer signalled for a fast (event-driven) relay→direct punch-upgrade. The
@@ -5213,25 +6245,25 @@ impl Network {
 
     /// Resolve the moment a neighbour is freshly verified — the event-driven wake for the AutoNAT
     /// self-reachability loop. A fresh verification may mean a new WAN UDP verifier (the relay's UDP
-    /// carrier) just came up, so the loop can confirm our endpoint NOW rather than on the next announce
+    /// transport) just came up, so the loop can confirm our endpoint NOW rather than on the next announce
     /// tick. The periodic interval stays the backstop. Mirrors `next_relay_upgrade`; `Notify` coalesces
     /// and never drops a wake. Phase B. См. docs/decisions/connectivity-upgrade-via-peer-relay.md.
     pub async fn autonat_triggered(&self) {
         self.autonat_trigger.notified().await;
     }
 
-    /// R1a connection-quality ladder — carrier climb. For every peer we reach over a RELAY, register
-    /// an additional relay path over EVERY carrier link we hold to that same relay node, so
-    /// `path_rank` can climb to the faster carrier (UDP relay, rung 1) and fail back to the reliable
+    /// R1a connection-quality ladder — transport climb. For every peer we reach over a RELAY, register
+    /// an additional relay path over EVERY transport link we hold to that same relay node, so
+    /// `path_rank` can climb to the faster transport (UDP relay, rung 1) and fail back to the reliable
     /// one (TCP relay, rung 0). The relay is identified by IDENTITY (`verified_neighbors`), since the
-    /// same relay reached over TCP vs UDP is a DIFFERENT per-carrier neighbour. Best-effort +
-    /// idempotent: a carrier the peer already has is skipped, so this is a no-op until we actually
-    /// hold two carrier links to a relay (the dual-carrier autoconnect — STEP 2b wiring). The runtime
+    /// same relay reached over TCP vs UDP is a DIFFERENT per-transport neighbour. Best-effort +
+    /// idempotent: a transport the peer already has is skipped, so this is a no-op until we actually
+    /// hold two transport links to a relay (the dual-transport autoconnect — STEP 2b wiring). The runtime
     /// calls it on the reconcile timer. See docs/decisions/connection-quality-ladder.md.
-    pub fn upgrade_relay_carriers(&self) {
-        // TCP for our hops: the relay stays on its TCP carrier (there is no UDP one to climb to in
+    pub fn upgrade_relay_transports(&self) {
+        // TCP for our hops: the relay stays on its TCP transport (there is no UDP one to climb to in
         // QUIC mode either way).
-        if self.carrier_preference() == CarrierPreference::Tcp {
+        if self.transport_preference() == TransportPreference::Tcp {
             return;
         }
         // Snapshot the relayed peers + their relay node (by identity) + the route cost.
@@ -5254,7 +6286,7 @@ impl Network {
         };
 
         for (peer, relay_node, hops) in relayed {
-            // Every carrier link we hold to this relay = its DIRECT paths in our peer_paths.
+            // Every transport link we hold to this relay = its DIRECT paths in our peer_paths.
             let relay_links: Vec<(NeighborId, InterfaceHandle)> = {
                 let map = self.peer_paths.lock();
                 match map.get(&relay_node) {
@@ -5268,7 +6300,7 @@ impl Network {
                     None => Vec::new(),
                 }
             };
-            // Carriers the peer already has a path over — don't double-register.
+            // transports the peer already has a path over — don't double-register.
             let have_ifaces: Vec<InterfaceId> = {
                 let map = self.peer_paths.lock();
                 match map.get(&peer) {
@@ -5277,11 +6309,16 @@ impl Network {
                 }
             };
             for (relay_neighbor, iface) in relay_links {
-                if have_ifaces.contains(&iface.id()) {
+                let stopped = self.registration_stopped.lock();
+                if *stopped
+                    || self.carrier_refused(&iface, &relay_neighbor)
+                    || have_ifaces.contains(&iface.id())
+                    || !self.verified_neighbors.lock().contains_key(&relay_neighbor)
+                {
                     continue;
                 }
-                // A 1-hop-to-the-relay carrier path to `peer`: the relay forwards regardless of which
-                // carrier we ride to it, so this is a valid equal-cost alternative `path_rank` ranks.
+                // A 1-hop-to-the-relay transport path to `peer`: the relay forwards regardless of which
+                // transport we ride to it, so this is a valid equal-cost alternative `path_rank` ranks.
                 self.register_path(
                     peer,
                     relay_neighbor,
@@ -5299,7 +6336,8 @@ impl Network {
     /// pinholes. Best-effort. The actual direct dial is the CALLER's (it owns the
     /// resulting Link); this only opens the pinholes so that dial can pass the
     /// peer's NAT filter. См. docs/decisions/mesh-hole-punching.md.
-    pub async fn request_punch(&self, target: NodeAddress) {
+    /// Returns how many neighbours were asked.
+    pub async fn request_punch(&self, target: NodeAddress) -> usize {
         let nonce = OsRng.next_u64();
         let wire =
             NetworkFrame::PunchRequest(PunchRequestFrame { target, nonce }).encode_to_wire();
@@ -5310,9 +6348,11 @@ impl Network {
                 .filter_map(|(_, set)| set.lock().best().map(|p| (p.neighbor, p.iface)))
                 .collect()
         };
+        let asked = relays.len();
         for (neighbor, iface) in relays {
             let _ = iface.send_frame(&neighbor, &wire).await;
         }
+        asked
     }
 
     /// Relay role: a peer asked us to coordinate a hole-punch to `req.target`. If
@@ -5332,21 +6372,12 @@ impl Network {
         if requester == req.target {
             return;
         }
-        // Our best path to the target — we must be able to reach it to relay.
-        let target_path = self
-            .peer_paths
-            .lock()
-            .get(&req.target)
-            .and_then(|set| set.lock().best());
-        let Some(target_path) = target_path else {
-            return; // not the relay for this punch (no path to target)
-        };
-        // Reflexive endpoints as WE observe each side (its mapped source address).
-        let (Some(requester_reflexive), Some(target_reflexive)) = (
-            iface.remote_addr(from_neighbor),
-            target_path.iface.remote_addr(&target_path.neighbor),
-        ) else {
-            return;
+        // Each side's address as WE see it on its own direct UDP link to us: the punch is UDP, so a
+        // TCP link's port means nothing to it, and a path through another node shows that node.
+        let (Some((_, _, requester_reflexive)), Some((target_neighbor, target_iface, target_reflexive))) =
+            (self.direct_udp_address_of(&requester), self.direct_udp_address_of(&req.target))
+        else {
+            return; // not a relay for this punch: no direct UDP link to one of them
         };
         // Tell the target about the requester …
         let to_target = NetworkFrame::PunchSync(PunchSyncFrame {
@@ -5355,10 +6386,7 @@ impl Network {
             nonce: req.nonce,
         })
         .encode_to_wire();
-        let _ = target_path
-            .iface
-            .send_frame(&target_path.neighbor, &to_target)
-            .await;
+        let _ = target_iface.send_frame(&target_neighbor, &to_target).await;
         // … and the requester about the target.
         let to_requester = NetworkFrame::PunchSync(PunchSyncFrame {
             peer: req.target,
@@ -5369,10 +6397,31 @@ impl Network {
         let _ = iface.send_frame(from_neighbor, &to_requester).await;
     }
 
+    /// `node`'s public address as we see it on a direct, verified UDP link of its, with that link.
+    fn direct_udp_address_of(&self, node: &NodeAddress) -> Option<(NeighborId, InterfaceHandle, SocketAddr)> {
+        let set = self.peer_paths.lock().get(node).cloned()?;
+        let candidates: Vec<(NeighborId, InterfaceHandle)> = set
+            .lock()
+            .paths
+            .iter()
+            .filter(|p| matches!(p.quality, PathQuality::Direct) && p.iface.kind() == InterfaceKind::QuicOverUdp)
+            .map(|p| (p.neighbor.clone(), p.iface.clone()))
+            .collect();
+        let verified = self.verified_neighbors.lock();
+        candidates.into_iter().find_map(|(neighbor, iface)| {
+            if verified.get(&neighbor) != Some(node) {
+                return None;
+            }
+            let address = iface.remote_addr(&neighbor)?;
+            Some((neighbor, iface, address))
+        })
+    }
+
     /// `PunchSync` told us the peer's reflexive endpoint. Exactly ONE side dials (QUIC has no
-    /// symmetric simultaneous-open); [`decide_punch_role`] elects it by address order:
-    /// - **Listener**: fire one outbound QUIC Initial at the peer's endpoint (over the same
-    ///   internet-facing interface the `PunchSync` arrived on) to open OUR pinhole toward it. It
+    /// symmetric simultaneous-open); [`plan_punch`] elects it from both NATs, by address order when
+    /// they do not decide it:
+    /// - **Listener**: fire one outbound QUIC Initial at the peer's endpoint (over our UDP
+    ///   interface, whatever link the `PunchSync` came over) to open OUR pinhole toward it. It
     ///   won't complete — the dialer's Initial forms the link — so it's spawned: the handshake
     ///   timeout can't stall the dispatcher, and the Initial packet opens the pinhole regardless.
     /// - **Dialer**: after a grace for the listener's probe to land, dial the peer AT that endpoint
@@ -5385,10 +6434,9 @@ impl Network {
         self: &Arc<Self>,
         sync: PunchSyncFrame,
         from_neighbor: &NeighborId,
-        iface: &InterfaceHandle,
     ) {
         // The peer may climb to UDP; our hop stays TCP.
-        if self.carrier_preference() == CarrierPreference::Tcp {
+        if self.transport_preference() == TransportPreference::Tcp {
             return;
         }
         // Only from a relay we verified, as a `PunchRequest`: anyone who reached our socket had us
@@ -5398,25 +6446,53 @@ impl Network {
         if !self.verified_neighbors.lock().contains_key(from_neighbor) {
             return;
         }
-        let Some(attempt) = PunchAttempt::start(&self.punch_attempts) else {
+        let peer = sync.peer;
+        let endpoint = sync.peer_endpoint;
+        let nat = self.punch_nat(&peer);
+        let Some(role) = plan_punch(&self.local_address, &peer, nat) else {
+            omni_net_primitives::trace_line(
+                "net/punch",
+                &format!("sync peer={peer} at={endpoint} own={:?} peer_nat={:?} -> skipped: both NATs map per destination", nat.own, nat.peer),
+            );
             return;
         };
-        match decide_punch_role(&self.local_address, &sync.peer) {
+        let Some(attempt) = PunchAttempt::start(&self.punch_attempts) else {
+            omni_net_primitives::trace_line("net/punch", &format!("sync peer={peer} at={endpoint} -> skipped: too many punches at once"));
+            return;
+        };
+        omni_net_primitives::trace_line(
+            "net/punch",
+            &format!("sync peer={peer} at={endpoint} own={:?} peer_nat={:?} role={role:?}", nat.own, nat.peer),
+        );
+        match role {
             PunchRole::Listener => {
-                let iface = iface.clone();
-                let endpoint = sync.peer_endpoint.to_string();
-                tokio::spawn(async move {
-                    let _ = iface.connect_endpoint(&endpoint).await;
+                // The probe opens our NAT for UDP: the sync may have come over a TCP link.
+                let Some(iface) = self.interfaces.iter().find(|i| i.kind() == InterfaceKind::QuicOverUdp).cloned() else {
+                    return;
+                };
+                let this = Arc::clone(self);
+                self.spawn_dial_work(async move {
+                    // It does not complete (the dialer's Initial forms the link); by the time it gives
+                    // up, the peer's dial has landed or not.
+                    let _ = iface.connect_endpoint(&endpoint.to_string()).await;
+                    let outcome = if this.has_live_direct_path(&peer, InterfaceKind::QuicOverUdp) { "direct" } else { "still relayed" };
+                    omni_net_primitives::trace_line("net/punch", &format!("probe peer={peer} at={endpoint} -> {outcome}"));
                     drop(attempt);
                 });
             }
             PunchRole::Dialer => {
                 let this = Arc::clone(self);
-                let peer = sync.peer;
-                let endpoint = sync.peer_endpoint;
-                tokio::spawn(async move {
+                self.spawn_dial_work(async move {
                     tokio::time::sleep(PUNCH_PROBE_GRACE).await;
-                    let _ = this.dial_at_endpoints(peer, vec![endpoint]).await;
+                    // UDP to that endpoint only: `dial` would fall back to a route through a node
+                    // and call that a success. The endpoint stays in the book for later redials.
+                    this.remember_udp_dial_hints(peer, vec![endpoint]);
+                    let outcome = match this.dial_udp_direct(peer, vec![endpoint]).await {
+                        Ok(Some(_)) => "direct".to_string(),
+                        Ok(None) => "direct already".to_string(),
+                        Err(error) => format!("failed: {error}"),
+                    };
+                    omni_net_primitives::trace_line("net/punch", &format!("dial peer={peer} at={endpoint} -> {outcome}"));
                     drop(attempt);
                 });
             }
@@ -5478,7 +6554,7 @@ impl Network {
                 self.feed_relevant_to_peer(to, peer_node.as_ref(), peer_is_forwarder)
             })
             .map(|(feed, seq, _, msg_id)| (feed, seq, msg_id))
-            .take(MAX_ANTI_ENTROPY_ENTRIES)
+            .take(crate::protocol::MAX_OFFER_ENTRIES)
             .collect();
         if entries.is_empty() {
             return;
@@ -5501,7 +6577,7 @@ impl Network {
                 .iter()
                 .filter(|(feed, seq, _)| !reconcile.contains(feed, *seq))
                 .map(|(_, _, msg_id)| *msg_id)
-                .take(MAX_ANTI_ENTROPY_ENTRIES)
+                .take(crate::protocol::MAX_REQUEST_IDS)
                 .collect()
         };
         if want.is_empty() {
@@ -5589,24 +6665,33 @@ impl Network {
         // SOLICITED routed `PeerPong` — Data is excluded for the SAME reason (a relay drains a dead
         // peer's buffered Data; see the data handler), so neither cacheable announce nor buffered Data
         // re-seeds it. See docs/bugs/relay-presence-false-online-dead-peer.md.
-        {
+        let fresh_address = {
             let mut book = self.peer_book.lock();
             let newer_known = book
                 .get(&dest)
                 .is_some_and(|known| known.announce_timestamp > announce.timestamp);
             if !newer_known && admit_peer_book_entry(&mut book, &dest) {
+                let fresh = announce.advertised_addresses.iter().any(|address| {
+                    book.get(&dest).is_none_or(|known| !known.advertised_addresses.contains(address))
+                });
                 book.insert(
                     dest,
                     PeerRecord {
                         pubkey: Some(announce.pubkey),
                         advertised_addresses: announce.advertised_addresses.clone(),
                         capabilities: announce.capabilities,
-                        door_port: announce.door_port,
+                        tcp_listen_port: announce.tcp_listen_port,
                         heard_direct: hop_count == 0,
                         announce_timestamp: announce.timestamp,
                     },
                 );
+                fresh
+            } else {
+                false
             }
+        };
+        if fresh_address {
+            self.request_udp_upgrade(dest, true);
         }
         // 4. Update path table soft-state (feeds Phase β multi-hop routing).
         let ttl = Duration::from_secs(u64::from(ttl_secs));
@@ -5638,7 +6723,7 @@ impl Network {
         let anonymous = request.to == NodeAddress::ANY && self.relay_card.lock().is_some();
         if request.to == NodeAddress::ANY && !anonymous {
             // Not a relay: close at once, so a searcher moves on instead of waiting out its resends.
-            iface.close_neighbor(neighbor).await;
+            iface.close_neighbor(neighbor);
             return;
         }
         if request.to != self.local_address && !anonymous {
@@ -5651,34 +6736,34 @@ impl Network {
         // 2026-10-14: 170 refusals in 10 min, the contact never moved onto the relay). The claim is
         // unverified, but a refusal grants nothing.
         if self.direct_refused(&request.from) {
-            crate::tcp_transport::tcp_trace(
+            crate::tcp_trace::tcp_trace(
                 "net/direct-off",
                 &format!("refusing dialer neighbor={neighbor:?} claims={:?}", request.from),
             );
-            iface.close_neighbor(neighbor).await;
+            iface.close_neighbor(neighbor);
             return;
         }
-        // Our hops' carrier binds a dialer too, not only our own dials: TCP takes a dialer only
-        // through a door, QUIC only over raw UDP. So «tcp — auto» rides TCP, «quic — auto» QUIC,
+        // Our hops' transport binds a dialer too, not only our own dials: TCP takes a dialer only
+        // through a TCP listener, QUIC only over raw UDP. So «tcp — auto» rides TCP, «quic — auto» QUIC,
         // and «quic — tcp» has no link at all (owner, 2026-10-16). Before: a TCP profile dialed
         // nothing over UDP but took a contact's UDP dial, and its hop rode UDP all the same.
         if self.carrier_refused(iface, neighbor) {
-            crate::tcp_transport::tcp_trace(
-                "net/carrier-off",
+            crate::tcp_trace::tcp_trace(
+                "net/transport-off",
                 &format!(
                     "refusing dialer neighbor={neighbor:?} claims={:?} ours={:?}",
                     request.from,
-                    self.carrier_preference()
+                    self.transport_preference()
                 ),
             );
-            iface.close_neighbor(neighbor).await;
+            iface.close_neighbor(neighbor);
             return;
         }
 
         // The answer is bound to THIS connection's TLS session (V-03): relayed by a man in the middle
         // onto its own session with the challenger, it no longer verifies.
         let Some(binding) = iface.channel_binding(neighbor) else {
-            crate::tcp_transport::tcp_trace(
+            crate::tcp_trace::tcp_trace(
                 "net/challenge",
                 &format!("no channel binding on neighbor={neighbor:?}: not answering"),
             );
@@ -5702,37 +6787,39 @@ impl Network {
         // Challenge back for mutual auth — but only if we didn't already
         // initiate a challenge to this neighbor (we're the dialer) and haven't
         // already verified them. This breaks the otherwise-infinite ping-pong.
-        let should_challenge_back = {
-            let pending = self.outbound_challenges.lock();
-            let verified = self.verified_neighbors.lock();
-            !pending.contains_key(neighbor) && !verified.contains_key(neighbor)
-        };
-        if !should_challenge_back {
-            return;
-        }
-
         let nonce = fresh_challenge_nonce();
-        self.outbound_challenges.lock().insert(
-            neighbor.clone(),
-            OutboundChallenge {
+        {
+            let mut pending = self.outbound_challenges.lock();
+            let verified = self.verified_neighbors.lock();
+            if pending.contains_key(neighbor) || verified.contains_key(neighbor) {
+                return;
+            }
+            pending.insert(neighbor.clone(), OutboundChallenge {
                 nonce,
                 expected: request.from,
                 role: ChallengeRole::Responder,
-            },
-        );
+                observed: None,
+                have: None,
+            });
+        }
         let back = NetworkFrame::ChallengeRequest(ChallengeRequest {
             nonce,
             from: self.local_address,
             to: request.from,
         });
         let wire = back.encode_to_wire();
-        crate::tcp_transport::tcp_trace(
+        crate::tcp_trace::tcp_trace(
             "challenge/back",
             &format!("neighbor={neighbor:?} expect={:?}", request.from),
         );
         if let Err(e) = iface.send_frame(neighbor, &wire).await {
             eprintln!("[omni-network] challenge-back send failed: {e}");
-            self.outbound_challenges.lock().remove(neighbor);
+            let mut pending = self.outbound_challenges.lock();
+            if pending.get(neighbor).is_some_and(|challenge| challenge.nonce == nonce) {
+                pending.remove(neighbor);
+                self.pending_data.lock().remove(neighbor);
+                iface.close_neighbor(neighbor);
+            }
             return;
         }
         // Re-send the SAME challenge-back (same nonce) like `run_dialer_challenge` does for the
@@ -5742,14 +6829,14 @@ impl Network {
         // Data frame the peer sends us is buffered/dropped in `handle_data`, node-ctx never forms,
         // and only durable frames (which bypass the verify gate) cross — the observed
         // "laptop→PC delivers only via the ~40 s durable backstop" failure. A resend re-elicits the
-        // response, and by the later attempts the peer's carrier has typically migrated onto its
-        // TCP door, which the response then rides. A LATE response still verifies — the pending
+        // response, and by the later attempts the peer's transport has typically migrated onto its
+        // TCP listener, which the response then rides. A LATE response still verifies — the pending
         // entry is only removed by `handle_challenge_response` / teardown, never by this loop.
         // See docs/bugs/relay-less-mobile-transport-findings.md.
         let challenges = Arc::clone(&self.outbound_challenges);
         let iface = Arc::clone(iface);
         let neighbor = neighbor.clone();
-        tokio::spawn(async move {
+        self.spawn_dial_work(async move {
             for _ in 1..CHALLENGE_SEND_ATTEMPTS {
                 tokio::time::sleep(CHALLENGE_TIMEOUT).await;
                 let still_pending = challenges
@@ -5759,7 +6846,7 @@ impl Network {
                 if !still_pending {
                     return; // answered (verified) or torn down — stop resending
                 }
-                crate::tcp_transport::tcp_trace(
+                crate::tcp_trace::tcp_trace(
                     "challenge/back-resend",
                     &format!("neighbor={neighbor:?}"),
                 );
@@ -5778,96 +6865,54 @@ impl Network {
         iface: &InterfaceHandle,
         neighbor: &NeighborId,
     ) {
-        let challenge = match self.outbound_challenges.lock().remove(neighbor) {
-            Some(c) => c,
-            // Unsolicited / already-handled response — ignore.
-            None => return,
+        let (nonce, expected, waker) = {
+            let mut challenges = self.outbound_challenges.lock();
+            let Some(challenge) = challenges.get_mut(neighbor) else { return };
+            if challenge.nonce != response.nonce {
+                return;
+            }
+            let waker = match &mut challenge.role {
+                ChallengeRole::Dialer { waker } => {
+                    let Some(waker) = waker.take() else { return };
+                    Some(waker)
+                }
+                ChallengeRole::Responder => None,
+            };
+            (challenge.nonce, challenge.expected, waker)
         };
-
-        // A dial at a bare address asked «whoever you are»: the identity is the key that answered.
-        let expected = if challenge.expected == NodeAddress::ANY {
+        let peer = if expected == NodeAddress::ANY {
             NodeAddress::from_pubkey(&response.response.pubkey)
         } else {
-            challenge.expected
+            expected
         };
-        let verify = match iface.channel_binding(neighbor) {
-            Some(binding) => {
-                verify_challenge_response(&response.response, &challenge.nonce, &binding, &expected)
-            }
-            None => Err(crate::cert::CertError::InvalidSignature(
-                "no channel binding on this connection".to_string(),
-            )),
-        };
-        let challenge = OutboundChallenge { expected, ..challenge };
-        // Direct links are kept only with the relays: the peer goes on through one of them.
-        if verify.is_ok() && self.direct_refused(&challenge.expected) {
-            crate::tcp_transport::tcp_trace(
-                "net/direct-off",
-                &format!("refusing neighbor={neighbor:?} peer={:?}", challenge.expected),
-            );
-            self.pending_data.lock().remove(neighbor);
-            iface.close_neighbor(neighbor).await;
-            if let ChallengeRole::Dialer { waker } = challenge.role {
-                let _ = waker.send(Err(NetworkError::ChallengeRejected(
-                    "no direct link with this peer: through a relay only".to_string(),
-                )));
-            }
+        let verification = iface.channel_binding(neighbor)
+            .ok_or_else(|| NetworkError::ChallengeRejected("no channel binding on this connection".to_string()))
+            .and_then(|binding| verify_challenge_response(&response.response, &nonce, &binding, &peer)
+                .map_err(|error| NetworkError::ChallengeRejected(error.to_string())));
+        if let Some(waker) = waker {
+            // Publish proof without installing state owned by the dial future.
+            let _ = waker.send(verification.map(|_| peer));
             return;
         }
 
-        crate::tcp_transport::tcp_trace(
-            "challenge/result",
-            &format!(
-                "neighbor={neighbor:?} peer={:?} ok={}",
-                challenge.expected,
-                verify.is_ok()
-            ),
-        );
-        match (verify, challenge.role) {
-            (Ok(_pubkey), ChallengeRole::Dialer { waker }) => {
-                let channels = self.register_verified_link(neighbor, challenge.expected);
-                // If the dialer gave up (timeout) the receiver is gone; the
-                // verified-neighbor state still stands so its Link is reusable.
-                let _ = waker.send(Ok(channels));
-                // Link up → kick off durable anti-entropy with this neighbour.
-                self.send_anti_entropy_have(neighbor, iface, &challenge.expected).await;
-            }
-            (Ok(_pubkey), ChallengeRole::Responder) => {
-                let channels = self.register_verified_link(neighbor, challenge.expected);
-                // Reflexive-address hint: we are the QUIC acceptor, so the
-                // neighbour's remote address here is the source it connected from
-                // (its external NAT mapping). Report it back so the peer can learn
-                // its reflexive endpoint by aggregating ≥2 such reports. P1 §4.1A.
+        match verification.and_then(|_| self.commit_direct_link(iface, neighbor, peer, nonce, false)) {
+            Ok(link) => {
+                if iface.kind() == InterfaceKind::Tcp && self.should_demote_udp_for_tcp_hop(&peer) {
+                    self.demote_udp_direct(&peer);
+                }
+                let _ = self.incoming_links_tx.try_send(link);
                 if let Some(observed) = iface.remote_addr(neighbor) {
                     let hint = NetworkFrame::ObservedAddress(ObservedAddressFrame { observed });
                     let _ = iface.send_frame(neighbor, &hint.encode_to_wire()).await;
                 }
-                // Hand the inbound Link to whoever is awaiting `accept`.
-                let paths = self.register_path(
-                    challenge.expected,
-                    neighbor.clone(),
-                    Arc::clone(iface),
-                    PathQuality::Direct,
-                    false, // the peer dialed us (we accepted)
-                );
-                self.probe_superseded_direct_paths(challenge.expected, neighbor).await;
-                let link = Link {
-                    local: self.local_address,
-                    destination: challenge.expected,
-                    paths,
-                    inbox: AsyncMutex::new(channels.inbox_rx),
-                    datagram_inbox: AsyncMutex::new(channels.datagram_rx),
-                };
-                let _ = self.incoming_links_tx.try_send(link);
-                // Link up → kick off durable anti-entropy with this neighbour.
-                self.send_anti_entropy_have(neighbor, iface, &challenge.expected).await;
             }
-            (Err(error), ChallengeRole::Dialer { waker }) => {
-                self.pending_data.lock().remove(neighbor);
-                let _ = waker.send(Err(NetworkError::ChallengeRejected(error.to_string())));
-            }
-            (Err(error), ChallengeRole::Responder) => {
-                self.pending_data.lock().remove(neighbor);
+            Err(error) => {
+                let mut challenges = self.outbound_challenges.lock();
+                if challenges.get(neighbor).is_some_and(|challenge| challenge.nonce == nonce) {
+                    challenges.remove(neighbor);
+                    self.pending_data.lock().remove(neighbor);
+                }
+                iface.close_neighbor(neighbor);
                 eprintln!("[omni-network] dialer failed our challenge: {error}");
             }
         }
@@ -5896,9 +6941,8 @@ impl Network {
         // inbox is still keyed by identity (overwritten below), so the latest
         // verified Link is the canonical receive handle — a single stable Link object
         // across reconnects is the remaining PeerLink step.
-        self.verified_neighbors.lock().insert(neighbor.clone(), peer);
         // A freshly verified neighbour may be a new WAN UDP AutoNAT verifier (e.g. the relay's UDP
-        // carrier just came up) — wake the self-reachability loop so it confirms our WAN endpoint NOW
+        // transport just came up) — wake the self-reachability loop so it confirms our WAN endpoint NOW
         // instead of on the next announce tick. Over-signalling is harmless: the loop re-checks
         // `verified_wan_peer()` and no-ops without a real direct-UDP-WAN verifier. Phase B.
         self.autonat_trigger.notify_one();
@@ -5911,11 +6955,7 @@ impl Network {
         // the app's inbound pump (same hazard as register_routed_link_channels). Only the first link
         // wires the channel; the handshake-buffered frames + future inbound flush into whichever
         // sender is canonical, and a re-dial's returned rx detaches with its throwaway Link.
-        let reused = Self::install_canonical_inbox(&self.link_inboxes, peer, inbox_tx);
-        crate::tcp_transport::tcp_trace(
-            "net/inbox",
-            &format!("verified peer={peer:?} neighbor={neighbor:?} reused={reused}"),
-        );
+        Self::install_canonical_inbox(&self.link_inboxes, peer, inbox_tx);
         let canonical_inbox = self
             .link_inboxes
             .lock()
@@ -5940,8 +6980,8 @@ impl Network {
         let (datagram_tx, datagram_rx) = mpsc::channel(256);
         Self::install_canonical_inbox(&self.link_datagram_inboxes, peer, datagram_tx);
 
+        self.verified_neighbors.lock().insert(neighbor.clone(), peer);
         VerifiedLinkChannels {
-            peer,
             inbox_rx,
             datagram_rx,
         }
@@ -5996,13 +7036,12 @@ impl Network {
         // GONE the entry is replaced instead of kept — see `install_canonical_inbox` for why
         // "keep unconditionally" black-holed the peer just as thoroughly, from the other side.
         let reused = Self::install_canonical_inbox(&self.link_inboxes, peer, inbox_tx);
-        crate::tcp_transport::tcp_trace(
+        crate::tcp_trace::tcp_trace(
             "net/inbox",
             &format!("routed peer={peer:?} reused={reused}"),
         );
         Self::install_canonical_inbox(&self.link_datagram_inboxes, peer, datagram_tx);
         VerifiedLinkChannels {
-            peer,
             inbox_rx,
             datagram_rx,
         }
@@ -6019,6 +7058,14 @@ impl Network {
         quality: PathQuality,
         initiated_locally: bool,
     ) -> Arc<SyncMutex<PathSet>> {
+        // «Без посредников»: a route through a third node is not ours to keep. The one place every
+        // route enters, so a dial, an inbound frame and the transport climb all stop here. A route that
+        // slips past this check while routes are being turned off is swept by the next
+        // `set_allow_routes(false)` (the app repeats it every tick).
+        if matches!(quality, PathQuality::Relay { .. }) && !self.allows_routes() {
+            return self.peer_paths.lock().get(&peer).cloned()
+                .unwrap_or_else(|| Arc::new(SyncMutex::new(PathSet::new())));
+        }
         let set = {
             let mut map = self.peer_paths.lock();
             map.entry(peer)
@@ -6032,18 +7079,33 @@ impl Network {
         let was_reachable = { set.lock().best().is_some() };
         // Seed end-to-end last-seen when a RELAY path is first registered, so the relay-peer dead
         // clock starts at link time (a relay-reached peer that never answers a probe still ages out).
-        // `or_insert` only — a routed PeerPong / Data refreshes it; re-registration (e.g. the carrier
+        // `or_insert` only — a routed PeerPong / Data refreshes it; re-registration (e.g. the transport
         // climber) must NOT reset it, else a dead peer would never be pruned. Direct peers are covered
         // by per-neighbour liveness, so they need no seed here.
         if matches!(quality, PathQuality::Relay { .. }) && peer != self.local_address {
             self.peer_last_seen.lock().entry(peer).or_insert_with(Instant::now);
         }
-        set.lock().add(PeerPath {
+        // A direct UDP path that comes up clears an earlier TCP fail-back demotion: the demotion only
+        // exists while UDP is not actually available to the peer.
+        let clears_udp_demotion = matches!(quality, PathQuality::Direct)
+            && iface.kind() == InterfaceKind::QuicOverUdp
+            && peer != self.local_address;
+        let mut paths = set.lock();
+        if clears_udp_demotion {
+            paths.udp_demotion = None;
+            // Only a WAN endpoint: a local-class one is position-dependent (goes stale when either
+            // side changes networks) and LAN peers are found again by announce, not by this hint.
+            paths.last_verified_udp_endpoint =
+                iface.remote_addr(&neighbor).filter(|address| !is_local_dial_address(address.ip()));
+        }
+        paths.add(PeerPath {
             neighbor,
             iface,
             quality,
             initiated_locally,
+            server_name_epoch: self.server_name_epoch.load(std::sync::atomic::Ordering::Relaxed),
         });
+        drop(paths);
         if !was_reachable && peer != self.local_address {
             let now_relay_only = {
                 set.lock()
@@ -6056,6 +7118,24 @@ impl Network {
             }
         }
         set
+    }
+
+    /// These one-shot handshake frames can arrive after the proof but before the dialer
+    /// commits the hop. Keep one of each on the same challenge and discard them on failure.
+    fn verified_or_buffer<T>(
+        &self,
+        neighbor: &NeighborId,
+        frame: T,
+        buffer: impl FnOnce(&mut OutboundChallenge, T),
+    ) -> Option<T> {
+        let mut challenges = self.outbound_challenges.lock();
+        if self.verified_neighbors.lock().contains_key(neighbor) {
+            return Some(frame);
+        }
+        if let Some(challenge) = challenges.get_mut(neighbor) {
+            buffer(challenge, frame);
+        }
+        None
     }
 
     /// Record a neighbour's report of the address it saw us connect from. Only
@@ -6087,6 +7167,17 @@ impl Network {
         neighbor: &NeighborId,
         arrival_iface: &InterfaceHandle,
     ) {
+        // «Без посредников»: a frame for us that a third node forwarded is not taken — no route back is
+        // kept either (`register_path`), so its sender waits for a direct link, as with no link at all.
+        // Before the dedup, so the copy that comes later over a direct link is not taken for a repeat.
+        // A neighbour still in its handshake is left to the buffering below.
+        if data.to == self.local_address
+            && !self.allows_routes()
+            && self.verified_neighbors.lock().get(neighbor).is_some_and(|verified| *verified != data.from)
+        {
+            net_trace(&format!("DATA from={:?} routed, routes off -> DROP", data.from));
+            return;
+        }
         // Mesh-level dedup: drop replays and duplicate multi-hop fan-out — the
         // same logical frame arriving via two paths carries the same
         // (origin, msg_id). Bounded FIFO window; orthogonal to the verified-relay
@@ -6125,15 +7216,17 @@ impl Network {
                     // Neighbor handshake not yet complete. If one is in flight,
                     // buffer briefly so Data that raced ahead of the final
                     // handshake frame isn't lost; otherwise drop (unsolicited).
-                    let handshaking = self.outbound_challenges.lock().contains_key(neighbor);
-                    if handshaking {
-                        let mut pending = self.pending_data.lock();
-                        let queue = pending.entry(neighbor.clone()).or_default();
-                        if queue.len() < MAX_PENDING_DATA_FRAMES {
-                            queue.push((data.from, data.payload));
+                    let challenges = self.outbound_challenges.lock();
+                    if !self.verified_neighbors.lock().contains_key(neighbor) {
+                        if challenges.contains_key(neighbor) {
+                            let mut pending = self.pending_data.lock();
+                            let queue = pending.entry(neighbor.clone()).or_default();
+                            if queue.len() < MAX_PENDING_DATA_FRAMES {
+                                queue.push((data.from, data.payload));
+                            }
                         }
+                        return;
                     }
-                    return;
                 }
 
                 // NB: deliberately do NOT refresh `peer_last_seen` from delivered Data. A relay
@@ -6161,8 +7254,8 @@ impl Network {
                     let result = tx.try_send(data.payload);
                     // Diagnostic: a `full`/`closed` here means the canonical inbox has NO live
                     // consumer — frames reach the mesh but never the app (the exact failure the
-                    // relay-less door workstream chased). Low-volume: chat/hello/receipt frames.
-                    crate::tcp_transport::tcp_trace(
+                    // relay-less TCP listener workstream chased). Low-volume: chat/hello/receipt frames.
+                    crate::tcp_trace::tcp_trace(
                         "net/deliver-local",
                         &format!(
                             "from={:?} result={}",
@@ -6189,6 +7282,12 @@ impl Network {
                     MAX_MULTIHOP_ORIGINS_TOTAL,
                 );
                 if !admit {
+                    return;
+                }
+                let stopped = self.registration_stopped.lock();
+                if *stopped || self.carrier_refused(arrival_iface, neighbor)
+                    || !self.verified_neighbors.lock().contains_key(neighbor)
+                {
                     return;
                 }
                 // Create the incoming Link over the arrival neighbor (the reply
@@ -6284,9 +7383,9 @@ impl Drop for Network {
 }
 
 /// Quality of a transport path to a peer (its hop topology). The path selector minimises
-/// [`effective_path_rank`], which combines this with the path's CARRIER (its `iface.kind()`): `Direct` always
-/// beats relay; among relays a UDP carrier beats the TCP-relay base (rung 1 > rung 0), then fewer
-/// hops. Carrier is NOT stored here — the interface is the single source of truth. See the PeerLink
+/// [`effective_path_rank`], which combines this with the path's transport (its `iface.kind()`): `Direct` always
+/// beats relay; among relays a UDP transport beats the TCP-relay base (rung 1 > rung 0), then fewer
+/// hops. transport is NOT stored here — the interface is the single source of truth. See the PeerLink
 /// model in docs/decisions/mesh-peer-link-multipath.md + docs/decisions/connection-quality-ladder.md.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PathQuality {
@@ -6307,84 +7406,58 @@ pub enum LinkQuality {
     Relay { hops: u8 },
 }
 
-/// The CARRIER axis, independent of topology: QUIC-over-UDP is always preferred; TCP is only worth
+/// The transport axis, independent of topology: QUIC-over-UDP is always preferred; TCP is only worth
 /// riding where UDP is throttled or cut (it pays TLS + TCP head-of-line blocking). A relay is a ROLE
-/// a node volunteers for and implies nothing about a carrier — every hop picks its carrier from what
+/// a node volunteers for and implies nothing about a transport — every hop picks its transport from what
 /// the network actually allows, on a peer hop and a relay hop alike.
-fn carrier_rank(kind: InterfaceKind) -> u8 {
+fn transport_rank(kind: InterfaceKind) -> u8 {
     match kind {
-        InterfaceKind::QuicOverTcp => 1,
+        kind if kind.rides_tcp() => 1,
         // QuicOverUdp / Mdns / future kinds are UDP-class.
         _ => 0,
     }
 }
 
 /// Path rank for the connection-quality ladder (lower = better) — two INDEPENDENT axes compared
-/// lexicographically: **topology** (Direct beats Relay) then **carrier** (QUIC beats TCP) then hop
-/// count. Carrier is the path's interface `kind()` (single source of truth; no carrier state
+/// lexicographically: **topology** (Direct beats Relay) then **transport** (QUIC beats TCP) then hop
+/// count. transport is the path's interface `kind()` (single source of truth; no transport state
 /// duplicated into `PathQuality`).
 ///
-/// The tuple is what lets carrier apply to DIRECT paths too — the fix for R1a #3. It used to be a
-/// flat `u16` with `Direct => 0`, which ignored the carrier: two direct links to one peer (e.g. a
+/// The tuple is what lets transport apply to DIRECT paths too — the fix for R1a #3. It used to be a
+/// flat `u16` with `Direct => 0`, which ignored the transport: two direct links to one peer (e.g. a
 /// relay's A↔R over TCP :8443 and over UDP :443) tied, so our own traffic could ride TCP with UDP
 /// healthy, against "QUIC on every hop unless it is blocked". A flat encoding could not fix it —
 /// making Direct-TCP nonzero would collide it with Relay-UDP{hops:1}=1 — but a lexicographic tuple
-/// keeps every order intact: topology 0 (Direct) sorts below topology 1 (Relay) whatever the carrier,
+/// keeps every order intact: topology 0 (Direct) sorts below topology 1 (Relay) whatever the transport,
 /// so Direct-TCP still beats Relay-UDP, and within each topology QUIC beats TCP then fewer hops.
 ///
-/// This composes with the simultaneous-open tie-break in `best_preferring`: carrier is a higher key,
-/// so two direct paths of DIFFERENT carriers no longer tie (both ends pick the globally-preferred
-/// QUIC one → same physical connection); two of the SAME carrier still tie and fall to
+/// This composes with the simultaneous-open tie-break in `best_preferring`: transport is a higher key,
+/// so two direct paths of DIFFERENT transports no longer tie (both ends pick the globally-preferred
+/// QUIC one → same physical connection); two of the SAME transport still tie and fall to
 /// `initiated_locally`, exactly as before. See docs/decisions/connection-quality-ladder.md.
 /// [`path_rank_parts`] with the connection-quality-ladder FAIL-BACK applied: when `udp_demoted` is
-/// active for the peer, a direct-UDP path is ranked BELOW direct-TCP (carrier axis forced to 2, worse
-/// than TCP's 1) so `best()` sends over the reliable TCP door. Only direct-UDP is affected;
-/// direct-TCP, relay, and every other carrier keep their normal rank. `udp_demoted = false` →
+/// active for the peer, a direct-UDP path is ranked BELOW direct-TCP (transport axis forced to 2, worse
+/// than TCP's 1) so `best()` sends over the reliable TCP listener. Only direct-UDP is affected;
+/// direct-TCP, relay, and every other transport keep their normal rank. `udp_demoted = false` →
 /// identical to the plain ranking (no behaviour change on healthy links).
 /// See docs/decisions/connection-quality-ladder.md.
 fn effective_path_rank(path: &PeerPath, udp_demoted: bool) -> (u8, u8, u8) {
-    // A `QuicOverUdp` path whose packets the mux carries over the peer's TCP door IS a TCP path.
-    // Ranked by interface kind alone it tied with a genuine UDP path, so an upgrade that stood up a
-    // real UDP path next to it changed nothing: `best()` kept the older (door) one.
-    let carrier = if path_rides_door(path) {
-        InterfaceKind::QuicOverTcp
-    } else {
-        path.iface.kind()
-    };
-    effective_path_rank_parts(path.quality, carrier, udp_demoted)
-}
-
-fn path_rides_door(path: &PeerPath) -> bool {
-    matches!(path.quality, PathQuality::Direct)
-        && path.iface.kind() == InterfaceKind::QuicOverUdp
-        && path
-            .iface
-            .remote_addr(&path.neighbor)
-            .is_some_and(|addr| path.iface.peer_on_door(addr))
-}
-
-/// The peer reached us through our own door: its connection arrives from the door bridge's socket.
-fn path_enters_our_door(path: &PeerPath) -> bool {
-    matches!(path.quality, PathQuality::Direct)
-        && path.iface.kind() == InterfaceKind::QuicOverUdp
-        && path
-            .iface
-            .remote_addr(&path.neighbor)
-            .is_some_and(crate::tcp_transport::is_door_bridge_source)
+    // A TCP hop is its own interface kind now; `transport_rank` already ranks it below UDP.
+    effective_path_rank_parts(path.quality, path.iface.kind(), udp_demoted)
 }
 
 /// Pure two-axis ranking with the UDP fail-back demotion — no `PeerPath`/`InterfaceHandle`, so it is
-/// unit-testable without standing up interfaces. A demoted direct-UDP path gets carrier axis 2 (below
+/// unit-testable without standing up interfaces. A demoted direct-UDP path gets transport axis 2 (below
 /// TCP's 1); everything else is `path_rank_parts` unchanged.
 fn effective_path_rank_parts(
     quality: PathQuality,
-    carrier: InterfaceKind,
+    transport: InterfaceKind,
     udp_demoted: bool,
 ) -> (u8, u8, u8) {
-    let rank = path_rank_parts(quality, carrier);
+    let rank = path_rank_parts(quality, transport);
     if udp_demoted
         && matches!(quality, PathQuality::Direct)
-        && carrier == InterfaceKind::QuicOverUdp
+        && transport == InterfaceKind::QuicOverUdp
     {
         (rank.0, 2, rank.2)
     } else {
@@ -6392,13 +7465,42 @@ fn effective_path_rank_parts(
     }
 }
 
+/// A path whose connection stopped answering sorts after every answering one, whatever its rank: a
+/// direct path that swallows media is worse than any relay that delivers it. It stays in the set —
+/// when every path is silent the best of them is still used, and the first packet back restores
+/// its place. See `crate::path_liveness` and docs/decisions/silent-path-failover.md.
+fn answering_first(a: &PeerPath, b: &PeerPath) -> std::cmp::Ordering {
+    a.iface.path_silent(&a.neighbor).cmp(&b.iface.path_silent(&b.neighbor))
+}
+
+impl PathSet {
+    /// See [`Network::peer_path_answering`].
+    fn answering(&self, now: Instant) -> Option<bool> {
+        if self.paths.is_empty() {
+            return None;
+        }
+        Some(self.paths.iter().any(|path| path_answering(path, now)))
+    }
+}
+
+/// One path, for [`Network::peer_path_answering`]: answering unless its interface says it is
+/// silent and has heard nothing within `HEARD_RECENTLY`.
+fn path_answering(path: &PeerPath, now: Instant) -> bool {
+    if !path.iface.path_silent(&path.neighbor) {
+        return true;
+    }
+    path.iface
+        .path_last_heard(&path.neighbor)
+        .is_some_and(|heard| now.saturating_duration_since(heard) < crate::path_liveness::HEARD_RECENTLY)
+}
+
 /// The ranking over the two axes alone — no `PeerPath`/`InterfaceHandle`, so the order is
 /// unit-testable without standing up interfaces.
-fn path_rank_parts(quality: PathQuality, carrier: InterfaceKind) -> (u8, u8, u8) {
-    let carrier = carrier_rank(carrier);
+fn path_rank_parts(quality: PathQuality, transport: InterfaceKind) -> (u8, u8, u8) {
+    let transport = transport_rank(transport);
     match quality {
-        PathQuality::Direct => (0, carrier, 0),
-        PathQuality::Relay { hops } => (1, carrier, hops),
+        PathQuality::Direct => (0, transport, 0),
+        PathQuality::Relay { hops } => (1, transport, hops),
     }
 }
 
@@ -6413,6 +7515,16 @@ struct PeerPath {
     iface: InterfaceHandle,
     quality: PathQuality,
     initiated_locally: bool,
+    /// The server-name epoch this path's outbound TLS hop was opened under (see
+    /// [`Network::close_stale_server_name_paths`]). Ignored for inbound paths and non-TLS carriers.
+    server_name_epoch: u64,
+}
+
+impl PeerPath {
+    fn can_verify_tcp_listener(&self) -> bool {
+        matches!(self.iface.kind(), InterfaceKind::QuicOverUdp | InterfaceKind::Tcp)
+            && self.iface.remote_addr(&self.neighbor).is_some_and(is_tcp_verifier_address)
+    }
 }
 
 /// The set of currently-known transport paths to a single peer. Shared (`Arc`)
@@ -6422,35 +7534,60 @@ struct PeerPath {
 #[derive(Debug)]
 struct PathSet {
     paths: Vec<PeerPath>,
+    upgrade_epoch: u64,
+    last_verified_udp_endpoint: Option<SocketAddr>,
     /// Connection-quality ladder FAIL-BACK (R1a): when set-and-fresh, a direct-UDP path to this peer
-    /// is ranked BELOW direct-TCP, so `best()` sends over the reliable TCP door instead. Flagged when
+    /// is ranked BELOW direct-TCP, so `best()` sends over the reliable TCP listener instead. Flagged when
     /// delivery over the UDP path fails (the app's phantom-drop signal): an asymmetric mobile link
     /// keeps UDP *inbound* alive (so per-neighbour `last_seen` never prunes it) while UDP *outbound* is
     /// dead — the ladder must fall back to TCP without waiting for a liveness prune that never comes.
     /// Time-boxed so a UDP path that recovers (network change) climbs back to preferred. `None` =
     /// normal (UDP preferred, "QUIC on every hop unless blocked"). See connection-quality-ladder.md.
-    udp_demoted_until: Option<Instant>,
+    udp_demotion: Option<UdpDemotion>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UdpDemotion {
+    until: Instant,
+    /// A transport timeout defers new UDP upgrades while TCP is available.
+    defer_upgrade: bool,
 }
 
 impl PathSet {
     fn new() -> Self {
         Self {
             paths: Vec::new(),
-            udp_demoted_until: None,
+            upgrade_epoch: 0,
+            last_verified_udp_endpoint: None,
+            udp_demotion: None,
         }
     }
 
     /// Whether direct-UDP is currently demoted below direct-TCP for this peer (fail-back active).
     fn udp_demoted(&self, now: Instant) -> bool {
-        self.udp_demoted_until.is_some_and(|until| now < until)
+        self.udp_demotion.is_some_and(|demotion| now < demotion.until)
+    }
+
+    fn udp_upgrade_needed(&self) -> bool {
+        self.has_direct_transport(InterfaceKind::Tcp)
+            && !self.has_direct_transport(InterfaceKind::QuicOverUdp)
+    }
+
+    fn has_direct_transport(&self, transport: InterfaceKind) -> bool {
+        self.paths.iter()
+            .any(|path| path.quality == PathQuality::Direct && path.iface.kind() == transport)
     }
 
     /// Add a path, or refresh it if one over the same neighbour already exists.
     fn add(&mut self, path: PeerPath) {
+        let needed = self.udp_upgrade_needed();
         if let Some(existing) = self.paths.iter_mut().find(|p| p.neighbor == path.neighbor) {
             *existing = path;
         } else {
             self.paths.push(path);
+        }
+        if needed != self.udp_upgrade_needed() {
+            self.upgrade_epoch += 1;
         }
     }
 
@@ -6469,13 +7606,14 @@ impl PathSet {
     /// `local_addr < peer_addr`, so both endpoints pick the SAME physical
     /// connection (the one dialed by the smaller-addressed peer) and the
     /// redundant simultaneous-open connection is left to idle out. P2.
-    fn best_preferring(&self, prefer_locally_initiated: bool) -> Option<PeerPath> {
+    fn best_preferring(&self, prefer_locally_initiated: bool, skip: &[NeighborId]) -> Option<PeerPath> {
         let udp_demoted = self.udp_demoted(Instant::now());
         self.paths
             .iter()
+            .filter(|path| !skip.contains(&path.neighbor))
             .min_by(|a, b| {
-                effective_path_rank(a, udp_demoted)
-                    .cmp(&effective_path_rank(b, udp_demoted))
+                answering_first(a, b)
+                    .then_with(|| effective_path_rank(a, udp_demoted).cmp(&effective_path_rank(b, udp_demoted)))
                     .then_with(|| {
                         let a_match = a.initiated_locally == prefer_locally_initiated;
                         let b_match = b.initiated_locally == prefer_locally_initiated;
@@ -6484,6 +7622,25 @@ impl PathSet {
                     })
             })
             .cloned()
+    }
+
+    /// Every path with what `best_preferring` sorts it by, for the `media/path` trace.
+    fn describe(&self, now: Instant) -> String {
+        let udp_demoted = self.udp_demoted(now);
+        self.paths
+            .iter()
+            .map(|path| {
+                format!(
+                    "{:?}/{} silent={} rank={:?} local={}",
+                    path.iface.kind(),
+                    path.neighbor.0,
+                    path.iface.path_silent(&path.neighbor),
+                    effective_path_rank(path, udp_demoted),
+                    path.initiated_locally,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     /// All paths in the same order `best_preferring` would pick them, best first.
@@ -6502,12 +7659,21 @@ impl PathSet {
             .collect()
     }
 
+    /// The relayed paths, best first: their neighbour is the relay a service stream can be asked of
+    /// (docs/decisions/bulk-services-through-relay.md).
+    fn relay_candidates(&self, prefer_locally_initiated: bool) -> Vec<PeerPath> {
+        self.ranked_preferring(prefer_locally_initiated)
+            .into_iter()
+            .filter(|path| matches!(path.quality, PathQuality::Relay { .. }))
+            .collect()
+    }
+
     fn ranked_preferring(&self, prefer_locally_initiated: bool) -> Vec<PeerPath> {
         let udp_demoted = self.udp_demoted(Instant::now());
         let mut ranked: Vec<PeerPath> = self.paths.clone();
         ranked.sort_by(|a, b| {
-            effective_path_rank(a, udp_demoted)
-                .cmp(&effective_path_rank(b, udp_demoted))
+            answering_first(a, b)
+                .then_with(|| effective_path_rank(a, udp_demoted).cmp(&effective_path_rank(b, udp_demoted)))
                 .then_with(|| {
                     let a_match = a.initiated_locally == prefer_locally_initiated;
                     let b_match = b.initiated_locally == prefer_locally_initiated;
@@ -6522,7 +7688,11 @@ impl PathSet {
     /// Returns whether a path was actually removed.
     fn remove(&mut self, neighbor: &NeighborId) -> bool {
         let before = self.paths.len();
+        let needed = self.udp_upgrade_needed();
         self.paths.retain(|p| &p.neighbor != neighbor);
+        if needed != self.udp_upgrade_needed() {
+            self.upgrade_epoch += 1;
+        }
         self.paths.len() != before
     }
 }
@@ -6602,6 +7772,11 @@ fn same_slash24(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr) -> bool {
     a.octets()[..3] == b.octets()[..3]
 }
 
+fn is_tcp_verifier_address(addr: SocketAddr) -> bool {
+    let addr = unmap_ipv4_mapped(addr);
+    addr.is_ipv4() && is_enumerable_wan(&addr)
+}
+
 fn is_enumerable_wan(addr: &SocketAddr) -> bool {
     match addr.ip() {
         IpAddr::V4(v4) => {
@@ -6623,6 +7798,18 @@ fn is_enumerable_wan(addr: &SocketAddr) -> bool {
     }
 }
 
+/// True for a LOCAL (LAN-only) dial address: RFC1918 private, loopback, IPv6 loopback or unique-local
+/// (`fc00::/7`). The rendezvous beacon's local candidates are private; reflexive/forwarded endpoints
+/// are WAN. Address class separates them, so `dial_udp_direct` needs no extra parameter to choose the
+/// short per-candidate timeout. Public because it is the canonical local-class classifier other
+/// crates (omni-app) use to keep position-dependent addresses out of persisted state.
+pub fn is_local_dial_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00, // fc00::/7
+    }
+}
+
 /// Сколько адресов пира держим в книге. `dial` гоняет их параллельно (`race_connect`), но каждый
 /// следующий стартует через `DIAL_ATTEMPT_DELAY` и не больше `DIAL_CONCURRENCY` сразу — длина
 /// списка всё ещё стоит времени до соединения, а не только памяти.
@@ -6641,27 +7828,40 @@ const MAX_PEER_ADVERTISED_ADDRESSES: usize = 8;
 ///
 /// Every endpoint that failed to connect is added to `failures` as `"<endpoint> <error>"`.
 async fn race_connect(
-    candidates: &mut VecDeque<(InterfaceHandle, String)>,
+    candidates: &mut VecDeque<(InterfaceHandle, String, Option<Duration>)>,
     failures: &mut Vec<String>,
 ) -> Option<(InterfaceHandle, NeighborId)> {
     async fn attempt(
         id: usize,
         iface: InterfaceHandle,
         endpoint: String,
-    ) -> (usize, io::Result<NeighborId>) { (id, iface.connect_endpoint(&endpoint).await) }
+        limit: Option<Duration>,
+    ) -> (usize, io::Result<NeighborId>) {
+        let connect = iface.connect_endpoint(&endpoint);
+        let result = match limit {
+            Some(limit) => timeout(limit, connect).await.unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "local candidate timed out",
+                ))
+            }),
+            None => connect.await,
+        };
+        (id, result)
+    }
 
     let race_started = Instant::now();
     let total = candidates.len();
     let mut in_flight = FuturesUnordered::new();
     // The candidates behind `in_flight`, in start order — the futures own their copies.
-    let mut started: Vec<(usize, (InterfaceHandle, String))> = Vec::new();
+    let mut started: Vec<(usize, (InterfaceHandle, String, Option<Duration>))> = Vec::new();
     let mut next_id = 0usize;
     let mut start_next = |in_flight: &mut FuturesUnordered<_>,
-                          started: &mut Vec<(usize, (InterfaceHandle, String))>,
-                          candidates: &mut VecDeque<(InterfaceHandle, String)>| {
-        if let Some((iface, endpoint)) = candidates.pop_front() {
-            in_flight.push(attempt(next_id, Arc::clone(&iface), endpoint.clone()));
-            started.push((next_id, (iface, endpoint)));
+                          started: &mut Vec<(usize, (InterfaceHandle, String, Option<Duration>))>,
+                          candidates: &mut VecDeque<(InterfaceHandle, String, Option<Duration>)>| {
+        if let Some((iface, endpoint, limit)) = candidates.pop_front() {
+            in_flight.push(attempt(next_id, Arc::clone(&iface), endpoint.clone(), limit));
+            started.push((next_id, (iface, endpoint, limit)));
             next_id += 1;
         }
     };
@@ -6683,12 +7883,12 @@ async fn race_connect(
                     .iter()
                     .position(|(started_id, _)| *started_id == id)
                     .expect("every attempt in flight was recorded when started");
-                let (_, (iface, endpoint)) = started.remove(index);
+                let (_, (iface, endpoint, _)) = started.remove(index);
                 match result {
                     Ok(neighbor) => {
                         // Which endpoint won and how many had been started by then: the live
                         // evidence that a dead one ahead no longer holds the dial.
-                        crate::tcp_transport::tcp_trace(
+                        crate::tcp_trace::tcp_trace(
                             "dial/race",
                             &format!(
                                 "won={endpoint} started={} of {total} abandoned={} elapsed_ms={}",
@@ -6803,23 +8003,26 @@ impl Link {
             self.local,
             self.destination,
             payload.to_vec(),
-        ));
-        self.send_failover(&frame.encode_to_wire(), false).await
+        ))
+        .encode_to_wire();
+        crate::protocol::check_wire_frame_size(&frame)?;
+        self.send_failover(&frame, false).await
     }
 
     /// Send `bytes` over the best current path, failing over to the next-best
     /// (and dropping the dead path) when a send errors. `datagram` selects the
     /// unreliable plane. Errors only when no path succeeds — the silent-failover
     /// half of relay-first (PeerLink, mesh-peer-link-multipath.md). Because
-    /// `PathSet::add` dedups by neighbour, each failed `remove` strictly shrinks
-    /// the set, so the loop terminates.
+    /// Datagram size and capability errors skip the path for this send, leaving it
+    /// available for smaller datagrams or the tunnel's reliable frame fallback.
     async fn send_failover(&self, bytes: &[u8], datagram: bool) -> io::Result<()> {
         // Simultaneous-open tie-break: prefer the connection dialed by the smaller-
         // addressed peer, so both endpoints converge on one (P2). Cheap byte compare.
         let prefer_locally_initiated = self.local.as_bytes() < self.destination.as_bytes();
         let mut last_err: Option<io::Error> = None;
+        let mut skipped = Vec::new();
         loop {
-            let path = match self.paths.lock().best_preferring(prefer_locally_initiated) {
+            let path = match self.paths.lock().best_preferring(prefer_locally_initiated, &skipped) {
                 Some(path) => path,
                 None => {
                     return Err(last_err.unwrap_or_else(|| {
@@ -6828,6 +8031,22 @@ impl Link {
                 }
             };
             let result = if datagram {
+                let label = format!("{:?}/{}", path.iface.kind(), path.neighbor.0);
+                if let Some(switch) = crate::media_order::note_datagram_path(self.destination.as_bytes(), &label) {
+                    // Which of the peer's paths media goes on, and why that one: each path's
+                    // standing in the order `best_preferring` sorts by.
+                    let paths = self.paths.lock().describe(Instant::now());
+                    crate::tcp_trace::tcp_trace(
+                        "media/path",
+                        &format!(
+                            "dest={} from={} to={label} untraced_switches={} prefer_local={prefer_locally_initiated} skipped={} paths=[{paths}]",
+                            self.destination,
+                            if switch.from.is_empty() { "-" } else { switch.from.as_str() },
+                            switch.untraced,
+                            skipped.len(),
+                        ),
+                    );
+                }
                 path.iface.send_datagram(&path.neighbor, bytes).await
             } else {
                 path.iface.send_frame(&path.neighbor, bytes).await
@@ -6835,7 +8054,13 @@ impl Link {
             match result {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    self.paths.lock().remove(&path.neighbor);
+                    // A frame or datagram this path cannot take (too large, no datagram plane) says
+                    // nothing about the path: skip it for this send, keep it for the next.
+                    if matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) {
+                        skipped.push(path.neighbor);
+                    } else {
+                        self.paths.lock().remove(&path.neighbor);
+                    }
                     last_err = Some(err);
                 }
             }
@@ -6854,7 +8079,7 @@ impl Link {
 
     /// Send an unreliable datagram (realtime media). No retransmit / ordering;
     /// dropped under loss. Rides the QUIC DATAGRAM extension over the verified
-    /// connection — the carrier for opus/RTP.
+    /// connection — the transport for opus/RTP.
     pub async fn send_datagram(&self, payload: &[u8]) -> io::Result<()> {
         // Wrap media in the routing envelope so a relay can forward it toward `destination` and the
         // destination delivers it by source identity (R2). On a direct path the destination IS the
@@ -6867,6 +8092,42 @@ impl Link {
         }
         .encode();
         self.send_failover(&wire, true).await
+    }
+
+    /// Send one small datagram on the two best paths that take it (on one, if the peer has one).
+    /// For input that must not wait out one path's hole: a connection that goes silent or drops a
+    /// burst under the first copy does not stop the second (live 2026-12-19: one of a peer's two
+    /// connections lost a burst every ~20 s and the remote pointer froze). The receiver drops the
+    /// later copy (screen-control batches carry a counter). Not for media: two copies of a stream
+    /// double its rate. A failed send removes no path here: `send_failover` judges paths for the
+    /// call's own traffic.
+    pub async fn send_datagram_on_two_paths(&self, payload: &[u8]) -> io::Result<()> {
+        let wire = MediaDatagram {
+            from: self.local,
+            to: self.destination,
+            hop_limit: MEDIA_DATAGRAM_DEFAULT_HOP_LIMIT,
+            payload: payload.to_vec(),
+        }
+        .encode();
+        let prefer_locally_initiated = self.local.as_bytes() < self.destination.as_bytes();
+        let ranked = self.paths.lock().ranked_preferring(prefer_locally_initiated);
+        let mut sent = 0;
+        let mut last_err = None;
+        for path in ranked {
+            match path.iface.send_datagram(&path.neighbor, &wire).await {
+                Ok(()) => {
+                    sent += 1;
+                    if sent == 2 {
+                        break;
+                    }
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if sent > 0 {
+            return Ok(());
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no path to destination")))
     }
 
     /// Receive the next inbound datagram from destination. Blocks until one
@@ -6905,6 +8166,26 @@ impl Link {
         Err(last_err.unwrap_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "no bulk path to destination")
         }))
+    }
+
+    /// Open a [`BulkStream`] to the RELAY of a relayed path to the destination — the first hop of a
+    /// service stream through a relay; the caller writes the relay request on it
+    /// (docs/decisions/bulk-services-through-relay.md). Tried in path order; `Err` when no relayed
+    /// path offers one.
+    pub async fn open_relay_bulk_stream(&self) -> io::Result<BulkStream> {
+        let prefer_locally_initiated = self.local.as_bytes() < self.destination.as_bytes();
+        let candidates = self.paths.lock().relay_candidates(prefer_locally_initiated);
+        let mut last_err: Option<io::Error> = None;
+        for path in candidates {
+            if !path.iface.supports_bulk_streams() {
+                continue;
+            }
+            match path.iface.open_bulk_stream(&path.neighbor).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no relayed path to destination")))
     }
 }
 
@@ -7379,6 +8660,26 @@ mod tests {
         assert_eq!(net.durable_in_flight(), 0, "settled, uncounted");
     }
 
+    #[tokio::test]
+    async fn app_work_survives_a_notification_before_wait_and_a_full_inbox() {
+        let net = Network::new(fresh_signing(), vec![]);
+        let wait = || tokio::time::timeout(Duration::from_secs(1), net.wait_for_app_work());
+        net.notify_app_retry();
+        net.notify_app_retry();
+        wait().await.expect("retained permit");
+        assert!(tokio::time::timeout(Duration::from_millis(10), net.wait_for_app_work()).await.is_err());
+        let frame = DurableDataFrame {
+            to: net.local_address(), from: node(), feed_id: [4; 16], seq: 1, msg_id: 1,
+            ttl_secs: 600, sent_at_unix_secs: unix_now_secs(), ciphertext: vec![], signature: vec![],
+        };
+        net.handle_durable_data(frame);
+        wait().await.expect("incoming durable frame");
+        let (_, slot) = net.try_recv_durable_in_flight().unwrap();
+        net.durable_in_flight.store(DURABLE_IN_FLIGHT_MAX, std::sync::atomic::Ordering::Relaxed);
+        drop(slot);
+        wait().await.expect("room for queued work");
+    }
+
     /// Blind audit 2026-11-11, L2: a handled mark outlived its frame and was swept only by an export
     /// that ran when the store changed. Only frames still held are marked.
     #[test]
@@ -7430,7 +8731,7 @@ mod tests {
         assert!(net.needs_durable_frame(&frame(me, alice)), "our own");
     }
 
-    /// A 1:1 frame is offered to its addressee, to a node forwarding our traffic, or to a carrier the
+    /// A 1:1 frame is offered to its addressee, to a node forwarding our traffic, or to a transport the
     /// app trusts — not to every verified neighbour, once the app has named its carriers (owner's
     /// decision 2026-11-11, blind audit E7). Before it has, as before: every neighbour.
     #[test]
@@ -7592,6 +8893,124 @@ mod tests {
 
     /// A restart hands the app only the group frames it has not handled; the handled ones stay held,
     /// so the other members can still get them and nobody re-offers them to us.
+    /// Live 2026-12-21: a node's frames for others filled its quota here, its older frames to us
+    /// went first to make room for one another, their "handled" marks found no frame, and the same
+    /// 328 frames came to the app again after every restart.
+    #[test]
+    fn frames_to_us_outlast_a_quota_full_of_frames_we_only_carry_and_are_not_replayed_after_a_restart() {
+        let signing = fresh_signing();
+        let net = Network::new(signing.clone(), vec![]);
+        let me = net.local_address();
+        let sender = node();
+        let someone_else = node();
+        let now = unix_now_secs();
+        let carried = |seq: u64| DurableDataFrame {
+            to: someone_else,
+            from: sender,
+            feed_id: [1u8; 16],
+            seq,
+            msg_id: seq,
+            ttl_secs: 7 * 24 * 3600,
+            sent_at_unix_secs: now,
+            ciphertext: vec![1],
+            signature: vec![],
+        };
+        // Ours were sent days ago: older than everything the sender's quota holds.
+        let to_us = |seq: u64| DurableDataFrame {
+            to: me,
+            from: sender,
+            feed_id: [2u8; 16],
+            seq,
+            msg_id: seq,
+            ttl_secs: 7 * 24 * 3600,
+            sent_at_unix_secs: now - 3 * 24 * 3600,
+            ciphertext: vec![2],
+            signature: vec![],
+        };
+        for seq in 1..=MAX_DURABLE_FRAMES_PER_SOURCE as u64 {
+            net.handle_durable_data(carried(seq));
+        }
+        let ours = 300u64;
+        for seq in 3..3 + ours {
+            net.handle_durable_data(to_us(seq));
+        }
+        // The app handles them after they have all come in.
+        let got: Vec<DurableDataFrame> = std::iter::from_fn(|| net.try_recv_durable()).collect();
+        assert_eq!(got.len() as u64, ours);
+        for frame in &got {
+            net.note_durable_handled(frame.feed_id, frame.seq);
+        }
+
+        let exported = net.export_durable();
+        let marks: Vec<(FeedId, u64)> = exported
+            .iter()
+            .filter(|f| net.durable_frame_handled(&f.feed_id, f.seq))
+            .map(|f| (f.feed_id, f.seq))
+            .collect();
+        assert_eq!(marks.len() as u64, ours, "every frame to us keeps its mark");
+
+        let restarted = Network::new(signing, vec![]);
+        restarted.restore_durable_handled(marks);
+        restarted.import_durable(exported);
+        for seq in 3..3 + ours {
+            restarted.handle_durable_data(to_us(seq));
+        }
+        assert!(restarted.try_recv_durable().is_none(), "none handed to the app again");
+    }
+
+    /// More handled frames than a sender's quota: the oldest leave the store, and after a restart the
+    /// holder's offer of them is not handed to the app again.
+    #[test]
+    fn handled_frames_the_store_let_go_are_not_replayed_after_a_restart() {
+        let signing = fresh_signing();
+        let net = Network::new(signing.clone(), vec![]);
+        let (me, sender, now) = (net.local_address(), node(), unix_now_secs());
+        let to_us = |seq: u64, sent: u64| DurableDataFrame {
+            to: me,
+            from: sender,
+            feed_id: [2u8; 16],
+            seq,
+            msg_id: seq,
+            ttl_secs: 3600,
+            sent_at_unix_secs: sent,
+            ciphertext: vec![2],
+            signature: vec![],
+        };
+        let sent = MAX_DURABLE_FRAMES_PER_SOURCE as u64 + 95;
+        for seq in 1..=sent {
+            net.handle_durable_data(to_us(seq, now));
+            let frame = net.try_recv_durable().expect("handed to the app");
+            net.note_durable_frame_handled(&frame);
+        }
+        let (exported, done) = (net.export_durable(), net.export_durable_done());
+        assert_eq!((exported.len(), done.len()), (MAX_DURABLE_FRAMES_PER_SOURCE, 95));
+
+        let restarted = Network::new(signing, vec![]);
+        restarted.restore_durable_done(done);
+        restarted.import_durable(exported);
+        for seq in 1..=sent {
+            restarted.handle_durable_data(to_us(seq, now));
+        }
+        assert!(restarted.try_recv_durable().is_none(), "none handed to the app again");
+        assert_eq!(restarted.durable_reconcile.lock().state().high_water(&[2u8; 16]), sent, "the holder may drop them");
+        assert_eq!(restarted.export_durable_done().len(), 95, "remembered over the next restart too");
+
+        // The frames that came from the disk are pushed out by newer ones: still remembered.
+        for seq in sent + 1..=sent + MAX_DURABLE_FRAMES_PER_SOURCE as u64 {
+            restarted.handle_durable_data(to_us(seq, now));
+            let frame = restarted.try_recv_durable().expect("a new one is handed to the app");
+            restarted.note_durable_frame_handled(&frame);
+        }
+        let third = Network::new(fresh_signing(), vec![]);
+        third.restore_durable_done(restarted.export_durable_done());
+        let seen = third.durable_reconcile.lock().state().high_water(&[2u8; 16]);
+        assert_eq!(seen, sent, "every one of the first two runs");
+
+        // Remembered no longer than the frame lives.
+        restarted.restore_durable_done([([3u8; 16], 1, now - 1)]);
+        assert!(!restarted.durable_reconcile.lock().contains(&[3u8; 16], 1));
+    }
+
     #[test]
     fn a_restart_does_not_replay_group_frames_the_app_has_handled() {
         let signing = fresh_signing();
@@ -7816,6 +9235,41 @@ mod tests {
         assert!(store.insert(mk(node(), 7, 10), t0, 1_000, 100, 2, false));
     }
 
+    /// Eviction follows arrival/expiry order, not an `Instant` shortened by the unix clock ticking
+    /// between a frame's send and its insertion. All frames here share one `sent_at`; a later one is
+    /// inserted after the second ticked, which used to make it look oldest and evict it out of turn.
+    /// The earliest arrival goes instead.
+    #[test]
+    fn store_evicts_the_earliest_arrival_when_a_later_frame_sees_a_later_second() {
+        let mut store = DurableStore::new();
+        let now = Instant::now();
+        let source = node();
+        let mk = |seq: u64| DurableDataFrame {
+            to: node(),
+            from: source,
+            feed_id: [3u8; 16],
+            seq,
+            msg_id: seq,
+            ttl_secs: 600,
+            sent_at_unix_secs: 1_000,
+            ciphertext: vec![],
+            signature: vec![],
+        };
+
+        assert!(store.insert(mk(1), now, 1_000, 100, 2, true), "the first frame");
+        assert!(
+            store.insert(mk(2), now, 1_001, 100, 2, true),
+            "a later frame inserted after the second ticked"
+        );
+        assert!(store.insert(mk(3), now, 1_001, 100, 2, true), "the quota makes room");
+
+        assert!(!store.contains(&([3u8; 16], 1)), "the earliest arrival is evicted");
+        assert!(
+            store.contains(&([3u8; 16], 2)) && store.contains(&([3u8; 16], 3)),
+            "the frame that only looked older to a skewed clock stays"
+        );
+    }
+
     /// A frame this node needs is never refused for a full budget: it goes in, the source's oldest
     /// frame goes out. Refused, it vanished while `send_durable` said Ok — a node whose quota had
     /// filled with week-long holds for unreachable devices reached its groups not at all, and a
@@ -7988,7 +9442,7 @@ mod tests {
 
     /// Mutual-challenge robustness on an asymmetric-lossy carrier (the live mobile flow-throttle
     /// failure): the handshake's THIRD message — the dialer's answer to the responder's
-    /// challenge-back — is a single frame, and when the carrier eats it the responder used to stay
+    /// challenge-back — is a single frame, and when the transport eats it the responder used to stay
     /// "handshaking" forever: never a verified neighbour, every live Data frame from the (already
     /// verified-on-its-side) dialer buffered/dropped, node-ctx never formed, only durable frames
     /// crossing. The responder must RESEND the challenge-back (same nonce, like the dialer half
@@ -8019,7 +9473,7 @@ mod tests {
         a.start();
         b.start();
 
-        // The carrier eats A's FIRST ChallengeResponse toward B — B's challenge-back
+        // The transport eats A's FIRST ChallengeResponse toward B — B's challenge-back
         // goes unanswered once (the throttle clamping right after the dial's packets).
         fabric.drop_next_challenge_responses(a_addr, b_addr, 1);
 
@@ -8392,6 +9846,7 @@ mod tests {
             iface: fabric.interface(addr.parse().unwrap(), NatModel::Public) as InterfaceHandle,
             quality,
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
         set.add(mk("10.0.0.1:1", PathQuality::Relay { hops: 2 }));
@@ -8416,6 +9871,7 @@ mod tests {
             iface: fabric.interface(addr.parse().unwrap(), NatModel::Public) as InterfaceHandle,
             quality,
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
         set.add(mk("10.0.0.1:1", PathQuality::Relay { hops: 1 }));
@@ -8429,8 +9885,8 @@ mod tests {
 
     #[test]
     fn path_set_prefers_udp_relay_over_tcp_relay_then_direct() {
-        // Connection-quality ladder: carrier ranks within relays — a UDP relay (rung 1) beats the
-        // TCP-relay base (rung 0); direct (rung 2) beats both. Carrier comes from the iface kind.
+        // Connection-quality ladder: transport ranks within relays — a UDP relay (rung 1) beats the
+        // TCP-relay base (rung 0); direct (rung 2) beats both. transport comes from the iface kind.
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let path = |addr: &str, quality: PathQuality, kind: InterfaceKind| PeerPath {
@@ -8439,62 +9895,63 @@ mod tests {
                 as InterfaceHandle,
             quality,
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
-        // Rung 0 base: a 1-hop relay over the TCP carrier — the only path so far.
-        set.add(path("10.0.0.1:1", PathQuality::Relay { hops: 1 }, InterfaceKind::QuicOverTcp));
+        // Rung 0 base: a 1-hop relay over the TCP transport — the only path so far.
+        set.add(path("10.0.0.1:1", PathQuality::Relay { hops: 1 }, InterfaceKind::Tcp));
         assert_eq!(set.best().unwrap().neighbor.0, "10.0.0.1:1");
-        // Rung 1: an equal-hop relay over UDP must win (UDP carrier beats the TCP-relay base).
+        // Rung 1: an equal-hop relay over UDP must win (UDP transport beats the TCP-relay base).
         set.add(path("10.0.0.2:1", PathQuality::Relay { hops: 1 }, InterfaceKind::QuicOverUdp));
         assert_eq!(
             set.best().unwrap().neighbor.0,
             "10.0.0.2:1",
             "UDP relay (rung 1) beats the equal-hop TCP relay (rung 0)"
         );
-        // Carrier dominates within relays: even a 5-hop UDP relay outranks the 1-hop TCP one — but
+        // transport dominates within relays: even a 5-hop UDP relay outranks the 1-hop TCP one — but
         // among UDP relays fewer hops still wins, so the 1-hop UDP stays best.
         set.add(path("10.0.0.3:1", PathQuality::Relay { hops: 5 }, InterfaceKind::QuicOverUdp));
         assert_eq!(set.best().unwrap().neighbor.0, "10.0.0.2:1");
-        // Rung 2: direct beats every relay regardless of carrier.
+        // Rung 2: direct beats every relay regardless of transport.
         set.add(path("10.0.0.4:1", PathQuality::Direct, InterfaceKind::QuicOverUdp));
         assert_eq!(set.best().unwrap().quality, PathQuality::Direct);
     }
 
-    /// R1a #3: carrier is an axis independent of topology, and QUIC wins on EVERY hop — including a
+    /// R1a #3: transport is an axis independent of topology, and QUIC wins on EVERY hop — including a
     /// DIRECT one, which the old flat `Direct => 0` rank ignored. Pure order check, no interfaces.
     #[test]
     fn path_rank_prefers_quic_on_every_hop_including_direct() {
-        use InterfaceKind::{QuicOverTcp, QuicOverUdp};
+        use InterfaceKind::{QuicOverUdp, Tcp};
         let direct_udp = path_rank_parts(PathQuality::Direct, QuicOverUdp);
-        let direct_tcp = path_rank_parts(PathQuality::Direct, QuicOverTcp);
+        let direct_tcp = path_rank_parts(PathQuality::Direct, Tcp);
         let relay_udp_1 = path_rank_parts(PathQuality::Relay { hops: 1 }, QuicOverUdp);
         let relay_udp_5 = path_rank_parts(PathQuality::Relay { hops: 5 }, QuicOverUdp);
-        let relay_tcp_1 = path_rank_parts(PathQuality::Relay { hops: 1 }, QuicOverTcp);
+        let relay_tcp_1 = path_rank_parts(PathQuality::Relay { hops: 1 }, Tcp);
 
         // The fix: QUIC beats TCP on a direct hop (used to tie at 0).
         assert!(direct_udp < direct_tcp);
-        // Preserved: a direct hop beats borrowing a relay, whatever the carrier — so Direct-TCP must
+        // Preserved: a direct hop beats borrowing a relay, whatever the transport — so Direct-TCP must
         // stay strictly below Relay-UDP{1hop}, the exact collision a flat u16 could not express.
         assert!(direct_tcp < relay_udp_1);
-        // Preserved: among relays the carrier dominates the hop count, and fewer hops break the tie.
+        // Preserved: among relays the transport dominates the hop count, and fewer hops break the tie.
         assert!(relay_udp_5 < relay_tcp_1);
         assert!(relay_udp_1 < relay_udp_5);
     }
 
     #[test]
     fn udp_demotion_fails_back_to_direct_tcp() {
-        use InterfaceKind::{QuicOverTcp, QuicOverUdp};
+        use InterfaceKind::{QuicOverUdp, Tcp};
         // Healthy (not demoted): direct-UDP is preferred over direct-TCP (unchanged behaviour).
         let udp_ok = effective_path_rank_parts(PathQuality::Direct, QuicOverUdp, false);
-        let tcp = effective_path_rank_parts(PathQuality::Direct, QuicOverTcp, false);
+        let tcp = effective_path_rank_parts(PathQuality::Direct, Tcp, false);
         assert!(udp_ok < tcp, "healthy: QUIC/UDP still wins on a direct hop");
         assert_eq!(udp_ok, path_rank_parts(PathQuality::Direct, QuicOverUdp), "no demotion = identical");
 
-        // Demoted: direct-UDP falls BELOW direct-TCP so best() sends over the reliable door.
+        // Demoted: direct-UDP falls BELOW direct-TCP so best() sends over the reliable TCP listener.
         let udp_demoted = effective_path_rank_parts(PathQuality::Direct, QuicOverUdp, true);
-        assert!(tcp < udp_demoted, "demoted: direct-TCP door now beats the phantom UDP path");
+        assert!(tcp < udp_demoted, "demoted: direct-TCP listener now beats the phantom UDP path");
         // Demotion touches ONLY direct-UDP — direct-TCP and relay paths keep their normal rank.
-        assert_eq!(tcp, effective_path_rank_parts(PathQuality::Direct, QuicOverTcp, true));
+        assert_eq!(tcp, effective_path_rank_parts(PathQuality::Direct, Tcp, true));
         assert_eq!(
             effective_path_rank_parts(PathQuality::Relay { hops: 1 }, QuicOverUdp, true),
             path_rank_parts(PathQuality::Relay { hops: 1 }, QuicOverUdp),
@@ -8502,12 +9959,128 @@ mod tests {
         );
     }
 
-    /// Carrier-awareness must compose with the simultaneous-open convergence tie-break, not replace
-    /// it. Two direct paths of DIFFERENT carriers no longer tie, so both ends pick the globally
-    /// preferred QUIC one (same physical connection); two of the SAME carrier still tie and fall to
+    /// Accepting an inbound `Tcp` hop demotes the peer's UDP only when it has no DIRECT UDP path at
+    /// that moment: a relay accepting a client's rung-0 TCP link has none, but a peer already reachable
+    /// over direct UDP must not be pinned to TCP.
+    #[test]
+    fn an_inbound_tcp_hop_demotes_udp_only_without_a_direct_udp_path() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let udp = fabric.interface_with_kind(
+            "10.0.0.2:1".parse().unwrap(),
+            NatModel::Public,
+            InterfaceKind::QuicOverUdp,
+        );
+        let net = Network::new(fresh_signing(), vec![udp.clone() as InterfaceHandle]);
+        let peer = node();
+
+        assert!(net.should_demote_udp_for_tcp_hop(&peer), "no UDP path at all → demote");
+        // A RELAYED UDP path is not the peer's own direct UDP: still demote.
+        net.register_path(
+            peer,
+            NeighborId("10.0.0.3:1".into()),
+            udp.clone() as InterfaceHandle,
+            PathQuality::Relay { hops: 1 },
+            false,
+        );
+        assert!(
+            net.should_demote_udp_for_tcp_hop(&peer),
+            "a relayed UDP path is not a direct UDP path → still demote"
+        );
+        // A DIRECT UDP path means UDP is up: do not demote.
+        net.register_path(
+            peer,
+            NeighborId("10.0.0.4:1".into()),
+            udp as InterfaceHandle,
+            PathQuality::Direct,
+            false,
+        );
+        assert!(
+            !net.should_demote_udp_for_tcp_hop(&peer),
+            "a direct UDP path means the peer is reachable over UDP → no demotion"
+        );
+    }
+
+    /// A direct UDP path that comes up after a TCP fail-back demotion clears it, so the peer climbs
+    /// back onto UDP instead of staying pinned to TCP for the whole window.
+    #[test]
+    fn registering_a_direct_udp_path_clears_the_udp_demotion() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let udp = fabric.interface_with_kind(
+            "10.0.0.2:1".parse().unwrap(),
+            NatModel::Public,
+            InterfaceKind::QuicOverUdp,
+        );
+        let net = Network::new(fresh_signing(), vec![udp.clone() as InterfaceHandle]);
+        let peer = node();
+        net.register_path(
+            peer,
+            NeighborId("10.0.0.5:1".into()),
+            udp.clone() as InterfaceHandle,
+            PathQuality::Relay { hops: 1 },
+            false,
+        );
+        assert!(net.demote_udp_direct(&peer), "the peer had a path set to demote");
+        let set = net
+            .peer_paths
+            .lock()
+            .get(&peer)
+            .cloned()
+            .expect("the peer's path set");
+        assert!(set.lock().udp_demoted(Instant::now()), "demoted before the direct UDP path");
+
+        net.register_path(
+            peer,
+            NeighborId("10.0.0.6:1".into()),
+            udp as InterfaceHandle,
+            PathQuality::Direct,
+            false,
+        );
+        assert!(
+            !set.lock().udp_demoted(Instant::now()),
+            "a direct UDP path clears the demotion"
+        );
+    }
+
+    #[test]
+    fn a_new_udp_hint_restarts_the_upgrade_until_inbound_quic_registers() {
+        use crate::sim::{NatModel, SimFabric};
+        use std::net::Ipv4Addr;
+        let fabric = SimFabric::new();
+        let tcp = fabric.interface_with_kind(
+            (Ipv4Addr::LOCALHOST, 1).into(), NatModel::Public, InterfaceKind::Tcp,
+        );
+        let udp = fabric.interface_with_kind(
+            (Ipv4Addr::LOCALHOST, 2).into(), NatModel::Public, InterfaceKind::QuicOverUdp,
+        );
+        let net = Network::new(fresh_signing(), vec![]);
+        let peer = node();
+        net.register_path(peer, NeighborId("tcp".into()), tcp, PathQuality::Direct, true);
+        let before = net.udp_upgrade_key(&peer).unwrap();
+        let (requests, mut receive) = mpsc::unbounded_channel();
+        net.observe_direct_paths(requests);
+
+        let endpoint = (Ipv4Addr::LOCALHOST, 3).into();
+        net.remember_udp_dial_hints(peer, vec![endpoint]);
+        let (notified, _, key) = receive.try_recv().expect("new address schedules an upgrade");
+        assert_eq!(notified, peer);
+        assert_ne!(key, before);
+        assert_eq!(net.udp_upgrade_key(&peer), Some(key));
+        net.remember_udp_dial_hints(peer, vec![endpoint]);
+        assert_eq!(net.udp_upgrade_key(&peer), Some(key));
+        assert!(matches!(receive.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        net.register_path(peer, NeighborId("quic".into()), udp, PathQuality::Direct, false);
+        assert_eq!(net.udp_upgrade_key(&peer), None);
+    }
+
+    /// transport-awareness must compose with the simultaneous-open convergence tie-break, not replace
+    /// it. Two direct paths of DIFFERENT transports no longer tie, so both ends pick the globally
+    /// preferred QUIC one (same physical connection); two of the SAME transport still tie and fall to
     /// `initiated_locally`, exactly as before.
     #[test]
-    fn carrier_preference_and_simultaneous_open_tiebreak_both_converge() {
+    fn transport_preference_and_simultaneous_open_tiebreak_both_converge() {
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let path = |addr: &str, kind: InterfaceKind, initiated_locally: bool| PeerPath {
@@ -8516,30 +10089,31 @@ mod tests {
                 as InterfaceHandle,
             quality: PathQuality::Direct,
             initiated_locally,
+            server_name_epoch: 0,
         };
 
-        // Different carriers: one end dialed TCP-direct, the peer's link is UDP.
+        // Different transports: one end dialed TCP-direct, the peer's link is UDP.
         let mut mixed = PathSet::new();
         mixed.add(path("10.0.0.2:1", InterfaceKind::QuicOverUdp, false));
-        mixed.add(path("10.0.0.1:1", InterfaceKind::QuicOverTcp, true));
+        mixed.add(path("10.0.0.1:1", InterfaceKind::Tcp, true));
         // BOTH ends (prefer-true and prefer-false) pick UDP → the same physical connection, so the
-        // carrier preference converges them even though their `initiated_locally` sides differ.
+        // transport preference converges them even though their `initiated_locally` sides differ.
         assert_eq!(
-            mixed.best_preferring(true).unwrap().iface.kind(),
+            mixed.best_preferring(true, &[]).unwrap().iface.kind(),
             InterfaceKind::QuicOverUdp
         );
         assert_eq!(
-            mixed.best_preferring(false).unwrap().iface.kind(),
+            mixed.best_preferring(false, &[]).unwrap().iface.kind(),
             InterfaceKind::QuicOverUdp
         );
 
-        // Same carrier: the carrier no longer discriminates, so convergence falls back to the
+        // Same transport: the transport no longer discriminates, so convergence falls back to the
         // initiation-side tie-break (unchanged from before the fix).
         let mut same = PathSet::new();
         same.add(path("10.0.0.3:1", InterfaceKind::QuicOverUdp, true));
         same.add(path("10.0.0.4:1", InterfaceKind::QuicOverUdp, false));
-        assert!(same.best_preferring(true).unwrap().initiated_locally);
-        assert!(!same.best_preferring(false).unwrap().initiated_locally);
+        assert!(same.best_preferring(true, &[]).unwrap().initiated_locally);
+        assert!(!same.best_preferring(false, &[]).unwrap().initiated_locally);
     }
 
     #[test]
@@ -8551,6 +10125,7 @@ mod tests {
             iface: fabric.interface(addr.parse().unwrap(), NatModel::Public) as InterfaceHandle,
             quality: PathQuality::Direct,
             initiated_locally,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
         set.add(mk("10.0.0.1:1", true)); // the connection we dialed
@@ -8558,8 +10133,8 @@ mod tests {
 
         // Smaller-addressed endpoint prefers its own dial; the larger prefers the
         // peer's dial → both converge on the SAME physical connection.
-        assert!(set.best_preferring(true).unwrap().initiated_locally);
-        assert!(!set.best_preferring(false).unwrap().initiated_locally);
+        assert!(set.best_preferring(true, &[]).unwrap().initiated_locally);
+        assert!(!set.best_preferring(false, &[]).unwrap().initiated_locally);
 
         // Quality still dominates: a direct path beats a relay regardless of side.
         set.add(PeerPath {
@@ -8567,9 +10142,10 @@ mod tests {
             iface: fabric.interface("10.0.0.3:1".parse().unwrap(), NatModel::Public) as InterfaceHandle,
             quality: PathQuality::Relay { hops: 1 },
             initiated_locally: false,
+            server_name_epoch: 0,
         });
         assert_eq!(
-            set.best_preferring(false).unwrap().quality,
+            set.best_preferring(false, &[]).unwrap().quality,
             PathQuality::Direct
         );
     }
@@ -8583,6 +10159,7 @@ mod tests {
             iface: fabric.interface(addr.parse().unwrap(), NatModel::Public) as InterfaceHandle,
             quality,
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
         set.add(mk("10.0.0.1:1", PathQuality::Direct));
@@ -8593,6 +10170,141 @@ mod tests {
         // Removing an unknown neighbour is a no-op.
         assert!(!set.remove(&NeighborId("nope:0".into())));
         assert_eq!(set.paths.len(), 1);
+    }
+
+    /// A stub whose connection silence the test switches — the one fact path choice reads from it.
+    #[derive(Debug)]
+    struct SilenceInterface {
+        id: crate::interface::InterfaceId,
+        silent: std::sync::atomic::AtomicBool,
+        heard: parking_lot::Mutex<Option<Instant>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Interface for SilenceInterface {
+        fn id(&self) -> crate::interface::InterfaceId {
+            self.id.clone()
+        }
+        fn kind(&self) -> crate::interface::InterfaceKind {
+            crate::interface::InterfaceKind::QuicOverUdp
+        }
+        fn mtu(&self) -> usize {
+            1200
+        }
+        fn bandwidth_estimate(&self) -> u64 {
+            1
+        }
+        fn latency_estimate(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+        fn reliable(&self) -> bool {
+            true
+        }
+        fn broadcast_capable(&self) -> bool {
+            false
+        }
+        async fn send_frame(&self, _n: &NeighborId, _f: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        async fn recv_frame(&self) -> io::Result<(NeighborId, Vec<u8>)> {
+            std::future::pending().await
+        }
+        async fn broadcast_frame(&self, _f: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn path_silent(&self, _neighbor: &NeighborId) -> bool {
+            self.silent.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn path_last_heard(&self, _neighbor: &NeighborId) -> Option<Instant> {
+            *self.heard.lock()
+        }
+    }
+
+    /// The call's «path down / up» (docs/decisions/media-on-a-flaky-path.md): down only when every
+    /// path is silent; up with the first packet heard, before the path-choice hysteresis ends.
+    #[test]
+    fn a_peer_is_down_only_when_every_path_is_silent_and_up_with_the_first_answer() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let iface = |name: &str| {
+            Arc::new(SilenceInterface {
+                id: crate::interface::InterfaceId(name.into()),
+                silent: false.into(),
+                heard: parking_lot::Mutex::new(None),
+            })
+        };
+        let (direct, relay) = (iface("direct"), iface("relay"));
+        let path = |iface: &Arc<SilenceInterface>, neighbor: &str, quality| PeerPath {
+            neighbor: NeighborId(neighbor.into()),
+            iface: Arc::clone(iface) as InterfaceHandle,
+            quality,
+            initiated_locally: true,
+            server_name_epoch: 0,
+        };
+        let now = Instant::now();
+        let mut set = PathSet::new();
+        assert_eq!(set.answering(now), None, "no path, no answer either way");
+
+        set.add(path(&direct, "203.0.113.1:1", PathQuality::Direct));
+        set.add(path(&relay, "203.0.113.2:1", PathQuality::Relay { hops: 1 }));
+        assert_eq!(set.answering(now), Some(true));
+
+        let long_ago = now - Duration::from_secs(2);
+        direct.silent.store(true, Relaxed);
+        *direct.heard.lock() = Some(long_ago);
+        assert_eq!(set.answering(now), Some(true), "one path still answers");
+
+        relay.silent.store(true, Relaxed);
+        *relay.heard.lock() = Some(long_ago);
+        assert_eq!(set.answering(now), Some(false), "every path silent, nothing heard lately");
+
+        *direct.heard.lock() = Some(now);
+        assert_eq!(
+            set.answering(now),
+            Some(true),
+            "heard just now: up, though path choice still counts it silent"
+        );
+    }
+
+    /// Live 2026-12-14: the direct path went silent for seconds while the relay delivered, and media
+    /// kept going into the direct one until its idle timeout. A silent path yields to an answering
+    /// relay, stays in the set, and takes its place back with the first packet that comes in.
+    #[test]
+    fn a_silent_direct_path_yields_to_an_answering_relay_until_it_answers_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let direct = Arc::new(SilenceInterface {
+            id: crate::interface::InterfaceId("direct".into()),
+            silent: false.into(),
+            heard: parking_lot::Mutex::new(None),
+        });
+        let relay = Arc::new(SilenceInterface {
+            id: crate::interface::InterfaceId("relay".into()),
+            silent: false.into(),
+            heard: parking_lot::Mutex::new(None),
+        });
+        let path = |iface: &Arc<SilenceInterface>, neighbor: &str, quality| PeerPath {
+            neighbor: NeighborId(neighbor.into()),
+            iface: Arc::clone(iface) as InterfaceHandle,
+            quality,
+            initiated_locally: true,
+            server_name_epoch: 0,
+        };
+        let mut set = PathSet::new();
+        set.add(path(&direct, "203.0.113.1:1", PathQuality::Direct));
+        set.add(path(&relay, "203.0.113.2:1", PathQuality::Relay { hops: 1 }));
+        let best = |set: &PathSet| set.best_preferring(true, &[]).unwrap().neighbor.0;
+
+        assert_eq!(best(&set), "203.0.113.1:1", "an answering direct path wins");
+        direct.silent.store(true, Relaxed);
+        assert_eq!(best(&set), "203.0.113.2:1", "a silent one yields to the relay");
+        assert_eq!(set.paths.len(), 2, "it is not removed: its connection may come back");
+        assert_eq!(set.ranked_preferring(true)[0].neighbor.0, "203.0.113.2:1");
+
+        relay.silent.store(true, Relaxed);
+        assert_eq!(best(&set), "203.0.113.1:1", "all silent: the plain ranking decides");
+
+        relay.silent.store(false, Relaxed);
+        direct.silent.store(false, Relaxed);
+        assert_eq!(best(&set), "203.0.113.1:1", "answering again, the direct path is back");
     }
 
     /// Интерфейс, который умеет отвечать на два необязательных вопроса: адрес соединения и
@@ -8777,6 +10489,307 @@ mod tests {
         assert!(!error.to_string().contains("announce"), "{error}");
     }
 
+    /// A direct QUIC mock whose `connect_endpoint` is scripted by the endpoint string: an endpoint
+    /// containing `live` connects at once, one containing `slow` or the WAN documentation address
+    /// `203.0.113.7` connects after 5 s, anything else after 30 s. Only a per-attempt timeout can cut
+    /// the slow/dead attempts; a real LAN handshake is sub-second, so these delays stand for an
+    /// unreachable foreign-network address.
+    #[derive(Debug)]
+    struct ScriptedConnectInterface {
+        id: crate::interface::InterfaceId,
+        kind: InterfaceKind,
+    }
+
+    #[async_trait::async_trait]
+    impl Interface for ScriptedConnectInterface {
+        fn id(&self) -> crate::interface::InterfaceId {
+            self.id.clone()
+        }
+        fn kind(&self) -> crate::interface::InterfaceKind {
+            self.kind
+        }
+        fn mtu(&self) -> usize {
+            1200
+        }
+        fn bandwidth_estimate(&self) -> u64 {
+            1
+        }
+        fn latency_estimate(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+        fn reliable(&self) -> bool {
+            true
+        }
+        fn broadcast_capable(&self) -> bool {
+            false
+        }
+        async fn connect_endpoint(&self, endpoint: &str) -> io::Result<NeighborId> {
+            if endpoint.contains("live") {
+                return Ok(NeighborId(endpoint.to_string()));
+            }
+            let delay = if endpoint.contains("slow") || endpoint.contains("203.0.113.7") {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(30)
+            };
+            tokio::time::sleep(delay).await;
+            Ok(NeighborId(endpoint.to_string()))
+        }
+        async fn send_frame(&self, _n: &NeighborId, _f: &[u8]) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "path down"))
+        }
+        async fn recv_frame(&self) -> io::Result<(NeighborId, Vec<u8>)> {
+            std::future::pending().await
+        }
+        async fn broadcast_frame(&self, _f: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        async fn send_datagram(&self, _n: &NeighborId, _p: &[u8]) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "path down"))
+        }
+    }
+
+    fn scripted_interface() -> InterfaceHandle {
+        Arc::new(ScriptedConnectInterface {
+            id: crate::interface::InterfaceId("scripted".into()),
+            kind: InterfaceKind::QuicOverUdp,
+        }) as InterfaceHandle
+    }
+
+    fn scripted_tcp_interface() -> InterfaceHandle {
+        Arc::new(ScriptedConnectInterface {
+            id: crate::interface::InterfaceId("scripted-tcp".into()),
+            kind: InterfaceKind::Tcp,
+        }) as InterfaceHandle
+    }
+
+    /// The local candidate is placed FIRST so it is actually started and in flight: a working public
+    /// candidate started one `DIAL_ATTEMPT_DELAY` later must win without waiting for the dead local
+    /// one (which would hold the leg for ~10 s without its short bound).
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_local_candidate_does_not_delay_a_working_public_one() {
+        let iface = scripted_interface();
+        let mut candidates: VecDeque<(InterfaceHandle, String, Option<Duration>)> = VecDeque::from([
+            (
+                Arc::clone(&iface),
+                "10.0.0.9:51820 dead-private".to_string(),
+                Some(LOCAL_DIAL_TIMEOUT),
+            ),
+            (
+                Arc::clone(&iface),
+                "203.0.113.7:51820 live-public".to_string(),
+                None,
+            ),
+        ]);
+        let mut failures = Vec::new();
+        let start = tokio::time::Instant::now();
+
+        let won = race_connect(&mut candidates, &mut failures).await;
+        let elapsed = start.elapsed();
+
+        let (_, neighbor) = won.expect("the working public candidate wins");
+        assert_eq!(neighbor, NeighborId("203.0.113.7:51820 live-public".into()));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the dead local candidate did not hold the race: {elapsed:?}"
+        );
+        assert!(failures.is_empty(), "the winner returned before any failure was recorded");
+    }
+
+    /// A private "dead" candidate ALONE under `dial_udp_direct` is bounded by
+    /// `LOCAL_DIAL_TIMEOUT` (the address class picks the short deadline), not by its 30 s connect.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_candidate_is_bounded_by_the_short_timeout() {
+        let net = Network::new(fresh_signing(), vec![scripted_interface()]);
+        let peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+        let endpoint: SocketAddr = "10.0.0.9:51820".parse().unwrap();
+        let start = tokio::time::Instant::now();
+
+        let error = net
+            .dial_udp_direct(peer, vec![endpoint])
+            .await
+            .expect_err("a silent private candidate cannot connect");
+        let elapsed = start.elapsed();
+
+        match &error {
+            NetworkError::NoAnswer { destination, attempts } => {
+                assert_eq!(*destination, peer);
+                assert!(
+                    attempts.contains("local candidate timed out"),
+                    "the short deadline fired, not the 30 s connect: {attempts}"
+                );
+            }
+            other => panic!("expected NoAnswer, got {other:?}"),
+        }
+        assert!(
+            elapsed >= LOCAL_DIAL_TIMEOUT,
+            "the short deadline is what cut the attempt: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the 30 s connect was cut at the short deadline, not waited out: {elapsed:?}"
+        );
+    }
+
+    /// A private "dead" candidate ALONE through the TCP leg is bounded by `LOCAL_DIAL_TIMEOUT` (the
+    /// address class picks the short deadline), not by its 30 s connect — the same cap the UDP leg
+    /// gets. Proves `dial_over_tcp_listeners` applies the local deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_local_tcp_listener_is_bounded_by_the_short_timeout() {
+        let net = Network::new(fresh_signing(), vec![scripted_tcp_interface()]);
+        let peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+        let listener: SocketAddr = "10.0.0.5:8443".parse().unwrap();
+        let start = tokio::time::Instant::now();
+
+        let error = net
+            .dial_over_tcp_listeners(peer, vec![listener])
+            .await
+            .expect_err("a silent private listener cannot connect");
+        let elapsed = start.elapsed();
+
+        match &error {
+            NetworkError::NoAnswer { destination, attempts } => {
+                assert_eq!(*destination, peer);
+                assert!(
+                    attempts.contains("local candidate timed out"),
+                    "the short deadline fired, not the 30 s connect: {attempts}"
+                );
+            }
+            other => panic!("expected NoAnswer, got {other:?}"),
+        }
+        assert!(
+            elapsed >= LOCAL_DIAL_TIMEOUT,
+            "the short deadline is what cut the attempt: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the 30 s connect was cut at the short deadline, not waited out: {elapsed:?}"
+        );
+    }
+
+    /// A dead public TCP listener listed BEFORE a working local one does not hide the local: the race
+    /// starts the local after one `DIAL_ATTEMPT_DELAY` and its connect wins immediately. Tested at the
+    /// `race_connect` level (the same level as the UDP race test) because the identity challenge that
+    /// `dial_over_tcp_listeners` runs after a connect cannot be completed by the mock; the two
+    /// candidates carry the exact deadlines the plural method builds (public `None`, local capped).
+    #[tokio::test(start_paused = true)]
+    async fn tcp_dial_races_a_working_local_past_a_dead_public_listener() {
+        let iface = scripted_tcp_interface();
+        let mut candidates: VecDeque<(InterfaceHandle, String, Option<Duration>)> = VecDeque::from([
+            (
+                Arc::clone(&iface),
+                "198.51.100.9:8443".to_string(),
+                None,
+            ),
+            (
+                Arc::clone(&iface),
+                "10.0.0.5:8443 live".to_string(),
+                Some(LOCAL_DIAL_TIMEOUT),
+            ),
+        ]);
+        let mut failures = Vec::new();
+        let start = tokio::time::Instant::now();
+
+        let won = race_connect(&mut candidates, &mut failures).await;
+        let elapsed = start.elapsed();
+
+        let (_, neighbor) = won.expect("the working local listener wins");
+        assert_eq!(neighbor, NeighborId("10.0.0.5:8443 live".into()));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "the dead public listener (30 s) did not hold the race: {elapsed:?}"
+        );
+        assert!(failures.is_empty(), "the winner returned before the dead public failed");
+    }
+
+    /// A direct path whose remote is local-class is never written to the warm-rejoin snapshot; a
+    /// public remote on the same peer still is.
+    #[test]
+    fn snapshot_peer_book_omits_local_class_remotes() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let sim_iface = fabric.interface("203.0.113.7:1".parse().unwrap(), NatModel::Public);
+        let net = Network::new(fresh_signing(), vec![sim_iface.clone() as InterfaceHandle]);
+        let peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+
+        let local_remote = NeighborId("10.0.0.2:7".into());
+        net.verified_neighbors.lock().insert(local_remote.clone(), peer);
+        let _ = net.register_path(
+            peer,
+            local_remote,
+            sim_iface.clone() as InterfaceHandle,
+            PathQuality::Direct,
+            true,
+        );
+        assert!(
+            net.snapshot_peer_book().is_empty(),
+            "a path formed over a local endpoint is not persisted"
+        );
+
+        let public_remote = NeighborId("203.0.113.9:7".into());
+        net.verified_neighbors.lock().insert(public_remote.clone(), peer);
+        let _ = net.register_path(
+            peer,
+            public_remote,
+            sim_iface as InterfaceHandle,
+            PathQuality::Direct,
+            true,
+        );
+        assert_eq!(
+            net.snapshot_peer_book(),
+            vec![(peer, "203.0.113.9:7".to_string(), InterfaceKind::QuicOverUdp)],
+            "the public endpoint is still cached"
+        );
+    }
+
+    /// A WAN/public candidate carries `None`: it is not cut at the local timeout, so a slow-but-live
+    /// handshake (here 5 s) still succeeds.
+    #[tokio::test(start_paused = true)]
+    async fn a_public_candidate_keeps_the_full_timeout() {
+        let iface = scripted_interface();
+        let mut candidates: VecDeque<(InterfaceHandle, String, Option<Duration>)> =
+            VecDeque::from([(
+                iface,
+                "203.0.113.7:51820 slow-public".to_string(),
+                None,
+            )]);
+        let mut failures = Vec::new();
+        let start = tokio::time::Instant::now();
+
+        let won = race_connect(&mut candidates, &mut failures).await;
+        let elapsed = start.elapsed();
+
+        assert!(won.is_some(), "a public candidate has no short deadline and is not cut at 3 s");
+        assert!(
+            elapsed >= Duration::from_secs(5),
+            "the full handshake completed rather than being cut at the local timeout: {elapsed:?}"
+        );
+    }
+
+    /// A WAN/public endpoint handed straight to `dial_udp_direct` (its string carries no `slow`
+    /// marker — only the real address) must carry `None`, so its 5 s connect runs in full instead of
+    /// being cut at `LOCAL_DIAL_TIMEOUT`. This exercises the address-class rule end-to-end. The
+    /// call still returns `Err` because the mock cannot answer the identity challenge; the assertion
+    /// is about the deadline class, not the dial outcome.
+    #[tokio::test(start_paused = true)]
+    async fn a_wan_candidate_via_dial_udp_direct_is_not_cut_at_the_local_timeout() {
+        let net = Network::new(fresh_signing(), vec![scripted_interface()]);
+        let peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+        let wan_endpoint: SocketAddr = "203.0.113.7:51820".parse().unwrap();
+        let start = tokio::time::Instant::now();
+
+        // The connect completes, then the identity challenge fails — `Err` is expected here.
+        net.dial_udp_direct(peer, vec![wan_endpoint])
+            .await
+            .expect_err("the mock cannot complete the identity challenge");
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_secs(5),
+            "a WAN candidate keeps the full timeout and is not cut at LOCAL_DIAL_TIMEOUT: {elapsed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn link_send_fails_over_from_dead_path_to_working_path() {
         use crate::sim::{NatModel, SimFabric};
@@ -8790,6 +10803,7 @@ mod tests {
             }) as InterfaceHandle,
             quality: PathQuality::Direct,
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let live_addr: SocketAddr = "10.0.0.9:1".parse().unwrap();
         let working = PeerPath {
@@ -8797,6 +10811,7 @@ mod tests {
             iface: fabric.interface(live_addr, NatModel::Public) as InterfaceHandle,
             quality: PathQuality::Relay { hops: 1 },
             initiated_locally: false,
+            server_name_epoch: 0,
         };
         let mut set = PathSet::new();
         set.add(dead);
@@ -8961,55 +10976,6 @@ mod tests {
         // The direct peer never enqueues — the next recv must block (time out), not yield it.
         let next = tokio::time::timeout(Duration::from_millis(50), net.next_relay_upgrade()).await;
         assert!(next.is_err(), "a direct link must not enqueue an upgrade signal");
-    }
-
-    #[test]
-    fn a_peer_whose_address_changed_loses_its_old_door_tunnel() {
-        // ЕДИНСТВЕННОЕ место во всём сетевом слое, где ресурс ПИРА ключевался адресом. Карта
-        // туннелей внутри MuxRouter ключуется адресом по построению (quinn знает только адреса), а
-        // адрес пира меняется вместе с портом при каждом его перезапуске. Пока сеть не помнила,
-        // ПОД КАКИМ ключом она поставила дверь, прежний туннель некому было вытеснить: он оставался
-        // в карте и его супервизор дозванивался в исчезнувшую дверь до конца процесса —
-        // 6189 попыток в два мёртвых адреса за одну сессию (живой замер 2026-08-29).
-        //
-        // Без правки падает: прежний ключ не возвращается, потому что его никто не помнил.
-        let net = Network::new(fresh_signing(), vec![]);
-        let peer = node();
-        let first: SocketAddr = "203.0.113.7:41001".parse().unwrap();
-        let second: SocketAddr = "203.0.113.7:52002".parse().unwrap();
-
-        assert_eq!(
-            net.install_peer_door_key(peer, first),
-            None,
-            "первая дверь ничего не вытесняет"
-        );
-        assert_eq!(
-            net.install_peer_door_key(peer, first),
-            None,
-            "та же дверь повторно — штатный no-op, вытеснять нечего"
-        );
-        assert_eq!(
-            net.install_peer_door_key(peer, second),
-            Some(first),
-            "пир сменил адрес — прежний туннель обязан быть снесён"
-        );
-        assert_eq!(
-            net.peer_doors.lock().get(&peer).copied(),
-            Some(second),
-            "у пира ровно одна дверь, и это текущая"
-        );
-
-        // Возврат на UDP забывает ключ, чтобы следующая установка не вытесняла уже снесённое.
-        net.route_peer_over_udp(&peer);
-        assert!(
-            net.peer_doors.lock().get(&peer).is_none(),
-            "после возврата на UDP двери у пира не числится"
-        );
-        assert_eq!(
-            net.install_peer_door_key(peer, first),
-            None,
-            "после возврата на UDP установка снова первая"
-        );
     }
 
     #[test]
@@ -9440,6 +11406,72 @@ mod tests {
         );
     }
 
+    /// Two dials to one peer started together end in ONE direct connection: the second waits for the
+    /// first and takes its connection (stand 2026-12-21: after every network change the dying
+    /// connection's redial and the network-moved sweep each opened one).
+    #[tokio::test]
+    async fn two_dials_at_once_open_one_connection() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let b_addr: SocketAddr = "10.0.0.2:1".parse().unwrap();
+        let a_key = fresh_signing();
+        let b_key = fresh_signing();
+        let (a_pub, b_pub) = (a_key.verifying_key(), b_key.verifying_key());
+        let a = Arc::new(Network::new(a_key, vec![fabric.interface(a_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        seed_peer(&a, b_pub, vec![b_addr]);
+        seed_peer(&b, a_pub, vec![a_addr]);
+        a.start();
+        b.start();
+        let b_node = b.local_address();
+        let (first, second) = tokio::join!(a.dial(b_node), a.dial(b_node));
+        first.expect("the first dial");
+        second.expect("the second dial");
+        let direct = a
+            .peer_paths
+            .lock()
+            .get(&b_node)
+            .map(|set| set.lock().paths.iter().filter(|path| path.quality == PathQuality::Direct).count())
+            .unwrap_or(0);
+        assert_eq!(direct, 1, "two dials at once kept one direct connection");
+        assert!(a.dial_turns.lock().is_empty(), "the turn goes once nobody holds it");
+    }
+
+    /// The rendezvous beacon's addresses are dialed by `dial_udp_direct`, and that went past the turn
+    /// `dial` takes: the PC still opened three connections to the laptop at once after the turn went
+    /// in (stand 2026-12-21, each race ~7 s, each kept). Both ways in now share one turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_beacon_dial_and_a_dial_at_once_open_one_connection() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let b_addr: SocketAddr = "10.0.0.2:1".parse().unwrap();
+        let a_key = fresh_signing();
+        let b_key = fresh_signing();
+        let (a_pub, b_pub) = (a_key.verifying_key(), b_key.verifying_key());
+        let a = Arc::new(Network::new(a_key, vec![fabric.interface(a_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        seed_peer(&a, b_pub, vec![b_addr]);
+        seed_peer(&b, a_pub, vec![a_addr]);
+        a.start();
+        b.start();
+        let b_node = b.local_address();
+        let (dialed, beacon, again) =
+            tokio::join!(a.dial(b_node), a.dial_udp_direct(b_node, vec![b_addr]), a.dial_udp_direct(b_node, vec![b_addr]));
+        dialed.expect("the dial");
+        beacon.expect("the beacon's dial");
+        again.expect("the beacon's dial again");
+        let direct = a
+            .peer_paths
+            .lock()
+            .get(&b_node)
+            .map(|set| set.lock().paths.iter().filter(|path| path.quality == PathQuality::Direct).count())
+            .unwrap_or(0);
+        assert_eq!(direct, 1, "three dials at once kept one direct connection");
+        assert!(a.dial_turns.lock().is_empty(), "the turn goes once nobody holds it");
+    }
+
     #[test]
     fn dial_coalesces_onto_a_live_verified_direct_connection() {
         // Connection coalescing (#61): a re-dial to a peer we already hold a LIVE verified DIRECT
@@ -9522,17 +11554,17 @@ mod tests {
     }
 
     #[test]
-    fn peer_best_carrier_climbs_tcp_to_udp_at_equal_quality() {
-        // R1a connection-quality ladder: the carrier climb's target state. A peer reached over a
+    fn peer_best_transport_climbs_tcp_to_udp_at_equal_quality() {
+        // R1a connection-quality ladder: the transport climb's target state. A peer reached over a
         // 1-hop TCP relay (rung 0) and an equal-hop UDP relay (rung 1) keeps the SAME LinkQuality
-        // (`Relay { hops: 1 }`) — so only `peer_best_carrier` can see the climb (TCP→UDP). This pins
+        // (`Relay { hops: 1 }`) — so only `peer_best_transport` can see the climb (TCP→UDP). This pins
         // the behaviour the climber must produce. See docs/decisions/connection-quality-ladder.md.
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let tcp_iface = fabric.interface_with_kind(
             "10.0.0.2:1".parse().unwrap(),
             NatModel::Public,
-            InterfaceKind::QuicOverTcp,
+            InterfaceKind::Tcp,
         );
         let udp_iface = fabric.interface_with_kind(
             "10.0.0.3:1".parse().unwrap(),
@@ -9547,9 +11579,9 @@ mod tests {
             ],
         );
         let peer = node();
-        assert_eq!(net.peer_best_carrier(&peer), None, "no path → no carrier");
+        assert_eq!(net.peer_best_transport(&peer), None, "no path → no transport");
 
-        // Rung 0 base: the reliable TLS-over-TCP relay.
+        // Rung 0 base: the reliable TCP hop.
         let n_tcp = NeighborId("10.0.0.2:1".into());
         net.verified_neighbors.lock().insert(n_tcp.clone(), peer);
         let _ = net.register_path(
@@ -9559,7 +11591,7 @@ mod tests {
             PathQuality::Relay { hops: 1 },
             false,
         );
-        assert_eq!(net.peer_best_carrier(&peer), Some(InterfaceKind::QuicOverTcp));
+        assert_eq!(net.peer_best_transport(&peer), Some(InterfaceKind::Tcp));
         assert_eq!(net.peer_link_quality(&peer), Some(LinkQuality::Relay { hops: 1 }));
 
         // Rung 1: the equal-hop UDP relay the climber adds — `best()` flips to UDP…
@@ -9573,26 +11605,26 @@ mod tests {
             false,
         );
         assert_eq!(
-            net.peer_best_carrier(&peer),
+            net.peer_best_transport(&peer),
             Some(InterfaceKind::QuicOverUdp),
-            "UDP relay (rung 1) wins the carrier climb"
+            "UDP relay (rung 1) wins the transport climb"
         );
-        // …while LinkQuality is unchanged — exactly why the carrier readout was needed.
+        // …while LinkQuality is unchanged — exactly why the transport readout was needed.
         assert_eq!(net.peer_link_quality(&peer), Some(LinkQuality::Relay { hops: 1 }));
     }
 
     #[test]
-    fn upgrade_relay_carriers_climbs_a_relayed_peer_to_the_udp_carrier() {
-        // R1a carrier climb: once we hold BOTH a TCP and a UDP link to relay R, a peer B reached
+    fn upgrade_relay_transports_climbs_a_relayed_peer_to_the_udp_carrier() {
+        // R1a transport climb: once we hold BOTH a TCP and a UDP link to relay R, a peer B reached
         // only over the TCP relay gains an equal-cost UDP relay path and best() climbs to UDP. This
-        // is exactly what the dual-carrier autoconnect (STEP 2b wiring) activates; until then the
-        // method is a no-op (one carrier link → nothing to add). See connection-quality-ladder.md.
+        // is exactly what the dual-transport autoconnect (STEP 2b wiring) activates; until then the
+        // method is a no-op (one transport link → nothing to add). See connection-quality-ladder.md.
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let tcp = fabric.interface_with_kind(
             "10.0.0.9:1".parse().unwrap(),
             NatModel::Public,
-            InterfaceKind::QuicOverTcp,
+            InterfaceKind::Tcp,
         );
         let udp = fabric.interface_with_kind(
             "10.0.0.9:2".parse().unwrap(),
@@ -9606,7 +11638,7 @@ mod tests {
         let relay = node();
         let peer = node();
 
-        // Two carrier links to relay R (its Direct paths) over distinct per-carrier neighbours.
+        // Two transport links to relay R (its Direct paths) over distinct per-transport neighbours.
         let r_tcp = NeighborId("10.0.0.5:1".into());
         let r_udp = NeighborId("10.0.0.5:2".into());
         net.verified_neighbors.lock().insert(r_tcp.clone(), relay);
@@ -9628,53 +11660,53 @@ mod tests {
             PathQuality::Relay { hops: 1 },
             false,
         );
-        assert_eq!(net.peer_best_carrier(&peer), Some(InterfaceKind::QuicOverTcp));
+        assert_eq!(net.peer_best_transport(&peer), Some(InterfaceKind::Tcp));
 
-        // The carrier climb registers the equal-cost UDP relay path → best() flips to UDP.
-        net.upgrade_relay_carriers();
+        // The transport climb registers the equal-cost UDP relay path → best() flips to UDP.
+        net.upgrade_relay_transports();
         assert_eq!(
-            net.peer_best_carrier(&peer),
+            net.peer_best_transport(&peer),
             Some(InterfaceKind::QuicOverUdp),
-            "climbed to the UDP relay carrier"
+            "climbed to the UDP relay transport"
         );
         assert_eq!(
             net.peer_link_quality(&peer),
             Some(LinkQuality::Relay { hops: 1 }),
-            "still a 1-hop relay — only the carrier improved"
+            "still a 1-hop relay — only the transport improved"
         );
     }
 
     #[tokio::test]
     async fn dual_carrier_autoconnect_holds_two_distinct_relay_links_and_prune_keeps_rung0() {
-        // STEP 2b-2 ACTIVATION regression guard (the indivisible piece). The dual-carrier autoconnect
-        // dials the relay over EACH carrier at its OWN endpoint via `dial_over_carrier`, so the
+        // STEP 2b-2 ACTIVATION regression guard (the indivisible piece). The dual-transport autoconnect
+        // dials the relay over EACH transport at its OWN endpoint via `dial_over_transport`, so the
         // two A↔R links land DISTINCT NeighborIds. Guards BOTH ways it could regress:
         //  (a) the links must NOT collapse into one Direct path (the NeighborId-collision footgun that
-        //      would silently leave the climber nothing to add — both carriers dialed at `:443`); and
-        //  (b) pruning the UDP carrier on its death must leave the TCP rung-0 base intact (the
+        //      would silently leave the climber nothing to add — both transports dialed at `:443`); and
+        //  (b) pruning the UDP transport on its death must leave the TCP rung-0 base intact (the
         //      "never regress rung-0 self-heal" invariant). Builds on
-        //      `upgrade_relay_carriers_climbs_a_relayed_peer_to_the_udp_carrier`, but drives the REAL
-        //      pinned-carrier dial end-to-end. See docs/decisions/connection-quality-ladder.md.
+        //      `upgrade_relay_transports_climbs_a_relayed_peer_to_the_udp_carrier`, but drives the REAL
+        //      pinned-transport dial end-to-end. See docs/decisions/connection-quality-ladder.md.
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
-        // Relay R answers on BOTH a TLS-over-TCP bridge endpoint (`:8443`) and a native UDP endpoint
-        // (`:443`) — the very split that makes the two carrier links distinguishable.
+        // Relay R answers on BOTH a TCP hop listener endpoint (`:8443`) and a native UDP endpoint
+        // (`:443`) — the very split that makes the two transport links distinguishable.
         let r_tcp_addr: SocketAddr = "10.0.0.5:8443".parse().unwrap();
         let r_udp_addr: SocketAddr = "10.0.0.5:443".parse().unwrap();
         let relay = Arc::new(Network::new(
             fresh_signing(),
             vec![
-                fabric.interface_with_kind(r_tcp_addr, NatModel::Public, InterfaceKind::QuicOverTcp)
+                fabric.interface_with_kind(r_tcp_addr, NatModel::Public, InterfaceKind::Tcp)
                     as InterfaceHandle,
                 fabric.interface_with_kind(r_udp_addr, NatModel::Public, InterfaceKind::QuicOverUdp)
                     as InterfaceHandle,
             ],
         ));
-        // Client A holds both carriers (dual-carrier Auto), [TCP, UDP].
+        // Client A holds both transports (dual-transport Auto), [TCP, UDP].
         let a_tcp = fabric.interface_with_kind(
             "10.0.0.1:8443".parse().unwrap(),
             NatModel::Public,
-            InterfaceKind::QuicOverTcp,
+            InterfaceKind::Tcp,
         );
         let a_udp = fabric.interface_with_kind(
             "10.0.0.1:443".parse().unwrap(),
@@ -9690,10 +11722,10 @@ mod tests {
         let relay_id = relay.local_address();
 
         // Establish BOTH A↔R links via the pinned primitive — each dialed at its OWN endpoint.
-        a.dial_over_carrier(relay_id, &r_tcp_addr.to_string(), InterfaceKind::QuicOverTcp)
+        a.dial_over_transport(relay_id, &r_tcp_addr.to_string(), InterfaceKind::Tcp)
             .await
             .expect("TCP rung-0 base link");
-        a.dial_over_carrier(relay_id, &r_udp_addr.to_string(), InterfaceKind::QuicOverUdp)
+        a.dial_over_transport(relay_id, &r_udp_addr.to_string(), InterfaceKind::QuicOverUdp)
             .await
             .expect("UDP rung-1 additive link");
 
@@ -9710,11 +11742,11 @@ mod tests {
         assert_eq!(
             relay_links.len(),
             2,
-            "two carrier links to the relay must NOT collapse (distinct NeighborIds)"
+            "two transport links to the relay must NOT collapse (distinct NeighborIds)"
         );
         let n_tcp = relay_links
             .iter()
-            .find(|(_, k)| *k == InterfaceKind::QuicOverTcp)
+            .find(|(_, k)| *k == InterfaceKind::Tcp)
             .map(|(n, _)| n.clone())
             .expect("a TCP A↔R link");
         let n_udp = relay_links
@@ -9733,20 +11765,20 @@ mod tests {
             PathQuality::Relay { hops: 1 },
             false,
         );
-        assert_eq!(a.peer_best_carrier(&peer), Some(InterfaceKind::QuicOverTcp));
-        a.upgrade_relay_carriers();
+        assert_eq!(a.peer_best_transport(&peer), Some(InterfaceKind::Tcp));
+        a.upgrade_relay_transports();
         assert_eq!(
-            a.peer_best_carrier(&peer),
+            a.peer_best_transport(&peer),
             Some(InterfaceKind::QuicOverUdp),
-            "climbed onto the UDP rung-1 carrier"
+            "climbed onto the UDP rung-1 transport"
         );
 
-        // (b) The UDP carrier dies → fail back to the TCP rung-0 base, which SURVIVES the prune.
+        // (b) The UDP transport dies → fail back to the TCP rung-0 base, which SURVIVES the prune.
         a.prune_path(&n_udp);
         assert_eq!(
-            a.peer_best_carrier(&peer),
-            Some(InterfaceKind::QuicOverTcp),
-            "fell back to the TCP rung-0 carrier"
+            a.peer_best_transport(&peer),
+            Some(InterfaceKind::Tcp),
+            "fell back to the TCP rung-0 transport"
         );
         assert_eq!(
             a.peer_link_quality(&relay_id),
@@ -9755,7 +11787,7 @@ mod tests {
         );
         assert!(
             a.verified_neighbors.lock().contains_key(&n_tcp),
-            "the TCP rung-0 neighbour survives the UDP carrier prune"
+            "the TCP rung-0 neighbour survives the UDP transport prune"
         );
     }
 
@@ -9769,8 +11801,10 @@ mod tests {
         let direct_peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
         let relay_peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
         // A Direct path → its neighbour's remote_addr is the dialable endpoint (SimInterface parses
-        // the NeighborId as a SocketAddr).
-        let dn = NeighborId("10.0.0.2:7".into());
+        // the NeighborId as a SocketAddr). A public (documentation) address: local-class remotes are
+        // intentionally omitted from the snapshot, covered by
+        // `snapshot_peer_book_omits_local_class_remotes`.
+        let dn = NeighborId("203.0.113.2:7".into());
         net.verified_neighbors.lock().insert(dn.clone(), direct_peer);
         let _ = net.register_path(
             direct_peer,
@@ -9790,10 +11824,55 @@ mod tests {
             false,
         );
 
-        // Only the direct peer's endpoint is captured for the warm-rejoin cache.
+        // Only the direct peer's endpoint is captured for the warm-rejoin cache, with its transport.
         assert_eq!(
             net.snapshot_peer_book(),
-            vec![(direct_peer, "10.0.0.2:7".to_string())]
+            vec![(direct_peer, "203.0.113.2:7".to_string(), InterfaceKind::QuicOverUdp)]
+        );
+    }
+
+    #[test]
+    fn snapshot_peer_book_keeps_only_dialed_tcp_listeners() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let sim_iface = fabric.interface_with_kind(
+            "10.0.0.1:1".parse().unwrap(),
+            NatModel::Public,
+            InterfaceKind::Tcp,
+        );
+        let net = Network::new(fresh_signing(), vec![sim_iface.clone() as InterfaceHandle]);
+        let peer = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+
+        // The peer dialed us: the observed remote address is its ephemeral client port, not its
+        // listener — caching it would redial a port that is gone. Public addresses throughout:
+        // local-class remotes are intentionally omitted from the snapshot, covered by
+        // `snapshot_peer_book_omits_local_class_remotes`.
+        let inbound = NeighborId("203.0.113.2:5555".into());
+        let _ = net.register_path(
+            peer,
+            inbound,
+            sim_iface.clone() as InterfaceHandle,
+            PathQuality::Direct,
+            false,
+        );
+        assert!(
+            net.snapshot_peer_book().is_empty(),
+            "an inbound TCP hop is not a warm-rejoin target"
+        );
+
+        // We dialed the peer's listener: this is the address a restart can redial.
+        let outbound = NeighborId("203.0.113.3:8443".into());
+        let _ = net.register_path(
+            peer,
+            outbound,
+            sim_iface as InterfaceHandle,
+            PathQuality::Direct,
+            true,
+        );
+        assert_eq!(
+            net.snapshot_peer_book(),
+            vec![(peer, "203.0.113.3:8443".to_string(), InterfaceKind::Tcp)],
+            "the locally dialed TCP listener is cached"
         );
     }
 
@@ -9849,23 +11928,6 @@ mod tests {
         );
         let set = net.peer_paths.lock().get(&peer).cloned().unwrap();
         assert_eq!(set.lock().paths.len(), 1, "only the live path remains in the PathSet");
-    }
-
-    #[test]
-    fn rx_growth_marks_a_neighbour_active_for_liveness() {
-        // Guards docs/bugs/chat-gated-on-stale-has-link.md: a connection whose RX grew since the last
-        // tick (e.g. carrying a bulk attachment stream) counts as alive, so `last_seen` is refreshed
-        // and the path is not pruned for mesh-frame idle.
-        let n = |s: &str| NeighborId(s.to_string());
-        let mut baseline: std::collections::HashMap<NeighborId, u64> = std::collections::HashMap::new();
-        baseline.insert(n("a"), 1_000);
-        baseline.insert(n("b"), 5_000);
-        // "a": RX grew 1000->1500 => active. "b": flat => not. "c": no baseline yet => not this tick.
-        let current = vec![(n("a"), 1_500u64), (n("b"), 5_000u64), (n("c"), 42u64)];
-        assert_eq!(
-            Network::rx_active_neighbours(&current, &baseline),
-            vec![n("a")]
-        );
     }
 
     #[test]
@@ -9961,6 +12023,58 @@ mod tests {
             "neighbour dropped"
         );
         assert!(net.last_seen.lock().get(&n).is_none(), "last_seen cleared");
+    }
+
+    #[tokio::test]
+    async fn mesh_probes_skip_hops_with_transport_liveness() {
+        let transport = bind_quic(&fresh_signing());
+        let fabric = crate::sim::SimFabric::new();
+        let mesh_only = fabric.interface("127.0.0.1:1".parse().unwrap(), crate::sim::NatModel::Public);
+        let net = Network::new(fresh_signing(), vec![transport.clone(), mesh_only.clone()]);
+        let peer = node();
+        let bulk = NeighborId("bulk".into());
+        let silent = NeighborId("silent".into());
+        let fresh = NeighborId("fresh".into());
+        let now = Instant::now();
+        for (neighbor, iface) in [
+            (bulk.clone(), transport.clone() as InterfaceHandle),
+            (silent.clone(), mesh_only as InterfaceHandle),
+            (fresh.clone(), transport as InterfaceHandle),
+        ] {
+            net.register_path(peer, neighbor.clone(), iface, PathQuality::Direct, true);
+            net.last_seen.lock().insert(neighbor, now);
+        }
+
+        // Bulk and datagram ACKs do not enter the mesh frame dispatcher. Even an old last_seen
+        // entry must leave the decision to QUIC.
+        let (ping, _) = net.liveness_plan(now + LIVENESS_PING_AFTER);
+        assert_eq!(ping.into_iter().map(|(neighbor, _)| neighbor).collect::<Vec<_>>().as_slice(), std::slice::from_ref(&silent));
+        let (_, prune) = net.liveness_plan(now + LIVENESS_DEAD_AFTER);
+        assert_eq!(prune.as_slice(), std::slice::from_ref(&silent));
+        let probed = net.mark_superseded_direct_paths(peer, &fresh, now);
+        assert_eq!(probed.into_iter().map(|(neighbor, _)| neighbor).collect::<Vec<_>>().as_slice(), std::slice::from_ref(&silent));
+        assert_eq!(net.superseded_plan(now + SUPERSEDED_PROBE_WINDOW), [silent]);
+        assert!(!net.superseded_probes.lock().contains_key(&bulk));
+    }
+
+    #[test]
+    fn tcp_listener_hints_expire_and_evict_the_oldest_entry() {
+        let hints = TcpListenerHints::default();
+        let listener = "127.0.0.1:12345".parse().unwrap();
+        let now = Instant::now();
+        let peer = |index: usize| {
+            let mut bytes = [0; 20];
+            bytes[..4].copy_from_slice(&(index as u32).to_be_bytes());
+            NodeAddress::from_bytes(bytes)
+        };
+        for index in 0..=TCP_LISTENER_HINT_LIMIT {
+            hints.remember(peer(index), listener, now + Duration::from_secs(index as u64));
+        }
+        let newest = now + Duration::from_secs(TCP_LISTENER_HINT_LIMIT as u64);
+        assert_eq!(hints.listener(&peer(0), newest), None);
+        assert_eq!(hints.listener(&peer(TCP_LISTENER_HINT_LIMIT), newest), Some(listener));
+        assert_eq!(hints.listener(&peer(TCP_LISTENER_HINT_LIMIT), newest + TCP_LISTENER_HINT_TTL), None);
+        assert_eq!(hints.0.lock().len(), TCP_LISTENER_HINT_LIMIT);
     }
 
     /// A peer that re-verifies over a new direct connection (it restarted) leaves its old one dead
@@ -10519,7 +12633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admit_friend_exit_gates_on_consent_destinations_and_bytes_per_origin() {
+    async fn admit_friend_exit_gates_on_consent_new_destinations_and_paces_by_the_rate() {
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
@@ -10532,47 +12646,77 @@ mod tests {
         let dest = |i: usize| i.to_le_bytes().to_vec();
 
         // No consent → rejected regardless of caps.
-        assert!(
-            !net.admit_friend_exit(&origin, &dest(0), 1, now),
+        assert_eq!(
+            net.admit_friend_exit(&origin, &dest(0), 0, now),
+            FriendExitAdmission::Reject,
             "no exit consent → reject"
         );
 
-        // Consented → distinct destinations admitted up to the cap, then a NEW destination is
-        // rejected while an already-seen one still flows (bytes small, well under the byte cap).
+        // Consented → new destinations admitted up to the rate, then a new open is rejected while an
+        // already-seen one still flows. Repeats are free even at the rate.
         net.consent_to_exit_for(origin);
-        for i in 0..FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW {
-            assert!(net.admit_friend_exit(&origin, &dest(i), 1, now), "new dest under cap (i={i})");
+        for i in 0..FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW {
+            assert_eq!(
+                net.admit_friend_exit(&origin, &dest(i), 0, now),
+                FriendExitAdmission::Allow,
+                "new dest under the rate (i={i})"
+            );
         }
-        assert!(
-            !net.admit_friend_exit(&origin, &dest(FRIEND_EXIT_MAX_DESTINATIONS_PER_WINDOW), 1, now),
-            "a new destination over the distinct-destination cap → reject"
+        assert_eq!(
+            net.admit_friend_exit(&origin, &dest(FRIEND_EXIT_MAX_NEW_DESTINATIONS_PER_WINDOW), 0, now),
+            FriendExitAdmission::Reject,
+            "a new destination over the new-destination rate → reject"
         );
-        assert!(
-            net.admit_friend_exit(&origin, &dest(0), 1, now),
+        assert_eq!(
+            net.admit_friend_exit(&origin, &dest(0), 0, now),
+            FriendExitAdmission::Allow,
             "an already-seen destination in-window still admits"
         );
 
-        // Byte cap: a fresh origin/window, one destination, egress exactly to the cap then over it.
+        // A per-chunk admission does not spend the new-destination rate, and an established stream
+        // that went idle for longer than the window is not "new" again.
+        assert_eq!(
+            net.admit_friend_exit(&origin, &dest(0), 32 * 1024 * 1024, now + FRIEND_EXIT_WINDOW_MS + 1),
+            FriendExitAdmission::Allow,
+            "an idle stream's next chunk is admitted, not counted as a new destination"
+        );
+
+        // The owner's speed cap: a fresh origin, a burst of about a second of the rate, then wait.
+        let rate = 1_000u64; // bytes per second
+        net.set_friend_exit_rate_limit(Some(rate));
         let heavy = node();
         net.consent_to_exit_for(heavy);
         let base = now + FRIEND_EXIT_WINDOW_MS * 10;
-        assert!(
-            net.admit_friend_exit(&heavy, &dest(0), FRIEND_EXIT_MAX_BYTES_PER_WINDOW, base),
-            "egress up to the byte cap admits"
+        assert_eq!(net.admit_friend_exit(&heavy, &dest(0), 0, base), FriendExitAdmission::Allow, "open");
+        assert_eq!(
+            net.admit_friend_exit(&heavy, &dest(0), rate, base),
+            FriendExitAdmission::Allow,
+            "a chunk within the burst admits"
         );
-        assert!(
-            !net.admit_friend_exit(&heavy, &dest(0), 1, base),
-            "one more byte over the cap → reject in-window"
+        match net.admit_friend_exit(&heavy, &dest(0), 1, base) {
+            FriendExitAdmission::Wait(wait) => {
+                assert_eq!(wait, std::time::Duration::from_millis(1), "the wait is the deficit divided by the rate")
+            }
+            other => panic!("one byte over the budget waits, got {other:?}"),
+        }
+        match net.admit_friend_exit(&heavy, &dest(0), rate, base) {
+            FriendExitAdmission::Wait(wait) => {
+                assert_eq!(wait, std::time::Duration::from_secs(1), "a full burst waits one second at this rate")
+            }
+            other => panic!("a full burst over an empty bucket waits, got {other:?}"),
+        }
+        assert_eq!(
+            net.admit_friend_exit(&heavy, &dest(0), rate, base + 1_000),
+            FriendExitAdmission::Allow,
+            "after a second the rate refills"
         );
-        assert!(
-            net.admit_friend_exit(&heavy, &dest(0), 1, base + FRIEND_EXIT_WINDOW_MS + 1),
-            "next window resets the byte budget"
-        );
+        net.set_friend_exit_rate_limit(None);
 
         // Revocation is effective immediately.
         net.revoke_exit_consent(&origin);
-        assert!(
-            !net.admit_friend_exit(&origin, &dest(0), 1, now),
+        assert_eq!(
+            net.admit_friend_exit(&origin, &dest(0), 1, now),
+            FriendExitAdmission::Reject,
             "revoked consent → reject"
         );
     }
@@ -10606,10 +12750,10 @@ mod tests {
         );
     }
 
-    /// Our hop's carrier: TCP never dials a peer's raw UDP address (only one routed over its door),
-    /// QUIC never takes a door, and a punch request is ignored in TCP. Auto dials as before.
+    /// Our hop's transport: TCP never dials a peer's raw UDP address (only one routed over its TCP listener),
+    /// QUIC never takes a TCP listener, and a punch request is ignored in TCP. Auto dials as before.
     #[tokio::test]
-    async fn the_carrier_of_our_hops_gates_udp_dials_and_doors() {
+    async fn the_carrier_of_our_hops_gates_udp_dials_and_tcp_listeners() {
         use crate::sim::{NatModel, SimFabric};
         let fabric = SimFabric::new();
         let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
@@ -10625,8 +12769,8 @@ mod tests {
         a.start();
         b.start();
 
-        a.set_carrier_preference(CarrierPreference::Tcp);
-        assert_eq!(a.carrier_preference(), CarrierPreference::Tcp);
+        a.set_transport_preference(TransportPreference::Tcp);
+        assert_eq!(a.transport_preference(), TransportPreference::Tcp);
         let tcp = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             a.dial_at_endpoints(b.local_address(), vec![b_addr]),
@@ -10639,22 +12783,22 @@ mod tests {
             "and nothing came up"
         );
 
-        a.set_carrier_preference(CarrierPreference::Quic);
-        assert!(a.dial_over_door(b.local_address(), b_addr).await.is_err(), "QUIC: no door");
-        assert!(!a.route_peer_over_door(&b.local_address(), b_addr).await.unwrap(), "nor a move onto one");
+        a.set_transport_preference(TransportPreference::Quic);
+        assert!(a.dial_over_tcp_listener(b.local_address(), b_addr).await.is_err(), "QUIC: no TCP listener");
+        assert!(!a.route_peer_over_tcp(&b.local_address(), b_addr).await.unwrap(), "nor a move onto one");
 
-        a.set_carrier_preference(CarrierPreference::Auto);
+        a.set_transport_preference(TransportPreference::Auto);
         a.dial_at_endpoints(b.local_address(), vec![b_addr])
             .await
             .expect("Auto dials the UDP address");
     }
 
-    /// The carrier of our hops binds a dialer too: a TCP node refuses a raw-UDP dial, a QUIC node a
+    /// The transport of our hops binds a dialer too: a TCP node refuses a raw-UDP dial, a QUIC node a
     /// TCP one — «tcp — auto» rides TCP, «quic — auto» QUIC, «quic — tcp» nothing (owner, 2026-10-16).
     #[tokio::test]
     async fn the_carrier_of_our_hops_refuses_a_dialer_on_the_other_carrier() {
         use crate::sim::{NatModel, SimFabric};
-        async fn dial(kind: InterfaceKind, theirs: CarrierPreference) -> bool {
+        async fn dial(kind: InterfaceKind, theirs: TransportPreference) -> bool {
             let fabric = SimFabric::new();
             let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
             let b_addr: SocketAddr = "10.0.0.2:1".parse().unwrap();
@@ -10668,7 +12812,13 @@ mod tests {
             ));
             a.start();
             b.start();
-            b.set_carrier_preference(theirs);
+            // A `Tcp` hop is only a generic dial candidate under the TCP transport preference (its
+            // endpoint is a TCP listener, not a peer's advertised UDP address); UDP links under Auto.
+            a.set_transport_preference(match kind {
+                InterfaceKind::Tcp => TransportPreference::Tcp,
+                _ => TransportPreference::Auto,
+            });
+            b.set_transport_preference(theirs);
             let dialed = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 a.dial_at_endpoints(b.local_address(), vec![b_addr]),
@@ -10679,16 +12829,16 @@ mod tests {
             assert_eq!(dialed.is_ok(), linked, "the dialer and the dialed agree");
             linked
         }
-        assert!(!dial(InterfaceKind::QuicOverUdp, CarrierPreference::Tcp).await, "TCP refuses raw UDP");
-        assert!(dial(InterfaceKind::QuicOverUdp, CarrierPreference::Auto).await, "Auto takes UDP");
-        assert!(dial(InterfaceKind::QuicOverUdp, CarrierPreference::Quic).await, "QUIC takes UDP");
-        assert!(!dial(InterfaceKind::QuicOverTcp, CarrierPreference::Quic).await, "QUIC refuses TCP");
-        assert!(dial(InterfaceKind::QuicOverTcp, CarrierPreference::Tcp).await, "TCP takes TCP");
+        assert!(!dial(InterfaceKind::QuicOverUdp, TransportPreference::Tcp).await, "TCP refuses raw UDP");
+        assert!(dial(InterfaceKind::QuicOverUdp, TransportPreference::Auto).await, "Auto takes UDP");
+        assert!(dial(InterfaceKind::QuicOverUdp, TransportPreference::Quic).await, "QUIC takes UDP");
+        assert!(!dial(InterfaceKind::Tcp, TransportPreference::Quic).await, "QUIC refuses TCP");
+        assert!(dial(InterfaceKind::Tcp, TransportPreference::Tcp).await, "TCP takes TCP");
     }
 
-    /// A carrier change on a running network applies at once: a link on the carrier it refuses, with
-    /// nowhere to move (no door known, nothing to migrate back), is closed; Auto refuses nothing; and
-    /// the link comes back once the carrier allows it again.
+    /// A transport change on a running network applies at once: a link on the transport it refuses, with
+    /// nowhere to move (no TCP listener known, nothing to migrate back), is closed; Auto refuses nothing; and
+    /// the link comes back once the transport allows it again.
     #[tokio::test]
     async fn a_carrier_change_closes_at_once_the_links_it_refuses() {
         use crate::sim::{NatModel, SimFabric};
@@ -10706,22 +12856,26 @@ mod tests {
             ));
             a.start();
             b.start();
-            a.dial_at_endpoints(b.local_address(), vec![b_addr]).await.expect("Auto — Auto links");
+            // A `Tcp` hop is dialed as a generic candidate only under the TCP transport preference.
+            if kind == InterfaceKind::Tcp {
+                a.set_transport_preference(TransportPreference::Tcp);
+            }
+            a.dial_at_endpoints(b.local_address(), vec![b_addr]).await.expect("the pair links");
             (a, b, b_addr)
         }
         let linked = |net: &Network, peer: NodeAddress| net.verified_neighbors.lock().values().any(|p| *p == peer);
-        let no_doors = HashMap::new();
 
         let (a, b, b_addr) = linked_pair(InterfaceKind::QuicOverUdp).await;
-        let kept = a.switch_carrier_preference(CarrierPreference::Auto, &no_doors).await;
+        let closed_neighbor = a.verified_neighbors.lock().keys().next().unwrap().clone();
+        let kept = a.switch_transport_preference(TransportPreference::Auto, &HashMap::new()).await;
         assert_eq!(kept, 0, "Auto refuses nothing");
         assert!(linked(&a, b.local_address()));
 
-        let to_tcp = a.switch_carrier_preference(CarrierPreference::Tcp, &no_doors).await;
+        let to_tcp = a.switch_transport_preference(TransportPreference::Tcp, &HashMap::new()).await;
         assert_eq!(to_tcp, 1, "the raw UDP link is closed");
         assert!(!linked(&a, b.local_address()), "the UDP link is gone at once, not at the next start");
 
-        a.switch_carrier_preference(CarrierPreference::Auto, &no_doors).await;
+        a.switch_transport_preference(TransportPreference::Auto, &HashMap::new()).await;
         let back = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             a.dial_at_endpoints(b.local_address(), vec![b_addr]),
@@ -10729,11 +12883,85 @@ mod tests {
         .await
         .expect("the dial does not hang");
         assert!(back.is_ok(), "back on Auto, UDP links again");
+        assert!(linked(&a, b.local_address()));
+        assert!(!a.verified_neighbors.lock().contains_key(&closed_neighbor));
 
-        let (a, b, _) = linked_pair(InterfaceKind::QuicOverTcp).await;
-        let to_quic = a.switch_carrier_preference(CarrierPreference::Quic, &no_doors).await;
+        let (a, b, _) = linked_pair(InterfaceKind::Tcp).await;
+        let to_quic = a.switch_transport_preference(TransportPreference::Quic, &HashMap::new()).await;
         assert_eq!(to_quic, 1, "a TCP-carried link under QUIC — closed");
         assert!(!linked(&a, b.local_address()));
+    }
+
+    /// A server-name change closes the DIRECT TLS paths WE opened (a peer hop and a relay hop through
+    /// its own direct path) and leaves an inbound hop — its name was the peer's — and a non-TLS
+    /// carrier alone. A second change has nothing stale to close.
+    #[tokio::test]
+    async fn a_server_name_change_closes_our_outbound_tls_paths_and_keeps_inbound_and_non_tls() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let quic = fabric.interface_with_kind(a_addr, NatModel::Public, InterfaceKind::QuicOverUdp)
+            as InterfaceHandle;
+        let net = Arc::new(Network::new(fresh_signing(), vec![quic.clone()]));
+
+        let outbound_peer = node();
+        let inbound_peer = node();
+        let relay = node();
+        let relayed_peer = node();
+        let mdns_peer = node();
+        let outbound = NeighborId("10.0.0.9:1".into());
+        let inbound = NeighborId("10.0.0.8:1".into());
+        let relay_neighbor = NeighborId("10.0.0.6:1".into());
+        let mdns_neighbor = NeighborId("10.0.0.7:1".into());
+        for (neighbor, peer) in [
+            (outbound.clone(), outbound_peer),
+            (inbound.clone(), inbound_peer),
+            (relay_neighbor.clone(), relay),
+        ] {
+            net.verified_neighbors.lock().insert(neighbor, peer);
+        }
+        net.register_path(outbound_peer, outbound.clone(), quic.clone(), PathQuality::Direct, true);
+        net.register_path(inbound_peer, inbound.clone(), quic.clone(), PathQuality::Direct, false);
+        // A relay WE dialed: its own direct path, plus a relayed path that forwards through it.
+        net.register_path(relay, relay_neighbor.clone(), quic.clone(), PathQuality::Direct, true);
+        net.register_path(
+            relayed_peer,
+            relay_neighbor.clone(),
+            quic.clone(),
+            PathQuality::Relay { hops: 1 },
+            false,
+        );
+        // Discovery carries no TLS session: an outbound path over it is not stale.
+        let mdns_iface = fabric.interface_with_kind(
+            mdns_neighbor.0.parse().unwrap(),
+            NatModel::Public,
+            InterfaceKind::Mdns,
+        ) as InterfaceHandle;
+        net.register_path(mdns_peer, mdns_neighbor.clone(), mdns_iface, PathQuality::Direct, true);
+
+        let closed = net.close_stale_server_name_paths();
+        assert_eq!(closed, 2, "the peer hop and the relay hop we opened are closed");
+        assert!(!net.verified_neighbors.lock().contains_key(&outbound));
+        assert!(!net.verified_neighbors.lock().contains_key(&relay_neighbor));
+        assert!(
+            net.verified_neighbors.lock().contains_key(&inbound),
+            "an inbound hop keeps the name the peer chose"
+        );
+        let has_path = |peer: NodeAddress, neighbor: &NeighborId| {
+            net.peer_paths
+                .lock()
+                .get(&peer)
+                .is_some_and(|set| set.lock().paths.iter().any(|path| &path.neighbor == neighbor))
+        };
+        assert!(!has_path(outbound_peer, &outbound));
+        assert!(has_path(inbound_peer, &inbound), "the inbound direct path stays");
+        assert!(
+            !has_path(relayed_peer, &relay_neighbor),
+            "pruning the relay's hop drops the relayed path through it"
+        );
+        assert!(has_path(mdns_peer, &mdns_neighbor), "a non-TLS carrier is not stale");
+
+        assert_eq!(net.close_stale_server_name_paths(), 0, "nothing stale remains");
     }
 
     // --- AutoNAT reachability dial-back (P2) ---
@@ -10814,10 +13042,11 @@ mod tests {
             PathQuality::Relay { hops: 1 },
             false,
         );
-        // DIRECT + verified + WAN but over the TCP BRIDGE → the verifier sees our loopback (the bridge
-        // tunnels to its 127.0.0.1 QUIC), not our public IP → ineligible (AutoNAT must use UDP).
+        // DIRECT + verified + WAN but over the `Tcp` hop → the observed address is the TCP source
+        // port, not our UDP mapping, so the dial-back guard would compare the wrong address →
+        // ineligible (AutoNAT must use UDP).
         let tcp_iface =
-            fabric.interface_with_kind("10.0.0.8:1".parse().unwrap(), NatModel::Public, InterfaceKind::QuicOverTcp);
+            fabric.interface_with_kind("10.0.0.8:1".parse().unwrap(), NatModel::Public, InterfaceKind::Tcp);
         let tcp_peer = node();
         let tcp_n = NeighborId("198.51.100.50:8443".into());
         net.verified_neighbors.lock().insert(tcp_n.clone(), tcp_peer);
@@ -10827,7 +13056,7 @@ mod tests {
             net.verified_wan_peer(),
             Some(relay),
             "only a DIRECT + QuicOverUdp + verified + WAN neighbour is a valid AutoNAT verifier (LAN, \
-             relayed, and TCP-bridge paths are all excluded)"
+             relayed, and TCP-hop paths are all excluded)"
         );
     }
 
@@ -10947,7 +13176,7 @@ mod tests {
                 pubkey: Some(pubkey),
                 advertised_addresses: addresses,
                 capabilities: 0,
-                door_port: 0,
+                tcp_listen_port: 0,
                 heard_direct: false,
                 announce_timestamp: 0,
             },
@@ -10986,28 +13215,182 @@ mod tests {
         assert_eq!(net.local_address(), expected);
     }
 
-    /// Task 3 — a TCP front door is confirmed ONLY by a result whose nonce matches the in-flight
-    /// request AND reports reachable; a wrong nonce or an unreachable verdict never confirms (so we
-    /// never advertise a phantom door). See docs/decisions/tcp-direct-peer-fallback.md.
+    fn pending_tcp_probe(net: &Network, nonce: u64, verifier: &NeighborId, now: Instant) {
+        net.tcp_reachability.lock().pending = Some(TcpReachabilityProbe {
+            nonce,
+            verifier: verifier.clone(),
+            deadline: now + TCP_CONFIRM_REPLY_TIMEOUT,
+            valid_for: Duration::from_secs(120),
+        });
+    }
+
+    fn tcp_probe_result(net: &Network, nonce: u64, verifier: &NeighborId, reachable: bool, now: Instant) {
+        net.tcp_reachability.lock().record_result(
+            TcpReachabilityResultFrame { nonce, reachable },
+            verifier,
+            now,
+        );
+    }
+
+    async fn check_tcp_listener_over_verified_path(candidate: SocketAddr, kind: InterfaceKind) -> TcpListenerStatus {
+        use crate::sim::{NatModel, SimFabric};
+
+        let fabric = SimFabric::new();
+        let requester_addr = "[::ffff:127.0.0.1]:8000".parse::<SocketAddr>().unwrap();
+        let verifier_addr = "203.0.113.7:8000".parse::<SocketAddr>().unwrap();
+        let requester_iface: InterfaceHandle = fabric.interface_with_kind(requester_addr, NatModel::Public, kind);
+        let verifier_iface: InterfaceHandle = fabric.interface_with_kind(verifier_addr, NatModel::Public, kind);
+        let requester = Network::new(fresh_signing(), vec![]);
+        let verifier = Network::new(fresh_signing(), vec![]);
+        if kind == InterfaceKind::Tcp {
+            requester.set_transport_preference(TransportPreference::Tcp);
+        }
+        let requester_neighbor = NeighborId(requester_addr.to_string());
+        let verifier_neighbor = NeighborId(verifier_addr.to_string());
+        verifier.verified_neighbors.lock().insert(requester_neighbor, requester.local_address());
+        requester.verified_neighbors.lock().insert(verifier_neighbor.clone(), verifier.local_address());
+        requester.register_path(
+            verifier.local_address(),
+            verifier_neighbor,
+            Arc::clone(&requester_iface),
+            PathQuality::Direct,
+            true,
+        );
+        requester.set_tcp_listen_port(candidate.port());
+        requester.set_mapped_tcp_address(Some(candidate));
+        assert_eq!(requester.verified_tcp_wan_peer(), Some(verifier.local_address()));
+
+        requester.request_tcp_reachability(&verifier.local_address(), candidate, Duration::from_secs(120))
+            .await.unwrap();
+        let get_frame = async |iface: &InterfaceHandle| {
+            let (neighbor, bytes) = timeout(TCP_CONFIRM_REPLY_TIMEOUT, iface.recv_frame()).await.unwrap().unwrap();
+            (neighbor, NetworkFrame::decode_from_wire(&bytes).unwrap())
+        };
+        let (neighbor, NetworkFrame::TcpReachabilityRequest(request)) = get_frame(&verifier_iface).await else {
+            panic!("expected a TCP reachability request");
+        };
+        verifier.handle_tcp_reachability_request(request, &verifier_iface, &neighbor);
+        let (neighbor, NetworkFrame::TcpReachabilityResult(result)) = get_frame(&requester_iface).await else {
+            panic!("expected a TCP reachability result");
+        };
+        requester.tcp_reachability.lock().record_result(result, &neighbor, Instant::now());
+        requester.tcp_listener_status()
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_probe_rejects_a_bare_tcp_accept() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let candidate = listener.local_addr().unwrap();
+        let (status, ()) = tokio::join!(check_tcp_listener_over_verified_path(candidate, InterfaceKind::QuicOverUdp), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut record_type = [0];
+            stream.read_exact(&mut record_type).await.unwrap();
+            assert_eq!(record_type, [22], "the verifier sent a TLS handshake record");
+        });
+        assert_eq!(status, TcpListenerStatus::Closed);
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_probe_accepts_a_completed_hop_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let candidate = listener.local_addr().unwrap();
+        let hop = crate::TcpHopInterface::new(&fresh_signing(), "probe-test").unwrap();
+        let (status, accepted) = tokio::join!(check_tcp_listener_over_verified_path(candidate, InterfaceKind::Tcp), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            hop.accept_over(stream).await
+        });
+        assert_eq!(status, TcpListenerStatus::Open { address: candidate });
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
     #[test]
-    fn tcp_reachability_result_confirms_only_a_matching_reachable_nonce() {
-        use crate::protocol::TcpReachabilityResultFrame;
+    fn tcp_listener_negative_recheck_clears_confirmation_and_keeps_the_lan_port() {
         let net = Network::new(fresh_signing(), vec![]);
-        let candidate: SocketAddr = "203.0.113.7:8443".parse().unwrap();
+        let candidate = "203.0.113.7:8443".parse().unwrap();
+        let verifier = NeighborId("verifier".into());
+        let now = Instant::now();
 
-        // Wrong nonce → ignored (pending untouched, nothing confirmed).
-        *net.pending_tcp_confirm.lock() = Some((42, candidate));
-        net.handle_tcp_reachability_result(TcpReachabilityResultFrame { nonce: 7, reachable: true });
+        net.set_tcp_listen_port(4443);
+        net.set_mapped_tcp_address(Some(candidate));
+        assert_eq!(net.tcp_listener_status(), TcpListenerStatus::Checking);
+        // The local port is the LAN path: announced before any verdict from outside.
+        assert_eq!(net.announced_tcp_listen_port(), 4443);
+
+        pending_tcp_probe(&net, 42, &verifier, now);
+        tcp_probe_result(&net, 7, &verifier, true, now);
+        tcp_probe_result(&net, 42, &NeighborId("another peer".into()), true, now);
         assert_eq!(net.confirmed_tcp_address(), None);
 
-        // Matching nonce but UNREACHABLE → request cleared, still not confirmed.
-        net.handle_tcp_reachability_result(TcpReachabilityResultFrame { nonce: 42, reachable: false });
-        assert_eq!(net.confirmed_tcp_address(), None);
+        tcp_probe_result(&net, 42, &verifier, true, now);
+        assert_eq!(net.tcp_listener_status(), TcpListenerStatus::Open { address: candidate });
+        assert_eq!(net.announced_tcp_listen_port(), 4443);
 
-        // Matching + reachable → confirmed.
-        *net.pending_tcp_confirm.lock() = Some((43, candidate));
-        net.handle_tcp_reachability_result(TcpReachabilityResultFrame { nonce: 43, reachable: true });
+        pending_tcp_probe(&net, 43, &verifier, now);
+        tcp_probe_result(&net, 43, &verifier, false, now);
+        assert_eq!(net.tcp_listener_status(), TcpListenerStatus::Closed);
+        assert_eq!(net.confirmed_tcp_address(), None);
+        assert_eq!(net.announced_tcp_listen_port(), 4443, "closed from outside, still open on the LAN");
+    }
+
+    #[test]
+    fn tcp_listener_candidate_changes_discard_confirmation_and_late_results() {
+        let net = Network::new(fresh_signing(), vec![]);
+        let first = "203.0.113.7:8443".parse().unwrap();
+        let remapped = "203.0.113.7:8444".parse().unwrap();
+        let new_ip = "203.0.113.8:8444".parse().unwrap();
+        let verifier = NeighborId("verifier".into());
+        let now = Instant::now();
+        net.set_tcp_listen_port(8443);
+        net.set_mapped_tcp_address(Some(first));
+
+        for (nonce, current, next) in [(42, first, Some(remapped)), (44, remapped, Some(new_ip)), (46, new_ip, None)] {
+            pending_tcp_probe(&net, nonce, &verifier, now);
+            tcp_probe_result(&net, nonce, &verifier, true, now);
+            net.set_mapped_tcp_address(Some(current));
+            assert_eq!(net.confirmed_tcp_address(), Some(current), "same mapping renewal");
+            pending_tcp_probe(&net, nonce + 1, &verifier, now);
+
+            net.set_mapped_tcp_address(next);
+            tcp_probe_result(&net, nonce + 1, &verifier, true, now);
+            assert_eq!(net.confirmed_tcp_address(), None);
+            assert_eq!(net.tcp_listener_status(), if next.is_some() { TcpListenerStatus::Checking } else { TcpListenerStatus::Off });
+        }
+
+        net.set_manual_tcp_address(Some(first));
+        pending_tcp_probe(&net, 48, &verifier, now);
+        tcp_probe_result(&net, 48, &verifier, true, now);
+        assert_eq!(net.confirmed_tcp_address(), Some(first));
+        net.set_tcp_listen_port(8444);
+        assert_eq!(net.tcp_listener_status(), TcpListenerStatus::Off);
+        net.set_mapped_tcp_address(Some(first));
+        assert_eq!(net.tcp_listener_status(), TcpListenerStatus::Checking);
+    }
+
+    #[test]
+    fn tcp_listener_confirmation_expires_without_a_fresh_result() {
+        let net = Network::new(fresh_signing(), vec![]);
+        let candidate = "203.0.113.7:8443".parse().unwrap();
+        let verifier = NeighborId("verifier".into());
+        let now = Instant::now();
+
+        net.set_tcp_listen_port(8443);
+        net.set_mapped_tcp_address(Some(candidate));
+        pending_tcp_probe(&net, 42, &verifier, now);
+        tcp_probe_result(&net, 42, &verifier, true, now);
         assert_eq!(net.confirmed_tcp_address(), Some(candidate));
+        assert_eq!(
+            net.tcp_reachability.lock().status(now + Duration::from_secs(120)),
+            TcpListenerStatus::Checking,
+        );
+
+        pending_tcp_probe(&net, 43, &verifier, now);
+        tcp_probe_result(&net, 43, &verifier, true, now);
+        pending_tcp_probe(&net, 44, &verifier, now);
+        let deadline = now + TCP_CONFIRM_REPLY_TIMEOUT;
+        tcp_probe_result(&net, 44, &verifier, true, deadline);
+        assert_eq!(net.tcp_reachability.lock().status(deadline), TcpListenerStatus::Checking);
     }
 
     #[test]
@@ -11093,6 +13476,69 @@ mod tests {
             .expect("recv ok");
         assert_eq!(reply, b"hello alice");
 
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// Input sent «on two paths» reaches a peer that has only one, once.
+    #[tokio::test]
+    async fn input_on_two_paths_arrives_once_over_the_one_path_there_is() {
+        let alice_key = fresh_signing();
+        let bob_key = fresh_signing();
+        let alice_quic = bind_quic(&alice_key);
+        let bob_quic = bind_quic(&bob_key);
+        let bob_addr = bob_quic.local_addr().unwrap();
+        let alice = Arc::new(Network::new(alice_key, vec![alice_quic]));
+        let bob = Arc::new(Network::new(bob_key, vec![bob_quic]));
+        alice.start();
+        bob.start();
+        let link = alice.dial_at_endpoints(bob.local_address(), vec![bob_addr]).await.expect("alice dials bob");
+        let bob_link = timeout(Duration::from_secs(5), bob.accept()).await.expect("accepted").expect("verified link");
+
+        link.send_datagram_on_two_paths(b"input").await.expect("sent on the one path");
+        let got = timeout(Duration::from_secs(5), bob_link.recv_datagram()).await.expect("arrives").expect("datagram");
+        assert_eq!(got, b"input");
+        // Negative: no second copy follows.
+        assert!(timeout(Duration::from_millis(300), bob_link.recv_datagram()).await.is_err(), "one copy only");
+
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_quic_datagram_leaves_the_link_usable_for_a_frame() {
+        let alice_key = fresh_signing();
+        let bob_key = fresh_signing();
+        let alice_quic = bind_quic(&alice_key);
+        let bob_quic = bind_quic(&bob_key);
+        let bob_addr = bob_quic.local_addr().unwrap();
+        let alice = Arc::new(Network::new(alice_key, vec![alice_quic]));
+        let bob = Arc::new(Network::new(bob_key, vec![bob_quic]));
+        alice.start();
+        bob.start();
+
+        let link = alice
+            .dial_at_endpoints(bob.local_address(), vec![bob_addr])
+            .await
+            .expect("alice dials bob");
+        let bob_link = timeout(Duration::from_secs(5), bob.accept())
+            .await
+            .expect("bob accepts the QUIC hop")
+            .expect("verified link");
+
+        // The outer QUIC packet needs headers too, so this is too large at any discovered MTU.
+        let payload = vec![7; usize::from(omni_net_primitives::quic::QUIC_MAX_UDP_PAYLOAD_BYTES)];
+        let error = link.send_datagram(&payload).await.expect_err("the datagram cannot fit");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(alice.has_transport_path(&bob.local_address(), InterfaceKind::QuicOverUdp));
+
+        // This is the tunnel's fallback when the outer path cannot carry an inner packet as media.
+        link.send(&payload).await.expect("the same link carries a reliable frame");
+        let received = timeout(Duration::from_secs(5), bob_link.recv())
+            .await
+            .expect("bob receives the fallback frame")
+            .expect("receive frame");
+        assert_eq!(received, payload);
         alice.shutdown();
         bob.shutdown();
     }
@@ -11308,6 +13754,322 @@ mod tests {
         a.shutdown();
         r.shutdown();
         c.shutdown();
+    }
+
+    // --- friend-exit stage 1: an inner QUIC tunnel inside a Link (docs/architecture/friend-exit-proxy.md)
+
+    /// Three nodes on loopback. `relayed` — A and C know only B, and A's link to C is routed through B
+    /// (no direct path A–C); else A dials C straight. Returns the nodes (to shut down) and both ends of
+    /// A's link to C.
+    async fn tunnel_trio(relayed: bool) -> (Vec<Arc<Network>>, Arc<Link>, Arc<Link>) {
+        let keys = [fresh_signing(), fresh_signing(), fresh_signing()];
+        let pubs: Vec<_> = keys.iter().map(|k| k.verifying_key()).collect();
+        let quics: Vec<_> = keys.iter().map(bind_quic).collect();
+        let addrs: Vec<_> = quics.iter().map(|q| q.local_addr().unwrap()).collect();
+        let ids: Vec<_> = quics.iter().map(|q| q.id()).collect();
+        let nets: Vec<Arc<Network>> = keys
+            .into_iter()
+            .zip(quics)
+            .map(|(key, quic)| Arc::new(Network::new(key, vec![quic as Arc<dyn Interface>])))
+            .collect();
+        let (a, b, c) = (&nets[0], &nets[1], &nets[2]);
+        seed_peer(a, pubs[1], vec![addrs[1]]);
+        seed_peer(b, pubs[0], vec![addrs[0]]);
+        seed_peer(b, pubs[2], vec![addrs[2]]);
+        seed_peer(c, pubs[1], vec![addrs[1]]);
+        if !relayed {
+            seed_peer(a, pubs[2], vec![addrs[2]]);
+            seed_peer(c, pubs[0], vec![addrs[0]]);
+        }
+        for net in &nets {
+            net.start();
+        }
+        let _a_b = a.dial(b.local_address()).await.expect("A dials B");
+        let _ = timeout(Duration::from_secs(5), b.accept()).await.expect("B accepts A");
+        let _b_c = b.dial(c.local_address()).await.expect("B dials C");
+        let _ = timeout(Duration::from_secs(5), c.accept()).await.expect("C accepts B");
+        if relayed {
+            let now = Instant::now();
+            let ttl = Duration::from_secs(300);
+            a.path_table().update(c.local_address(), ids[0].clone(), neighbor_for(a, b.local_address()), 2, ttl, now);
+            b.path_table().update(c.local_address(), ids[1].clone(), neighbor_for(b, c.local_address()), 1, ttl, now);
+            b.path_table().update(a.local_address(), ids[1].clone(), neighbor_for(b, a.local_address()), 1, ttl, now);
+        }
+        let a_to_c = timeout(Duration::from_secs(10), a.dial(c.local_address())).await.expect("dial in time").expect("A dials C");
+        // The far end comes up with the first payload; it is the tunnel's own (C's inbox is the tunnel's).
+        a_to_c.send(b"open").await.unwrap();
+        let c_from_a = timeout(Duration::from_secs(5), c.accept()).await.expect("C accepts A").expect("a link");
+        assert_eq!(timeout(Duration::from_secs(5), c_from_a.recv()).await.unwrap().unwrap(), b"open");
+        if relayed {
+            assert_ne!(a.peer_link_quality(&c.local_address()), Some(LinkQuality::Direct), "A–C is relayed");
+        }
+        (nets, Arc::new(a_to_c), Arc::new(c_from_a))
+    }
+
+    /// Both ends of an inner QUIC connection over A's link to C.
+    async fn tunnel_pair(
+        a_to_c: &Arc<Link>,
+        c_from_a: &Arc<Link>,
+        plane: crate::link_tunnel::TunnelPlane,
+        impairment: crate::link_tunnel::TunnelImpairment,
+        idle: Duration,
+    ) -> (quinn::Endpoint, quinn::Connection, quinn::Connection, [Arc<crate::link_tunnel::TunnelCounters>; 2]) {
+        use crate::link_tunnel::{own_link_inboxes, tunnel_endpoint, LinkTunnelSocket, TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME};
+        let a_in = own_link_inboxes(Arc::clone(a_to_c), plane);
+        let c_in = own_link_inboxes(Arc::clone(c_from_a), plane);
+        let client_socket = LinkTunnelSocket::start(Arc::clone(a_to_c), Vec::new(), a_in, plane, true, impairment);
+        let server_socket = LinkTunnelSocket::start(Arc::clone(c_from_a), Vec::new(), c_in, plane, false, impairment);
+        let counters = [client_socket.counters(), server_socket.counters()];
+        let (a_id, c_id) = (crate::link_tunnel::TunnelIdentity::generate().unwrap(), crate::link_tunnel::TunnelIdentity::generate().unwrap());
+        let client = tunnel_endpoint(client_socket, &a_id, c_id.fingerprint(), false, idle).unwrap();
+        let server = tunnel_endpoint(server_socket, &c_id, a_id.fingerprint(), true, idle).unwrap();
+        let accepting = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("an incoming tunnel");
+            let connection = incoming.await.expect("the tunnel handshake on C");
+            (server, connection)
+        });
+        let connection = timeout(Duration::from_secs(10), client.connect(TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME).unwrap())
+            .await
+            .expect("handshake in time")
+            .expect("the tunnel handshake on A");
+        let (server, accepted) = accepting.await.unwrap();
+        // Keep C's endpoint alive with its connection.
+        std::mem::forget(server);
+        (client, connection, accepted, counters)
+    }
+
+    /// Deterministic bytes for stream `n`, so either end can check what it got.
+    fn stream_bytes(n: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(u32::from(n)).to_le_bytes()[1]).collect()
+    }
+
+    /// Stage 1's correctness half, through a relay with loss and reordering injected: several streams
+    /// at once carry distinct bytes both ways intact; a stream half-closed by A still gets C's whole
+    /// answer; and when the relay goes away mid-transfer, the open streams end with an error instead
+    /// of hanging. On both planes of the link.
+    #[tokio::test]
+    async fn an_inner_quic_tunnel_through_a_relay_carries_parallel_streams_intact_and_fails_cleanly() {
+        use crate::link_tunnel::{TunnelImpairment, TunnelPlane};
+        for plane in [TunnelPlane::Frames, TunnelPlane::Datagrams] {
+            let (nets, a_to_c, c_from_a) = tunnel_trio(true).await;
+            let impairment = TunnelImpairment { drop_one_in: 40, reorder_one_in: 7, datagram_limit: 0 };
+            let (_client, a_conn, c_conn, _) = tunnel_pair(&a_to_c, &c_from_a, plane, impairment, Duration::from_secs(3)).await;
+
+            // C: for every stream, read A's bytes to the end, check them, answer with its own.
+            let serving = tokio::spawn(async move {
+                let mut served = 0;
+                while let Ok((mut send, mut recv)) = c_conn.accept_bi().await {
+                    tokio::spawn(async move {
+                        let mut head = [0_u8; 1];
+                        recv.read_exact(&mut head).await.unwrap();
+                        let got = recv.read_to_end(1 << 22).await.unwrap();
+                        assert_eq!(got, stream_bytes(head[0], got.len()), "A's bytes on stream {}", head[0]);
+                        send.write_all(&stream_bytes(head[0].wrapping_add(100), 200_000)).await.unwrap();
+                        send.finish().unwrap();
+                        let _ = send.stopped().await;
+                    });
+                    served += 1;
+                }
+                served
+            });
+
+            let mut streams = Vec::new();
+            for n in 0..4_u8 {
+                let a_conn = a_conn.clone();
+                streams.push(tokio::spawn(async move {
+                    let (mut send, mut recv) = a_conn.open_bi().await.unwrap();
+                    send.write_all(&[n]).await.unwrap();
+                    send.write_all(&stream_bytes(n, 300_000)).await.unwrap();
+                    // Half-close: A is done writing; C's answer still comes in full.
+                    send.finish().unwrap();
+                    let answer = recv.read_to_end(1 << 22).await.unwrap();
+                    assert_eq!(answer, stream_bytes(n.wrapping_add(100), 200_000), "C's answer on stream {n}");
+                }));
+            }
+            for stream in streams {
+                timeout(Duration::from_secs(30), stream).await.expect("stream in time").unwrap();
+            }
+
+            // The relay goes away mid-transfer: an open stream ends with an error, within the idle limit.
+            let (mut send, _recv) = a_conn.open_bi().await.unwrap();
+            send.write_all(&[9]).await.unwrap();
+            nets[1].shutdown();
+            let writing = async {
+                loop {
+                    if send.write_all(&[0_u8; 16 * 1024]).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            timeout(Duration::from_secs(10), writing).await.expect("the broken path ends the stream, not a hang");
+            drop(serving);
+            for net in nets {
+                net.shutdown();
+            }
+            eprintln!("tunnel {plane:?}: ok");
+        }
+    }
+
+    /// A hop whose datagrams cannot hold a full inner packet (a small MTU) slows the tunnel but does
+    /// not break it: what does not fit goes as a frame, and the stream still arrives intact.
+    #[tokio::test]
+    async fn a_tunnel_over_a_path_with_small_datagrams_falls_back_to_frames() {
+        use crate::link_tunnel::{TunnelImpairment, TunnelPlane};
+        let (nets, a_to_c, c_from_a) = tunnel_trio(true).await;
+        let small = TunnelImpairment { datagram_limit: 1000, ..TunnelImpairment::default() };
+        let (_client, a_conn, c_conn, counters) =
+            tunnel_pair(&a_to_c, &c_from_a, TunnelPlane::Datagrams, small, Duration::from_secs(3)).await;
+        let echo = tokio::spawn(async move {
+            let (mut send, mut recv) = c_conn.accept_bi().await.unwrap();
+            let got = recv.read_to_end(1 << 22).await.unwrap();
+            send.write_all(&got).await.unwrap();
+            send.finish().unwrap();
+            let _ = send.stopped().await;
+        });
+        let (mut send, mut recv) = a_conn.open_bi().await.unwrap();
+        send.write_all(&stream_bytes(3, 500_000)).await.unwrap();
+        send.finish().unwrap();
+        let back = timeout(Duration::from_secs(20), recv.read_to_end(1 << 22)).await.unwrap().unwrap();
+        assert_eq!(back, stream_bytes(3, 500_000));
+        let fallbacks = counters[0].frame_fallbacks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(fallbacks > 100, "full packets went as frames: {fallbacks}");
+        echo.await.unwrap();
+        for net in nets {
+            net.shutdown();
+        }
+    }
+
+    /// The inner TLS takes only the certificates whose fingerprints the two ends exchanged: a client
+    /// that pinned another certificate, or a server that expects another client, gets no connection —
+    /// so a relay on the path, or an old session's certificate, cannot stand in for either end.
+    #[tokio::test]
+    async fn a_tunnel_handshake_with_a_certificate_other_than_the_pinned_one_fails() {
+        use crate::link_tunnel::{own_link_inboxes, tunnel_endpoint, LinkTunnelSocket, TunnelIdentity, TunnelPlane, TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME};
+        let (a_id, c_id, stranger) = (TunnelIdentity::generate().unwrap(), TunnelIdentity::generate().unwrap(), TunnelIdentity::generate().unwrap());
+        // Wrong pin on each side in turn (A expects the stranger; C expects the stranger), each on a
+        // fresh link so nothing of one attempt reads the other's packets.
+        // The last case is the control: the right pins in the same harness connect.
+        for (a_pins, c_pins, works) in [
+            (stranger.fingerprint(), a_id.fingerprint(), false),
+            (c_id.fingerprint(), stranger.fingerprint(), false),
+            (c_id.fingerprint(), a_id.fingerprint(), true),
+        ] {
+            let (nets, a_to_c, c_from_a) = tunnel_trio(false).await;
+            let a_in = own_link_inboxes(Arc::clone(&a_to_c), TunnelPlane::Datagrams);
+            let c_in = own_link_inboxes(Arc::clone(&c_from_a), TunnelPlane::Datagrams);
+            let a_sock = LinkTunnelSocket::start(Arc::clone(&a_to_c), Vec::new(), a_in, TunnelPlane::Datagrams, true, Default::default());
+            let c_sock = LinkTunnelSocket::start(Arc::clone(&c_from_a), Vec::new(), c_in, TunnelPlane::Datagrams, false, Default::default());
+            let client = tunnel_endpoint(a_sock, &a_id, a_pins, false, Duration::from_secs(3)).unwrap();
+            let server = tunnel_endpoint(c_sock, &c_id, c_pins, true, Duration::from_secs(3)).unwrap();
+            let accepting = tokio::spawn(async move {
+                match server.accept().await {
+                    Some(incoming) => incoming.await.is_ok(),
+                    None => false,
+                }
+            });
+            let dialed = timeout(Duration::from_secs(8), client.connect(TUNNEL_SERVER_ADDR, TUNNEL_SERVER_NAME).unwrap()).await;
+            let client_up = matches!(dialed, Ok(Ok(_)));
+            let server_up = timeout(Duration::from_secs(8), accepting).await.unwrap().unwrap();
+            assert_eq!(client_up && server_up, works, "pins a={a_pins:?} c={c_pins:?}");
+            for net in nets {
+                net.shutdown();
+            }
+        }
+    }
+
+    /// Stage 1's measurement half (`cargo test -p omni-network tunnel_throughput -- --ignored --nocapture`):
+    /// one stream of 32 MiB A → C, and 20 stream opens, for each plane, direct and through a relay;
+    /// next to it, the same bytes over the link's own bulk stream (direct only — it does not pass a
+    /// relay). Loopback: the numbers compare the planes and the cost of a hop, not a real line.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "measurement, prints numbers"]
+    async fn tunnel_throughput_by_plane_and_path() {
+        use crate::link_tunnel::{TunnelImpairment, TunnelPlane};
+        const BYTES: usize = 32 << 20;
+        for relayed in [false, true] {
+            for plane in [TunnelPlane::Frames, TunnelPlane::Datagrams] {
+                let (nets, a_to_c, c_from_a) = tunnel_trio(relayed).await;
+                let (_client, a_conn, c_conn, counters) =
+                    tunnel_pair(&a_to_c, &c_from_a, plane, TunnelImpairment::default(), Duration::from_secs(10)).await;
+                let sink = tokio::spawn(async move {
+                    let mut total = 0_usize;
+                    while let Ok((mut send, mut recv)) = c_conn.accept_bi().await {
+                        let mut buffer = vec![0_u8; 64 * 1024];
+                        while let Ok(Some(n)) = recv.read(&mut buffer).await {
+                            total += n;
+                        }
+                        let _ = send.write_all(b"k").await;
+                        let _ = send.finish();
+                    }
+                    total
+                });
+                let mut opens = Vec::new();
+                for _ in 0..20 {
+                    let started = Instant::now();
+                    let (mut send, mut recv) = a_conn.open_bi().await.unwrap();
+                    send.write_all(b"x").await.unwrap();
+                    send.finish().unwrap();
+                    let _ = recv.read_to_end(16).await;
+                    opens.push(started.elapsed());
+                }
+                opens.sort();
+                let started = Instant::now();
+                let (mut send, mut recv) = a_conn.open_bi().await.unwrap();
+                let chunk = vec![7_u8; 64 * 1024];
+                for _ in 0..BYTES / chunk.len() {
+                    send.write_all(&chunk).await.unwrap();
+                }
+                send.finish().unwrap();
+                let _ = recv.read_to_end(16).await;
+                let elapsed = started.elapsed();
+                let mbit = (BYTES as f64 * 8.0) / elapsed.as_secs_f64() / 1e6;
+                eprintln!(
+                    "tunnel path={} plane={plane:?}: {mbit:.0} Mbit/s, stream open p50={:?} p95={:?}, rtt={:?}, lost={}",
+                    if relayed { "A-B-C" } else { "A-C" },
+                    opens[10],
+                    opens[19],
+                    a_conn.rtt(),
+                    a_conn.stats().path.lost_packets,
+                );
+                let [out, inn] = &counters;
+                eprintln!(
+                    "    A out={} send_failures={} frame_fallbacks={} | C in={} dropped_at_queue={}",
+                    out.packets_out.load(std::sync::atomic::Ordering::Relaxed),
+                    out.send_failures.load(std::sync::atomic::Ordering::Relaxed),
+                    out.frame_fallbacks.load(std::sync::atomic::Ordering::Relaxed),
+                    inn.packets_in.load(std::sync::atomic::Ordering::Relaxed),
+                    inn.dropped_in.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                drop(sink);
+                for net in nets {
+                    net.shutdown();
+                }
+            }
+        }
+        // Reference: the direct link's own bulk stream (the plane files ride).
+        let (nets, a_to_c, c_from_a) = tunnel_trio(false).await;
+        let receiving = tokio::spawn({
+            let c = Arc::clone(&nets[2]);
+            async move {
+                let (_peer, mut bulk) = c.recv_bulk_stream().await.unwrap();
+                let mut sink = tokio::io::sink();
+                tokio::io::copy(&mut bulk.recv, &mut sink).await.unwrap()
+            }
+        });
+        let _ = c_from_a;
+        let started = Instant::now();
+        let mut bulk = a_to_c.open_bulk_stream().await.unwrap();
+        let chunk = vec![7_u8; 64 * 1024];
+        for _ in 0..BYTES / chunk.len() {
+            tokio::io::AsyncWriteExt::write_all(&mut bulk.send, &chunk).await.unwrap();
+        }
+        tokio::io::AsyncWriteExt::shutdown(&mut bulk.send).await.unwrap();
+        let received = timeout(Duration::from_secs(60), receiving).await.unwrap().unwrap();
+        let mbit = (received as f64 * 8.0) / started.elapsed().as_secs_f64() / 1e6;
+        eprintln!("reference path=A-C bulk stream: {mbit:.0} Mbit/s");
+        for net in nets {
+            net.shutdown();
+        }
     }
 
     /// Phase β multi-hop, end-to-end: A — B — C where A has **no** direct link
@@ -11898,7 +14660,7 @@ mod tests {
         // Above any address: we are the side that dials, and a dial leaves its endpoint in the book.
         let peer = NodeAddress::from_bytes([0xFF; 20]);
         let sync = PunchSyncFrame { peer, peer_endpoint: "192.168.1.10:4433".parse().unwrap(), nonce: 1 };
-        net.handle_punch_sync(sync, &NeighborId("stranger".into()), &iface).await;
+        net.handle_punch_sync(sync, &NeighborId("stranger".into())).await;
         tokio::time::sleep(PUNCH_PROBE_GRACE + Duration::from_millis(300)).await;
         assert!(!net.peer_book.lock().contains_key(&peer), "nothing was dialed");
     }
@@ -12023,6 +14785,8 @@ mod tests {
         // The auto-upgrade (runtime calls this on a timer) must punch + dial C to direct.
         let upgraded = timeout(Duration::from_secs(8), async {
             loop {
+                // Each sweep a fresh try: the pause between punches is not under test here.
+                a.punch_retries.lock().clear();
                 a.upgrade_relay_links_via_punch().await;
                 let direct = a
                     .peer_paths
@@ -12046,6 +14810,253 @@ mod tests {
         a.shutdown();
         b.shutdown();
         c.shutdown();
+    }
+
+    #[test]
+    fn the_punch_role_follows_both_nats_and_address_order_breaks_a_tie() {
+        use NatMapping::{PerDestination, Stable, Unknown};
+        let low = NodeAddress::from_bytes([0x01; 20]);
+        let high = NodeAddress::from_bytes([0xFE; 20]);
+        let nat = |own, peer| PunchNat { own, peer };
+        // A symmetric side dials whatever its address; the other one listens.
+        assert_eq!(plan_punch(&high, &low, nat(PerDestination, Stable)), Some(PunchRole::Dialer));
+        assert_eq!(plan_punch(&low, &high, nat(Stable, PerDestination)), Some(PunchRole::Listener));
+        assert_eq!(plan_punch(&high, &low, nat(PerDestination, Unknown)), Some(PunchRole::Dialer));
+        assert_eq!(plan_punch(&low, &high, nat(Unknown, PerDestination)), Some(PunchRole::Listener));
+        // Two symmetric sides: no punch.
+        assert_eq!(plan_punch(&low, &high, nat(PerDestination, PerDestination)), None);
+        // Otherwise the lower address dials, as before.
+        for (own, peer) in [(Stable, Stable), (Unknown, Unknown), (Stable, Unknown)] {
+            assert_eq!(plan_punch(&low, &high, nat(own, peer)), Some(PunchRole::Dialer));
+            assert_eq!(plan_punch(&high, &low, nat(peer, own)), Some(PunchRole::Listener));
+        }
+    }
+
+    #[test]
+    fn punches_of_one_peer_wait_longer_each_time_and_a_direct_link_starts_over() {
+        let net = Network::new(fresh_signing(), Vec::new());
+        let peer = NodeAddress::from_bytes([0x42; 20]);
+        let start = Instant::now();
+        assert_eq!(net.take_punch_turn(peer, start), Some(1));
+        assert_eq!(net.take_punch_turn(peer, start + Duration::from_secs(29)), None);
+        assert_eq!(net.take_punch_turn(peer, start + Duration::from_secs(30)), Some(2));
+        // The second pause is twice the first.
+        let second = start + Duration::from_secs(30);
+        assert_eq!(net.take_punch_turn(peer, second + Duration::from_secs(59)), None);
+        assert_eq!(net.take_punch_turn(peer, second + Duration::from_secs(60)), Some(3));
+        // Never longer than the cap.
+        assert_eq!(PunchRetry::pause_after(30), PUNCH_RETRY_MAX);
+        // Another peer has its own count.
+        assert_eq!(net.take_punch_turn(NodeAddress::from_bytes([0x43; 20]), second), Some(1));
+        // What `punch_upgrade_peer` does on a direct link: the next fall back punches at once.
+        net.punch_retries.lock().remove(&peer);
+        assert_eq!(net.take_punch_turn(peer, second + Duration::from_secs(61)), Some(1));
+    }
+
+    /// Live 2026-12-21: rendezvous dialled a relayed peer that cannot go direct every 1.5–2 min. A
+    /// rendezvous dial and a punch now share the peer's turns.
+    #[test]
+    fn a_rendezvous_dial_and_a_punch_share_one_budget_to_take_a_relayed_peer_direct() {
+        let net = Network::new(fresh_signing(), Vec::new());
+        let peer = NodeAddress::from_bytes([0x44; 20]);
+        assert!(net.take_direct_upgrade_turn(&peer), "the first try goes");
+        assert!(!net.take_direct_upgrade_turn(&peer), "the next waits for the pause");
+        assert_eq!(net.take_punch_turn(peer, Instant::now()), None, "a punch waits with it");
+        assert!(net.take_direct_upgrade_turn(&NodeAddress::from_bytes([0x45; 20])), "another peer has its own");
+    }
+
+    /// A symmetric node and one behind a cone that filters by address only, linked through a public
+    /// relay. The relay sees the symmetric side on a port that is good towards the relay alone, so
+    /// only the symmetric side can dial: at the cone's stable port, which the cone's probe towards
+    /// the symmetric side's IP has opened. The address order is set against it, so the rule by
+    /// address would have the cone dial a port that leads nowhere (live: a laptop and a symmetric
+    /// remote machine stayed on the relay).
+    #[tokio::test]
+    async fn a_symmetric_peer_dials_and_the_cone_listens_whatever_the_address_order() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_int: SocketAddr = "10.0.0.1:1".parse().unwrap();
+        let b_addr: SocketAddr = "20.0.0.1:1".parse().unwrap();
+        let c_int: SocketAddr = "10.0.0.2:1".parse().unwrap();
+        let c_ext: SocketAddr = "2.2.2.2:9".parse().unwrap();
+
+        // The cone side C has the LOWER address: by address order it would dial.
+        let (a_key, c_key) = loop {
+            let (a_key, c_key) = (fresh_signing(), fresh_signing());
+            if NodeAddress::from_pubkey(&c_key.verifying_key()) < NodeAddress::from_pubkey(&a_key.verifying_key()) {
+                break (a_key, c_key);
+            }
+        };
+        let b_key = fresh_signing();
+        let (a_pub, b_pub, c_pub) = (a_key.verifying_key(), b_key.verifying_key(), c_key.verifying_key());
+
+        let a = Arc::new(Network::new(
+            a_key,
+            vec![fabric.interface(
+                a_int,
+                NatModel::Symmetric { external_ip: "1.1.1.1".parse().unwrap(), base_port: 40000 },
+            ) as Arc<dyn Interface>],
+        ));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let c = Arc::new(Network::new(
+            c_key,
+            vec![fabric.interface(c_int, NatModel::AddressRestrictedCone { external: c_ext }) as Arc<dyn Interface>],
+        ));
+        let (b_node, c_node) = (b.local_address(), c.local_address());
+        let a_node = a.local_address();
+        // What each side's STUN and the other's beacon say.
+        a.set_nat_facts(Some(Arc::new(|_: &NodeAddress| PunchNat {
+            own: NatMapping::PerDestination,
+            peer: NatMapping::Stable,
+        })));
+        c.set_nat_facts(Some(Arc::new(|_: &NodeAddress| PunchNat {
+            own: NatMapping::Stable,
+            peer: NatMapping::PerDestination,
+        })));
+
+        seed_peer(&a, b_pub, vec![b_addr]);
+        seed_peer(&c, b_pub, vec![b_addr]);
+        seed_peer(&a, c_pub, Vec::new());
+        seed_peer(&c, a_pub, Vec::new());
+        a.start();
+        b.start();
+        c.start();
+        a.dial(b_node).await.expect("A dials relay B");
+        c.dial(b_node).await.expect("C dials relay B");
+        let (b_neighbor, b_iface) = {
+            let map = c.peer_paths.lock();
+            let best = map.get(&b_node).unwrap().lock().best().unwrap();
+            (best.neighbor, best.iface)
+        };
+        c.register_path(a_node, b_neighbor, b_iface, PathQuality::Relay { hops: 1 }, false);
+
+        // The cone side asks; the relay syncs both; A dials.
+        let upgraded = timeout(Duration::from_secs(8), async {
+            loop {
+                c.punch_retries.lock().clear();
+                c.upgrade_relay_links_via_punch().await;
+                if a.has_live_direct_path(&c_node, InterfaceKind::QuicOverUdp) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(upgraded.is_ok(), "the symmetric side should dial the cone's stable port and get a direct link");
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
+    }
+
+    /// Two nodes on one segment that reach each other through a third node get a direct link by their
+    /// LAN addresses: the relay's punch cannot help them (here the relay does not even know C), and
+    /// before the fix the link stayed on the relay for good. An address outside our /24 is not dialed.
+    /// Live 2026-12-12: laptop and desktop on one LAN talked through a node on another network.
+    #[tokio::test]
+    async fn a_relayed_peer_on_our_segment_is_dialed_by_its_lan_address() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_addr: SocketAddr = "192.168.1.10:1".parse().unwrap();
+        let b_addr: SocketAddr = "20.0.0.1:1".parse().unwrap();
+        let c_addr: SocketAddr = "192.168.1.20:1".parse().unwrap();
+        // A is the side that dials the LAN (the lower address, as for the punch).
+        let (mut a_key, b_key, mut c_key) = (fresh_signing(), fresh_signing(), fresh_signing());
+        if NodeAddress::from_pubkey(&a_key.verifying_key()) > NodeAddress::from_pubkey(&c_key.verifying_key()) {
+            std::mem::swap(&mut a_key, &mut c_key);
+        }
+        let (b_pub, c_pub) = (b_key.verifying_key(), c_key.verifying_key());
+        let a = Arc::new(Network::new(a_key, vec![fabric.interface(a_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let c = Arc::new(Network::new(c_key, vec![fabric.interface(c_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let (b_node, c_node) = (b.local_address(), c.local_address());
+        seed_peer(&a, b_pub, vec![b_addr]);
+        a.start();
+        b.start();
+        c.start();
+        a.dial(b_node).await.expect("A dials B");
+        let (b_neighbor, b_iface) = {
+            let map = a.peer_paths.lock();
+            let best = map.get(&b_node).unwrap().lock().best().unwrap();
+            (best.neighbor, best.iface)
+        };
+        a.register_path(c_node, b_neighbor, b_iface, PathQuality::Relay { hops: 1 }, false);
+        let c_is_direct = || {
+            a.peer_paths
+                .lock()
+                .get(&c_node)
+                .and_then(|set| set.lock().best())
+                .is_some_and(|p| matches!(p.quality, PathQuality::Direct))
+        };
+
+        // While A thinks its segment is another /24, C's private address is not A's to dial (reachable
+        // as it is here, a dial would have linked them).
+        seed_peer(&a, c_pub, vec![c_addr]);
+        *a.own_lan_v4.lock() = Some("192.168.7.10".parse().unwrap());
+        a.upgrade_relay_links_via_punch().await;
+        assert!(!c_is_direct(), "an address outside our /24 is not ours to dial");
+
+        // On C's segment the sweep dials it and C goes direct.
+        *a.own_lan_v4.lock() = Some("192.168.1.10".parse().unwrap());
+        let upgraded = timeout(Duration::from_secs(8), async {
+            while !c_is_direct() {
+                a.upgrade_relay_links_via_punch().await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await;
+        assert!(upgraded.is_ok(), "a relayed peer on our segment must go direct");
+
+        a.shutdown();
+        b.shutdown();
+        c.shutdown();
+    }
+
+    /// «Без посредников»: no route through a third node is kept. Turning it off drops the routes already
+    /// there (the peer goes down unless it has a direct path), a new one is not registered, and the
+    /// relay fallback of a dial does not run. Before, the mode only stopped couriers, and a contact still
+    /// carried our traffic (2026-12-12).
+    #[tokio::test]
+    async fn routes_off_keeps_no_path_through_a_third_node() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let a_addr: SocketAddr = "20.0.0.1:1".parse().unwrap();
+        let b_addr: SocketAddr = "20.0.0.2:1".parse().unwrap();
+        let (a_key, b_key) = (fresh_signing(), fresh_signing());
+        let b_pub = b_key.verifying_key();
+        let a = Arc::new(Network::new(a_key, vec![fabric.interface(a_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b_node = b.local_address();
+        let c_node = NodeAddress::from_pubkey(&fresh_signing().verifying_key());
+        seed_peer(&a, b_pub, vec![b_addr]);
+        a.start();
+        b.start();
+        a.dial(b_node).await.expect("A dials B");
+        let (b_neighbor, b_iface) = {
+            let map = a.peer_paths.lock();
+            let best = map.get(&b_node).unwrap().lock().best().unwrap();
+            (best.neighbor, best.iface)
+        };
+        let route_to_c = || a.register_path(c_node, b_neighbor.clone(), Arc::clone(&b_iface), PathQuality::Relay { hops: 1 }, false);
+        let c_reachable = || a.peer_paths.lock().get(&c_node).is_some_and(|set| set.lock().best().is_some());
+
+        route_to_c();
+        assert!(c_reachable(), "with routes allowed C is reached through B");
+        assert_eq!(a.peer_relay_node(&c_node), Some(b_node), "the route names B as the node it goes through");
+        assert_eq!(a.peer_relay_node(&b_node), None, "a direct link goes through no one");
+        a.set_allow_routes(false);
+        assert!(!c_reachable(), "turning routes off drops the route through B");
+        assert_eq!(a.peer_link_quality(&b_node), Some(LinkQuality::Direct), "the direct link to B stays");
+        route_to_c();
+        assert!(!c_reachable(), "a new route through B is not kept");
+        assert!(a.dial_relay_fallback(c_node).await.is_none(), "no relay fallback with routes off");
+
+        a.set_allow_routes(true);
+        route_to_c();
+        assert!(c_reachable(), "routes allowed again");
+
+        a.shutdown();
+        b.shutdown();
     }
 
     /// «Только через релей» / a pinned relay: direct links are kept only with the relays. The direct
@@ -12285,489 +15296,8 @@ mod tests {
         bob.shutdown();
     }
 
-    /// A UDP connection that was MIGRATED onto the door (Meta-B failover) comes back to UDP through
-    /// the upgrade. Dialing its UDP address returns the same, door-carried connection, so the old
-    /// upgrade "succeeded" over the door and left it there forever (live 2026-10-06).
-    #[tokio::test]
-    async fn migrated_door_connection_comes_back_to_udp() {
-        let alice_key = fresh_signing();
-        let bob_key = fresh_signing();
-        let alice_pub = alice_key.verifying_key();
-        let bob_pub = bob_key.verifying_key();
-
-        let alice_quic = bind_quic(&alice_key);
-        let bob_quic = bind_quic(&bob_key);
-        let bob_udp = bob_quic.local_addr().unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let door = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = crate::tcp_transport::run_tcp_bridge_on(listener, bob_udp).await;
-        });
-
-        let alice = Arc::new(Network::new(
-            alice_key,
-            vec![alice_quic as Arc<dyn Interface>],
-        ));
-        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-        seed_peer(&alice, bob_pub, vec![bob_udp]);
-        seed_peer(&bob, alice_pub, Vec::new());
-        alice.start();
-        bob.start();
-
-        let link = timeout(Duration::from_secs(15), alice.dial(bob.local_address()))
-            .await
-            .expect("udp dial completes")
-            .expect("udp dial succeeds");
-        assert!(alice
-            .route_peer_over_door(&bob.local_address(), door)
-            .await
-            .expect("route over door"));
-        assert!(alice.peer_on_door(&bob.local_address()), "migrated onto the door");
-
-        let upgraded = timeout(
-            Duration::from_secs(15),
-            alice.upgrade_peer_to_udp(bob.local_address(), bob_udp),
-        )
-        .await
-        .expect("upgrade finishes");
-        assert!(upgraded, "UDP works, so the connection must come back to it");
-        assert!(
-            !alice.peer_on_door(&bob.local_address()),
-            "back on UDP, not merely re-proven over the door"
-        );
-
-        let bob_link = timeout(Duration::from_secs(10), bob.accept())
-            .await
-            .expect("bob accepts")
-            .expect("accept not None");
-        link.send(b"back-on-udp").await.unwrap();
-        let got = timeout(Duration::from_secs(10), bob_link.recv())
-            .await
-            .expect("bob receives after migrating back")
-            .expect("recv ok");
-        assert_eq!(got, b"back-on-udp");
-
-        alice.shutdown();
-        bob.shutdown();
-    }
-
-    /// A live UDP link moved onto the peer's door keeps carrying frames, and so it does when moved
-    /// back onto UDP — also when a simultaneous dial left two connections between the pair, as on
-    /// the stand. `dual` binds both sockets
-    /// dual-stack `[::]` like the product does.
-    async fn door_move_carries_frames(dual: bool, both_dial: bool) {
-        let alice_key = fresh_signing();
-        let bob_key = fresh_signing();
-        let alice_pub = alice_key.verifying_key();
-        let bob_pub = bob_key.verifying_key();
-        let bind = |key: &SigningKey| {
-            let addr: SocketAddr = if dual { "[::]:0".parse().unwrap() } else { "127.0.0.1:0".parse().unwrap() };
-            QuicOverUdpInterface::bind(addr, key).expect("bind")
-        };
-        let alice_quic = bind(&alice_key);
-        let bob_quic = bind(&bob_key);
-        let lo = |port: u16| -> SocketAddr { format!("127.0.0.1:{port}").parse().unwrap() };
-        let alice_udp = lo(alice_quic.local_addr().unwrap().port());
-        let bob_udp = lo(bob_quic.local_addr().unwrap().port());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let door = listener.local_addr().unwrap();
-        let bridge_target = bob_quic.local_addr().unwrap();
-        let bridge_target = if dual { lo(bridge_target.port()) } else { bridge_target };
-        tokio::spawn(async move {
-            let _ = crate::tcp_transport::run_tcp_bridge_on(listener, bridge_target).await;
-        });
-        let alice = Arc::new(Network::new(alice_key, vec![alice_quic as Arc<dyn Interface>]));
-        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-        seed_peer(&alice, bob_pub, vec![bob_udp]);
-        seed_peer(&bob, alice_pub, vec![alice_udp]);
-        alice.start();
-        bob.start();
-        let (a_link, b_link) = if both_dial {
-            let (a, b) = tokio::join!(alice.dial(bob.local_address()), bob.dial(alice.local_address()));
-            (a.unwrap(), b.ok())
-        } else {
-            (timeout(Duration::from_secs(15), alice.dial(bob.local_address())).await.unwrap().unwrap(), None)
-        };
-        let b_in = match b_link {
-            Some(link) => link,
-            None => timeout(Duration::from_secs(10), bob.accept()).await.unwrap().unwrap(),
-        };
-        a_link.send(b"warm").await.unwrap();
-        assert_eq!(timeout(Duration::from_secs(5), b_in.recv()).await.unwrap().unwrap(), b"warm");
-        assert!(alice.route_peer_over_door(&bob.local_address(), door).await.unwrap());
-        let mut got = 0;
-        for i in 0..20u8 {
-            let _ = a_link.send(&[i]).await;
-            if let Ok(Ok(_)) = timeout(Duration::from_millis(500), b_in.recv()).await {
-                got += 1;
-            }
-        }
-        assert!(got >= 18, "dual={dual} both_dial={both_dial}: only {got}/20 frames crossed after the move");
-
-        // And back: UDP works, so the sweep's upgrade migrates the same connection back onto it.
-        let upgraded = timeout(Duration::from_secs(15), alice.upgrade_peer_to_udp(bob.local_address(), bob_udp))
-            .await
-            .expect("the upgrade finishes");
-        assert!(upgraded, "dual={dual} both_dial={both_dial}: back onto UDP");
-        assert!(!alice.peer_on_door(&bob.local_address()));
-        let mut back = 0;
-        for i in 0..20u8 {
-            let _ = a_link.send(&[i]).await;
-            if let Ok(Ok(_)) = timeout(Duration::from_millis(500), b_in.recv()).await {
-                back += 1;
-            }
-        }
-        alice.shutdown();
-        bob.shutdown();
-        assert!(back >= 18, "dual={dual} both_dial={both_dial}: only {back}/20 frames crossed back on UDP");
-    }
-
-    #[tokio::test]
-    async fn a_link_moved_onto_the_door_keeps_carrying_frames() {
-        door_move_carries_frames(false, false).await;
-        door_move_carries_frames(true, false).await;
-    }
-
-    /// Which of the two connections carries the link depends on the order of the two node
-    /// addresses, so several fresh pairs cover both: before the fix 5 of 6 runs lost every frame.
-    #[tokio::test]
-    async fn a_link_moved_onto_the_door_keeps_carrying_frames_with_two_connections() {
-        for dual in [false, true, false, true] {
-            door_move_carries_frames(dual, true).await;
-        }
-    }
-
-    /// FIRST CONTACT over a TCP front door, with NO UDP path in existence.
-    ///
-    /// This is the relay-less case that used to be impossible: `route_peer_over_door` migrates an
-    /// existing UDP path, so on a carrier where UDP never lands there was never anything to migrate
-    /// and the door — the only reachable address — went unused. Alice here knows Bob's identity and
-    /// ONLY his door; the whole QUIC handshake has to travel the TLS-over-TCP tunnel.
-    #[tokio::test]
-    async fn door_carries_first_contact_when_no_udp_path_exists() {
-        let alice_key = fresh_signing();
-        let bob_key = fresh_signing();
-        let alice_pub = alice_key.verifying_key();
-        let bob_pub = bob_key.verifying_key();
-
-        let alice_quic = bind_quic(&alice_key);
-        let bob_quic = bind_quic(&bob_key);
-        let bob_udp = bob_quic.local_addr().unwrap();
-
-        // Bob's front door: a TCP listener bridging into his quinn socket.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let door = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = crate::tcp_transport::run_tcp_bridge_on(listener, bob_udp).await;
-        });
-
-        let alice = Arc::new(Network::new(
-            alice_key,
-            vec![alice_quic as Arc<dyn Interface>],
-        ));
-        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-        // Alice is given Bob's DOOR as his only address — no UDP endpoint anywhere.
-        seed_peer(&alice, bob_pub, vec![door]);
-        seed_peer(&bob, alice_pub, Vec::new());
-        alice.start();
-        bob.start();
-
-        let link = timeout(
-            Duration::from_secs(15),
-            alice.dial_over_door(bob.local_address(), door),
-        )
-        .await
-        .expect("first contact over the door completes within 15s")
-        .expect("dial_over_door succeeds");
-        assert_eq!(link.destination(), bob.local_address());
-
-        // And it is a working link, not just a handshake: a frame crosses it.
-        let bob_link = timeout(Duration::from_secs(10), bob.accept())
-            .await
-            .expect("bob accepts the door-borne link")
-            .expect("accept not None");
-        link.send(b"over-the-door").await.unwrap();
-        let got = timeout(Duration::from_secs(10), bob_link.recv())
-            .await
-            .expect("bob receives the frame")
-            .expect("recv ok");
-        assert_eq!(got, b"over-the-door");
-
-        alice.shutdown();
-        bob.shutdown();
-    }
-
-    /// The dialing side of the TCP hole punch: a TCP connection already made from Alice's door port
-    /// to Bob's punch address (here his door on loopback — the NATs are what the live stand adds)
-    /// carries the whole first contact, Bob's end being his ordinary door bridge.
-    /// See docs/decisions/tcp-hole-punch.md.
-    #[tokio::test]
-    async fn a_punched_tcp_connection_carries_first_contact() {
-        let alice_key = fresh_signing();
-        let bob_key = fresh_signing();
-        let alice_pub = alice_key.verifying_key();
-        let bob_pub = bob_key.verifying_key();
-        let alice_quic = bind_quic(&alice_key);
-        let bob_quic = bind_quic(&bob_key);
-        let bob_udp = bob_quic.local_addr().unwrap();
-
-        let bob_door = omni_net_primitives::tcp_punch::bind_door_listener(0).unwrap();
-        let punch = SocketAddr::from(([127, 0, 0, 1], bob_door.local_addr().unwrap().port()));
-        let bob_door = tokio::net::TcpListener::from_std(bob_door).unwrap();
-        tokio::spawn(async move {
-            let _ = crate::tcp_transport::run_tcp_bridge_on(bob_door, bob_udp).await;
-        });
-        // Alice's own door: idle here, it only holds the port her punch leaves from.
-        let alice_door = omni_net_primitives::tcp_punch::bind_door_listener(0).unwrap();
-        let alice_port = alice_door.local_addr().unwrap().port();
-
-        let alice = Arc::new(Network::new(alice_key, vec![alice_quic as Arc<dyn Interface>]));
-        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-        seed_peer(&alice, bob_pub, Vec::new());
-        seed_peer(&bob, alice_pub, Vec::new());
-        alice.start();
-        bob.start();
-
-        let stream = omni_net_primitives::tcp_punch::connect_from_door_port(alice_port, punch, Duration::from_secs(5))
-            .await
-            .expect("the punch connects");
-        let link = timeout(
-            Duration::from_secs(15),
-            alice.dial_over_punched(bob.local_address(), punch, stream, alice_port),
-        )
-        .await
-        .expect("first contact over the punch completes within 15s")
-        .expect("dial_over_punched succeeds");
-        assert_eq!(link.destination(), bob.local_address());
-
-        let bob_link = timeout(Duration::from_secs(10), bob.accept()).await.expect("bob accepts").expect("accept");
-        assert!(alice.peer_through_a_door(&bob.local_address()), "the dialer rides a door");
-        assert!(bob.peer_through_a_door(&alice.local_address()), "so does the door's owner");
-        assert!(!bob.peer_on_door(&alice.local_address()), "but it owns no tunnel to migrate");
-        link.send(b"over-the-punch").await.unwrap();
-        let got = timeout(Duration::from_secs(10), bob_link.recv()).await.expect("bob receives").expect("recv ok");
-        assert_eq!(got, b"over-the-punch");
-        drop(alice_door);
-        alice.shutdown();
-        bob.shutdown();
-    }
-
-    /// Only an announce heard straight from the peer gives a LAN door: one a relay forwarded may
-    /// carry another network's LAN addresses. Without a door port there is no door at all.
-    #[tokio::test]
-    async fn a_lan_door_comes_only_from_the_peers_own_announce() {
-        use crate::sim::{NatModel, SimFabric};
-        let fabric = SimFabric::new();
-        let lan = fabric.interface_with_kind("10.0.0.1:1".parse().unwrap(), NatModel::Public, InterfaceKind::Mdns)
-            as InterfaceHandle;
-        let link = fabric.interface("10.0.0.1:2".parse().unwrap(), NatModel::Public) as InterfaceHandle;
-        let net = Arc::new(Network::new(fresh_signing(), vec![lan.clone(), link.clone()]));
-        let neighbor = NeighborId("10.0.0.9:1".into());
-        let announce_of = |key: &SigningKey, door_port: u16| {
-            Announce::sign_new_with_capabilities(
-                key,
-                vec!["192.168.1.20:40000".parse().unwrap()],
-                current_unix_ms(),
-                300,
-                0,
-                door_port,
-            )
-        };
-
-        // Our own LAN address, 192.168.1.5, as the announce loop gives it.
-        net.announce(vec!["192.168.1.5:40000".parse().unwrap()]).await.unwrap();
-        let heard = fresh_signing();
-        net.handle_announce(announce_of(&heard, 51515), &lan, &neighbor).await.unwrap();
-        assert_eq!(
-            net.lan_door(&NodeAddress::from_pubkey(&heard.verifying_key())),
-            Some("192.168.1.20:51515".parse().unwrap()),
-            "the announced door port at the address the peer announced on our LAN"
-        );
-
-        let forwarded = fresh_signing();
-        net.handle_announce(announce_of(&forwarded, 51515).with_incremented_hop(), &lan, &neighbor)
-            .await
-            .unwrap();
-        assert_eq!(net.lan_door(&NodeAddress::from_pubkey(&forwarded.verifying_key())), None);
-
-        // Straight from the peer over a direct link counts too — inside our /24.
-        let direct = fresh_signing();
-        net.handle_announce(announce_of(&direct, 51515), &link, &neighbor).await.unwrap();
-        assert_eq!(
-            net.lan_door(&NodeAddress::from_pubkey(&direct.verifying_key())),
-            Some("192.168.1.20:51515".parse().unwrap())
-        );
-
-        // A peer linked straight over the internet announces its own home address: not our LAN.
-        let elsewhere = fresh_signing();
-        let away = Announce::sign_new_with_capabilities(
-            &elsewhere,
-            vec!["192.168.77.7:40000".parse().unwrap()],
-            current_unix_ms(),
-            300,
-            0,
-            51515,
-        );
-        net.handle_announce(away, &link, &neighbor).await.unwrap();
-        assert_eq!(net.lan_door(&NodeAddress::from_pubkey(&elsewhere.verifying_key())), None);
-
-        let doorless = fresh_signing();
-        net.handle_announce(announce_of(&doorless, 0), &lan, &neighbor).await.unwrap();
-        assert_eq!(net.lan_door(&NodeAddress::from_pubkey(&doorless.verifying_key())), None);
-    }
-
-    /// A contact on our LAN with no UPnP: in TCP mode the dial goes to its LAN door (the raw UDP
-    /// address is refused), and after a switch to TCP closes a live UDP link the redial comes up over
-    /// that door. Before, there was no door to use: `tcp_front_door ... advertised=[]`.
-    #[tokio::test]
-    async fn a_contact_on_our_lan_is_reached_over_its_lan_door_in_tcp_mode() {
-        async fn pair() -> (Arc<Network>, Arc<Network>, SocketAddr) {
-            let alice_key = fresh_signing();
-            let bob_key = fresh_signing();
-            let alice_pub = alice_key.verifying_key();
-            let bob_pub = bob_key.verifying_key();
-            let alice_quic = bind_quic(&alice_key);
-            let bob_quic = bind_quic(&bob_key);
-            let bob_udp = bob_quic.local_addr().unwrap();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let door = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                let _ = crate::tcp_transport::run_tcp_bridge_on(listener, bob_udp).await;
-            });
-            let alice = Arc::new(Network::new(alice_key, vec![alice_quic as Arc<dyn Interface>]));
-            let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-            // What Bob's multicast announce leaves in Alice's book: his LAN address and door port.
-            seed_peer(&alice, bob_pub, vec![bob_udp]);
-            {
-                let mut book = alice.peer_book.lock();
-                let record = book.get_mut(&NodeAddress::from_pubkey(&bob_pub)).unwrap();
-                record.door_port = door.port();
-                record.heard_direct = true;
-            }
-            seed_peer(&bob, alice_pub, Vec::new());
-            alice.start();
-            bob.start();
-            (alice, bob, door)
-        }
-        async fn crosses(alice: &Network, bob: &Network, link: &Link, payload: &[u8]) {
-            let bob_link = timeout(Duration::from_secs(10), bob.accept())
-                .await
-                .expect("bob accepts the link")
-                .expect("accept not None");
-            link.send(payload).await.unwrap();
-            let got = timeout(Duration::from_secs(10), bob_link.recv())
-                .await
-                .expect("bob receives the frame")
-                .expect("recv ok");
-            assert_eq!(got, payload);
-            let _ = alice;
-        }
-
-        // A fresh dial in TCP mode.
-        let (alice, bob, _door) = pair().await;
-        alice.set_carrier_preference(CarrierPreference::Tcp);
-        let link = timeout(Duration::from_secs(15), alice.dial(bob.local_address()))
-            .await
-            .expect("the dial completes within 15s")
-            .expect("TCP mode reaches the LAN contact over its door");
-        assert!(alice.peer_on_door(&bob.local_address()), "the link rides the door, not raw UDP");
-        crosses(&alice, &bob, &link, b"over-the-lan-door").await;
-        alice.shutdown();
-        bob.shutdown();
-
-        // A live UDP link, then the switch to TCP.
-        let (alice, bob, _door) = pair().await;
-        let link = timeout(Duration::from_secs(15), alice.dial(bob.local_address()))
-            .await
-            .expect("the dial completes within 15s")
-            .expect("Auto links over UDP");
-        assert!(!alice.peer_on_door(&bob.local_address()));
-        crosses(&alice, &bob, &link, b"before-the-switch").await;
-        let closed = alice.switch_carrier_preference(CarrierPreference::Tcp, &HashMap::new()).await;
-        assert_eq!(closed, 1, "the raw UDP link is closed, not migrated");
-        let link = timeout(Duration::from_secs(15), alice.dial(bob.local_address()))
-            .await
-            .expect("the redial completes within 15s")
-            .expect("the redial reaches Bob over his LAN door");
-        assert!(alice.peer_on_door(&bob.local_address()), "the new link rides the door");
-        crosses(&alice, &bob, &link, b"after-the-switch").await;
-        alice.shutdown();
-        bob.shutdown();
-    }
-
-    /// "Start reliable, then move to fast": a link that came up over the door upgrades onto direct
-    /// UDP once UDP actually works, and keeps working across the switch. The upgrade is additive —
-    /// the door path stays underneath — so a failed upgrade could never cost us the link.
-    #[tokio::test]
-    async fn door_link_upgrades_to_direct_udp_when_udp_works() {
-        let alice_key = fresh_signing();
-        let bob_key = fresh_signing();
-        let alice_pub = alice_key.verifying_key();
-        let bob_pub = bob_key.verifying_key();
-
-        let alice_quic = bind_quic(&alice_key);
-        let bob_quic = bind_quic(&bob_key);
-        let bob_udp = bob_quic.local_addr().unwrap();
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let door = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = crate::tcp_transport::run_tcp_bridge_on(listener, bob_udp).await;
-        });
-
-        let alice = Arc::new(Network::new(
-            alice_key,
-            vec![alice_quic as Arc<dyn Interface>],
-        ));
-        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
-        seed_peer(&alice, bob_pub, vec![door]);
-        seed_peer(&bob, alice_pub, Vec::new());
-        alice.start();
-        bob.start();
-
-        let link = timeout(
-            Duration::from_secs(15),
-            alice.dial_over_door(bob.local_address(), door),
-        )
-        .await
-        .expect("first contact over the door completes")
-        .expect("dial_over_door succeeds");
-        assert!(
-            alice.peer_on_door(&bob.local_address()),
-            "the link must start out carried by the door"
-        );
-
-        // Now UDP is reachable (loopback stands in for a carrier that started passing UDP).
-        let upgraded = timeout(
-            Duration::from_secs(15),
-            alice.upgrade_peer_to_udp(bob.local_address(), bob_udp),
-        )
-        .await
-        .expect("upgrade probe finishes");
-        assert!(upgraded, "a working UDP endpoint must upgrade the carrier");
-        // Upgraded means TRAFFIC moved, not just that a second path exists: the door path and the
-        // new UDP path used to tie in the ranking, and the older door path kept carrying.
-        assert!(
-            !alice.peer_on_door(&bob.local_address()),
-            "after the upgrade the best path must be UDP"
-        );
-
-        // The link still works after the switch — the app must not notice the carrier change.
-        let bob_link = timeout(Duration::from_secs(10), bob.accept())
-            .await
-            .expect("bob accepts")
-            .expect("accept not None");
-        link.send(b"after-upgrade").await.unwrap();
-        let got = timeout(Duration::from_secs(10), bob_link.recv())
-            .await
-            .expect("bob receives after the upgrade")
-            .expect("recv ok");
-        assert_eq!(got, b"after-upgrade");
-
-        alice.shutdown();
-        bob.shutdown();
-    }
+    #[path = "../../tcp_hop_baseline_tests.rs"]
+    mod tcp_hop_baseline;
 
     /// The bulk plane (attachment transfer): a verified link carries a dedicated ORDERED stream on
     /// the peer's existing connection, and the receiver learns WHO opened it. Ordering is the whole
@@ -12935,5 +15465,637 @@ mod tests {
         );
 
         alice.shutdown();
+    }
+
+    /// The new `Tcp` hop semantics: a TCP hop is its own path, added next to UDP, and switching
+    /// transport is a change of path — no QUIC migration.
+    mod tcp_hop_tests {
+        use super::*;
+        use crate::sim::{NatModel, SimFabric};
+        use crate::TcpHopInterface;
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn tcp_iface(key: &SigningKey) -> (Arc<TcpHopInterface>, SocketAddr) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("tcp listener");
+            let addr = listener.local_addr().expect("listener addr");
+            let iface = TcpHopInterface::new(key, format!("test-{addr}")).expect("tcp hop");
+            let serve = Arc::clone(&iface);
+            tokio::spawn(async move {
+                let _ = serve.serve(listener).await;
+            });
+            (iface, addr)
+        }
+
+        fn tcp_path_neighbor(net: &Network, peer: NodeAddress) -> Option<NeighborId> {
+            net.peer_paths.lock().get(&peer).and_then(|set| {
+                set.lock()
+                    .paths
+                    .iter()
+                    .find(|p| matches!(p.quality, PathQuality::Direct) && p.iface.kind() == InterfaceKind::Tcp)
+                    .map(|p| p.neighbor.clone())
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn first_contact_over_the_tcp_listener_carries_frames() {
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(alice_key, vec![alice_tcp as InterfaceHandle]));
+            let bob = Arc::new(Network::new(bob_key, vec![bob_tcp as InterfaceHandle]));
+            seed_peer(&alice, bob_pub, Vec::new());
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let link = timeout(
+                Duration::from_secs(15),
+                alice.dial_over_tcp_listener(bob.local_address(), tcp_listener),
+            )
+            .await
+            .expect("dial within time")
+            .expect("first contact over TCP");
+            assert!(alice.peer_on_tcp_listener(&bob.local_address()));
+            let bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+            link.send(b"first-over-tcp").await.expect("send");
+            let got = timeout(Duration::from_secs(10), bob_link.recv())
+                .await
+                .expect("recv within time")
+                .expect("recv");
+            assert_eq!(got, b"first-over-tcp");
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        async fn dial_waiting_for_a_tcp_challenge() -> (
+            Arc<Network>, Arc<TcpHopInterface>, NeighborId, ChallengeRequest,
+            tokio::task::JoinHandle<Result<Link, NetworkError>>, SigningKey,
+        ) {
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let peer = NodeAddress::from_pubkey(&bob_key.verifying_key());
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, listener) = tcp_iface(&bob_key).await;
+            let alice = Arc::new(Network::new(alice_key, vec![alice_tcp]));
+            alice.start();
+            let dialer = Arc::clone(&alice);
+            let dial = tokio::spawn(async move { dialer.dial_over_tcp_listener(peer, listener).await });
+            let (neighbor, wire) = timeout(Duration::from_secs(5), bob_tcp.recv_frame()).await
+                .expect("the dial sends its challenge").expect("receive challenge");
+            let NetworkFrame::ChallengeRequest(request) = NetworkFrame::decode_from_wire(&wire).unwrap() else {
+                panic!("first frame is the identity challenge");
+            };
+            assert_eq!(alice.pending_outbound_challenges(), 1);
+            (alice, bob_tcp, neighbor, request, dial, bob_key)
+        }
+
+        async fn respond_to_tcp_dial(
+            tcp: &TcpHopInterface, neighbor: &NeighborId, request: ChallengeRequest, key: &SigningKey,
+        ) {
+            let binding = tcp.channel_binding(neighbor).unwrap();
+            let from = NodeAddress::from_pubkey(&key.verifying_key());
+            let response = NetworkFrame::ChallengeResponse(ChallengeResponseFrame {
+                nonce: request.nonce,
+                from,
+                to: request.from,
+                response: respond_to_challenge(key, &request.nonce, &binding),
+            });
+            tcp.send_frame(neighbor, &response.encode_to_wire()).await.unwrap();
+        }
+
+        async fn assert_dial_hop_closed(
+            net: &Network, tcp: &TcpHopInterface, neighbor: NeighborId, peer: NodeAddress,
+        ) {
+            let closed = timeout(Duration::from_secs(5), tcp.recv_closed()).await
+                .expect("the dial closes the socket before the TCP auth watchdog").expect("close event");
+            assert_eq!(closed, neighbor);
+            assert_eq!(net.pending_outbound_challenges(), 0);
+            assert!(net.pending_data.lock().is_empty());
+            assert!(!net.has_transport_path(&peer, InterfaceKind::Tcp));
+            assert!(!net.canonical_inbox_is_live(&peer));
+        }
+
+        #[tokio::test]
+        async fn dropping_a_direct_dial_closes_the_hop_and_clears_its_challenge() {
+            let (alice, tcp, neighbor, request, dial, _) = dial_waiting_for_a_tcp_challenge().await;
+            dial.abort();
+            assert!(matches!(dial.await, Err(error) if error.is_cancelled()));
+            assert_dial_hop_closed(&alice, &tcp, neighbor, request.to).await;
+            alice.shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_rejected_challenge_closes_the_hop_and_clears_buffered_data() {
+            let (alice, tcp, neighbor, request, dial, _) = dial_waiting_for_a_tcp_challenge().await;
+            let local_neighbor = alice.outbound_challenges.lock().keys().next().unwrap().clone();
+            alice.pending_data.lock().insert(local_neighbor, vec![(request.to, b"before proof".to_vec())]);
+            let peer = request.to;
+            respond_to_tcp_dial(&tcp, &neighbor, request, &fresh_signing()).await;
+            assert!(matches!(dial.await.unwrap(), Err(NetworkError::ChallengeRejected(_))));
+            assert_dial_hop_closed(&alice, &tcp, neighbor, peer).await;
+            alice.shutdown();
+        }
+
+        #[tokio::test]
+        async fn a_late_verified_dial_is_closed_by_the_shutdown_or_policy_fence() {
+            for stop in [true, false] {
+                let (alice, tcp, neighbor, request, dial, key) = dial_waiting_for_a_tcp_challenge().await;
+                let peer = request.to;
+                if stop {
+                    // This is the shutdown fence; leave the dispatcher live to deliver the
+                    // verified response before shutdown drains and clears challenge state.
+                    alice.stop_registration();
+                } else {
+                    assert_eq!(alice.switch_transport_preference(TransportPreference::Quic, &HashMap::new()).await, 0);
+                }
+                respond_to_tcp_dial(&tcp, &neighbor, request, &key).await;
+                assert!(matches!(dial.await.unwrap(), Err(NetworkError::ChallengeRejected(_))));
+                assert_dial_hop_closed(&alice, &tcp, neighbor, peer).await;
+                alice.shutdown();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_bulk_stream_over_a_tcp_hop_carries_bytes() {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(alice_key, vec![alice_tcp as InterfaceHandle]));
+            let bob = Arc::new(Network::new(bob_key, vec![bob_tcp as InterfaceHandle]));
+            seed_peer(&alice, bob_pub, Vec::new());
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let link = timeout(
+                Duration::from_secs(15),
+                alice.dial_over_tcp_listener(bob.local_address(), tcp_listener),
+            )
+            .await
+            .expect("dial within time")
+            .expect("TCP link");
+            let _bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+
+            let stream = timeout(Duration::from_secs(10), link.open_bulk_stream())
+                .await
+                .expect("open within time")
+                .expect("open bulk");
+            let (_peer, peer) = timeout(Duration::from_secs(10), bob.recv_bulk_stream())
+                .await
+                .expect("accept within time")
+                .expect("recv bulk");
+            let BulkStream {
+                send,
+                recv: _keep_local_reader,
+            } = stream;
+            let BulkStream {
+                send: _keep_peer_writer,
+                mut recv,
+            } = peer;
+            let data: Vec<u8> = (0..1024 * 1024).map(|i| (i % 256) as u8).collect();
+            let expected = data.clone();
+            let writer = tokio::spawn(async move {
+                let mut send = send;
+                send.write_all(&data).await.expect("write bulk");
+                send.shutdown().await.expect("shutdown bulk");
+            });
+            let mut got = Vec::new();
+            timeout(Duration::from_secs(30), recv.read_to_end(&mut got))
+                .await
+                .expect("bulk within time")
+                .expect("read bulk");
+            writer.await.expect("writer task");
+            assert_eq!(got, expected, "bulk over the Tcp hop must be byte-exact");
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_tcp_hop_added_by_route_keeps_the_link_carrying_after_udp_is_pruned() {
+            let fabric = SimFabric::new();
+            let a_udp: SocketAddr = "10.0.0.1:1".parse().unwrap();
+            let b_udp: SocketAddr = "10.0.0.2:1".parse().unwrap();
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(
+                alice_key,
+                vec![
+                    fabric.interface_with_kind(a_udp, NatModel::Public, InterfaceKind::QuicOverUdp),
+                    alice_tcp as InterfaceHandle,
+                ],
+            ));
+            let bob = Arc::new(Network::new(
+                bob_key,
+                vec![
+                    fabric.interface_with_kind(b_udp, NatModel::Public, InterfaceKind::QuicOverUdp),
+                    bob_tcp as InterfaceHandle,
+                ],
+            ));
+            seed_peer(&alice, bob_pub, vec![b_udp]);
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let link = timeout(
+                Duration::from_secs(15),
+                alice.dial_at_endpoints(bob.local_address(), vec![b_udp]),
+            )
+            .await
+            .expect("UDP dial within time")
+            .expect("UDP link");
+            let bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+            assert!(!alice.peer_on_tcp_listener(&bob.local_address()), "starts on UDP");
+
+            assert!(alice
+                .route_peer_over_tcp(&bob.local_address(), tcp_listener)
+                .await
+                .expect("route over TCP"));
+            // `route_peer_over_tcp` is a change of hop: the replaced direct UDP path is gone.
+            assert!(
+                alice.peer_paths.lock().get(&bob.local_address()).is_some_and(|set| {
+                    !set.lock()
+                        .paths
+                        .iter()
+                        .any(|p| p.iface.kind() == InterfaceKind::QuicOverUdp)
+                }),
+                "the UDP hop must be removed"
+            );
+            assert!(alice.peer_on_tcp_listener(&bob.local_address()), "the TCP hop is now best");
+
+            link.send(b"same-link-over-tcp").await.expect("send");
+            let got = timeout(Duration::from_secs(10), bob_link.recv())
+                .await
+                .expect("recv within time")
+                .expect("recv");
+            assert_eq!(got, b"same-link-over-tcp");
+            assert!(tcp_path_neighbor(&alice, bob.local_address()).is_some());
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn change_of_hop_keeps_frames_flowing_both_ways() {
+            let fabric = SimFabric::new();
+            let a_udp: SocketAddr = "10.0.0.1:3".parse().unwrap();
+            let b_udp: SocketAddr = "10.0.0.2:3".parse().unwrap();
+            let bob_udp = fabric.interface(b_udp, NatModel::Public);
+            let udp_closes = bob_udp.pause_close_events().await;
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(
+                alice_key,
+                vec![
+                    fabric.interface_with_kind(a_udp, NatModel::Public, InterfaceKind::QuicOverUdp),
+                    alice_tcp as InterfaceHandle,
+                ],
+            ));
+            let bob = Arc::new(Network::new(
+                bob_key,
+                vec![bob_udp.clone() as InterfaceHandle, bob_tcp as InterfaceHandle],
+            ));
+            seed_peer(&alice, bob_pub, vec![b_udp]);
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let link = timeout(
+                Duration::from_secs(15),
+                alice.dial_at_endpoints(bob.local_address(), vec![b_udp]),
+            )
+            .await
+            .expect("UDP dial within time")
+            .expect("UDP link");
+            let bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+            assert!(alice
+                .route_peer_over_tcp(&bob.local_address(), tcp_listener)
+                .await
+                .expect("route over TCP"));
+            let accepted_tcp = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts the TCP hop")
+                .expect("TCP link");
+            assert_eq!(accepted_tcp.destination(), alice.local_address());
+            // Verify the accepting side's decision while the old UDP path is still registered.
+            assert!(bob.has_transport_path(&alice.local_address(), InterfaceKind::QuicOverUdp));
+            {
+                let set = bob
+                    .peer_paths
+                    .lock()
+                    .get(&alice.local_address())
+                    .cloned()
+                    .expect("bob has paths to alice");
+                assert!(
+                    !set.lock().udp_demoted(Instant::now()),
+                    "a live direct UDP path must not be demoted by the inbound Tcp hop"
+                );
+            }
+            // Let the queued UDP close reach Bob and wait for the resulting path change.
+            let mut path_changes = bob.direct_path_changes();
+            drop(udp_closes);
+            timeout(
+                Duration::from_secs(3),
+                path_changes.wait_for(|_| !bob.has_transport_path(&alice.local_address(), InterfaceKind::QuicOverUdp)),
+            )
+            .await
+            .expect("the accepting side drops the closed UDP path")
+            .expect("path changes stay open");
+            assert!(
+                bob.peer_on_tcp_listener(&alice.local_address()),
+                "the TCP hop is now the accepting side's best path"
+            );
+
+            for i in 0..40u8 {
+                link.send(&[i]).await.expect("alice send");
+                let got = timeout(Duration::from_secs(1), bob_link.recv())
+                    .await
+                    .expect("alice frame within 1s")
+                    .expect("alice frame");
+                assert_eq!(got, vec![i]);
+                bob_link.send(&[200 + i]).await.expect("bob send");
+                let got = timeout(Duration::from_secs(1), link.recv())
+                    .await
+                    .expect("bob frame within 1s")
+                    .expect("bob frame");
+                assert_eq!(got, vec![200 + i]);
+            }
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn upgrade_peer_to_udp_closes_the_tcp_hop_once_udp_verifies() {
+            let fabric = SimFabric::new();
+            let a_udp: SocketAddr = "10.0.0.1:2".parse().unwrap();
+            let b_udp: SocketAddr = "10.0.0.2:2".parse().unwrap();
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(
+                alice_key,
+                vec![
+                    fabric.interface_with_kind(a_udp, NatModel::Public, InterfaceKind::QuicOverUdp),
+                    alice_tcp as InterfaceHandle,
+                ],
+            ));
+            let bob = Arc::new(Network::new(
+                bob_key,
+                vec![
+                    fabric.interface_with_kind(b_udp, NatModel::Public, InterfaceKind::QuicOverUdp),
+                    bob_tcp as InterfaceHandle,
+                ],
+            ));
+            seed_peer(&alice, bob_pub, Vec::new());
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let _link = timeout(
+                Duration::from_secs(15),
+                alice.dial_over_tcp_listener(bob.local_address(), tcp_listener),
+            )
+            .await
+            .expect("TCP dial within time")
+            .expect("TCP-first link");
+            let _bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+            assert!(alice.peer_on_tcp_listener(&bob.local_address()));
+
+            assert!(
+                alice
+                    .upgrade_peer_to_udp(bob.local_address(), b_udp)
+                    .await,
+                "UDP verifies, so the TCP hop goes away"
+            );
+            assert!(!alice.peer_on_tcp_listener(&bob.local_address()));
+            assert!(alice.has_transport_path(&bob.local_address(), InterfaceKind::QuicOverUdp));
+            assert!(tcp_path_neighbor(&alice, bob.local_address()).is_none());
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn quic_mode_refuses_a_tcp_hop() {
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (_bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice = Arc::new(Network::new(alice_key, vec![alice_tcp as InterfaceHandle]));
+            alice.set_transport_preference(TransportPreference::Quic);
+            let bob = NodeAddress::from_pubkey(&bob_key.verifying_key());
+            assert!(alice.dial_over_tcp_listener(bob, tcp_listener).await.is_err(), "Quic: no TCP hop");
+            assert!(!alice
+                .route_peer_over_tcp(&bob, tcp_listener)
+                .await
+                .expect("route returns false, not an error"));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_punched_tcp_stream_carries_first_contact() {
+            let alice_key = fresh_signing();
+            let bob_key = fresh_signing();
+            let (alice_tcp, _) = tcp_iface(&alice_key).await;
+            let (bob_tcp, tcp_listener) = tcp_iface(&bob_key).await;
+            let alice_pub = alice_key.verifying_key();
+            let bob_pub = bob_key.verifying_key();
+            let alice = Arc::new(Network::new(alice_key, vec![alice_tcp as InterfaceHandle]));
+            let bob = Arc::new(Network::new(bob_key, vec![bob_tcp as InterfaceHandle]));
+            seed_peer(&alice, bob_pub, Vec::new());
+            seed_peer(&bob, alice_pub, Vec::new());
+            alice.start();
+            bob.start();
+
+            let stream = timeout(Duration::from_secs(5), TcpStream::connect(tcp_listener))
+                .await
+                .expect("punch connect within time")
+                .expect("punch connect");
+            let link = timeout(
+                Duration::from_secs(15),
+                alice.dial_over_punched(bob.local_address(), tcp_listener, stream, tcp_listener.port()),
+            )
+            .await
+            .expect("punched dial within time")
+            .expect("punched link");
+            let bob_link = timeout(Duration::from_secs(10), bob.accept())
+                .await
+                .expect("bob accepts")
+                .expect("link");
+            link.send(b"over-the-punch").await.expect("send");
+            let got = timeout(Duration::from_secs(10), bob_link.recv())
+                .await
+                .expect("recv within time")
+                .expect("recv");
+            assert_eq!(got, b"over-the-punch");
+            alice.shutdown();
+            bob.shutdown();
+        }
+
+        /// The dual-transport design needs the `Tcp` hop and the UDP QUIC link to the SAME relay to
+        /// land DISTINCT neighbours, and a message sent over the TCP neighbour to reach the relay.
+        /// Drives both transports through the real pinned `dial_over_transport` primitive.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn dial_over_transport_tcp_and_udp_land_distinct_neighbours_and_tcp_carries_a_message() {
+            let relay_key = fresh_signing();
+            let alice_key = fresh_signing();
+            let relay_pub = relay_key.verifying_key();
+            let alice_pub = alice_key.verifying_key();
+
+            let (relay_tcp, tcp_endpoint) = tcp_iface(&relay_key).await;
+            let relay_udp = bind_quic(&relay_key);
+            let udp_endpoint = relay_udp.local_addr().expect("relay udp addr");
+            let alice_tcp = TcpHopInterface::new(&alice_key, "alice-tcp").expect("alice tcp");
+            let alice_udp = bind_quic(&alice_key);
+
+            let relay = Arc::new(Network::new(
+                relay_key,
+                vec![relay_tcp as InterfaceHandle, relay_udp as InterfaceHandle],
+            ));
+            let alice = Arc::new(Network::new(
+                alice_key,
+                vec![
+                    alice_tcp.clone() as InterfaceHandle,
+                    alice_udp as InterfaceHandle,
+                ],
+            ));
+            seed_peer(&alice, relay_pub, Vec::new());
+            seed_peer(&relay, alice_pub, Vec::new());
+            relay.start();
+            alice.start();
+            let relay_id = relay.local_address();
+
+            alice
+                .dial_over_transport(relay_id, &tcp_endpoint.to_string(), InterfaceKind::Tcp)
+                .await
+                .expect("TCP transport link");
+            alice
+                .dial_over_transport(relay_id, &udp_endpoint.to_string(), InterfaceKind::QuicOverUdp)
+                .await
+                .expect("UDP transport link");
+
+            let (n_tcp, n_udp) = {
+                let map = alice.peer_paths.lock();
+                let set = map.get(&relay_id).expect("relay has paths");
+                let g = set.lock();
+                assert_eq!(g.paths.len(), 2, "both transports registered a path");
+                let n_tcp = g
+                    .paths
+                    .iter()
+                    .find(|p| p.iface.kind() == InterfaceKind::Tcp)
+                    .map(|p| p.neighbor.clone())
+                    .expect("a TCP path to the relay");
+                let n_udp = g
+                    .paths
+                    .iter()
+                    .find(|p| p.iface.kind() == InterfaceKind::QuicOverUdp)
+                    .map(|p| p.neighbor.clone())
+                    .expect("a UDP path to the relay");
+                (n_tcp, n_udp)
+            };
+            assert_ne!(n_tcp, n_udp, "the two transports land distinct neighbours");
+
+            let relay_link = timeout(Duration::from_secs(10), relay.accept())
+                .await
+                .expect("relay accepts")
+                .expect("link");
+
+            // Hand-send over the TCP neighbour, so the message provably rides that transport.
+            let frame = NetworkFrame::Data(DataFrame::origin(
+                alice.local_address(),
+                relay_id,
+                b"over-the-tcp-transport".to_vec(),
+            ));
+            alice_tcp
+                .send_frame(&n_tcp, &frame.encode_to_wire())
+                .await
+                .expect("send over the TCP neighbour");
+            let got = timeout(Duration::from_secs(10), relay_link.recv())
+                .await
+                .expect("recv within time")
+                .expect("recv");
+            assert_eq!(got, b"over-the-tcp-transport");
+
+            alice.shutdown();
+            relay.shutdown();
+        }
+
+        /// A peer reached only via a relay over `Tcp` has a RELAYED `Tcp` path, not its own TCP listener:
+        /// `peer_on_tcp_listener`/`has_transport_path` must ignore it, and `route_peer_over_tcp` must still
+        /// dial the peer's own TCP listener.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_relayed_tcp_path_is_not_the_peers_tcp_listener_and_route_still_dials() {
+            let fabric = SimFabric::new();
+            let a_addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+            let b_addr: SocketAddr = "10.0.0.2:1".parse().unwrap();
+            let a_iface =
+                fabric.interface_with_kind(a_addr, NatModel::Public, InterfaceKind::Tcp);
+            let b_iface =
+                fabric.interface_with_kind(b_addr, NatModel::Public, InterfaceKind::Tcp);
+            let a = Arc::new(Network::new(
+                fresh_signing(),
+                vec![a_iface.clone() as InterfaceHandle],
+            ));
+            let b = Arc::new(Network::new(fresh_signing(), vec![b_iface as InterfaceHandle]));
+            let b_id = b.local_address();
+            a.start();
+            b.start();
+
+            // B reachable ONLY via a relay over Tcp: a RELAYED path carrying a `Tcp` interface.
+            let relay_neighbor = NeighborId("10.0.0.9:1".into());
+            a.register_path(
+                b_id,
+                relay_neighbor,
+                a_iface as InterfaceHandle,
+                PathQuality::Relay { hops: 1 },
+                false,
+            );
+            assert!(!a.peer_on_tcp_listener(&b_id), "a relayed Tcp path is not the peer's TCP listener");
+            assert!(
+                !a.has_transport_path(&b_id, InterfaceKind::Tcp),
+                "Direct-only: a relayed path is not a transport path"
+            );
+
+            // `route_peer_over_tcp` must still dial B's own listener instead of short-circuiting.
+            let dialed = a
+                .route_peer_over_tcp(&b_id, b_addr)
+                .await
+                .expect("route returns a verdict");
+            assert!(dialed, "it dialed the peer's TCP listener");
+            assert!(a.peer_on_tcp_listener(&b_id), "the direct Tcp path is now the best");
+
+            a.shutdown();
+            b.shutdown();
+        }
+
     }
 }

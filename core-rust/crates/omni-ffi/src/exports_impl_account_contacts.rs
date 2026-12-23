@@ -359,6 +359,21 @@ fn identity_reveal_current_profile_recovery_phrase_with_password_impl(
     to_result_payload(result)
 }
 
+fn identity_reset_current_profile_password_with_phrase_impl(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: ResetCurrentProfilePasswordWithPhraseRequest =
+            parse_json_request(request_json, "reset_current_profile_password_with_phrase request")?;
+        require_handle(handle)?
+            .inner
+            .reset_current_profile_password_with_phrase(request.mnemonic, request.new_password.as_deref())
+    })();
+
+    to_result_payload(result)
+}
+
 fn identity_unlock_profile_with_mnemonic_impl(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
@@ -502,21 +517,6 @@ fn identity_prepare_delete_current_profile_impl(handle: *mut OmniAppHandle) -> *
     to_result_payload(
         require_handle(handle).and_then(|handle| handle.inner.prepare_delete_current_profile()),
     )
-}
-
-fn identity_preview_revoke_current_device_and_wipe_impl(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    let result = (|| -> OmniResult<_> {
-        let request: LocalProfileRequest =
-            parse_json_request(request_json, "preview_revoke_current_device_and_wipe request")?;
-        require_handle(handle)?
-            .inner
-            .preview_revoke_current_device_and_wipe(&request.profile_id)
-    })();
-
-    to_result_payload(result)
 }
 
 fn identity_delete_local_profile_impl(
@@ -672,6 +672,17 @@ fn contacts_set_remote_access_granted_impl(handle: *mut OmniAppHandle, request_j
         require_handle(handle)?
             .inner
             .set_contact_remote_access_granted(&request.contact_id, request.mode)
+    })();
+    to_result_payload(result)
+}
+
+fn contacts_set_remote_access_level_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: SetContactRemoteAccessLevelRequest =
+            parse_json_request(request_json, "set_contact_remote_access_level request")?;
+        require_handle(handle)?
+            .inner
+            .set_contact_remote_access_level(&request.contact_id, request.level)
     })();
     to_result_payload(result)
 }

@@ -107,20 +107,20 @@ public sealed partial class MainWindow
         // Nor a message box with nothing to send it to.
         ChatComposerBorder.Visibility = Visibility.Collapsed;
         ChatHeaderStatusBarBorder.Visibility = Visibility.Collapsed;
-        ChatIdentityTitleTextBlock.Text = "Диалог";
-        ChatIdentitySubtitleTextBlock.Text = "Выберите контакт слева или отправьте запрос.";
-        ChatConnectionStatusTextBlock.Text = "Статус: диалог не выбран";
+        ChatIdentityTitleTextBlock.Text = Loc.T("Диалог");
+        ChatIdentitySubtitleTextBlock.Text = Loc.T("Выберите контакт слева или отправьте запрос.");
+        ChatConnectionStatusTextBlock.Text = Loc.T("Статус: диалог не выбран");
         ChatTrustWarningTextBlock.Text = string.Empty;
         ChatTrustWarningTextBlock.Visibility = Visibility.Collapsed;
         ChatSessionInfoBorder.Visibility = Visibility.Collapsed;
-        ChatSessionStateTextBlock.Text = "Сессия: ожидание";
-        ChatSessionLatencyTextBlock.Text = "Пинг: — • Keepalive: —";
-        ChatSessionNetworkTextBlock.Text = "Сеть: — • Endpoint: —";
+        ChatSessionStateTextBlock.Text = Loc.T("Сессия: ожидание");
+        ChatSessionLatencyTextBlock.Text = Loc.T("Пинг: — • Keepalive: —");
+        ChatSessionNetworkTextBlock.Text = Loc.T("Сеть: — • Endpoint: —");
         endChatSessionMenuItem.IsEnabled = false;
         DeleteChatContactButton.Visibility = Visibility.Collapsed;
-        ChatSecuritySummaryTextBlock.Text = "Сведения о шифровании появятся после выбора или запуска диалога.";
-        SecurityDiagnosticsTextBlock.Text = "Сводка безопасности для текущего диалога недоступна.";
-        PrekeyBundleStatusTextBlock.Text = "Статус: диалог не выбран";
+        ChatSecuritySummaryTextBlock.Text = Loc.T("Сведения о шифровании появятся после выбора или запуска диалога.");
+        SecurityDiagnosticsTextBlock.Text = Loc.T("Сводка безопасности для текущего диалога недоступна.");
+        PrekeyBundleStatusTextBlock.Text = Loc.T("Статус: диалог не выбран");
         RenderCurrentChatCallSummary();
         UpdateCurrentPeerText();
         MessagesListView.Visibility = Visibility.Collapsed;
@@ -165,7 +165,7 @@ public sealed partial class MainWindow
             payload.HeaderSummary.ContactCard?.Contact.PublicAvatarImagePath,
             MainWindowPresentation.BuildAvatarText(payload.HeaderSummary.ContactCard?.Contact is { } named
                 ? MainWindowPresentation.ContactTitle(named)
-                : payload.HeaderSummary.Title),
+                : Loc.Core(payload.HeaderSummary.Title)),
             loadingRing: ChatIdentityAvatarLoadingRing,
             isLoading: payload.HeaderSummary.ContactCard?.Contact is not null &&
                 !string.IsNullOrWhiteSpace(payload.HeaderSummary.ContactCard.Contact.PublicAvatarPendingHashHex),
@@ -193,9 +193,9 @@ public sealed partial class MainWindow
         RenderChatRemoteControlAffordance();
         ChatIdentityTitleTextBlock.Text = payload.HeaderSummary.ContactCard?.Contact is { } titled
             ? MainWindowPresentation.ContactTitle(titled)
-            : currentChatHeaderSummary.Title;
+            : Loc.Core(currentChatHeaderSummary.Title);
         // ONE status in the header (owner, 2026-10-10): the line under the name says "В сети ·
-        // напрямую · QUIC" itself (route and carrier: the owner wants to see QUIC vs TCP-дверь at a
+        // напрямую · QUIC" itself (route and transport: the owner wants to see QUIC vs TCP at a
         // glance), and the separate status line only appears when there is no link — then it
         // carries the reason. Trust is said there too, and only as an alarm ("· идентичность
         // изменилась"); "Never met" is the presence word itself. A "Проверен" chip on every
@@ -203,7 +203,7 @@ public sealed partial class MainWindow
         (string? routeWords, string? linkLine, bool online) =
             DescribeHeaderLink(currentChatHeaderSummary.ContactCard?.Contact.RemoteAccountId);
         string subtitle = ComposeChatHeaderSubtitle(
-            currentChatHeaderSummary.Subtitle,
+            Loc.Core(currentChatHeaderSummary.Subtitle),
             payload.HeaderSummary.ContactCard?.Contact,
             headerPresenceKind);
         if (online && routeWords is not null)
@@ -238,17 +238,17 @@ public sealed partial class MainWindow
         // visibility, and it self-hides once the link comes up (linked contacts don't show it).
         UpdateReconnectButtonVisibility();
         string? warningText = currentChatHeaderSummary.ContactCard is null
-            ? "Чтобы отправлять сообщения, добавьте или привяжите контакт в разделе «Контакты»."
+            ? Loc.T("Чтобы отправлять сообщения, добавьте или привяжите контакт в разделе «Контакты».")
             : string.Equals(currentChatHeaderSummary.ContactCard.Contact.RelationshipState, "declined", StringComparison.OrdinalIgnoreCase)
-                ? "Контакт отклонён. Повторные запросы будут игнорироваться, пока вы не примете решение заново."
+                ? Loc.T("Контакт отклонён. Повторные запросы будут игнорироваться, пока вы не примете решение заново.")
                 : string.Equals(currentChatHeaderSummary.ContactCard.Contact.RelationshipState, "pending", StringComparison.OrdinalIgnoreCase)
-                    ? "Запрос на добавление ещё не решён. Пока можно только принять или отклонить контакт."
+                    ? Loc.T("Запрос на добавление ещё не решён. Пока можно только принять или отклонить контакт.")
                     : currentChatHeaderSummary.ContactCard.Contact.RemoteAccountId is null
-                        ? "Контакт ещё не подтверждён. Проверку можно завершить позже."
+                        ? Loc.T("Контакт ещё не подтверждён. Проверку можно завершить позже.")
                         : null;
         if (IsCurrentChatAwaitingFirstConnection())
         {
-            warningText = "Контакт сохранён — ждём, когда он появится в сети.";
+            warningText = Loc.T("Контакт сохранён — ждём, когда он появится в сети.");
         }
         ChatTrustWarningTextBlock.Text = warningText ?? string.Empty;
         ChatTrustWarningTextBlock.Visibility = string.IsNullOrWhiteSpace(warningText)
@@ -273,7 +273,7 @@ public sealed partial class MainWindow
 
     // Honest per-contact transport link-state for the chat header — fetched from the connection-
     // state DTO (Rust = truth). `RouteWords` is the part for the subtitle ("напрямую · QUIC" / "через
-    // сеть · TCP-дверь"), `LinkLine` the full line (carrier included), `Online` whether there is a live link.
+    // релей · TCP"), `LinkLine` the full line (transport included), `Online` whether there is a live link.
     // Nulls when there's no resolvable contact / mesh not started / transient: the caller falls back
     // to the security-derived status.
     private (string? RouteWords, string? LinkLine, bool Online) DescribeHeaderLink(string? remoteAccountId)
@@ -294,12 +294,7 @@ public sealed partial class MainWindow
             }
 
             string formatted = FormatContactLinkState(contact, state.Node.Kind);
-            string? route = contact.Link switch
-            {
-                "online_direct" => $"напрямую{FormatCarrier(contact.Carrier)}",
-                "online_via_relay" => $"через сеть{FormatCarrier(contact.Carrier)}",
-                _ => null,
-            };
+            string? route = DescribeRoute(contact);
             return (route, string.IsNullOrEmpty(formatted) ? null : formatted, route is not null);
         }
         catch
@@ -323,16 +318,14 @@ public sealed partial class MainWindow
     // is orthogonal to the link, surfaced as a "не проверен" suffix on a live link (TM-012).
     private static string FormatContactLinkState(ContactConnectionDto contact, string nodeKind)
     {
-        string unverified = contact.Verified ? string.Empty : " · 🛡 не проверен";
-        string carrier = FormatCarrier(contact.Carrier);
+        string unverified = contact.Verified ? string.Empty : Loc.T(" · 🛡 не проверен");
+        string? route = DescribeRoute(contact);
         return contact.Link switch
         {
-            "online_direct" => $"● В сети, напрямую{carrier}{unverified}",
-            "online_via_relay" => contact.RelayHops is int hops
-                ? $"◐ В сети, через сеть ({hops} {HopWord(hops)}){carrier}{unverified}"
-                : $"◐ В сети, через сеть{carrier}{unverified}",
+            "online_direct" => Loc.F("● В сети, {0}{1}", route, unverified),
+            "online_via_relay" => Loc.F("◐ В сети, {0}{1}", route, unverified),
             "searching" => FormatSearchingStage(nodeKind),
-            "will_deliver_later" => "✉ Доставлю, когда появится",
+            "will_deliver_later" => Loc.T("✉ Доставлю, когда появится"),
             "cannot_reach" => contact.CannotReachReason == "no_common_address_family"
                 ? $"⚠ {MainWindowPresentation.FormatAddressFamilyGap(contact.AddressFamilyGap)}"
                 : $"⚠ {FormatCannotReachReason(contact.CannotReachReason)}",
@@ -340,18 +333,40 @@ public sealed partial class MainWindow
         };
     }
 
-    // The honest carrier suffix: QUIC (native UDP, fast) vs TCP-фолбэк (QUIC tunnelled over TLS-over-
-    // TCP when UDP is blocked/throttled — slower) vs LAN. Empty when the carrier is unknown/absent.
-    // Несущая, которой линк идёт НА САМОМ ДЕЛЕ. `tcp_door` — это по-прежнему ПРЯМОЙ путь (дверь не
-    // посредник), но байты едут по TCP, а не по UDP; до 2026-08-31 этот случай приезжал сюда как
-    // `quic`, и шапка подписывала «· QUIC» поверх TCP-соединения.
-    private static string FormatCarrier(string? carrier) => carrier switch
+    // How a live link goes, in the glossary's two words (docs/glossary.md, «Что видит пользователь»):
+    // the path — «напрямую», «через «имя узла»» (or «через другой узел»), «в локальной сети» — and the transport of our first hop,
+    // «QUIC» or «TCP». A LAN link is found by mDNS and rides QUIC, so LAN is a path, not a transport.
+    // Null when there is no live link.
+    private static string? DescribeRoute(ContactConnectionDto contact)
     {
-        "quic" => " · QUIC",
-        "tcp_door" => " · TCP-дверь",
-        "tcp_fallback" => " · TCP-фолбэк",
-        "lan" => " · LAN",
-        _ => string.Empty,
+        string path;
+        string? transport;
+        switch (contact.Link, contact.Transport)
+        {
+            case ("online_direct", "lan"):
+                path = Loc.T("в локальной сети");
+                transport = "QUIC";
+                break;
+            case ("online_direct", _):
+                path = Loc.T("напрямую");
+                transport = FormatTransport(contact.Transport);
+                break;
+            case ("online_via_relay", _):
+                path = contact.RelayVia is { Length: > 0 } via ? Loc.F("через «{0}»", via) : Loc.T("через другой узел");
+                transport = FormatTransport(contact.Transport);
+                break;
+            default:
+                return null;
+        }
+
+        return transport is null ? path : $"{path} · {transport}";
+    }
+
+    private static string? FormatTransport(string? transport) => transport switch
+    {
+        "quic" => "QUIC",
+        "tcp" => "TCP",
+        _ => null,
     };
 
     // The account-ids we hold a LIVE mesh link to right now (online_direct / online_via_relay), from
@@ -420,12 +435,12 @@ public sealed partial class MainWindow
     // stage instead of a bare "ищу".
     private static string FormatSearchingStage(string nodeKind) => nodeKind switch
     {
-        "not_started" => "⏳ Сеть не запущена",
-        "isolated" => "⏳ Нет сети — ищу в локальной сети…",
-        "connecting" => "⏳ Подключаюсь к сети…",
+        "not_started" => Loc.T("⏳ Сеть не запущена"),
+        "isolated" => Loc.T("⏳ Нет сети — ищу в локальной сети…"),
+        "connecting" => Loc.T("⏳ Подключаюсь к сети…"),
         // online (reachable or behind NAT): announce + rendezvous is the live mechanism.
         // How (announces, the rendezvous beacon) is the trace under «Подробнее», not the status.
-        _ => "⏳ Ищу собеседника в сети…",
+        _ => Loc.T("⏳ Ищу собеседника в сети…"),
     };
 
     // Contact-card connection (maintainers, 2026-10-10: «карточка — один статус»). The line under the name
@@ -438,7 +453,7 @@ public sealed partial class MainWindow
         ContactSnapshot? selected = selectedContactCard?.Contact;
         Dictionary<string, ContactConnectionDto> connections = selected is null ? [] : CurrentMeshContacts();
         SelectedContactSubtitleTextBlock.Text = selected is null
-            ? contactItems.Count == 0 ? "Добавьте первого — по приглашению или Omni-ID." : "Слева — все ваши контакты."
+            ? contactItems.Count == 0 ? Loc.T("Добавьте первого — по приглашению или Omni-ID.") : Loc.T("Слева — все ваши контакты.")
             : MainWindowPresentation.BuildContactStatus(
                 selected,
                 nowUnixMs,
@@ -465,12 +480,7 @@ public sealed partial class MainWindow
             }
 
             string linkLine = FormatContactLinkState(contact, state.Node.Kind);
-            string? route = contact.Link switch
-            {
-                "online_direct" => $"напрямую{FormatCarrier(contact.Carrier)}",
-                "online_via_relay" => $"через сеть{FormatCarrier(contact.Carrier)}",
-                _ => null,
-            };
+            string? route = DescribeRoute(contact);
             // Under the name only the status («В сети», «Ещё не встречались»); how we are linked is
             // the «Соединение» row below, as a profile in Telegram keeps the name line short.
             string connection = route is not null
@@ -481,7 +491,7 @@ public sealed partial class MainWindow
                     : string.Empty;
             SelectedContactConnectionTextBlock.Text = $"{connection}{FormatCourierGap(contact)}".Trim();
             selectedContactCouriersToAllow = contact.CouriersToAllow ?? [];
-            SelectedContactConnectionDetailTextBlock.Text = string.IsNullOrEmpty(linkLine) ? string.Empty : $"Соединение: {linkLine}";
+            SelectedContactConnectionDetailTextBlock.Text = string.IsNullOrEmpty(linkLine) ? string.Empty : Loc.F("Соединение: {0}", linkLine);
             SelectedContactConnectionTraceTextBlock.Text = FormatConnectionTrace(contact.Trace);
         }
         catch
@@ -517,13 +527,13 @@ public sealed partial class MainWindow
         }
 
         string hint = contact.CouriersToEnable is { Count: > 0 } urls
-            ? " Включите в «Настройки → Как вас находят»: " + string.Join(", ", urls.Select(CourierHost)) + "."
+            ? Loc.T(" Включите в «Настройки → Как вас находят»: ") + string.Join(", ", urls.Select(CourierHost)) + "."
             : contact.CouriersToAllow is { Count: > 0 } theirs
                 // V-13: its server learns our address and when we look — so only on a yes.
-                ? " Контакт встречается через свой сервер " + string.Join(", ", theirs.Select(CourierHost))
-                    + ". Разрешите — и этот сервер увидит ваш адрес и время, когда вы ищете друг друга."
-                : " У вас нет способа встречи, которым пользуется этот контакт.";
-        return "\n⚠ Нет общего способа встречи с этим контактом — найти друг друга получится, только пока вы уже соединены." + hint;
+                ? Loc.T(" Контакт встречается через свой сервер ") + string.Join(", ", theirs.Select(CourierHost))
+                    + Loc.T(". Разрешите — и этот сервер увидит ваш адрес и время, когда вы ищете друг друга.")
+                : Loc.T(" У вас нет способа встречи, которым пользуется этот контакт.");
+        return Loc.T("\n⚠ Нет общего способа встречи с этим контактом — найти друг друга получится, только пока вы уже соединены.") + hint;
     }
 
     // The servers the open contact's card asks to allow (V-13), as of its last refresh.
@@ -540,7 +550,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            ContactManagementStatusTextBlock.Text = $"Не удалось разрешить сервер: {ex.Message}";
+            ContactManagementStatusTextBlock.Text = Loc.F("Не удалось разрешить сервер: {0}", ex.Message);
         }
 
         RefreshSelectedContactConnection(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -580,22 +590,22 @@ public sealed partial class MainWindow
     {
         string baseText = step.Stage switch
         {
-            "lan" => "Локальная сеть",
+            "lan" => Loc.T("Локальная сеть"),
             "rendezvous" => "Rendezvous",
-            "linked" => "Соединение установлено",
+            "linked" => Loc.T("Соединение установлено"),
             _ => step.Stage,
         };
-        return string.IsNullOrWhiteSpace(step.Detail) ? baseText : $"{baseText}: {step.Detail}";
+        return string.IsNullOrWhiteSpace(step.Detail) ? baseText : $"{baseText}: {Loc.Core(step.Detail)}";
     }
 
     private static string FormatRelativeTime(long deltaMs)
     {
         long sec = Math.Max(0, deltaMs) / 1000;
-        if (sec < 5) return "сейчас";
-        if (sec < 60) return $"{sec}с назад";
+        if (sec < 5) return Loc.T("сейчас");
+        if (sec < 60) return Loc.F("{0}с назад", sec);
         long min = sec / 60;
-        if (min < 60) return $"{min}м назад";
-        return $"{min / 60}ч назад";
+        if (min < 60) return Loc.F("{0}м назад", min);
+        return Loc.F("{0}ч назад", min / 60);
     }
 
     // Honest "why a connection failed" reason text. `no_route_both_unreachable` IS derived by the
@@ -604,30 +614,14 @@ public sealed partial class MainWindow
     // verification_failed.
     private static string FormatCannotReachReason(string? reason) => reason switch
     {
-        "peer_offline" => "Контакт не в сети — сообщения доставлю позже",
-        "no_route_both_unreachable" => "Напрямую не соединиться: у обоих закрытые сети — нужен релей",
-        "rendezvous_disabled" => "Режим «только прямое» — обменяйтесь кодом связи",
-        "address_stale" => "Адрес устарел, ищу заново…",
-        "not_approved" => "Контакт не подтверждён",
-        "verification_failed" => "Проверка личности не прошла — возможна подмена",
-        _ => "Не удаётся подключиться",
+        "peer_offline" => Loc.T("Контакт не в сети — сообщения доставлю позже"),
+        "no_route_both_unreachable" => Loc.T("Напрямую не соединиться: у обоих закрытые сети — нужен релей"),
+        "rendezvous_disabled" => Loc.T("Режим «только прямое» — обменяйтесь кодом связи"),
+        "address_stale" => Loc.T("Адрес устарел, ищу заново…"),
+        "not_approved" => Loc.T("Контакт не подтверждён"),
+        "verification_failed" => Loc.T("Проверка личности не прошла — возможна подмена"),
+        _ => Loc.T("Не удаётся подключиться"),
     };
-
-    // Russian plural for "хоп" (1 хоп / 2 хопа / 5 хопов), with the 11–14 exception.
-    private static string HopWord(int hops)
-    {
-        if (hops % 100 is >= 11 and <= 14)
-        {
-            return "хопов";
-        }
-
-        return (hops % 10) switch
-        {
-            1 => "хоп",
-            2 or 3 or 4 => "хопа",
-            _ => "хопов",
-        };
-    }
 
     // Presence dot overlay on an avatar — mirrors the contact-list dot so you can tell at a
     // glance whether the person is online (green) / recently active (amber). Shared by the
@@ -690,7 +684,7 @@ public sealed partial class MainWindow
         ChatHeaderGrid.Visibility = Visibility.Visible;
         ChatComposerBorder.Visibility = Visibility.Visible;
         ChatHeaderStatusBarBorder.Visibility = Visibility.Visible;
-        ChatIdentityTitleTextBlock.Text = "Диалог";
+        ChatIdentityTitleTextBlock.Text = Loc.T("Диалог");
         ChatIdentitySubtitleTextBlock.Text = ex.Message;
         ApplyAvatarVisual(
             ChatIdentityAvatarImage,
@@ -700,19 +694,19 @@ public sealed partial class MainWindow
             loadingRing: ChatIdentityAvatarLoadingRing,
             isLoading: false,
             versionToken: null);
-        ChatConnectionStatusTextBlock.Text = "Статус: недоступно";
+        ChatConnectionStatusTextBlock.Text = Loc.T("Статус: недоступно");
         ChatConnectionStatusTextBlock.Visibility = Visibility.Visible;
         ChatTrustWarningTextBlock.Text = string.Empty;
         ChatTrustWarningTextBlock.Visibility = Visibility.Collapsed;
         ChatSessionInfoBorder.Visibility = Visibility.Collapsed;
-        ChatSessionStateTextBlock.Text = "Сессия: ожидание";
-        ChatSessionLatencyTextBlock.Text = "Пинг: — • Keepalive: —";
-        ChatSessionNetworkTextBlock.Text = "Сеть: — • Endpoint: —";
+        ChatSessionStateTextBlock.Text = Loc.T("Сессия: ожидание");
+        ChatSessionLatencyTextBlock.Text = Loc.T("Пинг: — • Keepalive: —");
+        ChatSessionNetworkTextBlock.Text = Loc.T("Сеть: — • Endpoint: —");
         endChatSessionMenuItem.IsEnabled = false;
         DeleteChatContactButton.Visibility = Visibility.Collapsed;
-        ChatSecuritySummaryTextBlock.Text = "Сведения о шифровании появятся после выбора или запуска диалога.";
-        SecurityDiagnosticsTextBlock.Text = $"Сводка безопасности недоступна: {ex.Message}";
-        PrekeyBundleStatusTextBlock.Text = $"Статус: {NormalizeUserError(ex)}";
+        ChatSecuritySummaryTextBlock.Text = Loc.T("Сведения о шифровании появятся после выбора или запуска диалога.");
+        SecurityDiagnosticsTextBlock.Text = Loc.F("Сводка безопасности недоступна: {0}", ex.Message);
+        PrekeyBundleStatusTextBlock.Text = Loc.F("Статус: {0}", NormalizeUserError(ex));
         currentChatHeaderSummary = null;
         currentChatSecuritySummary = null;
         currentChatSessionSummary = null;
@@ -726,9 +720,9 @@ public sealed partial class MainWindow
         if (summary is null)
         {
             ChatSessionInfoBorder.Visibility = Visibility.Collapsed;
-            ChatSessionStateTextBlock.Text = "Сессия: ожидание";
-            ChatSessionLatencyTextBlock.Text = "Пинг: — • Keepalive: —";
-            ChatSessionNetworkTextBlock.Text = "Сеть: — • Endpoint: —";
+            ChatSessionStateTextBlock.Text = Loc.T("Сессия: ожидание");
+            ChatSessionLatencyTextBlock.Text = Loc.T("Пинг: — • Keepalive: —");
+            ChatSessionNetworkTextBlock.Text = Loc.T("Сеть: — • Endpoint: —");
             return;
         }
 
@@ -739,11 +733,11 @@ public sealed partial class MainWindow
 
         ChatSessionInfoBorder.Visibility = Visibility.Visible;
         string? peerDevice = MainWindowPresentation.BuildChatSessionPeerDeviceText(summary, inventory);
-        ChatSessionStateTextBlock.Text = $"Сессия: {MainWindowPresentation.MapChatSessionState(summary.SessionStateValue)}"
+        ChatSessionStateTextBlock.Text = Loc.F("Сессия: {0}", MainWindowPresentation.MapChatSessionState(summary.SessionStateValue))
             + (peerDevice is null ? string.Empty : $" • {peerDevice}");
         ChatSessionLatencyTextBlock.Text =
             $"{MainWindowPresentation.BuildChatSessionPingText(summary)} • {MainWindowPresentation.BuildChatSessionKeepaliveText(summary, nowUnixMs)}";
-        ChatSessionNetworkTextBlock.Text = $"Сеть: {networkLabel} • {endpointText}";
+        ChatSessionNetworkTextBlock.Text = Loc.F("Сеть: {0} • {1}", networkLabel, endpointText);
     }
 
     private bool CanEndCurrentChatSession()

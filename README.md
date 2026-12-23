@@ -1,81 +1,160 @@
-# Omni
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/design/logo/omni-lockup-dark-bg.svg">
+    <img src="docs/design/logo/omni-lockup-light-bg.svg" alt="Omni" height="72">
+  </picture>
+</p>
 
-Omni is a messenger for Windows for chatting and calling with friends and family. Devices connect to
-each other directly, and messages, calls and files are end-to-end encrypted. Your account is a
-cryptographic key, so no phone number or email is needed.
+<p align="center">
+  Peer-to-peer messenger with calls, file transfer and remote desktop.<br>
+  Windows and Android.
+</p>
 
-> **Preview.** Omni is pre-1.0 software under active development. It has not had an independent
-> security audit, data formats may change between preview releases without migration, and things will
-> break. Please don't rely on it for anything important yet.
+<p align="center">
+  <b>English</b> · <a href="README.ru.md">Русский</a> · <a href="README.de.md">Deutsch</a>
+</p>
 
-## What it does
+<p align="center">
+  <a href="../../releases">Releases</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#building">Building</a>
+</p>
 
-- 1:1 encrypted chat with queue-first delivery (messages wait and go out when the peer is reachable)
-- 1:1 voice and video calls, screen sharing
-- file and photo transfer
-- group chats and group calls, with files shared among members
-- direct connections between devices (UDP or TCP, with NAT traversal), and optional relays you add
-  yourself when a direct link is not possible
-- finding contacts through existing public services (Nostr relays, ntfy, the BitTorrent DHT) using
-  encrypted announcements
-- a recovery phrase to restore your account
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-chat-dark.png">
+    <img src="docs/images/windows-chat-light.png" alt="Omni for Windows" height="430">
+  </picture>
+  &nbsp;
+  <img src="docs/images/android-chat.png" alt="Omni for Android" height="430">
+</p>
 
-Identity, contact relationship, verification and presence are kept as separate states: seeing a peer
-on the network never makes it a trusted contact. 1:1 chat and calls are open only to contacts you approved,
-group chat only to members of the group.
+**Status: alpha.** The protocol and the storage format may change between releases. There has been no
+independent security audit.
 
-### Privacy
+## Features
 
-Messages, calls and files are end-to-end encrypted. Omni does not hide your IP address: peers you
-connect to directly can see it. Details are in [omni-threat-model.md](omni-threat-model.md).
+| | Windows | Android |
+|---|:---:|:---:|
+| Direct and group chats, voice and video messages, files | ✓ | ✓ |
+| Direct and group calls with video | ✓ | ✓ |
+| Watching a shared screen, with its sound | ✓ | ✓ |
+| Sharing your own screen, with system sound | ✓ | – |
+| Controlling a remote computer: video, sound, input, clipboard | ✓ | ✓ |
+| Letting a contact control this device | ✓ | – |
+| File transfer inside a remote session | ✓ | – |
+| Several devices on one account, with device revocation | ✓ | ✓ |
+| Shared workspaces: versioned folders, Git repositories, tasks | ✓ | – |
 
-## Install
+Interface languages: English, German, Russian.
 
-1. Download `Omni.exe` from [Releases](../../releases).
-2. Check its SHA-256 against `SHA256SUMS.txt` in the same release:
-   ```powershell
-   Get-FileHash .\Omni.exe -Algorithm SHA256
-   ```
-3. Run it. It is a single portable file: no installer, no .NET or runtime installs. Profile data is
-   kept in an `OmniData\` folder next to the exe.
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-group-dark.png">
+        <img src="docs/images/windows-group-light.png" alt="Group chat">
+      </picture>
+      <br>Group chat
+    </td>
+    <td align="center" width="33%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-call-dark.png">
+        <img src="docs/images/windows-call-light.png" alt="Call">
+      </picture>
+      <br>Call
+    </td>
+    <td align="center" width="33%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-workspace-dark.png">
+        <img src="docs/images/windows-workspace-light.png" alt="Workspace">
+      </picture>
+      <br>Workspace
+    </td>
+  </tr>
+</table>
 
-The exe is not code-signed, so Windows SmartScreen will warn on first launch
-(**More info → Run anyway**). Releases are built from the tagged source in this repository with
-`scripts/release.ps1`, and you can build from the same tag yourself (the build is not bit-for-bit
-reproducible yet, so your exe's hash will differ).
+## Installation
 
-Requirements: Windows 10 1809+ or Windows 11, x64.
+**Windows 10 1809+ / 11, x64.** `Omni.exe` is a single portable file; the profile is stored in `OmniData` next to
+it. The binary has no Authenticode signature, so SmartScreen warns on the first start. It is built by the
+[release workflow](.github/workflows/release.yml) with a provenance attestation:
 
-## Build from source
+```powershell
+gh attestation verify Omni.exe -R omnixa0-afk/Omni-preview
+```
 
-You need the .NET 10 SDK, Rust 1.99.1 (MSVC target), Visual Studio C++ build tools, Perl and NASM.
+**Android 10+, arm64.** Install the APK from the release. It is built by the same workflow and signed by the
+maintainer; the signing key is not stored on GitHub.
+
+SHA-256 checksums are attached to each release.
+
+**First steps**
+
+1. Create a profile and write down the 24-word recovery phrase. No phone number or email is needed.
+2. Add a contact: create an invitation and send it to them, or find them by Omni ID.
+3. Keep Omni running on both devices until the contact appears, then confirm it.
+
+## How it works
+
+Every installation is a full node. The Rust core holds the protocol, cryptography, storage, routing and call
+control; the Windows and Android apps are shells over the same core.
+
+**Network.** Nodes form a mesh overlay. A link is QUIC over UDP or, where UDP does not pass, TLS over TCP, and
+each link is authenticated by a signed challenge. Omni tries the local network, then a direct path through NAT
+(hole punching, UPnP, NAT-PMP), then a relay. A better path replaces a worse one without dropping the session.
+Any reachable node can act as a relay; it forwards ciphertext.
+
+**Discovery.** Contacts on different networks find each other through sealed records on infrastructure that already
+exists: Nostr relays, ntfy and the BitTorrent Mainline DHT. The project runs no servers of its own.
+
+**Delivery.** Messages are queued locally and retried until the recipient acknowledges them. Files are addressed
+by a hash tree, so a transfer resumes and every block is verified on arrival.
+
+**Calls and remote desktop.** Media runs on WebRTC's `Call` engine, carried in QUIC datagrams instead of
+ICE and SRTP. Bandwidth follows Google Congestion Control. Video is H.264, HEVC or AV1, hardware-accelerated where the
+device supports it; sound is Opus. A remote session reuses the same path, with the cursor sent separately from the
+picture and input events signed.
+
+## Security
+
+| | |
+|---|---|
+| Identity | Master key derived from a 24-word recovery phrase; a separate key per device, certified by the account |
+| Direct messages | X3DH key agreement, Double Ratchet |
+| Groups | MLS (RFC 9420, OpenMLS) |
+| Calls | ChaCha20-Poly1305, separate keys per call and direction |
+| Data at rest | SQLCipher database and an encrypted attachment store; files saved elsewhere are not encrypted |
+
+Known limits:
+
+- A peer you connect to directly sees your IP address. Omni is not an anonymity network.
+- Relays and discovery services do not see content, but do see timing and volume.
+- Omni does not protect against malware running under your user account.
+- If you lose the recovery phrase and all your devices, the account cannot be recovered.
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+## Building
+
+The Windows app needs the .NET 10 SDK, Rust 1.99.1 (MSVC), Visual Studio C++ tools, Perl and NASM:
 
 ```powershell
 dotnet publish windows-app/src/Omni.Windows.App/Omni.Windows.App.csproj -p:PublishProfile=win-x64-standalone
 ```
 
-The WinUI project builds the Rust core itself. Calls (audio and video) come from the native
-media module in `native/`, which is built separately; without it the app has chat and files but no
-calls. Full setup, debugging and troubleshooting: [DEVELOPING.md](DEVELOPING.md).
+Calls need the native media module, which is built separately against a pinned libwebrtc revision. The full
+procedure is in [DEVELOPING.md](DEVELOPING.md).
 
-## Repository
-
-| Path | What |
+| Path | Contents |
 |---|---|
-| `core-rust/` | Rust core: protocol, crypto, identity, storage, mesh network, rendezvous. The source of truth |
-| `windows-app/` | WinUI 3 shell: renders state from the core and sends commands over a C ABI |
-| `native/omni-webrtc-media/` | C++ media engine (capture, codecs, RTCP) |
-| `docs/` | architecture notes and ADRs |
-
-To share a folder and give an agent its first task, follow [Working in a workspace](docs/workspaces.md). For build instructions, architecture and reference material, see the [documentation index](docs/README.md).
-
-## Contributing and security
-
-- How the project is organised and the rules it keeps: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Found a vulnerability? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+| [`core-rust/`](core-rust) | Core: protocol, cryptography, storage, mesh, call control |
+| [`native/omni-webrtc-media/`](native/omni-webrtc-media) | Capture, codecs, playback, congestion control (C++, libwebrtc) |
+| [`windows-app/`](windows-app) | WinUI 3 shell (C#) |
+| [`android-app/`](android-app) | Compose shell (Kotlin) |
 
 ## License
 
-Omni is free software under the [GNU Affero General Public License v3.0](LICENSE). If you distribute
-a modified version, or let others use one over a network, you must offer its source under the same
-license. The software comes with no warranty (see the license).
+[AGPL-3.0](LICENSE). Third-party notices are attached to each release.

@@ -1,7 +1,8 @@
-﻿using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Omni.Windows.App.Core;
 using Omni.Windows.App.Features.Calls;
+using Omni.Windows.App.Features.Notifications;
 using Omni.Windows.App.Presentation;
 using Omni.Windows.App.ViewModels;
 using System.Text.Json.Nodes;
@@ -10,17 +11,49 @@ namespace Omni.Windows.App;
 
 public sealed partial class MainWindow
 {
+    // Key: the Russian name (Loc.N); DisplayName — in the language shown. The lists are bound again
+    // on a language switch (RebindCallVideoPreferencePickers): a row reads its name when made.
     private sealed record CallVideoCodecPreferenceOption(
         CallVideoCodecPreference Preference,
-        string DisplayName);
+        string Key)
+    {
+        public string DisplayName => Loc.T(Key);
+    }
 
     private sealed record CallVideoBitratePreferenceOption(
         CallVideoBitratePreference Preference,
-        string DisplayName);
+        string Key)
+    {
+        public string DisplayName => Loc.T(Key);
+    }
 
     private sealed record CallVideoFrameRatePreferenceOption(
         CallVideoFrameRatePreference Preference,
-        string DisplayName);
+        string Key)
+    {
+        public string DisplayName => Loc.T(Key);
+    }
+
+    private void RebindCallVideoPreferencePickers()
+    {
+        // Under the suppression: emptying and filling the lists raises their selection handlers.
+        suppressCallVideoPreferenceSelection = true;
+        try
+        {
+            CallVideoFrameRateComboBox.ItemsSource = null;
+            CallVideoFrameRateComboBox.ItemsSource = callVideoFrameRatePreferenceOptions;
+            CallVideoCodecComboBox.ItemsSource = null;
+            CallVideoCodecComboBox.ItemsSource = callVideoCodecPreferenceOptions;
+            CallVideoBitrateComboBox.ItemsSource = null;
+            CallVideoBitrateComboBox.ItemsSource = callVideoBitratePreferenceOptions;
+        }
+        finally
+        {
+            suppressCallVideoPreferenceSelection = false;
+        }
+
+        RefreshCallVideoPreferenceSelection();
+    }
 
     private void InitializeCallVideoPreferencePickers()
     {
@@ -32,10 +65,11 @@ public sealed partial class MainWindow
         CallVideoBitrateComboBox.ItemsSource = callVideoBitratePreferenceOptions;
         // Before any call: the stored level goes straight into the service, nothing to renegotiate.
         _ = callVideoService.ApplyBitratePreferenceAsync(LoadPersistedCallVideoBitrate());
+        AdoptStoredCallVideoPreferences();
         RefreshCallVideoPreferenceSelection();
     }
 
-    // Settings → Calls → «Битрейт»: per device, device-preferences.json key "callVideoBitrate".
+    // Settings → Calls → «Трафик видео»: per device, device-preferences.json key "callVideoBitrate".
     private CallVideoBitratePreference LoadPersistedCallVideoBitrate()
     {
         try
@@ -48,6 +82,22 @@ public sealed partial class MainWindow
             // A spoiled value falls back to Auto rather than locking the user into a level they did not pick.
             AppTrace.WriteFailure("calls/bitrate", "load", ex);
             return CallVideoBitratePreference.Auto;
+        }
+    }
+
+    // The frame rate and the codec, kept the same way: "callVideoFrameRate", "callVideoCodec".
+    private void AdoptStoredCallVideoPreferences()
+    {
+        try
+        {
+            JsonObject document = ReadDevicePreferencesDocument();
+            callVideoService.AdoptStoredPreferences(
+                CallVideoPreferences.ParseCodecPreference(document["callVideoCodec"]?.GetValue<string>()),
+                CallVideoPreferences.ParseFrameRatePreference(document["callVideoFrameRate"]?.GetValue<string>()));
+        }
+        catch (Exception ex)
+        {
+            AppTrace.WriteFailure("calls/video-format", "load", ex);
         }
     }
 
@@ -65,13 +115,13 @@ public sealed partial class MainWindow
             document["callVideoBitrate"] = CallVideoPreferences.FormatBitratePreference(option.Preference);
             WriteDevicePreferencesDocument(document);
             await callVideoService.ApplyBitratePreferenceAsync(option.Preference);
-            SetActionStatus($"Битрейт видео: {option.DisplayName}.");
+            SetActionStatus(Loc.F("Трафик видео: {0}.", option.DisplayName));
             RenderCurrentChatCallSummary();
         }
         catch (Exception ex)
         {
             RefreshCallVideoPreferenceSelection();
-            SetActionStatus($"Не удалось применить битрейт видео: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось применить трафик видео: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -143,7 +193,7 @@ public sealed partial class MainWindow
 
             IReadOnlyList<CallVideoService.CameraOption> cameras = await CallVideoService.ListCamerasAsync();
 
-            var options = new List<CameraPickerOption> { new(null, "Системная по умолчанию") };
+            var options = new List<CameraPickerOption> { new(null, Loc.T("Системная по умолчанию")) };
             foreach (CallVideoService.CameraOption camera in cameras)
             {
                 options.Add(new CameraPickerOption(camera.Id, camera.DisplayName));
@@ -176,7 +226,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             cameraPickerPopulated = false;
-            SetActionStatus($"Не удалось загрузить список камер: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось загрузить список камер: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -198,16 +248,16 @@ public sealed partial class MainWindow
         int cameraCount = SettingsCameraComboBox.Items.Count - 1; // minus the "system default" sentinel
         UpdateCameraPickerSummary(cameraCount < 0 ? 0 : cameraCount, option);
         SetActionStatus(option.DeviceId is null
-            ? "Камера: системная по умолчанию."
-            : $"Камера: {option.DisplayName}.");
+            ? Loc.T("Камера: системная по умолчанию.")
+            : Loc.F("Камера: {0}.", option.DisplayName));
     }
 
     private void UpdateCameraPickerSummary(int cameraCount, CameraPickerOption selected)
     {
         SettingsCameraSummaryTextBlock.Text = cameraCount switch
         {
-            0 => "Камера не найдена.",
-            _ => "Применится при следующем включении камеры.",
+            0 => Loc.T("Камера не найдена."),
+            _ => Loc.T("Применится при следующем включении камеры."),
         };
     }
 
@@ -225,10 +275,85 @@ public sealed partial class MainWindow
         SettingsSpeakerComboBox.DisplayMemberPath = nameof(AudioDevicePickerOption.DisplayName);
         callVideoService.PreferredMicrophoneId = LoadPreferredAudioDeviceId(MicrophonePreferenceKey);
         callVideoService.PreferredSpeakerId = LoadPreferredAudioDeviceId(SpeakerPreferenceKey);
+        double volume = ReadDevicePreferencesDocument()[RemoteVolumePreferenceKey] is JsonValue saved &&
+            saved.TryGetValue(out double value) ? value : 1;
+        CallOverlayHost.InitializeRemoteVolume(volume);
+        callVideoService.SetPlaybackVolume(volume);
+        remoteVolumeSaveTimer.Tick += (_, _) =>
+        {
+            remoteVolumeSaveTimer.Stop();
+            SaveDevicePreference(RemoteVolumePreferenceKey, remoteVolumeToSave);
+        };
+        CallOverlayHost.RemoteSoundChanged += (playing, kept) =>
+        {
+            callVideoService.SetPlaybackVolume(playing);
+            // Once the slider rests, not at every step of it.
+            remoteVolumeToSave = kept;
+            remoteVolumeSaveTimer.Stop();
+            remoteVolumeSaveTimer.Start();
+        };
+        JsonObject preferences = ReadDevicePreferencesDocument();
+        callVideoService.SetShareSound(
+            preferences[ShareSoundPreferenceKey] is not JsonValue sound || !sound.TryGetValue(out bool on) || on);
+        callVideoService.SetShareVolume(
+            preferences[ShareVolumePreferenceKey] is JsonValue loud && loud.TryGetValue(out double shareVolume) ? shareVolume : 1);
+        shareVolumeSaveTimer.Tick += (_, _) =>
+        {
+            shareVolumeSaveTimer.Stop();
+            SaveDevicePreference(ShareVolumePreferenceKey, callVideoService.ShareVolume);
+        };
+        WireShareSound(CallOverlayHost.ShareSound);
+        NotificationSounds.CallSpeakerId = () => callVideoService.PreferredSpeakerId;
     }
 
+    // The same two buttons in the 1:1 call and the group call.
+    private readonly List<ShareSoundButtons> shareSoundButtons = [];
+
+    private void WireShareSound(ShareSoundButtons buttons)
+    {
+        shareSoundButtons.Add(buttons);
+        buttons.SoundToggled += () =>
+        {
+            ShareSoundView shown = callVideoService.ReadShareSound();
+            // Pressed on a share that got no sound: try again.
+            callVideoService.SetShareSound(!shown.On || shown.Unavailable);
+            SaveDevicePreference(ShareSoundPreferenceKey, callVideoService.ShareSoundWanted);
+            RenderShareSound();
+        };
+        buttons.VolumeChanged += volume =>
+        {
+            callVideoService.SetShareVolume(volume);
+            RenderShareSound();
+            // Once the slider rests, not at every step of it.
+            shareVolumeSaveTimer.Stop();
+            shareVolumeSaveTimer.Start();
+        };
+    }
+
+    private void RenderShareSound()
+    {
+        ShareSoundView view = callVideoService.ReadShareSound();
+        foreach (ShareSoundButtons buttons in shareSoundButtons)
+        {
+            buttons.Render(view);
+        }
+    }
+
+    private void SaveDevicePreference(string key, JsonNode value)
+    {
+        JsonObject document = ReadDevicePreferencesDocument();
+        document[key] = value;
+        WriteDevicePreferencesDocument(document);
+    }
+
+    private const string ShareSoundPreferenceKey = "shareSound";
+    private const string ShareVolumePreferenceKey = "shareVolume";
+    private readonly DispatcherTimer shareVolumeSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     private const string MicrophonePreferenceKey = "microphoneDeviceId";
     private const string SpeakerPreferenceKey = "speakerDeviceId";
+    private const string RemoteVolumePreferenceKey = "remoteSessionVolume";
+    private readonly DispatcherTimer remoteVolumeSaveTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private double remoteVolumeToSave = 1;
 
     // On every visit to «Звонки» (not once, like the camera): a headset plugged in while the window
     // was open must show up the next time the page is opened. Enumeration is a few COM calls, off
@@ -245,7 +370,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsAudioDevicesSummaryTextBlock.Text = $"Не удалось получить список устройств: {NormalizeUserError(ex)}";
+            SettingsAudioDevicesSummaryTextBlock.Text = Loc.F("Не удалось получить список устройств: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -257,7 +382,7 @@ public sealed partial class MainWindow
         NativeWebRtcMediaEngine.AudioDeviceOption? windowsDefault = devices.FirstOrDefault(device => device.IsDefault);
         var options = new List<AudioDevicePickerOption>
         {
-            new(null, windowsDefault is null ? "Как в Windows" : $"Как в Windows: {windowsDefault.Name}"),
+            new(null, windowsDefault is null ? Loc.T("Как в Windows") : Loc.F("Как в Windows: {0}", windowsDefault.Name)),
         };
         options.AddRange(devices.Select(device => new AudioDevicePickerOption(device.Id, device.Name)));
 
@@ -267,7 +392,7 @@ public sealed partial class MainWindow
             string.Equals(option.DeviceId, selectedId, StringComparison.OrdinalIgnoreCase));
         if (selected is null && selectedId is not null)
         {
-            selected = new AudioDevicePickerOption(selectedId, "Выбранное устройство (сейчас отключено)");
+            selected = new AudioDevicePickerOption(selectedId, Loc.T("Выбранное устройство (сейчас отключено)"));
             options.Add(selected);
         }
 
@@ -287,10 +412,10 @@ public sealed partial class MainWindow
     {
         SettingsAudioDevicesSummaryTextBlock.Text = (devices.Microphones.Count, devices.Speakers.Count) switch
         {
-            (0, 0) => "Звуковые устройства не найдены.",
-            (0, _) => "Микрофон не найден.",
-            (_, 0) => "Динамики не найдены.",
-            _ => "Применится к следующему звонку.",
+            (0, 0) => Loc.T("Звуковые устройства не найдены."),
+            (0, _) => Loc.T("Микрофон не найден."),
+            (_, 0) => Loc.T("Динамики не найдены."),
+            _ => Loc.T("Применится к следующему звонку."),
         };
     }
 
@@ -315,10 +440,10 @@ public sealed partial class MainWindow
         document[microphone ? MicrophonePreferenceKey : SpeakerPreferenceKey] = option.DeviceId;
         WriteDevicePreferencesDocument(document);
 
-        string what = microphone ? "Микрофон" : "Динамики";
+        string what = microphone ? Loc.T("Микрофон") : Loc.T("Динамики");
         SetActionStatus(option.DeviceId is null
-            ? $"{what}: как в Windows. Применится к следующему звонку."
-            : $"{what}: {option.DisplayName}. Применится к следующему звонку.");
+            ? Loc.F("{0}: как в Windows. Применится к следующему звонку.", what)
+            : Loc.F("{0}: {1}. Применится к следующему звонку.", what, option.DisplayName));
     }
 
     private string? LoadPreferredAudioDeviceId(string key)
@@ -416,13 +541,13 @@ public sealed partial class MainWindow
         {
             bool appliedInCall = await callVideoService.ApplyDevicePreferencesAsync(encodeKey, decodeKey);
             SetActionStatus(appliedInCall
-                ? "Устройство видео обновлено и уже работает в звонке."
-                : "Устройство видео обновлено. Применится в следующем звонке.");
+                ? Loc.T("Устройство видео обновлено и уже работает в звонке.")
+                : Loc.T("Устройство видео обновлено. Применится в следующем звонке."));
         }
         catch (Exception ex)
         {
             // Saved and set either way: the next call uses it even if this call could not switch.
-            SetActionStatus($"Устройство видео сохранено, но в этом звонке не переключилось: {ex.Message}");
+            SetActionStatus(Loc.F("Устройство видео сохранено, но в этом звонке не переключилось: {0}", ex.Message));
         }
     }
 
@@ -542,11 +667,13 @@ public sealed partial class MainWindow
 
     private void ApplyCallInboxRefreshPayload(CallInboxRefreshPayload payload)
     {
+        CallSummary? previousCall = currentCallInboxSnapshot?.CurrentCall;
         currentCallInboxSnapshot = payload.Snapshot;
-        SyncCallMediaWithCallState();
+        SyncCallMediaWithCallState(previousCall);
         currentChatCallSummary = ResolveDisplayedChatCallSummary(GetResolvedCurrentDialogKey(), currentChatCallSummary);
         RenderIncomingCallBanner();
         RenderCurrentChatCallSummary();
+        UpdateCallSurfaces();
     }
 
     /// <summary>
@@ -554,11 +681,11 @@ public sealed partial class MainWindow
     /// call is answered and goes down when the call is over. Every entry point into a call ends up
     /// here through the inbox refresh, so there is no second path that could disagree.
     /// </summary>
-    private void SyncCallMediaWithCallState()
+    private void SyncCallMediaWithCallState(CallSummary? previousCall)
     {
         WarmMediaForPendingCall();
         StartCallMediaWhenCallIsAnswered();
-        StopCallMediaIfCallIsOver();
+        StopCallMediaIfCallIsOver(previousCall);
         SyncRemoteControlSession();
     }
 
@@ -606,6 +733,7 @@ public sealed partial class MainWindow
     /// </summary>
     /// The call the user just hung up — never (re)start media for it. See OnHangUpCurrentCallClicked.
     private string? hungUpCallId;
+    private bool hangUpInProgress;
 
     private void StartCallMediaWhenCallIsAnswered()
     {
@@ -623,7 +751,7 @@ public sealed partial class MainWindow
         string dialogKey = liveCall.DialogKey;
         // The refresh ticks every 500 ms while a call is live and StartAsync begins by tearing
         // down whatever media is running, so a second tick landing mid-start would stop the very
-        // session it is bringing up. IsActiveForDialog only turns true once the receiver exists,
+        // session it is bringing up. IsActiveForDialog only turns true once the core's call runs,
         // which is later than "a start is under way" — hence the explicit in-flight key. UI thread
         // only (the refresh coordinator marshals), so no interlock is needed.
         if (string.IsNullOrWhiteSpace(dialogKey) ||
@@ -634,8 +762,13 @@ public sealed partial class MainWindow
         }
 
         callMediaStartingForDialogKey = dialogKey;
-        // A remote-control session is screen and input only: the microphone is never opened.
-        callVideoService.MicrophoneDisabled = liveCall.RemoteControl is not null;
+        // A remote-control session carries the controlled computer's sound; no microphone is opened.
+        callVideoService.Sound = liveCall.RemoteControl switch
+        {
+            null => CallVideoService.VoiceSound,
+            { IsOwner: true } => CallVideoService.SendsComputerSound,
+            _ => CallVideoService.PlaysComputerSound,
+        };
         callVideoService.CameraNotNeeded = liveCall.RemoteControl is not null;
         bool startMuted = liveCall.LocalMicMuted;
         _ = Task.Run(async () =>
@@ -655,7 +788,7 @@ public sealed partial class MainWindow
                 callMediaStartingForDialogKey = null;
                 if (failure is not null)
                 {
-                    SetActionStatus($"Медиа звонка не поднялось: {failure}");
+                    SetActionStatus(Loc.F("Медиа звонка не поднялось: {0}", failure));
                 }
 
                 RenderCurrentChatCallSummary();
@@ -676,8 +809,15 @@ public sealed partial class MainWindow
     /// correctly (`call/in … applied: Completed` in the trace, row `ended` in the db); this
     /// is the shell finally following it.
     /// </summary>
-    private void StopCallMediaIfCallIsOver()
+    private void StopCallMediaIfCallIsOver(CallSummary? previousCall)
     {
+        // Our own hang-up is stopping the media: the call is over in the core and the media still up
+        // for a moment, and a refresh in between said the other side had ended it.
+        if (hangUpInProgress)
+        {
+            return;
+        }
+
         string? mediaDialogKey = callVideoService.ActiveDialogKey;
         // A group call has no 1:1 call state at all — "no live 1:1 call" would kill it within
         // milliseconds of starting (found on the live 3-node pass, 2026-10-03).
@@ -690,26 +830,40 @@ public sealed partial class MainWindow
         bool callIsLive = liveCall is not null &&
                           CallOverlayPresenter.IsLiveCallState(liveCall.State) &&
                           string.Equals(liveCall.DialogKey, mediaDialogKey, StringComparison.Ordinal);
-        if (callIsLive || !callVideoService.IsActiveForDialog(mediaDialogKey))
+        if (callIsLive)
         {
             return;
         }
 
+        if (!callVideoService.IsActiveForDialog(mediaDialogKey))
+        {
+            if (previousCall is not null &&
+                CallOverlayPresenter.IsLiveCallState(previousCall.State) &&
+                string.Equals(previousCall.DialogKey, mediaDialogKey, StringComparison.Ordinal))
+            {
+                callVideoService.TraceStopRequest("remote", "skipped_inactive_media");
+            }
+            return;
+        }
+
+        callVideoService.TraceStopRequest("remote", "requested");
         bool wasRemoteControlSession = remoteControlSessionCallId is not null;
+        StopOwnerCapture();
         _ = Task.Run(async () =>
         {
             try
             {
-                await callVideoService.StopAsync();
+                await callVideoService.StopAsync("remote");
             }
-            catch
+            catch (Exception ex)
             {
+                callVideoService.TraceStopRequest("remote", $"failed error={ex.GetType().Name}");
                 // Teardown is best-effort: the call is already over either way.
             }
 
             _ = DispatcherQueue.TryEnqueue(() =>
             {
-                SetActionStatus(wasRemoteControlSession ? "Сеанс управления завершён." : "Звонок завершён собеседником.");
+                SetActionStatus(wasRemoteControlSession ? Loc.T("Сеанс управления завершён.") : Loc.T("Звонок завершён собеседником."));
                 RenderCurrentChatCallSummary();
                 UpdateControlStates();
             });
@@ -742,8 +896,8 @@ public sealed partial class MainWindow
         if (incomingCall is null)
         {
             IncomingCallBannerBorder.Visibility = Visibility.Collapsed;
-            IncomingCallBannerTitleTextBlock.Text = "Входящий звонок";
-            IncomingCallBannerSubtitleTextBlock.Text = "Когда появится входящий звонок, здесь можно будет быстро ответить.";
+            IncomingCallBannerTitleTextBlock.Text = Loc.T("Входящий звонок");
+            IncomingCallBannerSubtitleTextBlock.Text = Loc.T("Когда появится входящий звонок, здесь можно будет быстро ответить.");
             return;
         }
 
@@ -755,18 +909,18 @@ public sealed partial class MainWindow
             long left = incomingCall.RemoteControl.AnswerDeadlineUnixMs is long deadline
                 ? Math.Max(0, (deadline - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000)
                 : 0;
-            IncomingCallBannerTitleTextBlock.Text = $"«{caller}» хочет управлять вашим компьютером";
+            IncomingCallBannerTitleTextBlock.Text = Loc.F("«{0}» хочет управлять вашим компьютером", caller);
             IncomingCallBannerSubtitleTextBlock.Text = left > 0
-                ? $"Увидит весь основной экран и сможет управлять мышью и клавиатурой. Без ответа запрос отклонится через {left} с."
-                : "Увидит весь основной экран и сможет управлять мышью и клавиатурой.";
-            AcceptIncomingCallButton.Content = "Разрешить на этот раз";
+                ? Loc.F("Увидит весь основной экран и сможет управлять мышью и клавиатурой. Без ответа запрос отклонится через {0} с.", left)
+                : Loc.T("Увидит весь основной экран и сможет управлять мышью и клавиатурой.");
+            AcceptIncomingCallButton.Content = Loc.T("Разрешить на этот раз");
             AcceptIncomingCallMutedButton.Visibility = Visibility.Collapsed; // no microphone there
         }
         else
         {
-            IncomingCallBannerTitleTextBlock.Text = $"{caller} звонит вам";
-            IncomingCallBannerSubtitleTextBlock.Text = "Входящий звонок · сквозное шифрование";
-            AcceptIncomingCallButton.Content = "Принять";
+            IncomingCallBannerTitleTextBlock.Text = Loc.F("{0} звонит вам", caller);
+            IncomingCallBannerSubtitleTextBlock.Text = Loc.T("Входящий звонок · сквозное шифрование");
+            AcceptIncomingCallButton.Content = Loc.T("Принять");
             AcceptIncomingCallMutedButton.Visibility = Visibility.Visible;
         }
 
@@ -782,7 +936,8 @@ public sealed partial class MainWindow
             videoActive,
             callVideoService.HasRemoteVideo,
             callVideoService.IsLocalCameraActive,
-            callVideoService.ReadSilentMicrophone());
+            callVideoService.ReadSilentMicrophone(),
+            callVideoService.IsPathDown);
         ApplyCallOverlayState(overlay);
     }
 
@@ -795,6 +950,7 @@ public sealed partial class MainWindow
         }
 
         bool shown = overlay.Visible && !callScreenMinimized;
+        bool wasShown = CallOverlayRoot.Visibility == Visibility.Visible;
         CallOverlayRoot.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
         CallIdentityPanel.Visibility = overlay.IdentityVisible ? Visibility.Visible : Visibility.Collapsed;
         CallPeerNameTextBlock.Text = overlay.PeerName;
@@ -818,9 +974,14 @@ public sealed partial class MainWindow
         if (!string.IsNullOrEmpty(overlay.MicWarning))
         {
             // Over the picture the card is gone; the warning must not go with it.
-            CallTopBarStatusTextBlock.Text += " · микрофон ничего не слышит";
+            CallTopBarStatusTextBlock.Text += Loc.T(" · микрофон ничего не слышит");
         }
         CallOverlayHost.SetChromeAutoHide(shown && !overlay.IdentityVisible);
+        // The controller watching the other computer: no bars over its screen, the handle instead.
+        CallOverlayHost.SetRemoteSessionMode(overlay.RemoteControl && overlay.FullScreenVisible);
+        RemoteSessionNameTextBlock.Text = overlay.PeerName;
+        // The name is the panel's title; under it only how the link is (or what we wait for).
+        RemoteSessionStatusTextBlock.Text = string.IsNullOrEmpty(overlay.NetworkText) ? overlay.StateText : overlay.NetworkText;
         ChatCallVideoGrid.Visibility = overlay.VideoGridVisible ? Visibility.Visible : Visibility.Collapsed;
         // CallVideoDiagnosticsTextBlock is NOT tied to the video grid: it is the hidden source of the
         // Diagnostics > Media page (FactRows.Mirror copies its Visibility too), and the side that only
@@ -837,6 +998,9 @@ public sealed partial class MainWindow
         // path the frozen frame stayed on screen — reported from the live test twice, once when the
         // peer stopped its camera and once when the call ended.
         RemoteCallVideoImage.Visibility = overlay.RemotePlaceholderVisible ? Visibility.Collapsed : Visibility.Visible;
+        CallPathDownBorder.Visibility = overlay.PathDown && overlay.VideoGridVisible && !overlay.RemotePlaceholderVisible
+            ? Visibility.Visible
+            : Visibility.Collapsed;
         RemoteCallVideoSwapChainPanel.Visibility = overlay.RemotePlaceholderVisible ? Visibility.Collapsed : Visibility.Visible;
         // Hide our self-preview PiP while no local video source is running, so the corner shows
         // nothing rather than our last frame frozen in the box. `CameraOn` is now strictly the
@@ -866,13 +1030,14 @@ public sealed partial class MainWindow
         ToggleCurrentCallScreenShareButton.IsOn = sharing;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
             ToggleCurrentCallScreenShareButton,
-            sharing ? "Остановить демонстрацию экрана" : "Демонстрация экрана");
+            sharing ? Loc.T("Остановить демонстрацию экрана") : Loc.T("Демонстрация экрана"));
         HangUpCurrentCallButton.Visibility = overlay.HangUpVisible ? Visibility.Visible : Visibility.Collapsed;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(HangUpCurrentCallButton, overlay.HangUpAccessibleName);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(HangUpCurrentCallButton, overlay.HangUpAccessibleName ?? Loc.T("Завершить звонок"));
         ToolTipService.SetToolTip(HangUpCurrentCallButton, overlay.RemoteControl ? overlay.HangUpAccessibleName : null);
         ToggleCallFullScreenButton.Visibility = overlay.FullScreenVisible ? Visibility.Visible : Visibility.Collapsed;
         RefreshCallScreenControlState();
         RenderActiveCallBar();
+        FollowCallScreenFocus(wasShown, shown, overlay.AcceptVisible);
     }
 
     // The call screen folded into the strip (MinimizeCallButton); reset when the call is over.
@@ -903,7 +1068,7 @@ public sealed partial class MainWindow
         ActiveCallBarMuteIcon.Glyph = ((char)(call.LocalMicMuted ? 0xEC54 : 0xE720)).ToString();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
             ActiveCallBarMuteButton,
-            call.LocalMicMuted ? "Включить микрофон" : "Выключить микрофон");
+            call.LocalMicMuted ? Loc.T("Включить микрофон") : Loc.T("Выключить микрофон"));
     }
 
     private void OnMinimizeCallClicked(object sender, RoutedEventArgs e)
@@ -941,38 +1106,16 @@ public sealed partial class MainWindow
         // See docs/bugs/video-pipeline-audit-2026-05-15.md (P0 #7).
         _ = DispatcherQueue.TryEnqueue(() =>
         {
+            if (callVideoService.TakeCallNotice() is { } notice)
+            {
+                SetActionStatus(notice);
+            }
+
             RenderCurrentChatCallSummary();
+            RenderShareSound();
             UpdateControlStates();
         });
     }
-
-    private void WatchCallVideoDialog(string dialogKey)
-        => _ = Task.Run(async () =>
-        {
-            // Opening a 1:1 chat during a group call must not tear the group call's media down.
-            if (callVideoService.IsGroupMediaActive)
-            {
-                return;
-            }
-
-            try
-            {
-                await callVideoService.WatchDialogAsync(dialogKey);
-            }
-            catch (Exception ex)
-            {
-                // Receive-setup failure must be visible to the user — architecture
-                // forbids "fake active call state when V2 media transport is
-                // unavailable". Surface the failure through the action status
-                // bar via the dispatcher (we're on a worker thread here).
-                // See docs/bugs/video-pipeline-audit-2026-05-15.md (P0 #8).
-                string userMessage = NormalizeUserError(ex);
-                _ = DispatcherQueue.TryEnqueue(() =>
-                {
-                    SetActionStatus($"Не удалось принимать видео: {userMessage}");
-                });
-            }
-        });
 
 
     private void ShowChatsSectionForDialog(string dialogKey, string? contactId)
@@ -1009,14 +1152,18 @@ public sealed partial class MainWindow
                 codecOption.Preference,
                 currentResolution,
                 frameRateOption.Preference);
-            SetActionStatus($"Формат видео: {frameRateOption.DisplayName}, {codecOption.DisplayName}.");
+            JsonObject document = ReadDevicePreferencesDocument();
+            document["callVideoCodec"] = CallVideoPreferences.FormatCodecPreference(codecOption.Preference);
+            document["callVideoFrameRate"] = CallVideoPreferences.FormatFrameRatePreference(frameRateOption.Preference);
+            WriteDevicePreferencesDocument(document);
+            SetActionStatus(Loc.F("Формат видео: {0}, {1}.", frameRateOption.DisplayName, codecOption.DisplayName));
             RenderCurrentChatCallSummary();
             UpdateControlStates();
         }
         catch (Exception ex)
         {
             RefreshCallVideoPreferenceSelection();
-            SetActionStatus($"Не удалось применить формат видео: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось применить формат видео: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1025,7 +1172,7 @@ public sealed partial class MainWindow
         string? dialogKey = GetApprovedCurrentDialogKey();
         if (string.IsNullOrWhiteSpace(dialogKey))
         {
-            SetActionStatus("Звонок доступен только для подтверждённого контакта в открытом чате.");
+            SetActionStatus(Loc.T("Звонок доступен только для подтверждённого контакта в открытом чате."));
             return;
         }
 
@@ -1040,7 +1187,7 @@ public sealed partial class MainWindow
             // StartCallMediaWhenCallIsAnswered.
             await Task.Run(() => rustBridge.PlaceCall(dialogKey));
             currentChatCallSummary = null;
-            SetActionStatus("Звонок запущен.");
+            SetActionStatus(Loc.T("Звонок запущен."));
             WakeCallRefresh();
             WakeChatRefresh();
             RefreshCallInbox();
@@ -1050,7 +1197,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось запустить видео: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось запустить видео: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1058,7 +1205,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.SelectedContactId))
         {
-            ContactManagementStatusTextBlock.Text = "Сначала выберите контакт.";
+            ContactManagementStatusTextBlock.Text = Loc.T("Сначала выберите контакт.");
             return;
         }
 
@@ -1070,7 +1217,7 @@ public sealed partial class MainWindow
             // StartCallMediaWhenCallIsAnswered.
             await Task.Run(() => rustBridge.PlaceCall(target.DialogKey));
             currentChatCallSummary = null;
-            SetActionStatus("Звонок запущен.");
+            SetActionStatus(Loc.T("Звонок запущен."));
             WakeCallRefresh();
             WakeChatRefresh();
             RefreshCallInbox();
@@ -1080,7 +1227,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            ContactManagementStatusTextBlock.Text = $"Не удалось запустить видео: {NormalizeUserError(ex)}";
+            ContactManagementStatusTextBlock.Text = Loc.F("Не удалось запустить видео: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -1095,7 +1242,7 @@ public sealed partial class MainWindow
         CallSummary? incomingCall = GetIncomingBannerCall();
         if (incomingCall is null)
         {
-            SetActionStatus("Входящий звонок уже исчез или был обработан.");
+            SetActionStatus(Loc.T("Входящий звонок уже исчез или был обработан."));
             return;
         }
 
@@ -1115,7 +1262,7 @@ public sealed partial class MainWindow
             // brings it up — the same single path the caller now takes.
             await Task.Run(() => rustBridge.AcceptCall(incomingCall.CallId));
             currentChatCallSummary = null;
-            SetActionStatus(micMuted ? "Звонок принят, микрофон выключен." : "Звонок принят.");
+            SetActionStatus(micMuted ? Loc.T("Звонок принят, микрофон выключен.") : Loc.T("Звонок принят."));
             WakeCallRefresh();
             WakeChatRefresh();
             RefreshCallInbox();
@@ -1125,7 +1272,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось принять звонок: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось принять звонок: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1134,14 +1281,14 @@ public sealed partial class MainWindow
         CallSummary? incomingCall = GetIncomingBannerCall() ?? currentChatCallSummary;
         if (incomingCall is null)
         {
-            SetActionStatus("Нет входящего звонка для отклонения.");
+            SetActionStatus(Loc.T("Нет входящего звонка для отклонения."));
             return;
         }
 
         try
         {
             await Task.Run(() => rustBridge.DeclineCall(incomingCall.CallId, "declined"));
-            SetActionStatus("Входящий звонок отклонён.");
+            SetActionStatus(Loc.T("Входящий звонок отклонён."));
             WakeCallRefresh();
             WakeChatRefresh();
             RefreshCallInbox();
@@ -1150,7 +1297,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось отклонить звонок: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось отклонить звонок: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1167,6 +1314,9 @@ public sealed partial class MainWindow
         // media for a call we were ending (live 2026-10-06: capabilities re-published after the
         // hang-up, passive publishing for ~20 s more).
         hungUpCallId = currentCall?.CallId;
+        hangUpInProgress = true;
+        StopOwnerCapture();
+        callVideoService.TraceStopRequest("local", "requested");
         try
         {
             if (currentCall is not null)
@@ -1174,10 +1324,10 @@ public sealed partial class MainWindow
                 await Task.Run(() => rustBridge.HangUpCall(currentCall.CallId));
             }
 
-            await callVideoService.StopAsync();
+            await callVideoService.StopAsync("local");
 
             currentChatCallSummary = null;
-            SetActionStatus(currentCall is null ? "Видео завершено." : "Звонок завершён.");
+            SetActionStatus(currentCall is null ? Loc.T("Видео завершено.") : Loc.T("Звонок завершён."));
             WakeCallRefresh();
             WakeChatRefresh();
             RefreshCallInbox();
@@ -1187,7 +1337,12 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось завершить звонок: {NormalizeUserError(ex)}");
+            callVideoService.TraceStopRequest("local", $"failed error={ex.GetType().Name}");
+            SetActionStatus(Loc.F("Не удалось завершить звонок: {0}", NormalizeUserError(ex)));
+        }
+        finally
+        {
+            hangUpInProgress = false;
         }
     }
 
@@ -1200,7 +1355,7 @@ public sealed partial class MainWindow
         CallSummary? currentCall = GetActionableCurrentChatCall();
         if (currentCall is null || !CallOverlayPresenter.IsMicToggleSupported(currentCall))
         {
-            SetActionStatus("Микрофон можно переключать только во время звонка.");
+            SetActionStatus(Loc.T("Микрофон можно переключать только во время звонка."));
             return;
         }
 
@@ -1210,12 +1365,12 @@ public sealed partial class MainWindow
             // Both halves: the core's call summary (what the UI and the peer's call state
             // read) AND the send loop's gate. Only the summary was being set, so "выключить
             // микрофон" changed an icon while the mic kept transmitting.
-            callVideoService.SetLocalAudioMuted(nextMuted);
+            _ = callVideoService.SetLocalAudioMutedAsync(nextMuted);
             CallSummary summary = await Task.Run(() => rustBridge.SetLocalMicMuted(currentCall.CallId, nextMuted));
             currentChatCallSummary = summary;
             SetActionStatus(nextMuted
-                ? "Микрофон выключен."
-                : "Микрофон снова включён.");
+                ? Loc.T("Микрофон выключен.")
+                : Loc.T("Микрофон снова включён."));
             WakeCallRefresh();
             RefreshCallInbox();
             RefreshChatHeaderSummary();
@@ -1223,7 +1378,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось переключить микрофон: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось переключить микрофон: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1285,7 +1440,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось выбрать {resolution.DisplayName}: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось выбрать {0}: {1}", resolution.DisplayName, NormalizeUserError(ex)));
             return false;
         }
     }
@@ -1295,7 +1450,7 @@ public sealed partial class MainWindow
         // Audio-first: the camera is an opt-in toggle on the live native media session.
         if (!callVideoService.IsActiveForDialog(GetResolvedCurrentDialogKey()))
         {
-            SetActionStatus("Камеру можно включить только во время активного звонка.");
+            SetActionStatus(Loc.T("Камеру можно включить только во время активного звонка."));
             return;
         }
 
@@ -1314,20 +1469,20 @@ public sealed partial class MainWindow
                 await callVideoService.StartLocalCameraAsync();
                 CallVideoResolutionOption current = callVideoService.GetPreferences().Resolution;
                 SetActionStatus(callVideoService.IsLocalCameraActive
-                    ? $"Камера включена: {current.DisplayName}. Качество — правой кнопкой по кнопке камеры."
-                    : "Камера недоступна — звонок продолжается со звуком.");
+                    ? Loc.F("Камера включена: {0}. Качество — правой кнопкой по кнопке камеры.", current.DisplayName)
+                    : Loc.T("Камера недоступна — звонок продолжается со звуком."));
             }
             else
             {
                 await callVideoService.StopLocalCameraAsync();
-                SetActionStatus("Камера выключена.");
+                SetActionStatus(Loc.T("Камера выключена."));
             }
 
             UpdateControlStates();
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось переключить камеру: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось переключить камеру: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1342,7 +1497,7 @@ public sealed partial class MainWindow
         e.Handled = true;
         if (!callVideoService.IsActiveForDialog(GetResolvedCurrentDialogKey()))
         {
-            SetActionStatus("Качество видео выбирается во время активного звонка.");
+            SetActionStatus(Loc.T("Качество видео выбирается во время активного звонка."));
             return;
         }
 
@@ -1359,12 +1514,49 @@ public sealed partial class MainWindow
                 return;
             }
 
-            SetActionStatus($"Качество видео: {picked.Value.DisplayName}.");
+            SetActionStatus(Loc.F("Качество видео: {0}.", picked.Value.DisplayName));
             UpdateControlStates();
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось выбрать качество видео: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось выбрать качество видео: {0}", NormalizeUserError(ex)));
+        }
+    }
+
+    /// Разрешение демонстрации — второй жест на кнопке экрана, как у камеры, и только пока показ
+    /// идёт: до выбора источника его максимум неизвестен.
+    private async void OnCurrentCallScreenShareQualityRequested(
+        UIElement sender,
+        Microsoft.UI.Xaml.Input.ContextRequestedEventArgs e)
+    {
+        e.Handled = true;
+        IReadOnlyList<CallVideoResolutionOption> options = callVideoService.ScreenShareResolutionOptions;
+        if (options.Count == 0)
+        {
+            SetActionStatus(Loc.T("Разрешение экрана выбирается во время демонстрации."));
+            return;
+        }
+
+        try
+        {
+            CallVideoResolutionOption current = callVideoService.ScreenShareResolution
+                ?? CallVideoPreferences.DefaultScreenResolution(options);
+            CallVideoResolutionOption? picked = await PickResolutionAsync(
+                (FrameworkElement)sender,
+                options,
+                current);
+            if (picked is null)
+            {
+                return;
+            }
+
+            await callVideoService.SetScreenShareResolutionAsync(picked.Value);
+            SetActionStatus(Loc.F("Разрешение экрана: {0}.", picked.Value.DisplayName));
+            UpdateControlStates();
+        }
+        catch (Exception ex)
+        {
+            SetActionStatus(Loc.F("Не удалось выбрать разрешение экрана: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -1374,7 +1566,7 @@ public sealed partial class MainWindow
         // sees the screen on the video track (in 1:1 it's visually obvious there's no separate signal).
         if (!callVideoService.IsActiveForDialog(GetResolvedCurrentDialogKey()))
         {
-            SetActionStatus("Демонстрацию экрана можно включить только во время активного звонка.");
+            SetActionStatus(Loc.T("Демонстрацию экрана можно включить только во время активного звонка."));
             return;
         }
 
@@ -1383,7 +1575,7 @@ public sealed partial class MainWindow
             if (callVideoService.IsScreenSharing)
             {
                 await callVideoService.StopScreenShareAsync();
-                SetActionStatus("Демонстрация экрана остановлена.");
+                SetActionStatus(Loc.T("Демонстрация экрана остановлена."));
             }
             else
             {
@@ -1391,29 +1583,14 @@ public sealed partial class MainWindow
                 var item = await Features.Calls.ScreenShareCaptureSource.PickAsync(hwnd);
                 if (item is not null)
                 {
-                    // Максимум у экрана — размер выбранного монитора или окна, и узнать его можно
-                    // только ПОСЛЕ выбора источника, поэтому меню разрешения идёт вторым шагом.
-                    // Размер экрана — свой, не камеры: по умолчанию родной, не выше 1440p; в настройку
-                    // камеры он не пишется и камерой не проверяется.
-                    IReadOnlyList<CallVideoResolutionOption> options =
-                        CallVideoPreferences.BuildResolutionOptions(item.Size.Width, item.Size.Height);
-                    CallVideoResolutionOption current =
-                        callVideoService.LastScreenShareResolution is { } last && options.Contains(last)
-                            ? last
-                            : CallVideoPreferences.DefaultScreenResolution(options);
-                    CallVideoResolutionOption? picked = await PickResolutionAsync(
-                        (FrameworkElement)sender,
-                        options,
-                        current);
-                    if (picked is null)
-                    {
-                        return;
-                    }
-
-                    await callVideoService.StartScreenShareAsync(item, picked.Value);
+                    // После системного выбора источника второго экрана нет (с 2026-11-30):
+                    // размер подбирается сам под выбранный монитор или окно — родной,
+                    // не выше 1440p, или прошлый выбор, если источник его позволяет. Поменять —
+                    // правой кнопкой по кнопке экрана во время показа.
+                    await callVideoService.StartScreenShareAsync(item);
                     SetActionStatus(callVideoService.IsScreenSharing
-                        ? $"Демонстрация экрана включена: {picked.Value.DisplayName}."
-                        : "Демонстрация экрана недоступна — звонок продолжается со звуком.");
+                        ? Loc.F("Демонстрация экрана включена: {0}. Разрешение — правой кнопкой по кнопке экрана.", callVideoService.ScreenShareResolution?.DisplayName)
+                        : Loc.T("Демонстрация экрана недоступна — звонок продолжается со звуком."));
                 }
             }
 
@@ -1421,7 +1598,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось переключить демонстрацию экрана: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось переключить демонстрацию экрана: {0}", NormalizeUserError(ex)));
         }
     }
 }

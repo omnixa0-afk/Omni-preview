@@ -160,6 +160,47 @@ struct GroupCallRuntime {
     /// member is. Dropped, the member who rekeyed after a removal was heard joining later and we stayed
     /// on the old key (blind audit 2026-11-13, pass 22). The latest one only.
     held_rekey: Option<HeldRekey>,
+    /// Who was heard when, and when we last said ourselves that we are in the call.
+    hearing: Hearing,
+    said_at_ms: i64,
+}
+
+/// How often a participant says again that it is in the call, with the call's secret: whoever comes back
+/// to the group in the middle of the call learns of it, and whoever is gone without a word is missed.
+const CALL_BEAT_MS: i64 = 30_000;
+/// A participant not heard this long, neither in the feed nor in the media, is not in the call any more: an
+/// app killed on a phone sends no `Leave`, and stayed in the others' call for good (stand, 2026-12-22).
+/// Three beats and a margin.
+const CALL_SILENCE_MS: i64 = 100_000;
+
+/// When each participant of a call was last heard, by our clock.
+#[derive(Debug, Clone, Default)]
+struct Hearing {
+    heard_at_ms: HashMap<String, i64>,
+    checked_at_ms: i64,
+}
+
+impl Hearing {
+    fn note(&mut self, member_pub: &str, now_ms: i64) {
+        self.heard_at_ms.insert(member_pub.to_string(), now_ms);
+    }
+
+    /// Those of `members` not heard for [`CALL_SILENCE_MS`]. After a pause of ours (the machine slept)
+    /// everyone is given the time anew: it was us who did not listen.
+    fn silent(&mut self, members: &[String], now_ms: i64) -> Vec<String> {
+        if !(0..CALL_BEAT_MS).contains(&(now_ms - self.checked_at_ms)) {
+            self.heard_at_ms.clear();
+        }
+        self.checked_at_ms = now_ms;
+        self.heard_at_ms.retain(|member_pub, _| members.contains(member_pub));
+        members
+            .iter()
+            .filter(|member_pub| {
+                now_ms - *self.heard_at_ms.entry((*member_pub).clone()).or_insert(now_ms) >= CALL_SILENCE_MS
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// A `Rekey` whose sender is not known to be in the call yet: (sender, secret, said at).
@@ -277,8 +318,8 @@ impl GroupCallRuntime {
         active_speaker_should_forward(is_video, sender_pub, &self.ranked_active(now_ms))
     }
 
-    /// Our own activity for the `media_meta` of our frames: the level the shell last reported
-    /// ([`OmniApp::set_group_call_audio_level`]), silent once it is older than [`ACTIVE_WINDOW_MS`].
+    /// Our own activity for the `media_meta` of our frames: the level the conductor last reported
+    /// ([`note_own_group_audio_level`]), silent once it is older than [`ACTIVE_WINDOW_MS`].
     fn own_activity(&self, now_ms: i64) -> u8 {
         self.activity
             .get(&self.my_pub)
@@ -361,6 +402,7 @@ struct KnownCall {
     rekeyed_at_ms: i64,
     /// As [`GroupCallRuntime::held_rekey`].
     held_rekey: Option<HeldRekey>,
+    hearing: Hearing,
 }
 
 /// How long a group-call `Invite` rings before it becomes a quiet "call is on" indicator.
@@ -389,6 +431,44 @@ fn registry() -> &'static Mutex<HashMap<String, HashMap<String, GroupCallRuntime
     GROUP_CALL_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// What a member last said of being in the group's call, by their own clock.
+#[derive(Default)]
+struct Presence {
+    call_id: String,
+    in_call_at_ms: i64,
+    left_at_ms: i64,
+}
+
+/// By database, group and member. A backlog comes in any order: a member's «I am in the call» after their
+/// Leave put them back, and a call long over was offered to join.
+static CALL_PRESENCE: OnceLock<Mutex<HashMap<String, HashMap<String, HashMap<String, Presence>>>>> = OnceLock::new();
+
+/// Did the sender say something later than `control` about being in the same call? Of a Rekey — never: it
+/// says who holds which key, not who is there.
+fn outdated_presence(db_path: &str, group_id: &str, sender_pub: &str, control: &GroupCallControlV1) -> bool {
+    if control.control == GroupCallControlKindV1::Rekey {
+        return false;
+    }
+    let Ok(mut presence) = CALL_PRESENCE.get_or_init(Default::default).lock() else { return false };
+    let last = presence
+        .entry(db_path.to_string())
+        .or_default()
+        .entry(group_id.to_string())
+        .or_default()
+        .entry(sender_pub.to_string())
+        .or_default();
+    if last.call_id != control.call_id {
+        *last = Presence { call_id: control.call_id.clone(), ..Presence::default() };
+    }
+    let (said, other) = if control.control == GroupCallControlKindV1::Leave {
+        (&mut last.left_at_ms, last.in_call_at_ms)
+    } else {
+        (&mut last.in_call_at_ms, last.left_at_ms)
+    };
+    *said = (*said).max(control.at_unix_ms);
+    control.at_unix_ms < other
+}
+
 fn known_calls() -> &'static Mutex<HashMap<String, HashMap<String, KnownCall>>> {
     KNOWN_GROUP_CALLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -403,6 +483,9 @@ pub(crate) fn end_group_call_here(db_path: &str, group_id: &str) {
             calls.remove(group_id);
         }
     }
+    if let Some(groups) = CALL_PRESENCE.get_or_init(Default::default).lock().ok().as_mut().and_then(|p| p.get_mut(db_path)) {
+        groups.remove(group_id);
+    }
 }
 
 /// The group whose call this profile is in, if any.
@@ -416,6 +499,9 @@ pub(crate) fn clear_group_calls_for_profile(db_path: &str) {
     }
     if let Ok(mut known) = known_calls().lock() {
         known.remove(db_path);
+    }
+    if let Ok(mut presence) = CALL_PRESENCE.get_or_init(Default::default).lock() {
+        presence.remove(db_path);
     }
     // The media counters too: kept, the next profile of this database reported the last one's
     // peers and failures as its own (blind audit 2026-11-12, pass 17).
@@ -630,6 +716,7 @@ impl OmniApp {
                 call.dismissed = true;
             }
         }
+        crate::wake_shell_for_call_change();
         Ok(())
     }
 
@@ -655,6 +742,7 @@ impl OmniApp {
                         dismissed: true,
                         rekeyed_at_ms: 0,
                         held_rekey: None,
+                        hearing: Hearing::default(),
                     },
                 );
             }
@@ -668,21 +756,6 @@ impl OmniApp {
     /// remote members can badge our tile. We send the full current state on every toggle and update
     /// our own entry locally. No-op if there's no active call for this group.
     /// (Speaking is deliberately NOT announced here — see `GroupCallControlKindV1`.)
-    /// Our microphone's level (the capture's smoothed RMS, 0..1; 0 while muted) for active-speaker
-    /// gating (C1c): the shell reads it on its call tick. It goes into the `media_meta` of our frames
-    /// and ranks us in our own forwarding like any sender. Memory only — no storage, no network.
-    pub fn set_group_call_audio_level(&self, group_id: &str, level: f32) -> OmniResult<()> {
-        let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let mut reg = registry()
-            .lock()
-            .map_err(|_| OmniError::Internal("group call registry poisoned".into()))?;
-        if let Some(runtime) = reg.get_mut(&db_path).and_then(|m| m.get_mut(group_id)) {
-            let my_pub = runtime.my_pub.clone();
-            runtime.note_activity(&my_pub, activity_from_level(level), current_unix_ms());
-        }
-        Ok(())
-    }
-
     pub fn set_group_call_media_state(
         &self,
         group_id: &str,
@@ -757,6 +830,22 @@ impl OmniApp {
         self.publish_group_call_control(group_id, &control)
     }
 
+    /// We let someone in a group call control the screen we share (the limited-access guard,
+    /// docs/decisions/remote-control-v2.md §1).
+    pub(crate) fn we_grant_group_screen_control(&self) -> bool {
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        registry().lock().ok().is_some_and(|reg| {
+            reg.get(&db_path).is_some_and(|calls| {
+                calls.values().any(|runtime| {
+                    runtime
+                        .members
+                        .get(&runtime.my_pub)
+                        .is_some_and(|me| me.screen_sharing && me.screen_control.is_some())
+                })
+            })
+        })
+    }
+
     /// Our input to `sharer`'s screen: signed, and sent toward the sharer along the media path
     /// backwards — the same way as feedback, because we need not have a link to the sharer.
     pub(crate) fn send_group_screen_control(
@@ -796,7 +885,7 @@ impl OmniApp {
                 wrap_group_feedback(GroupUpstreamKind::ScreenControl, &call_tag_from_id(&call_id), &target_tag, &my_tag, &signed),
             )
         };
-        mesh.send_media(omni_mesh_runtime::MeshNodeAddress::from_bytes(hop), &wire)
+        mesh.send_input(omni_mesh_runtime::MeshNodeAddress::from_bytes(hop), &wire)
             .map_err(|error| OmniError::Transport(format!("screen control send failed: {error}")))
     }
 
@@ -879,15 +968,7 @@ impl OmniApp {
         payloads: Vec<Vec<u8>>,
     ) -> OmniResult<()> {
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let Some(mesh) = self.mesh_runtime() else {
-            return Ok(());
-        };
-        // Our video passport rides ahead of the media, only to the call's participants.
-        let mut payloads = payloads;
-        if let Some(passport) = take_due_passport(&db_path, group_id, current_unix_ms()) {
-            payloads.insert(0, passport);
-        }
-        send_own_group_media(&db_path, group_id, &mesh, &payloads)
+        send_group_media_batch_on(&db_path, self.mesh_runtime(), group_id, payloads)
     }
 
     /// Send our RTCP about one sender's stream back to that sender — never flooded: in full mesh
@@ -901,46 +982,7 @@ impl OmniApp {
         rtcp: &[u8],
     ) -> OmniResult<()> {
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let Some(runtime) = mesh_runtime_and_state(&db_path, group_id) else {
-            return Ok(()); // the call is over
-        };
-        let (Some(mesh), Some(sender), Some(me)) = (
-            self.mesh_runtime(),
-            runtime.member_by_sender_tag(sender_tag).cloned(),
-            runtime.members.get(&runtime.my_pub).cloned(),
-        ) else {
-            return Ok(());
-        };
-        let participants: Vec<String> = runtime.members.keys().cloned().collect();
-        let reporter = feedback_reporter(runtime.tree.as_ref(), &participants, &sender.member_pub);
-        let payload = if reporter.as_deref() == Some(runtime.my_pub.as_str()) {
-            rtcp.to_vec()
-        } else {
-            match rtcp_repair_requests_only(rtcp) {
-                Some(repairs) => repairs,
-                None => return Ok(()),
-            }
-        };
-        let Some(hop) = feedback_next_hop(runtime.tree.as_ref(), &runtime.my_pub, &sender.member_pub)
-            .and_then(|hop| runtime.nodes_for(&[hop]).pop())
-        else {
-            return Ok(());
-        };
-        let Some(seq) = bump_media_seq(&db_path, group_id, 1) else {
-            return Ok(());
-        };
-        let sealed = omni_crypto::seal_group_call_media(&me.media_key, GROUP_FEEDBACK_SEAL_TAG, seq, &payload)?;
-        let Some(sealed) = signed_by_us(&runtime, sealed) else {
-            return Ok(());
-        };
-        let wire =
-            wrap_group_feedback(GroupUpstreamKind::Feedback, &call_tag_from_id(&runtime.call_id), &sender.sender_tag, &me.sender_tag, &sealed);
-        let sent = mesh.send_media(omni_mesh_runtime::MeshNodeAddress::from_bytes(hop), &wire);
-        note_media(&db_path, |s| s.feedback_sent += u64::from(sent.is_ok()));
-        if sent.is_err() {
-            note_send(&db_path, &hop, sent);
-        }
-        Ok(())
+        send_group_feedback_on(&db_path, self.mesh_runtime(), group_id, sender_tag, rtcp)
     }
 
     /// One call per profile (F5, audit 2026-11-09 #5): a group call goes in only while this profile
@@ -954,6 +996,7 @@ impl OmniApp {
             return Err(OmniError::InvalidInput("another call is already in progress".into()));
         }
         store_runtime(db_path, runtime);
+        crate::maintenance::interactive();
         Ok(())
     }
 
@@ -1042,6 +1085,9 @@ pub(crate) fn handle_group_call_control(
     if group.my_status != "member" || sender_pub == group.my_member_pub {
         return Ok(vec![]);
     }
+    if outdated_presence(&db_path, group_id, sender_pub, control) {
+        return Ok(vec![]);
+    }
     let secret = match control.call_secret_b64.as_ref() {
         Some(b64) => Some(B64.decode(b64).map_err(|e| OmniError::InvalidInput(format!("call secret b64: {e}")))?),
         None => None,
@@ -1066,6 +1112,7 @@ pub(crate) fn handle_group_call_control(
             let replies = in_call_control(storage, &db_path, &group, sender_pub, control)?;
             // Someone joined, left or told us what they decode: our one codec for all may change.
             crate::reselect_group_media(&db_path, &group.dialog_key);
+            crate::wake_shell_for_call_change();
             Ok(replies)
         }
         Some((our_call, may_fold)) => {
@@ -1098,6 +1145,7 @@ pub(crate) fn handle_group_call_control(
         None => {
             note_known_call(&db_path, group_id, sender_pub, control, secret);
             crate::record_group_changed_event(&db_path, group_id);
+            crate::wake_shell_for_call_change();
             Ok(vec![])
         }
     }
@@ -1174,6 +1222,7 @@ fn in_call_control(
             }
         }
     }
+    runtime.hearing.note(sender_pub, current_unix_ms());
     if let Some(member) = runtime.members.get_mut(sender_pub) {
         // `sender_pub` is the MLS-authenticated leaf, so a member can only set their own badge.
         if let Some(muted) = control.muted {
@@ -1419,9 +1468,9 @@ fn send_own_group_media(
 }
 
 /// Whether an outgoing payload is our audio: an RTP packet of the native Opus sender (SSRC "OMNA",
-/// PT 111). Everything else we send in a call is video (the screen too).
+/// PT 111, or 63 with a copy of the packet before). Everything else we send in a call is video (the screen too).
 fn is_own_audio_rtp(payload: &[u8]) -> bool {
-    payload.len() >= 12 && payload[1] & 0x7F == 111 && payload[8..12] == 0x4F4D_4E41u32.to_be_bytes()
+    payload.len() >= 12 && matches!(payload[1] & 0x7F, 111 | 63) && payload[8..12] == 0x4F4D_4E41u32.to_be_bytes()
 }
 
 /// The mesh nodes of everyone else in the calls we are in. Call media rides direct links only
@@ -1544,17 +1593,20 @@ fn note_known_call(
                         call_id: control.call_id.clone(),
                         call_secret: secret,
                         started_by: if invite { sender_pub.to_string() } else { String::new() },
-                        started_at_unix_ms: control.at_unix_ms,
+                        // The call's own start: told by who joined late, the frame's time is not it.
+                        started_at_unix_ms: call_started_ms(&control.call_id).unwrap_or(control.at_unix_ms),
                         participants: BTreeSet::new(),
                         rings: invite,
                         dismissed: false,
                         rekeyed_at_ms: 0,
                         held_rekey: None,
+                        hearing: Hearing::default(),
                     },
                 );
             }
             if let Some(call) = calls.get_mut(group_id) {
                 call.participants.insert(sender_pub.to_string());
+                call.hearing.note(sender_pub, current_unix_ms());
                 if call.held_rekey.as_ref().is_some_and(|(by, ..)| by == sender_pub) {
                     if let Some((_, secret, said_at_ms)) = call.held_rekey.take() {
                         take_known_rekey(call, secret, said_at_ms);
@@ -1717,6 +1769,68 @@ pub(crate) fn rekey_due_group_calls(storage: &Storage) {
     }
 }
 
+/// On the mesh maintenance tick: say again that we are in our call when it is time, and let go of who is
+/// not heard any more — in the call we are in and in those we only know of.
+pub(crate) fn keep_group_calls_alive(storage: &Storage, now_ms: i64) {
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    let mut beats = Vec::new();
+    let mut changed = Vec::new();
+    if let Ok(mut reg) = registry().lock() {
+        for (group_id, runtime) in reg.get_mut(&db_path).into_iter().flatten() {
+            if !(0..CALL_BEAT_MS).contains(&(now_ms - runtime.said_at_ms)) {
+                runtime.said_at_ms = now_ms;
+                beats.push((
+                    group_id.clone(),
+                    GroupCallControlV1 {
+                        call_secret_b64: Some(B64.encode(&runtime.call_secret)),
+                        ..own_media_state(runtime)
+                    },
+                ));
+            }
+            let others: Vec<String> = runtime.members.keys().filter(|p| **p != runtime.my_pub).cloned().collect();
+            let silent = runtime.hearing.silent(&others, now_ms);
+            for member_pub in &silent {
+                runtime.members.remove(member_pub);
+                crate::omni_app_trace_log(
+                    "group/call-silent",
+                    &format!("group={group_id} member={} gone without a word", short_pub(member_pub)),
+                );
+            }
+            if !silent.is_empty() {
+                runtime.rebuild_topology();
+                changed.push((group_id.clone(), Some(runtime.dialog_key.clone())));
+            }
+        }
+    }
+    if let Ok(mut known) = known_calls().lock() {
+        if let Some(calls) = known.get_mut(&db_path) {
+            calls.retain(|group_id, call| {
+                let members: Vec<String> = call.participants.iter().cloned().collect();
+                let silent = call.hearing.silent(&members, now_ms);
+                call.participants.retain(|p| !silent.contains(p));
+                if !silent.is_empty() {
+                    changed.push((group_id.clone(), None));
+                }
+                !call.participants.is_empty()
+            });
+        }
+    }
+    for (group_id, dialog_key) in &changed {
+        match dialog_key {
+            Some(dialog_key) => crate::reselect_group_media(&db_path, dialog_key),
+            None => crate::record_group_changed_event(&db_path, group_id),
+        }
+    }
+    if !changed.is_empty() {
+        crate::wake_shell_for_call_change();
+    }
+    for (group_id, beat) in beats {
+        if let Err(error) = crate::app_groups::publish_group_call_control_via(storage, &group_id, &beat) {
+            crate::omni_app_trace_log("group/call-beat", &format!("group={group_id} not said: {error}"));
+        }
+    }
+}
+
 /// The rekey of the call in `group_id` is ours to make again, on the next tick: the one we made was
 /// not said to the group, and we alone held the new secret (blind audit 2026-11-11, pass 13).
 pub(crate) fn owe_group_call_rekey(db_path: &str, group_id: &str, unsaid: GroupCallControlV1) {
@@ -1803,6 +1917,7 @@ pub(crate) fn handle_incoming_group_media(
     if authentic {
         if let Some(pk) = &sender_pub {
             runtime.note_activity(pk, activity_level, current_unix_ms());
+            runtime.hearing.note(pk, current_unix_ms());
         }
     }
 
@@ -2051,13 +2166,16 @@ fn store_runtime(db_path: &str, runtime: GroupCallRuntime) {
             .or_default()
             .insert(runtime.group_id.clone(), runtime);
     }
+    crate::wake_shell_for_call_change();
 }
 
 fn take_runtime(db_path: &str, group_id: &str) -> Option<GroupCallRuntime> {
-    registry()
+    let taken = registry()
         .lock()
         .ok()
-        .and_then(|mut reg| reg.get_mut(db_path).and_then(|m| m.remove(group_id)))
+        .and_then(|mut reg| reg.get_mut(db_path).and_then(|m| m.remove(group_id)));
+    crate::wake_shell_for_call_change();
+    taken
 }
 
 /// Clone the runtime for read (media send path). Named for clarity at the call site.
@@ -2240,6 +2358,8 @@ fn build_runtime(
         screen_rx: HashMap::new(),
         screen_out: HashMap::new(),
         held_rekey: None,
+        hearing: Hearing::default(),
+        said_at_ms: current_unix_ms(),
     };
     runtime.rebuild_topology();
     Ok(runtime)
@@ -2268,6 +2388,89 @@ fn short_pub(member_pub: &str) -> &str {
 
 fn own_node_of(runtime: &GroupCallRuntime) -> [u8; 20] {
     runtime.members.get(&runtime.my_pub).map(|m| m.node).unwrap_or([0u8; 20])
+}
+
+/// [`OmniApp::send_group_media_batch`] for a sender that holds the profile's database path and mesh
+/// rather than the app (the call's media path, [`crate::RealtimeMediaSender`]).
+pub(crate) fn send_group_media_batch_on(
+    db_path: &str,
+    mesh: Option<std::sync::Arc<omni_mesh_runtime::MeshRuntime>>,
+    group_id: &str,
+    payloads: Vec<Vec<u8>>,
+) -> OmniResult<()> {
+    let Some(mesh) = mesh else {
+        return Ok(());
+    };
+    // Our video passport rides ahead of the media, only to the call's participants.
+    let mut payloads = payloads;
+    if let Some(passport) = take_due_passport(db_path, group_id, current_unix_ms()) {
+        payloads.insert(0, passport);
+    }
+    send_own_group_media(db_path, group_id, &mesh, &payloads)
+}
+
+
+/// [`OmniApp::send_group_feedback`] without the app, as [`send_group_media_batch_on`].
+pub(crate) fn send_group_feedback_on(
+    db_path: &str,
+    mesh: Option<std::sync::Arc<omni_mesh_runtime::MeshRuntime>>,
+    group_id: &str,
+    sender_tag: &[u8; GROUP_MEDIA_TAG_LEN],
+    rtcp: &[u8],
+) -> OmniResult<()> {
+    let Some(runtime) = mesh_runtime_and_state(db_path, group_id) else {
+        return Ok(()); // the call is over
+    };
+    let (Some(mesh), Some(sender), Some(me)) = (
+        mesh,
+        runtime.member_by_sender_tag(sender_tag).cloned(),
+        runtime.members.get(&runtime.my_pub).cloned(),
+    ) else {
+        return Ok(());
+    };
+    let participants: Vec<String> = runtime.members.keys().cloned().collect();
+    let reporter = feedback_reporter(runtime.tree.as_ref(), &participants, &sender.member_pub);
+    let payload = if reporter.as_deref() == Some(runtime.my_pub.as_str()) {
+        rtcp.to_vec()
+    } else {
+        match rtcp_repair_requests_only(rtcp) {
+            Some(repairs) => repairs,
+            None => return Ok(()),
+        }
+    };
+    let Some(hop) = feedback_next_hop(runtime.tree.as_ref(), &runtime.my_pub, &sender.member_pub)
+        .and_then(|hop| runtime.nodes_for(&[hop]).pop())
+    else {
+        return Ok(());
+    };
+    let Some(seq) = bump_media_seq(db_path, group_id, 1) else {
+        return Ok(());
+    };
+    let sealed = omni_crypto::seal_group_call_media(&me.media_key, GROUP_FEEDBACK_SEAL_TAG, seq, &payload)?;
+    let Some(sealed) = signed_by_us(&runtime, sealed) else {
+        return Ok(());
+    };
+    let wire =
+        wrap_group_feedback(GroupUpstreamKind::Feedback, &call_tag_from_id(&runtime.call_id), &sender.sender_tag, &me.sender_tag, &sealed);
+    let sent = mesh.send_media(omni_mesh_runtime::MeshNodeAddress::from_bytes(hop), &wire);
+    note_media(db_path, |s| s.feedback_sent += u64::from(sent.is_ok()));
+    if sent.is_err() {
+        note_send(db_path, &hop, sent);
+    }
+    Ok(())
+}
+
+/// Our microphone's level (0..1; 0 while muted) for active-speaker gating (C1c): it goes into the
+/// `media_meta` of our frames and ranks us in our own forwarding like any sender. Memory only, and
+/// without the app: the call's media loop reports it ten times a second.
+pub(crate) fn note_own_group_audio_level(db_path: &str, group_id: &str, level: f32) {
+    let mut reg = registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(runtime) = reg.get_mut(db_path).and_then(|m| m.get_mut(group_id)) {
+        let my_pub = runtime.my_pub.clone();
+        runtime.note_activity(&my_pub, activity_from_level(level), current_unix_ms());
+    }
 }
 
 #[cfg(test)]
@@ -2351,6 +2554,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let delivered = std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new());
@@ -2413,6 +2618,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let frame_from = |who: &str| {
@@ -2501,6 +2708,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let sent = std::sync::Mutex::new(Vec::<([u8; 20], Vec<u8>)>::new());
@@ -2592,6 +2801,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let delivered = std::sync::Mutex::new(Vec::<ScreenControlDelivery>::new());
@@ -2671,6 +2882,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         store_runtime(db_path, runtime);
 
@@ -2735,6 +2948,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let bob_key = omni_crypto::derive_group_call_media_key(&secret, "bob").unwrap();
@@ -2806,6 +3021,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         let old_key = runtime.members["bob"].media_key;
         let old_frame = omni_crypto::seal_group_call_media(&old_key, 0x4F4D4E41, 1, b"rtp").unwrap();
@@ -2852,6 +3069,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let bob_key = omni_crypto::derive_group_call_media_key(&secret, "bob").unwrap();
@@ -2914,6 +3133,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         runtime.rebuild_topology();
         assert!(runtime.is_forwarder());
@@ -2975,6 +3196,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let now = current_unix_ms();
@@ -3079,6 +3302,8 @@ mod group_call_media_tests {
                 screen_rx: HashMap::new(),
                 screen_out: HashMap::new(),
                 held_rekey: None,
+                hearing: Hearing::default(),
+                said_at_ms: 0,
             },
         );
         let rekey = on_group_members_removed(db_path, "gid-rekey", &["zzz-out-of-the-call".to_string()]).unwrap();
@@ -3119,6 +3344,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         runtime.rebuild_topology();
         store_runtime(db_path, runtime);
@@ -3171,6 +3398,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         runtime.rebuild_topology();
         assert_eq!(runtime.topology, CallTopology::Cascade);
@@ -3222,6 +3451,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         assert!(!rt.has_room_for("newcomer"), "the call is at the cap");
         assert!(rt.has_room_for(&pubs[5]), "someone already in is never turned away");
@@ -3242,6 +3473,7 @@ mod group_call_media_tests {
             dismissed: false,
             rekeyed_at_ms: 0,
             held_rekey: None,
+            hearing: Hearing::default(),
         };
         known_calls()
             .lock()
@@ -3287,6 +3519,8 @@ mod group_call_media_tests {
             screen_rx: HashMap::new(),
             screen_out: HashMap::new(),
             held_rekey: None,
+            hearing: Hearing::default(),
+            said_at_ms: 0,
         };
         rt.rebuild_topology();
         let now = 10_000i64;
@@ -3340,6 +3574,7 @@ mod group_call_media_tests {
         };
         assert!(is_own_audio_rtp(&rtp(111, 0x4F4D_4E41)));
         assert!(is_own_audio_rtp(&rtp(0x80 | 111, 0x4F4D_4E41)), "the marker bit is not the type");
+        assert!(is_own_audio_rtp(&rtp(63, 0x4F4D_4E41)), "sound with a copy of the packet before");
         assert!(!is_own_audio_rtp(&rtp(96, 0x4F4D_4E41)), "another type is video");
         assert!(!is_own_audio_rtp(&rtp(111, 0x1234_5678)), "another stream is video");
         assert!(!is_own_audio_rtp(&[0x80, 111]), "too short");

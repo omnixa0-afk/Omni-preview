@@ -15,11 +15,11 @@ public sealed partial class MainWindow
         try
         {
             string response = rustBridge.Ping();
-            DiagnosticsPingStatusTextBlock.Text = $"Ответ ядра: {response}";
+            DiagnosticsPingStatusTextBlock.Text = Loc.F("Ответ ядра: {0}", response);
         }
         catch (Exception ex)
         {
-            DiagnosticsPingStatusTextBlock.Text = $"Ошибка вызова: {ex.Message}";
+            DiagnosticsPingStatusTextBlock.Text = Loc.F("Ошибка вызова: {0}", ex.Message);
         }
     }
 
@@ -35,10 +35,10 @@ public sealed partial class MainWindow
 
         ContentDialog dialog = new()
         {
-            Title = "Удалить локальные данные?",
-            Content = "Это удалит текущую локальную базу этого окна и создаст новую пустую базу. Локальные чаты, контакты и ключи на этом устройстве будут потеряны.",
-            PrimaryButtonText = "Удалить и создать новую",
-            CloseButtonText = "Отмена",
+            Title = Loc.T("Удалить локальные данные?"),
+            Content = Loc.T("Это удалит текущую локальную базу этого окна и создаст новую пустую базу. Локальные чаты, контакты и ключи на этом устройстве будут потеряны."),
+            PrimaryButtonText = Loc.T("Удалить и создать новую"),
+            CloseButtonText = Loc.T("Отмена"),
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
         };
@@ -60,7 +60,7 @@ public sealed partial class MainWindow
         {
             ShowOnboardingStep(
                 OnboardingStep.BootRecovery,
-                $"Не удалось удалить локальные данные: {NormalizeUserError(ex)}");
+                Loc.F("Не удалось удалить локальные данные: {0}", NormalizeUserError(ex)));
         }
         finally
         {

@@ -46,6 +46,30 @@ public sealed class RemoteControlSessionTests
         Assert.False(call.FullScreenVisible);
     }
 
+    /// A path that went silent keeps the controller on the peer's screen: full screen stays, and the
+    /// frozen picture says why (docs/decisions/media-on-a-flaky-path.md). The service keeps
+    /// hasRemoteVideo true for it; once the path is back the line goes.
+    [Fact]
+    public void A_dropped_path_keeps_the_screen_and_says_so()
+    {
+        CallSummary session = Session("active", "outgoing", "controller", "approved");
+        CallOverlayState down = CallOverlayPresenter.Compute(
+            session, videoActive: true, hasRemoteVideo: true, localCameraActive: false, pathDown: true);
+        Assert.True(down.PathDown);
+        Assert.True(down.FullScreenVisible);
+        Assert.False(down.RemotePlaceholderVisible);
+        Assert.Equal("Связь прервалась, ждём", down.NetworkText);
+
+        CallOverlayState up = CallOverlayPresenter.Compute(
+            session, videoActive: true, hasRemoteVideo: true, localCameraActive: false);
+        Assert.False(up.PathDown);
+        Assert.NotEqual("Связь прервалась, ждём", up.NetworkText);
+
+        // A ringing call has no path to lose yet.
+        Assert.False(CallOverlayPresenter.Compute(
+            Session("ringing", "outgoing", "controller", "awaiting_owner"), false, false, false, pathDown: true).PathDown);
+    }
+
     [Fact]
     public void Each_wait_is_named_for_what_it_waits_on()
     {
@@ -100,6 +124,10 @@ public sealed class RemoteControlSessionTests
     {
         Assert.Contains("заблокирован", MainWindow.DescribeSharerState("locked", "ПК"));
         Assert.Contains("сам пользуется мышью", MainWindow.DescribeSharerState("owner_active", "ПК"));
+        // A UAC prompt is not the lock screen: it says who can answer it, and how not to get stuck.
+        string prompt = MainWindow.DescribeSharerState("secure_prompt", "ПК")!;
+        Assert.Contains("разрешение администратора", prompt);
+        Assert.DoesNotContain("заблокирован", prompt);
         // Negative half: ready, or nothing reported, puts nothing over the screen.
         Assert.Null(MainWindow.DescribeSharerState("ready", "ПК"));
         Assert.Null(MainWindow.DescribeSharerState(null, "ПК"));

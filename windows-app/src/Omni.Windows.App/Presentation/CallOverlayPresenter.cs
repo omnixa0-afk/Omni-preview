@@ -37,14 +37,16 @@ internal sealed record CallOverlayState(
     // camera, no screen-share button; the red button ends the session; the controller can go full
     // screen.
     bool RemoteControl = false,
-    string HangUpAccessibleName = "Завершить звонок",
+    string? HangUpAccessibleName = null,
     bool FullScreenVisible = false,
     // An incoming ring offers a second answer: pick up with the microphone already off, so not a
     // moment of the room goes out (the plain answer opens the mic and the mute comes a second later).
     bool AcceptMutedVisible = false,
     // The microphone is on but hears nothing at all (only digital zeros): which one, and where to
     // pick another. Empty when it hears, is muted, or there is no live call.
-    string MicWarning = "");
+    string MicWarning = "",
+    // Every path to the peer is silent: the last frame stays, with this said over it.
+    bool PathDown = false);
 
 internal static class CallOverlayPresenter
 {
@@ -195,11 +197,12 @@ internal static class CallOverlayPresenter
         bool videoActive,
         bool hasRemoteVideo,
         bool localCameraActive,
-        string? silentMicrophone = null)
+        string? silentMicrophone = null,
+        bool pathDown = false)
     {
         if (summary is not null && ShouldRenderCallCard(summary) && summary.RemoteControl is { } session)
         {
-            return ComputeRemoteControl(summary, session, videoActive, hasRemoteVideo);
+            return ComputeRemoteControl(summary, session, videoActive, hasRemoteVideo, pathDown);
         }
 
         if (summary is not null && ShouldRenderCallCard(summary))
@@ -215,7 +218,7 @@ internal static class CallOverlayPresenter
                 TimerText: BuildTimer(summary),
                 // The network is a fact of a running call; while it rings there is none to rate
                 // ("Сеть: восстанавливается" under "Ждём ответа" read as a fault).
-                NetworkText: IsMuteSupported(summary) ? BuildNetwork(summary) : string.Empty,
+                NetworkText: IsMuteSupported(summary) ? BuildNetwork(summary, pathDown) : string.Empty,
                 // The avatar/name card is the audio-call screen; hide it only once a
                 // real remote video frame is filling the surface.
                 IdentityVisible: !hasRemoteVideo,
@@ -225,7 +228,7 @@ internal static class CallOverlayPresenter
                 DeclineVisible: incomingRinging,
                 MuteVisible: IsMicToggleSupported(summary),
                 Muted: summary.LocalMicMuted,
-                MuteAccessibleName: summary.LocalMicMuted ? "Включить микрофон" : "Выключить микрофон",
+                MuteAccessibleName: summary.LocalMicMuted ? Loc.T("Включить микрофон") : Loc.T("Выключить микрофон"),
                 // Incoming ringing shows Accept + Decline (Decline is the red "reject"); the red
                 // "Завершить"/hang-up belongs to a live call, not the ringing prompt. Without the
                 // !incomingRinging guard, ringing ∈ IsLiveCallState → both Decline and HangUp render,
@@ -233,21 +236,22 @@ internal static class CallOverlayPresenter
                 HangUpVisible: IsLiveCallState(summary) && !incomingRinging,
                 CameraToggleVisible: IsMuteSupported(summary),
                 CameraOn: localCameraActive,
-                CameraToggleAccessibleName: localCameraActive ? "Выключить камеру" : "Включить камеру",
+                CameraToggleAccessibleName: localCameraActive ? Loc.T("Выключить камеру") : Loc.T("Включить камеру"),
                 AcceptMutedVisible: incomingRinging,
-                MicWarning: BuildMicWarning(summary, silentMicrophone));
+                MicWarning: BuildMicWarning(summary, silentMicrophone),
+                PathDown: pathDown && IsMuteSupported(summary));
         }
 
         if (videoActive)
         {
             return new CallOverlayState(
                 Visible: true,
-                StateText: "Видеозвонок",
-                PeerName: "Собеседник",
+                StateText: Loc.T("Видеозвонок"),
+                PeerName: Loc.T("Собеседник"),
                 AvatarText: "?",
                 DetailsText: localCameraActive
-                    ? "Камера отправляется внутри защищённой сессии."
-                    : "Получаем видео внутри защищённой сессии.",
+                    ? Loc.T("Камера отправляется внутри защищённой сессии.")
+                    : Loc.T("Получаем видео внутри защищённой сессии."),
                 TimerText: string.Empty,
                 NetworkText: string.Empty,
                 IdentityVisible: !hasRemoteVideo,
@@ -257,16 +261,16 @@ internal static class CallOverlayPresenter
                 DeclineVisible: false,
                 MuteVisible: false,
                 Muted: false,
-                MuteAccessibleName: "Выключить микрофон",
+                MuteAccessibleName: Loc.T("Выключить микрофон"),
                 HangUpVisible: true,
                 CameraToggleVisible: true,
                 CameraOn: localCameraActive,
-                CameraToggleAccessibleName: localCameraActive ? "Выключить камеру" : "Включить камеру");
+                CameraToggleAccessibleName: localCameraActive ? Loc.T("Выключить камеру") : Loc.T("Включить камеру"));
         }
 
         return new CallOverlayState(
             Visible: false,
-            StateText: "Звонок недоступен",
+            StateText: Loc.T("Звонок недоступен"),
             PeerName: string.Empty,
             AvatarText: "?",
             DetailsText: string.Empty,
@@ -279,11 +283,11 @@ internal static class CallOverlayPresenter
             DeclineVisible: false,
             MuteVisible: false,
             Muted: false,
-            MuteAccessibleName: "Выключить микрофон",
+            MuteAccessibleName: Loc.T("Выключить микрофон"),
             HangUpVisible: false,
             CameraToggleVisible: false,
             CameraOn: false,
-            CameraToggleAccessibleName: "Включить камеру");
+            CameraToggleAccessibleName: Loc.T("Включить камеру"));
     }
 
     /// <summary>
@@ -295,7 +299,8 @@ internal static class CallOverlayPresenter
         CallSummary summary,
         RemoteControlSession session,
         bool videoActive,
-        bool hasRemoteVideo)
+        bool hasRemoteVideo,
+        bool pathDown = false)
     {
         string peerName = MainWindowPresentation.BuildCallPartySummary(summary.Participants);
         bool incomingRinging = IsIncomingRingingCall(summary);
@@ -303,19 +308,19 @@ internal static class CallOverlayPresenter
         (string stateText, string details) = session.IsOwner
             ? state switch
             {
-                "ringing" => ($"{peerName} хочет управлять вашим компьютером",
-                    "Разрешить на этот раз или отклонить. Без ответа запрос отклонится сам."),
-                "reconnecting" => ("Связь прервалась", "Пробуем восстановить сеанс управления."),
-                _ => ($"{peerName} управляет этим компьютером",
-                    "Видит весь основной экран, управляет мышью и клавиатурой. Ваша мышь важнее: пока вы ей двигаете, чужой ввод ждёт."),
+                "ringing" => (Loc.F("{0} хочет управлять вашим компьютером", peerName),
+                    Loc.T("Разрешить на этот раз или отклонить. Без ответа запрос отклонится сам.")),
+                "reconnecting" => (Loc.T("Связь прервалась"), Loc.T("Пробуем восстановить сеанс управления.")),
+                _ => (Loc.F("{0} управляет этим компьютером", peerName),
+                    Loc.T("Видит весь основной экран, управляет мышью и клавиатурой. Ваша мышь важнее: пока вы ей двигаете, чужой ввод ждёт.")),
             }
             : state switch
             {
-                "connecting" or "calling" => ($"Подключаемся к компьютеру {peerName}…", "Компьютер решает, пустить ли вас."),
-                "ringing" => ($"Ждём ответа {peerName}…", "Владелец компьютера должен разрешить подключение."),
-                "reconnecting" => ("Связь прервалась", "Пробуем восстановить сеанс."),
-                _ when !hasRemoteVideo => ($"Ждём экран {peerName}…", "Владелец начинает показ экрана."),
-                _ => ($"Компьютер {peerName}", string.Empty),
+                "connecting" or "calling" => (Loc.F("Подключаемся к компьютеру {0}…", peerName), Loc.T("Компьютер решает, пустить ли вас.")),
+                "ringing" => (Loc.F("Ждём ответа {0}…", peerName), Loc.T("Владелец компьютера должен разрешить подключение.")),
+                "reconnecting" => (Loc.T("Связь прервалась"), Loc.T("Пробуем восстановить сеанс.")),
+                _ when !hasRemoteVideo => (Loc.F("Ждём экран {0}…", peerName), Loc.T("Владелец начинает показ экрана.")),
+                _ => (Loc.F("Компьютер {0}", peerName), string.Empty),
             };
         bool live = IsMuteSupported(summary); // active or reconnecting
         bool controllerWatching = session.IsController && live && hasRemoteVideo;
@@ -326,7 +331,7 @@ internal static class CallOverlayPresenter
             AvatarText: BuildAvatarInitial(peerName),
             DetailsText: details,
             TimerText: BuildTimer(summary),
-            NetworkText: BuildNetwork(summary),
+            NetworkText: BuildNetwork(summary, pathDown),
             IdentityVisible: !controllerWatching,
             // Owner: our own screen is the picture — never show it back to us in the panel.
             VideoGridVisible: session.IsController && videoActive,
@@ -335,14 +340,15 @@ internal static class CallOverlayPresenter
             DeclineVisible: incomingRinging,
             MuteVisible: false,
             Muted: true,
-            MuteAccessibleName: "Микрофон не используется",
+            MuteAccessibleName: Loc.T("Микрофон не используется"),
             HangUpVisible: IsLiveCallState(summary) && !incomingRinging,
             CameraToggleVisible: false,
             CameraOn: false,
-            CameraToggleAccessibleName: "Камера не используется",
+            CameraToggleAccessibleName: Loc.T("Камера не используется"),
             RemoteControl: true,
-            HangUpAccessibleName: session.IsOwner ? "Остановить управление" : "Завершить сеанс",
-            FullScreenVisible: controllerWatching);
+            HangUpAccessibleName: session.IsOwner ? Loc.T("Остановить управление") : Loc.T("Завершить сеанс"),
+            FullScreenVisible: controllerWatching,
+            PathDown: pathDown && live);
     }
 
     // First letter of the peer's display name, for the call avatar fallback.
@@ -354,7 +360,7 @@ internal static class CallOverlayPresenter
         => string.IsNullOrWhiteSpace(silentMicrophone) || !IsMicToggleSupported(summary) || summary.LocalMicMuted
             ? string.Empty
             // Windows names it "Микрофон (…)" already; the device name stands alone.
-            : $"«{silentMicrophone.Trim()}» ничего не слышит — вас не слышно. Другой микрофон: Настройки → Звонки.";
+            : Loc.F("«{0}» ничего не слышит — вас не слышно. Другой микрофон: Настройки → Звонки.", silentMicrophone.Trim());
 
     private static string BuildAvatarInitial(string? peerName)
     {
@@ -377,13 +383,13 @@ internal static class CallOverlayPresenter
         string timer = BuildTimer(summary);
         return (summary.State ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "ringing" when string.Equals(summary.Direction, "incoming", StringComparison.OrdinalIgnoreCase) => "Входящий звонок",
-            "calling" => $"Звоним · {timer}",
-            "ringing" => $"Ждём ответа · {timer}",
+            "ringing" when string.Equals(summary.Direction, "incoming", StringComparison.OrdinalIgnoreCase) => Loc.T("Входящий звонок"),
+            "calling" => Loc.F("Звоним · {0}", timer),
+            "ringing" => Loc.F("Ждём ответа · {0}", timer),
             // An outgoing call waits here for the answer too; "Подключаем медиа" was our word.
-            "connecting" => $"Соединяем · {timer}",
+            "connecting" => Loc.F("Соединяем · {0}", timer),
             "active" => timer,
-            "reconnecting" => $"Восстанавливаем связь · {timer}",
+            "reconnecting" => Loc.F("Восстанавливаем связь · {0}", timer),
             _ => MainWindowPresentation.MapCallState(summary.State ?? string.Empty, summary.Direction ?? string.Empty),
         };
     }
@@ -401,15 +407,20 @@ internal static class CallOverlayPresenter
         return MainWindowPresentation.BuildCallDurationText(summary.StartedAtUnixMs, null, null);
     }
 
-    private static string BuildNetwork(CallSummary summary)
+    private static string BuildNetwork(CallSummary summary, bool pathDown = false)
     {
+        if (pathDown && IsMuteSupported(summary))
+        {
+            return Loc.T("Связь прервалась, ждём");
+        }
+
         if (string.Equals(summary.State, "reconnecting", StringComparison.OrdinalIgnoreCase) &&
             summary.ReconnectDeadlineUnixMs.HasValue)
         {
             DateTimeOffset reconnectDeadline = DateTimeOffset
                 .FromUnixTimeMilliseconds(summary.ReconnectDeadlineUnixMs.Value)
                 .ToLocalTime();
-            return $"Восстанавливаем до {reconnectDeadline:HH:mm:ss}";
+            return Loc.F("Восстанавливаем до {0:HH:mm:ss}", reconnectDeadline);
         }
 
         return MainWindowPresentation.MapCallNetworkQuality(summary.NetworkQuality);

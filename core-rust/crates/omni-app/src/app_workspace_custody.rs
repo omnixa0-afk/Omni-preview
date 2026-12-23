@@ -432,7 +432,7 @@ pub(crate) fn receive(
             ));
         }
         if super::agents::is_agent(storage, account_id) {
-            return Err(OmniError::InvalidInput("агент не может быть хранителем".into()));
+            return Err(OmniError::InvalidInput(omni_types::ui_text("агент не может быть хранителем", &[])));
         }
     }
     // A line of a project we have not got makes the project here — a folder and a record. Up to a
@@ -1258,7 +1258,7 @@ impl WorkspaceFilesJob {
                     return Err(forbidden("only an admin appoints custodians"));
                 }
                 if super::agents::is_agent(&storage, &account_id) {
-                    return Err(forbidden("агент не может быть хранителем"));
+                    return Err(forbidden(&omni_types::ui_text("агент не может быть хранителем", &[])));
                 }
                 if !members
                     .iter()
@@ -1757,7 +1757,7 @@ impl WorkspaceFilesJob {
                     &group_id,
                     &repo,
                     "download_status",
-                    "Загрузка отменена",
+                    &omni_types::ui_text("Загрузка отменена", &[]),
                 )?;
                 selected = repo;
             }
@@ -1812,7 +1812,7 @@ pub(super) fn request_download(storage: &Storage, group_id: &str, repo: &str, co
     let stamp = files::download_target_stamp(Path::new(target));
     let request = serde_json::json!({"commit":commit,"path":path,"target":target,"target_stamp":stamp});
     storage.set_workspace_file_local(group_id, repo, "download", &request.to_string())?;
-    storage.set_workspace_file_local(group_id, repo, "download_status", "Ожидает загрузки")
+    storage.set_workspace_file_local(group_id, repo, "download_status", &omni_types::ui_text("Ожидает загрузки", &[]))
 }
 
 /// The masks as typed: trimmed, empty ones left out, each once (in any case).

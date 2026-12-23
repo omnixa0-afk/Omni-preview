@@ -10,7 +10,7 @@ namespace Omni.Windows.App.Features.Shared;
 /// What one message shows, whichever conversation it is in: a 1:1 chat, a group or a discussion. The
 /// one template, `MessageBubble`, draws this and nothing else, so a new part of a message is added once
 /// and appears everywhere (owner, 2026-11-04). Stays free of WinRT brushes: it is built in unit tests.
-public class MessageRow : INotifyPropertyChanged
+public partial class MessageRow : INotifyPropertyChanged
 {
     private bool isOutgoing;
     private string body = string.Empty;
@@ -293,13 +293,14 @@ public class MessageRow : INotifyPropertyChanged
         isSelected = selected;
         OnPropertyChanged(nameof(SelectingVisibility));
         OnPropertyChanged(nameof(SelectedVisibility));
+        OnPropertyChanged(nameof(AlbumItemSelectedVisibility));
     }
 
     /// How a reply or a pin names a message with no text.
     internal string AttachmentLabel
-        => voiceVisibility == Visibility.Visible ? "Голосовое сообщение"
-            : videoNoteVisibility == Visibility.Visible ? "Видеосообщение"
-            : photoVisibility == Visibility.Visible ? "Фото"
+        => voiceVisibility == Visibility.Visible ? Loc.T("Голосовое сообщение")
+            : videoNoteVisibility == Visibility.Visible ? Loc.T("Видеосообщение")
+            : photoVisibility == Visibility.Visible ? PictureName
             : attachmentFileName;
 
     /// The file on this device, to forward; none until it is downloaded.
@@ -334,8 +335,8 @@ public class MessageRow : INotifyPropertyChanged
             return;
         }
 
-        string author = reply.FromMe ? "Вы" : reply.Author.Length > 0 ? reply.Author : otherSide;
-        SetQuote(reply.MessageId, author, reply.Text.Length > 0 ? reply.Text : "Сообщение");
+        string author = reply.FromMe ? Loc.T("Вы") : reply.Author.Length > 0 ? reply.Author : otherSide;
+        SetQuote(reply.MessageId, author, reply.Text.Length > 0 ? reply.Text : Loc.T("Сообщение"));
     }
 
     /// The other side's look, shared by its rows where one person fills the conversation.
@@ -485,13 +486,25 @@ public class MessageRow : INotifyPropertyChanged
     public Visibility AttachmentFileVisibility
     {
         get => attachmentFileVisibility;
-        private set => SetField(ref attachmentFileVisibility, value);
+        private set
+        {
+            if (SetField(ref attachmentFileVisibility, value))
+            {
+                OnPropertyChanged(nameof(SingleFileVisibility));
+            }
+        }
     }
 
     public Visibility PhotoVisibility
     {
         get => photoVisibility;
-        private set => SetField(ref photoVisibility, value);
+        private set
+        {
+            if (SetField(ref photoVisibility, value))
+            {
+                OnPropertyChanged(nameof(SinglePhotoVisibility));
+            }
+        }
     }
 
     /// The file a photo is drawn from once it is on this machine; until then the preview.
@@ -568,7 +581,7 @@ public class MessageRow : INotifyPropertyChanged
 
     public string VoiceGlyph => voicePlaying ? "\uE769" : voiceLoading ? "\uE895" : "\uE768";
 
-    public string VoiceActionName => voicePlaying ? "Пауза" : "Слушать";
+    public string VoiceActionName => voicePlaying ? Loc.T("Пауза") : Loc.T("Слушать");
 
     internal int VoiceDurationMs => voiceDurationMs;
 
@@ -633,6 +646,39 @@ public class MessageRow : INotifyPropertyChanged
     public Visibility VideoNoteProgressVisibility => videoNotePlaying || videoNoteProgress > 0 ? Visibility.Visible : Visibility.Collapsed;
 
     /// The sign over a circle at rest; while it plays the picture is the sign.
+    /// Not here: the sign says a tap downloads it. Otherwise it plays.
+    public string VideoNoteSignGlyph => AwaitsTap ? "\uE896" : "\uE768";
+
+    /// The sign over a picture: a video plays, a photo that is not here downloads; a photo here has none.
+    public Visibility PictureSignVisibility => IsVideo || AwaitsTap ? Visibility.Visible : Visibility.Collapsed;
+
+    public string PictureSignGlyph => IsVideo ? "\uE768" : "\uE896";
+
+    /// The picture is a video's frame.
+    public bool IsVideo => Attachment?.Presentation is { IsVideo: true };
+
+    public string PictureName => IsVideo ? Loc.T("Видео") : Loc.T("Фото");
+
+    public Visibility VideoBadgeVisibility => IsVideo ? Visibility.Visible : Visibility.Collapsed;
+
+    /// The video's length, and what is left to download or why it does not.
+    public string VideoBadgeText => IsVideo ? MainWindowPresentation.BuildVideoBadgeText(Attachment!, IsOutgoing) : string.Empty;
+
+    public bool CanToggleDownload => Attachment is { } attachment &&
+        (AwaitsTap || MainWindowPresentation.CanCancelAttachmentDownload(attachment));
+
+    public bool CanCancelDownload => Attachment is { } attachment && MainWindowPresentation.CanCancelAttachmentDownload(attachment);
+
+    public Visibility DownloadToggleVisibility => CanToggleDownload ? Visibility.Visible : Visibility.Collapsed;
+
+    private bool DownloadRuns => Attachment is { } attachment && MainWindowPresentation.IsAttachmentDownloadRunning(attachment);
+
+    public string DownloadToggleGlyph => DownloadRuns ? "\uE769" : "\uE896";
+
+    public string DownloadToggleName => !CanToggleDownload ? VideoBadgeText : DownloadRuns ? Loc.T("Приостановить") : Loc.T("Скачать");
+
+    private bool AwaitsTap => Attachment is { } attachment && MainWindowPresentation.ShownFileAwaitsTap(attachment);
+
     public Visibility VideoNotePlaySignVisibility => videoNotePlaying ? Visibility.Collapsed : Visibility.Visible;
 
     internal void SetVideoNoteState(bool playing, double progress, int positionMs)
@@ -670,6 +716,13 @@ public class MessageRow : INotifyPropertyChanged
         OnPropertyChanged(nameof(VideoNoteSide));
     }
 
+    // What is drawn over a picture; each follows the file's state.
+    private static readonly string[] PictureSigns =
+    [
+        nameof(PictureSignVisibility), nameof(PictureSignGlyph), nameof(PictureName), nameof(VideoBadgeVisibility), nameof(VideoBadgeText),
+        nameof(CanToggleDownload), nameof(DownloadToggleVisibility), nameof(DownloadToggleGlyph), nameof(DownloadToggleName),
+    ];
+
     /// The photo or file of the message; `statusText` is the conversation's own wording of its state.
     internal void ApplyAttachment(AttachmentRecord? attachment, string statusText)
     {
@@ -677,10 +730,14 @@ public class MessageRow : INotifyPropertyChanged
         AttachmentVisibility = hasAttachment ? Visibility.Visible : Visibility.Collapsed;
         AttachmentFileName = attachment?.FileName ?? string.Empty;
         AttachmentLocalPath = attachment?.LocalCopyPath;
+        Attachment = attachment;
+        AlbumId = attachment?.Album?.Id;
+        AlbumIndex = attachment?.Album?.Index ?? 0;
+        AlbumItemIsPicture = attachment?.Presentation is { IsPicture: true };
         AttachmentSizeText = hasAttachment
             ? MainWindowPresentation.FormatFileSize(attachment!.FileSizeBytes)
             : string.Empty;
-        AttachmentPresentation? photo = attachment?.Presentation is { IsPhoto: true } shownAsPhoto ? shownAsPhoto : null;
+        AttachmentPresentation? photo = attachment?.Presentation is { IsPicture: true } shownAsPicture ? shownAsPicture : null;
         PhotoVisibility = photo is not null ? Visibility.Visible : Visibility.Collapsed;
         AttachmentPresentation? voice = attachment?.Presentation is { IsVoice: true } shownAsVoice ? shownAsVoice : null;
         VoiceVisibility = voice is not null ? Visibility.Visible : Visibility.Collapsed;
@@ -715,8 +772,14 @@ public class MessageRow : INotifyPropertyChanged
         PhotoDisplayWidth = photoWidth;
         PhotoDisplayHeight = photoHeight;
         PhotoDecodeWidth = (int)Math.Ceiling(photoWidth * 2);
-        PhotoLocalPath = photo is null ? null : attachment!.LocalCopyPath;
+        // A video is drawn by its frame, also when it is here.
+        PhotoLocalPath = photo is { IsPhoto: true } ? attachment!.LocalCopyPath : null;
         PhotoPreviewBase64 = photo?.PreviewJpegBase64;
+        foreach (string sign in PictureSigns)
+        {
+            OnPropertyChanged(sign);
+        }
+        OnPropertyChanged(nameof(VideoNoteSignGlyph));
         AttachmentStatusText = statusText;
         AttachmentProgressValue = hasAttachment
             ? MainWindowPresentation.BuildAttachmentProgressValue(attachment!)
@@ -793,5 +856,5 @@ public sealed record MessageReactionChip
 
     public Visibility MineVisibility => Mine ? Visibility.Visible : Visibility.Collapsed;
 
-    public string AutomationName => Mine ? $"{Emoji}, ваша реакция" : $"Реакция {Emoji}";
+    public string AutomationName => Mine ? Loc.F("{0}, ваша реакция", Emoji) : Loc.F("Реакция {0}", Emoji);
 }

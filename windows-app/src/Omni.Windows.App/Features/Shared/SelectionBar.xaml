@@ -4,6 +4,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Shared.SelectionBar"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   IsTabStop="False"
   Visibility="Collapsed">
@@ -17,34 +18,47 @@
       <ColumnDefinition Width="Auto" />
       <ColumnDefinition Width="Auto" />
       <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="Auto" />
     </Grid.ColumnDefinitions>
     <TextBlock x:Name="CountPart" VerticalAlignment="Center" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-    <Button Grid.Column="1" Click="OnCopyClicked" Style="{StaticResource PaneHeaderButtonStyle}">
+    <!-- The picked files into one folder, asked each time (as in Telegram). -->
+    <Button
+      x:Name="DownloadPart"
+      Grid.Column="1"
+      Click="OnDownloadClicked"
+      Style="{StaticResource PaneHeaderButtonStyle}"
+      Visibility="Collapsed">
+      <StackPanel Orientation="Horizontal" Spacing="6">
+        <FontIcon FontSize="13" Glyph="&#xE896;" />
+        <TextBlock Text="{l:Tr Text='Скачать'}" />
+      </StackPanel>
+    </Button>
+    <Button Grid.Column="2" Click="OnCopyClicked" Style="{StaticResource PaneHeaderButtonStyle}">
       <StackPanel Orientation="Horizontal" Spacing="6">
         <FontIcon FontSize="13" Glyph="&#xE8C8;" />
-        <TextBlock Text="Копировать" />
+        <TextBlock Text="{l:Tr Text='Копировать'}" />
       </StackPanel>
     </Button>
-    <Button Grid.Column="2" Click="OnForwardClicked" Style="{StaticResource PaneHeaderButtonStyle}">
+    <Button Grid.Column="3" Click="OnForwardClicked" Style="{StaticResource PaneHeaderButtonStyle}">
       <StackPanel Orientation="Horizontal" Spacing="6">
         <FontIcon FontSize="13" Glyph="&#xE72A;" />
-        <TextBlock Text="Переслать" />
+        <TextBlock Text="{l:Tr Text='Переслать'}" />
       </StackPanel>
     </Button>
-    <Button Grid.Column="3" Click="OnDeleteClicked" Style="{StaticResource PaneHeaderButtonStyle}">
+    <Button Grid.Column="4" Click="OnDeleteClicked" Style="{StaticResource PaneHeaderButtonStyle}">
       <StackPanel Orientation="Horizontal" Spacing="6">
         <FontIcon FontSize="13" Foreground="{ThemeResource SystemFillColorCriticalBrush}" Glyph="&#xE74D;" />
-        <TextBlock Foreground="{ThemeResource SystemFillColorCriticalBrush}" Text="Удалить" />
+        <TextBlock Foreground="{ThemeResource SystemFillColorCriticalBrush}" Text="{l:Tr Text='Удалить'}" />
       </StackPanel>
     </Button>
     <Button
-      Grid.Column="4"
+      Grid.Column="5"
       Width="32"
       Height="32"
       MinWidth="0"
       MinHeight="0"
       Padding="0"
-      AutomationProperties.Name="Отменить выбор"
+      AutomationProperties.Name="{l:Tr Text='Отменить выбор'}"
       Background="Transparent"
       BorderThickness="0"
       Click="OnCancelClicked">

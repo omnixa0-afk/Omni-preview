@@ -150,7 +150,7 @@ pub(crate) fn keep_active_profile_in_copy(storage: &Storage, copy_db: &Path) -> 
         .get_active_profile_id()?
         .ok_or_else(|| OmniError::InvalidInput("open a profile first".to_string()))?;
     crate::app_groups::keep_own_mls_in_copy(storage, &Storage::open(copy_db)?)?;
-    Storage::keep_one_profile_in_copy(copy_db, &profile)
+    Storage::keep_one_profile_in_copy(copy_db, storage.db_path(), &profile)
 }
 
 /// Filter the installation copy locally before writing anything to the chosen destination.

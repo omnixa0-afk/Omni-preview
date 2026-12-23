@@ -17,7 +17,7 @@ use omni_rendezvous::NatType;
 struct NatClassState {
     local: Option<NatType>,
     /// Whether WE advertise an endpoint dialable regardless of our NAT class (a forward or a TCP
-    /// door). See [`direct_is_impossible_for_pair`] for why the class alone is not enough.
+    /// TCP listener). See [`direct_is_impossible_for_pair`] for why the class alone is not enough.
     local_nat_independent: bool,
     /// The address families our beacon advertises; `None` until a beacon of ours had any address.
     local_families: Option<AddressFamilies>,
@@ -75,13 +75,14 @@ impl AddressFamilies {
         (self.ipv4 && other.ipv4) || (self.ipv6 && other.ipv6)
     }
 
-    /// «IPv4», «IPv6» or «IPv4 и IPv6» — for the shell, which names them to the user.
-    pub(crate) fn label(self) -> &'static str {
+    /// «IPv4», «IPv6» or «IPv4 и IPv6» (an [`omni_types::ui_text`]) — for the shell, which names
+    /// them to the user.
+    pub(crate) fn label(self) -> String {
         match (self.ipv4, self.ipv6) {
-            (true, true) => "IPv4 и IPv6",
-            (true, false) => "IPv4",
-            (false, true) => "IPv6",
-            (false, false) => "",
+            (true, true) => omni_types::ui_text("IPv4 и IPv6", &[]),
+            (true, false) => "IPv4".to_string(),
+            (false, true) => "IPv6".to_string(),
+            (false, false) => String::new(),
         }
     }
 }
@@ -141,10 +142,10 @@ pub(crate) fn set_peer_nat_class(
 /// known-symmetric AND neither side advertises an endpoint that is dialable regardless of NAT class.
 ///
 /// The second half is the whole fix. Symmetric×symmetric only rules out punching through the two
-/// STUN addresses; a UPnP forward, a native IPv6 or a TCP door on EITHER side is reachable by the
+/// STUN addresses; a UPnP forward, a native IPv6 or a TCP listener on EITHER side is reachable by the
 /// other one outbound, whatever its own NAT does. This used to be `is_symmetric_pair`, which checked
 /// the classes alone — and live 2026-09-24 the PC showed `cannot_reach` for two minutes while the
-/// laptop was linking to it through the PC's TCP door. An Unknown on either side is not enough to
+/// laptop was linking to it through the PC's TCP listener. An Unknown on either side is not enough to
 /// claim "no route" either (we may just not have observed it yet).
 /// See docs/bugs/a-forwarded-port-was-dropped-as-symmetric.md.
 pub(crate) fn direct_is_impossible_for_pair(db_path: &str, peer_node: &[u8; 20]) -> bool {
@@ -205,6 +206,35 @@ pub(crate) fn address_family_gap(db_path: &str, peer_node: &[u8; 20]) -> Option<
     (!ours.ipv4 && !theirs.ipv6 && !ours.shares_with(theirs)).then_some((ours, theirs))
 }
 
+fn mapping_of(nat: Option<NatType>) -> omni_mesh_runtime::MeshNatMapping {
+    use omni_mesh_runtime::MeshNatMapping;
+    match nat {
+        Some(NatType::Public | NatType::Cone) => MeshNatMapping::Stable,
+        Some(NatType::Symmetric) => MeshNatMapping::PerDestination,
+        Some(NatType::Unknown) | None => MeshNatMapping::Unknown,
+    }
+}
+
+/// Our NAT mapping and `peer_node`'s, for the hole punch: the same classes the dial plan reads.
+pub(crate) fn punch_nat(db_path: &str, peer_node: &[u8; 20]) -> omni_mesh_runtime::MeshPunchNat {
+    let Ok(reg) = registry().lock() else {
+        return Default::default();
+    };
+    let Some(state) = reg.get(db_path) else {
+        return Default::default();
+    };
+    omni_mesh_runtime::MeshPunchNat {
+        own: mapping_of(state.local),
+        peer: mapping_of(state.peers.get(&node_hex(peer_node)).and_then(|peer| peer.nat)),
+    }
+}
+
+/// The punch's view of this profile's registry, for `MeshRuntime::set_nat_facts`.
+pub(crate) fn punch_nat_facts(db_path: &str) -> omni_mesh_runtime::MeshNatFacts {
+    let db_path = db_path.to_string();
+    std::sync::Arc::new(move |peer: &omni_mesh_runtime::MeshNodeAddress| punch_nat(&db_path, peer.as_bytes()))
+}
+
 pub(crate) fn clear_nat_class_for_profile(db_path: &str) {
     if let Ok(mut reg) = registry().lock() {
         reg.remove(db_path);
@@ -255,7 +285,7 @@ mod nat_class_tests {
         assert!(!direct_is_impossible_for_pair(db, &peer));
     }
 
-    /// The live case of 2026-09-24: both classes symmetric, and the peer's TCP door (or a forward)
+    /// The live case of 2026-09-24: both classes symmetric, and the peer's TCP listener (or a forward)
     /// is reachable anyway. The negative half is the test above — without a forward on either side
     /// the verdict must still be "impossible", or this would pass on a function that always says no.
     #[test]
@@ -299,7 +329,7 @@ mod nat_class_tests {
         assert_eq!(address_family_gap(db, &peer), None, "the peer's side is unknown");
         set_peer_address_families(db, &peer, v4());
         let (ours, theirs) = address_family_gap(db, &peer).expect("IPv6-only and IPv4-only share nothing");
-        assert_eq!((ours.label(), theirs.label()), ("IPv6", "IPv4"));
+        assert_eq!((ours.label().as_str(), theirs.label().as_str()), ("IPv6", "IPv4"));
 
         // A beacon without addresses keeps what was seen; a dual-stack one closes the gap.
         set_peer_address_families(db, &peer, AddressFamilies::of(&[]));

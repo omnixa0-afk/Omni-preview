@@ -161,7 +161,8 @@ impl PublishPlanV1 {
         steps
     }
 
-    /// One line, as the editor shows it under the blocks.
+    /// The plan in words, as the editor's header shows it under «Где объявлять»: an
+    /// [`omni_types::ui_text`] («сразу в Nostr и Mainline; если не приняли — в ntfy»).
     pub fn summary(&self) -> String {
         let name = |kind: &str| match kind {
             "nostr" => "Nostr",
@@ -170,13 +171,24 @@ impl PublishPlanV1 {
             other => other,
         }
         .to_string();
-        let mut parts: Vec<String> = Vec::new();
+        let mut text: Option<String> = None;
         for (n, step) in self.steps.iter().enumerate() {
-            let kinds = step.iter().map(|block| name(&block.kind)).collect::<Vec<_>>().join(" и ");
-            let took = if self.steps[n.saturating_sub(1)].len() > 1 { "не приняли" } else { "не принял" };
-            parts.push(if n == 0 { format!("сразу в {kinds}") } else { format!("если {took} — в {kinds}") });
+            let kinds = step
+                .iter()
+                .map(|block| name(&block.kind))
+                .reduce(|one, other| omni_types::ui_text("{0} и {1}", &[&one, &other]))
+                .unwrap_or_default();
+            let part = match n {
+                0 => omni_types::ui_text("сразу в {0}", &[&kinds]),
+                _ if self.steps[n - 1].len() > 1 => omni_types::ui_text("если не приняли — в {0}", &[&kinds]),
+                _ => omni_types::ui_text("если не принял — в {0}", &[&kinds]),
+            };
+            text = Some(match text {
+                Some(before) => omni_types::ui_text("{0}; {1}", &[&before, &part]),
+                None => part,
+            });
         }
-        format!("Объявление уходит {}.", parts.join("; "))
+        text.unwrap_or_default()
     }
 }
 
@@ -374,6 +386,6 @@ mod tests {
             auto: false,
             steps: vec![vec![block("nostr", 900), block("dht", 900)], vec![block("ntfy", WINDOW_SECS)]],
         };
-        assert_eq!(plan.summary(), "Объявление уходит сразу в Nostr и Mainline; если не приняли — в ntfy.");
+        assert_eq!(omni_types::ui_text_russian(&plan.summary()), "сразу в Nostr и Mainline; если не приняли — в ntfy");
     }
 }

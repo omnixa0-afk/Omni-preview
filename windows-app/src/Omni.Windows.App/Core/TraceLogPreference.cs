@@ -43,8 +43,8 @@ internal static class TraceLogPreference
     /// <summary>The line under the switch: where the file is, or what overrides the switch.</summary>
     internal static string StatusText(string appDirectory, bool on, string? environmentFile)
         => environmentFile is not null
-            ? $"Включён переменной OMNI_TRACE_FILE: {environmentFile}"
+            ? Loc.F("Включён переменной OMNI_TRACE_FILE: {0}", environmentFile)
             : on
-                ? $"Пишется в {AppTrace.LogFilePath(appDirectory)} (до 32 МБ, затем старая часть уходит в trace.log.1)."
-                : "Включите, повторите проблему и отправьте файл trace.log разработчику.";
+                ? Loc.F("Пишется в {0} (до 32 МБ, затем старая часть уходит в trace.log.1).", AppTrace.LogFilePath(appDirectory))
+                : Loc.T("Включите, повторите проблему и отправьте файл trace.log разработчику.");
 }

@@ -19,6 +19,8 @@
     <!-- The exe users download is Omni.exe, so the assembly (and with it the exe and its .pri) is named
          Omni: launched under its canonical name, Program.cs has nothing to re-launch. -->
     <AssemblyName>Omni</AssemblyName>
+    <!-- The same as versionName in android-app/app/build.gradle.kts and the release tag. -->
+    <Version>0.3.0-alpha</Version>
     <!-- Provide our own entry point (Program.cs) instead of the XAML-generated Main, so we can
          self-heal a renamed exe. WinUI 3 unpackaged resolves Window/Page XAML via MRT keyed to the
          executable's base name — a renamed exe (e.g. a browser "Foo (1).exe" copy) can't find
@@ -83,6 +85,14 @@
     <!-- The notification-area icon (Core/TrayIcon.cs): inside the assembly, so the single-file exe
          needs nothing next to it. -->
     <!-- Only as resources: left to the default items, each font also went into the bundle as a file. -->
+    <!-- Interface languages (docs/decisions/languages.md): the tables inside the exe. -->
+    <None Remove="Assets\Strings\**" />
+    <Content Remove="Assets\Strings\**" />
+    <EmbeddedResource Include="Assets\Strings\*.json" LogicalName="Omni.Windows.App.Strings.%(Filename).json" />
+    <None Remove="Assets\Sounds\**" />
+    <Content Remove="Assets\Sounds\**" />
+    <!-- Notification sounds and ringtones (docs/decisions/notifications.md): inside the exe. -->
+    <EmbeddedResource Include="Assets\Sounds\*.mp3" LogicalName="Omni.Windows.App.Sounds.%(Filename).mp3" />
     <None Remove="Assets\Emoji\**" />
     <Content Remove="Assets\Emoji\**" />
     <EmbeddedResource Include="Assets\Emoji\noto.ttf.gz" LogicalName="Omni.Windows.App.Emoji.noto.ttf.gz" />
@@ -276,6 +286,8 @@
                 if (!System.IO.Directory.Exists(path)) continue;
                 foreach (var file in System.IO.Directory.EnumerateFiles(path, "*", System.IO.SearchOption.AllDirectories))
                 {
+                    // The phone's own headers: no part of this module, so a rebuild would leave it as old as it is.
+                    if (System.IO.Path.GetFileName(file).StartsWith("omni_android_")) continue;
                     var time = System.IO.File.GetLastWriteTimeUtc(file);
                     if (time > newestTime) { newestTime = time; newest = file; }
                 }

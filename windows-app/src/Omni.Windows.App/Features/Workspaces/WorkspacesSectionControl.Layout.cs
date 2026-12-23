@@ -119,11 +119,11 @@ public sealed partial class WorkspacesSectionControl
     private FrameworkElement NewsArea(WorkspaceScreen view)
     {
         StackPanel area = new() { Spacing = 2 };
-        area.Children.Add(SectionTitle("Что нового", first: true));
+        area.Children.Add(SectionTitle(Loc.T("Что нового"), first: true));
         List<WorkspaceNews> news = view.News ?? [];
         if (news.Count == 0)
         {
-            area.Children.Add(Caption("Здесь появится, что участники и агенты делают в проектах, задачах и ветках."));
+            area.Children.Add(Caption(Loc.T("Здесь появится, что участники и агенты делают в проектах, задачах и ветках.")));
             return area;
         }
         string? day = null;
@@ -145,7 +145,7 @@ public sealed partial class WorkspacesSectionControl
     private FrameworkElement NewsRow(WorkspaceScreen view, WorkspaceNews line)
     {
         StackPanel text = new() { Spacing = 1 };
-        text.Children.Add(new TextBlock { Text = line.Text, TextWrapping = TextWrapping.Wrap, MaxLines = 3, TextTrimming = TextTrimming.CharacterEllipsis });
+        text.Children.Add(new TextBlock { Text = Loc.CoreLine(line.Text), TextWrapping = TextWrapping.Wrap, MaxLines = 3, TextTrimming = TextTrimming.CharacterEllipsis });
         text.Children.Add(Caption(MainWindowPresentation.FormatMessageTime(line.AtUnixMs)));
         Action? open = line.About switch
         {
@@ -162,7 +162,7 @@ public sealed partial class WorkspacesSectionControl
             return text;
         }
         Button row = new() { Content = text, Style = (Style)Resources["WorkspaceNewsRowStyle"] };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, line.Text);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(row, Loc.CoreLine(line.Text));
         row.Click += (_, _) => open();
         return row;
     }
@@ -172,9 +172,9 @@ public sealed partial class WorkspacesSectionControl
     {
         DateTime at = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).LocalDateTime.Date;
         DateTime today = DateTime.Now.Date;
-        if (at == today) return "Сегодня";
-        if (at == today.AddDays(-1)) return "Вчера";
-        return at.ToString(at.Year == today.Year ? "d MMMM" : "d MMMM yyyy", System.Globalization.CultureInfo.GetCultureInfo("ru-RU"));
+        if (at == today) return Loc.T("Сегодня");
+        if (at == today.AddDays(-1)) return Loc.T("Вчера");
+        return Loc.DayMonth(at, withYear: at.Year != today.Year);
     }
 
     /// A project's own tabs as segments: `chosen` is called with the tab's tag; returns the strip, a way

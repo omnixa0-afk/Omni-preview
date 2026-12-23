@@ -1,16 +1,20 @@
 name: release
 
-# Builds Omni.exe from the tagged commit on a GitHub-hosted runner and publishes a signed build
-# provenance attestation for it, so anyone can check which commit and which workflow run produced
-# the exe:
+# Builds Omni.exe and the Android package from the tagged commit on GitHub-hosted runners and publishes a
+# signed build provenance attestation for each, so anyone can check which commit and which workflow run
+# produced them:
 #
 #   gh attestation verify Omni.exe -R <owner>/<repo>
 #
 # Everything is built from source on GitHub: the native media module, the Rust core and the WinUI
 # shell here; libwebrtc (pinned in scripts/bootstrap-libwebrtc.ps1) by the libwebrtc workflow, whose
 # attested kit is checked before use - without one it is built here too (an hour more). A tag v*
-# ends in a DRAFT release with Omni.exe and SHA256SUMS.txt; a maintainer reviews and publishes it.
-# A manual run only uploads the exe as a workflow artifact.
+# ends in a DRAFT release; a maintainer reviews and publishes it. A manual run only uploads the files as
+# workflow artifacts.
+#
+# The Android package leaves this workflow unsigned, as an artifact: the signing key is not kept on GitHub.
+# The maintainer signs it and adds it to the draft. Signing adds only the signature block, so the contents
+# can be compared with the attested package.
 
 on:
   push:
@@ -23,7 +27,7 @@ permissions:
   attestations: write
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
     # Without a libwebrtc kit, libwebrtc from scratch dominates: checkout ~10 GB, build 1-2 h.
     timeout-minutes: 360
@@ -119,13 +123,110 @@ jobs:
           name: Omni-${{ github.sha }}
           path: |
             dist/Omni.exe
+            dist/THIRD_PARTY_NOTICES.txt
+            dist/LICENSE.txt
             dist/SHA256SUMS.txt
 
-      - name: Draft release
-        if: startsWith(github.ref, 'refs/tags/')
+  android:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      NDK: 29.0.14206865
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-linux-android
+
+      - name: Android SDK packages
+        shell: pwsh
+        run: |
+          $manager = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
+          1..20 | ForEach-Object { 'y' } | & $manager --licenses | Out-Null
+          & $manager "ndk;$env:NDK" 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed ($LASTEXITCODE)" }
+          "ANDROID_NDK_HOME=$env:ANDROID_HOME\ndk\$env:NDK" | Add-Content -Path $env:GITHUB_ENV
+
+      # OpenSSL inside the core is built with GNU make and a Unix Perl.
+      - name: make and Perl
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -S --noconfirm --needed make perl'
+          if ($LASTEXITCODE -ne 0) { throw "pacman failed ($LASTEXITCODE)" }
+
+      # Built by the libwebrtc-android workflow on Linux; there is no fallback here.
+      - name: libwebrtc kit
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "Built by this repository's release workflow from $env:GITHUB_SHA.`n`nVerify the download:`n`n    gh attestation verify Omni.exe -R $env:GITHUB_REPOSITORY`n`nSHA-256 is in SHA256SUMS.txt."
-          gh release create $env:GITHUB_REF_NAME dist/Omni.exe dist/SHA256SUMS.txt --draft --prerelease --title $env:GITHUB_REF_NAME --notes $notes
+          $key = & 'C:\Program Files\Git\bin\bash.exe' scripts/android/pack-libwebrtc-android-kit.sh --key
+          gh release download "libwebrtc-android-$key" --repo $env:GITHUB_REPOSITORY --pattern libwebrtc-android-kit.tar.gz --dir kit
+          if ($LASTEXITCODE -ne 0) { throw "no Android libwebrtc kit ${key}: run the libwebrtc-android workflow first" }
+          gh attestation verify kit\libwebrtc-android-kit.tar.gz --repo $env:GITHUB_REPOSITORY --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/libwebrtc-android.yml"
+          if ($LASTEXITCODE -ne 0) { throw "libwebrtc kit ${key}: provenance check failed" }
+          $dir = Join-Path $env:RUNNER_TEMP 'webrtc-android'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          C:\Windows\System32\tar.exe -xzf kit\libwebrtc-android-kit.tar.gz -C $dir
+          if ($LASTEXITCODE -ne 0) { throw 'libwebrtc kit: unpack failed' }
+          if ((Get-Content (Join-Path $dir 'kit-key.txt')).Trim() -ne $key) { throw 'libwebrtc kit: wrong key inside' }
+          "OMNI_WEBRTC_ANDROID_KIT=$dir" | Add-Content -Path $env:GITHUB_ENV
+
+      - name: Native media module
+        shell: pwsh
+        run: .\scripts\build-android-media.ps1 -Abi arm64-v8a
+
+      - name: Core
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\usr\bin;$env:PATH"
+          .\scripts\build-android-core.ps1 -Abi arm64-v8a -Release
+
+      - name: Third-party notices
+        shell: powershell
+        run: .\scripts\generate-third-party-notices.ps1 -Platform android -Kit $env:OMNI_WEBRTC_ANDROID_KIT -WebRtcSrc $env:OMNI_WEBRTC_ANDROID_KIT
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Push-Location android-app
+          .\gradlew.bat :app:testReleaseUnitTest :app:assembleRelease -PomniAbi=arm64-v8a --console=plain
+          if ($LASTEXITCODE -ne 0) { throw "gradle failed ($LASTEXITCODE)" }
+          Pop-Location
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item android-app\app\build\outputs\apk\release\app-release-unsigned.apk dist\Omni-arm64-unsigned.apk
+          Copy-Item android-app\app\src\release\assets\THIRD_PARTY_NOTICES.txt dist\THIRD_PARTY_NOTICES-android.txt
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Omni-arm64-unsigned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Omni-android-${{ github.sha }}
+          path: dist/
+
+  draft:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Omni-${{ github.sha }}
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" Omni.exe THIRD_PARTY_NOTICES.txt LICENSE.txt SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "Omni $GITHUB_REF_NAME" \
+            --notes "Built by this repository's release workflow from $GITHUB_SHA."

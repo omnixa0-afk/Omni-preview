@@ -39,7 +39,7 @@ internal static class CongestionControlPreference
             Bbr => "BBR",
             Cubic => "CUBIC",
             NewReno => "NewReno",
-            _ => "авто",
+            _ => Loc.T("авто"),
         };
 
     /// <summary>
@@ -54,14 +54,14 @@ internal static class CongestionControlPreference
 
         if (chosen == Auto)
         {
-            return $"Сейчас действует: {appliedName} (выбрано по стоимости канала)";
+            return Loc.F("Сейчас действует: {0} (выбрано по стоимости канала)", appliedName);
         }
 
         // Переменная окружения стоит выше переключателя нарочно (её ставит скрипт A/B под
         // конкретный прогон). Молчать об этом нельзя: иначе настройка показывала бы одно, а
         // соединение ехало на другом.
         return applied == chosen
-            ? $"Сейчас действует: {appliedName}"
-            : $"Сейчас действует: {appliedName} — переключатель перебит переменной OMNI_QUIC_CC";
+            ? Loc.F("Сейчас действует: {0}", appliedName)
+            : Loc.F("Сейчас действует: {0} — переключатель перебит переменной OMNI_QUIC_CC", appliedName);
     }
 }

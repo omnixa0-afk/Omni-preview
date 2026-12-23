@@ -75,12 +75,12 @@ pub struct Announce {
     /// `ANNOUNCE_CAP_DHT_PROXY`. Lets peers learn who offers a role from the announce they already
     /// process. See docs/decisions/dht-over-peer.md.
     pub capabilities: u8,
-    /// The port of the originator's TCP front door (its bridge into its own quinn), 0 = no door.
+    /// The port of the originator's TCP listener (the front for its own quinn), 0 = no TCP listener.
     /// Signed. A peer on the same LAN dials it at the originator's LAN address: without UPnP the
-    /// door is never in the beacon (`tcp_direct=[]`), so a contact on the same Wi-Fi in TCP mode had
-    /// no door to reach at all. Only the port travels — the addresses are the announce's own, which
+    /// TCP listener is never in the beacon (`tcp_direct=[]`), so a contact on the same Wi-Fi in TCP mode had
+    /// no TCP listener to reach at all. Only the port travels — the addresses are the announce's own, which
     /// never carry a WAN endpoint (address privacy). See docs/decisions/qa-2026-10-17-followups.md, step 3.
-    pub door_port: u16,
+    pub tcp_listen_port: u16,
     /// Ed25519 signature over all above fields (signed by `pubkey`'s
     /// secret).
     pub signature: Signature,
@@ -99,14 +99,14 @@ impl Announce {
 
     /// Build and sign a fresh announce declaring `capabilities` (a signed bitfield of roles, e.g.
     /// `ANNOUNCE_CAP_DHT_PROXY`, see docs/decisions/dht-over-peer.md) and the port of our TCP front
-    /// door (`door_port`, 0 = none).
+    /// TCP listener (`tcp_listen_port`, 0 = none).
     pub fn sign_new_with_capabilities(
         signing_key: &SigningKey,
         advertised_addresses: Vec<SocketAddr>,
         timestamp: i64,
         ttl_seconds: u32,
         capabilities: u8,
-        door_port: u16,
+        tcp_listen_port: u16,
     ) -> Self {
         let pubkey = signing_key.verifying_key();
         let destination = NodeAddress::from_pubkey(&pubkey);
@@ -118,7 +118,7 @@ impl Announce {
             timestamp,
             ttl_seconds,
             capabilities,
-            door_port,
+            tcp_listen_port,
         };
         let signature = signing_key.sign(&unsigned.encode_for_sign());
         Self {
@@ -129,7 +129,7 @@ impl Announce {
             timestamp,
             ttl_seconds,
             capabilities,
-            door_port,
+            tcp_listen_port,
             signature,
         }
     }
@@ -162,7 +162,7 @@ impl Announce {
             timestamp: self.timestamp,
             ttl_seconds: self.ttl_seconds,
             capabilities: self.capabilities,
-            door_port: self.door_port,
+            tcp_listen_port: self.tcp_listen_port,
         };
         self.pubkey
             .verify(&fields.encode_for_sign(), &self.signature)
@@ -189,7 +189,7 @@ impl Announce {
     /// - 8 bytes: timestamp (i64 be)
     /// - 4 bytes: ttl_seconds (u32 be)
     /// - 1 byte:  capabilities (signed bitfield)
-    /// - 2 bytes: door_port (u16 be, 0 = no TCP front door)
+    /// - 2 bytes: tcp_listen_port (u16 be, 0 = no TCP listener)
     /// - 4 bytes: address_count (u32 be)
     /// - per address: 1 byte family (4=v4, 6=v6) + addr bytes + 2 bytes port
     /// - 64 bytes: signature
@@ -202,7 +202,7 @@ impl Announce {
         buf.extend_from_slice(&self.timestamp.to_be_bytes());
         buf.extend_from_slice(&self.ttl_seconds.to_be_bytes());
         buf.push(self.capabilities);
-        buf.extend_from_slice(&self.door_port.to_be_bytes());
+        buf.extend_from_slice(&self.tcp_listen_port.to_be_bytes());
         buf.extend_from_slice(&(self.advertised_addresses.len() as u32).to_be_bytes());
         for addr in &self.advertised_addresses {
             encode_socket_addr(&mut buf, addr);
@@ -232,7 +232,7 @@ impl Announce {
         let timestamp = i64::from_be_bytes(cursor.take_n(8)?.try_into().unwrap());
         let ttl_seconds = u32::from_be_bytes(cursor.take_n(4)?.try_into().unwrap());
         let capabilities = cursor.take_u8()?;
-        let door_port = u16::from_be_bytes(cursor.take_n(2)?.try_into().unwrap());
+        let tcp_listen_port = u16::from_be_bytes(cursor.take_n(2)?.try_into().unwrap());
 
         let address_count = u32::from_be_bytes(cursor.take_n(4)?.try_into().unwrap()) as usize;
         // Sanity bound: announce должен помещаться в multicast frame,
@@ -266,7 +266,7 @@ impl Announce {
             timestamp,
             ttl_seconds,
             capabilities,
-            door_port,
+            tcp_listen_port,
             signature,
         })
     }
@@ -362,7 +362,7 @@ struct AnnounceFields {
     timestamp: i64,
     ttl_seconds: u32,
     capabilities: u8,
-    door_port: u16,
+    tcp_listen_port: u16,
 }
 
 /// Domain-separation tag prefixed to the announce signing input. The same
@@ -379,14 +379,14 @@ impl AnnounceFields {
         // верифицируемыми.
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(ANNOUNCE_SIGN_DOMAIN);
-        buf.push(2u8); // format version (within the announce domain) — v1 added capabilities, v2 the door port
+        buf.push(2u8); // format version (within the announce domain) — v1 added capabilities, v2 the TCP listener port
         buf.extend_from_slice(self.destination.as_bytes());
         buf.extend_from_slice(self.pubkey.as_bytes());
         buf.push(self.hop_count);
         buf.extend_from_slice(&self.timestamp.to_be_bytes());
         buf.extend_from_slice(&self.ttl_seconds.to_be_bytes());
         buf.push(self.capabilities);
-        buf.extend_from_slice(&self.door_port.to_be_bytes());
+        buf.extend_from_slice(&self.tcp_listen_port.to_be_bytes());
         // Addresses в порядке как переданы.
         buf.extend_from_slice(&(self.advertised_addresses.len() as u32).to_be_bytes());
         for addr in &self.advertised_addresses {
@@ -613,22 +613,22 @@ mod tests {
         // sign_new (no caps) leaves the field zero.
         let plain = Announce::sign_new(&key, vec![], 1_700_000_000_000, 600);
         assert_eq!(plain.capabilities, 0);
-        assert_eq!(plain.door_port, 0);
+        assert_eq!(plain.tcp_listen_port, 0);
     }
 
     #[test]
-    fn the_door_port_round_trips_and_is_signed() {
+    fn the_tcp_listen_port_round_trips_and_is_signed() {
         // A relay forwarding the announce must not be able to point a LAN peer's TCP dial at another
         // port of the originator.
         let key = fresh_key();
         let announce =
             Announce::sign_new_with_capabilities(&key, vec![local_addr(8443)], 1_700_000_000_000, 600, 0, 51515);
         let decoded = Announce::decode_from_wire(&announce.encode_to_wire()).expect("decode");
-        assert_eq!(decoded.door_port, 51515);
+        assert_eq!(decoded.tcp_listen_port, 51515);
         assert_eq!(decoded.verify(1_700_000_000_000), Ok(()));
 
         let mut forged = decoded;
-        forged.door_port = 22;
+        forged.tcp_listen_port = 22;
         assert_eq!(forged.verify(1_700_000_000_000), Err(AnnounceError::InvalidSignature));
     }
 
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn wire_format_is_reasonably_compact() {
         // Sanity check: typical announce должен fit'нуться в multicast frame.
-        // Структура: 1 + 20 + 32 + 1 + 8 + 4 + 4 + 1(capabilities) + 2(door_port) + (1+4+2 = 7 для one v4 addr) + 64 = 144 байта.
+        // Структура: 1 + 20 + 32 + 1 + 8 + 4 + 4 + 1(capabilities) + 2(tcp_listen_port) + (1+4+2 = 7 для one v4 addr) + 64 = 144 байта.
         let key = fresh_key();
         let announce = Announce::sign_new(&key, vec![local_addr(8443)], 1_700_000_000_000, 600);
         let bytes = announce.encode_to_wire();

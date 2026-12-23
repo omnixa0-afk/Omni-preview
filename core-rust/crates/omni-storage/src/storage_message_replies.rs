@@ -143,7 +143,7 @@ impl Storage {
         Ok(views)
     }
 
-    /// Our reactions in a 1:1 dialog no link has taken yet: (reactor, reaction).
+    /// Our reactions in a 1:1 dialog the other side has not taken yet: (reactor, reaction).
     pub fn unsent_reactions(&self, dialog_key: &str) -> OmniResult<Vec<(String, omni_types::ReactionV1)>> {
         let mut statement = self
             .connection
@@ -162,11 +162,12 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
 
-    pub fn mark_reaction_sent(&self, message_id: &str, reactor: &str) -> OmniResult<()> {
+    /// The reaction of ours made at `at_unix_ms` has been taken; a later one still waits.
+    pub fn mark_reaction_taken(&self, message_id: &str, at_unix_ms: i64) -> OmniResult<()> {
         self.connection
             .execute(
-                "UPDATE message_reactions SET unsent = 0 WHERE message_id = ?1 AND reactor = ?2 AND profile_id = ?3",
-                params![message_id, reactor, self.resolve_transition_profile_id()?.0],
+                "UPDATE message_reactions SET unsent = 0 WHERE message_id = ?1 AND mine = 1 AND at_unix_ms = ?2 AND profile_id = ?3",
+                params![message_id, at_unix_ms, self.resolve_transition_profile_id()?.0],
             )
             .map_err(map_sqlite_error)?;
         Ok(())
@@ -194,6 +195,7 @@ impl Storage {
                                     WHEN 'voice' THEN 'Голосовое сообщение'
                                     WHEN 'video_note' THEN 'Видеосообщение'
                                     WHEN 'photo' THEN 'Фото'
+                                    WHEN 'video' THEN 'Видео'
                                     ELSE a.file_name END
                          FROM message_attachments a WHERE a.message_id = target.id AND a.profile_id = target.profile_id),
                         (SELECT g.sender_name FROM group_message_meta g WHERE g.message_id = target.id AND g.profile_id = target.profile_id)

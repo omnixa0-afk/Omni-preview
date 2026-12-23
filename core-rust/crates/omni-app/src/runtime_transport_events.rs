@@ -111,7 +111,7 @@ fn approve_request_answering_our_invite(
         if invite.inviter_node.is_some() {
             continue;
         }
-        let Some(nonce) = hex::decode(invite.nonce_hex.trim()).ok().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        let Some(nonce) = hex::decode(invite.nonce_hex.trim()).ok().and_then(|bytes| omni_crypto::InviteNonce::try_from(bytes).ok())
         else {
             continue;
         };
@@ -961,9 +961,7 @@ fn reset_public_profile_avatar_sync_entry(
 }
 
 fn public_profile_avatar_sync_backoff_ms(attempt_count: u8) -> i64 {
-    if attempt_count == 0 {
-        return 0;
-    }
+    // Zero attempts and a time of the last one: that send failed, and the next waits as after the first.
     let backoff_index = attempt_count.saturating_sub(1) as usize;
     PUBLIC_PROFILE_AVATAR_SYNC_RETRY_BACKOFF_MS
         .get(backoff_index)
@@ -1365,6 +1363,12 @@ fn handle_incoming_wire_envelope(
             if bootstrap_outcome == InboundBootstrapOutcome::Stale {
                 return Ok(());
             }
+            tie_dialog_to_device(
+                storage,
+                &receive_context.dialog_key,
+                &AccountId(message.initiator_account_id.clone()),
+                &DeviceId(message.initiator_device_id.clone()),
+            )?;
             let absorbed_as_initiator =
                 bootstrap_outcome == InboundBootstrapOutcome::AbsorbedAsInitiator;
             if absorbed_as_initiator {
@@ -1440,9 +1444,10 @@ fn handle_incoming_wire_envelope(
                 };
                 if let Some(session) = storage.get_session_record(&session_address)? {
                     let _ = send_current_public_profile_sync_for_session(
-                        storage, &transport, &session, None,
+                        storage, &transport, &session, Some(&receive_context.dialog_key),
                     );
                 }
+                tell_standing_grants(storage, &transport, receive_context);
             }
             process_pending_for_dialog_whose_session_came_up(storage, &transport, &receive_context.dialog_key)?;
             Ok(())
@@ -1581,6 +1586,12 @@ fn handle_incoming_wire_envelope(
             if session_was_pending
                 && session.bootstrap_state == omni_crypto::SessionBootstrapState::Established
             {
+                tie_dialog_to_device(
+                    storage,
+                    &receive_context.dialog_key,
+                    &session.session_address.remote_account_id,
+                    &session.session_address.remote_device_id,
+                )?;
                 if let Ok(updated_session) = send_contact_request_signal_for_transport_session(
                     storage,
                     &transport,
@@ -1615,8 +1626,9 @@ fn handle_incoming_wire_envelope(
                         &receive_context.peer_id,
                     );
                     let _ = send_current_public_profile_sync_for_session(
-                        storage, &transport, &session, None,
+                        storage, &transport, &session, Some(&receive_context.dialog_key),
                     );
+                    tell_standing_grants(storage, &transport, receive_context);
                     if contact_for_receive_context_needs_verification(storage, receive_context)? {
                         let _ = maybe_send_verification_challenge(
                             storage,
@@ -1979,6 +1991,9 @@ fn handle_application_wire_payload(
                     omni_types::ChatSessionInteractionKind::Session,
                     current_unix_ms(),
                 );
+                if answer_for_ended_call(storage, transport, receive_context, &session, &ringing.call_id)? {
+                    return Ok(());
+                }
                 handle_incoming_call_ringing(storage, ringing, &session.session_address)
             }
             omni_types::LogicalEventPayloadV1::CallAccept(accept) => {
@@ -1995,6 +2010,9 @@ fn handle_application_wire_payload(
                     omni_types::ChatSessionInteractionKind::Session,
                     current_unix_ms(),
                 );
+                if answer_for_ended_call(storage, transport, receive_context, &session, &accept.call_id)? {
+                    return Ok(());
+                }
                 handle_incoming_call_accept(storage, transport, accept, receive_context, &session)
             }
             omni_types::LogicalEventPayloadV1::CallDecline(decline) => {
@@ -2135,6 +2153,16 @@ fn handle_application_wire_payload(
                 )?;
                 crate::app_screen_control::handle_incoming_call_screen_control(storage, control, &session.session_address)
             }
+            omni_types::LogicalEventPayloadV1::CallClipboard(clipboard) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_session_clipboard::handle_incoming_call_clipboard(storage, clipboard, &session.session_address)
+            }
+            omni_types::LogicalEventPayloadV1::CallCursorShape(shape) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_screen_control::handle_incoming_call_cursor_shape(storage, shape, &session.session_address)
+            }
             omni_types::LogicalEventPayloadV1::SentTranscript(transcript) => {
                 let mut session = load_receive_session(storage, receive_context)?;
                 storage.store_session_record(&mut session)?;
@@ -2181,7 +2209,41 @@ fn handle_application_wire_payload(
                 if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
                     return Ok(());
                 }
-                crate::app_message_actions::receive_message_delete(storage, &receive_context.dialog_key, event)
+                crate::app_message_actions::receive_message_delete(storage, &receive_context.dialog_key, event)?;
+                crate::app_message_actions::say_action_taken(
+                    storage,
+                    transport,
+                    &session,
+                    &receive_context.dialog_key,
+                    omni_types::ChatActionTakenV1::Deletion { message_id: event.message_id.clone() },
+                );
+                Ok(())
+            }
+            omni_types::LogicalEventPayloadV1::ChatClear(event) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
+                    return Ok(());
+                }
+                crate::app_message_actions::receive_chat_clear(
+                    storage,
+                    &receive_context.dialog_key,
+                    &session.session_address.remote_account_id,
+                    event,
+                )?;
+                crate::app_message_actions::say_action_taken(
+                    storage,
+                    transport,
+                    &session,
+                    &receive_context.dialog_key,
+                    omni_types::ChatActionTakenV1::Clear { up_to_unix_ms: event.up_to_unix_ms },
+                );
+                Ok(())
+            }
+            omni_types::LogicalEventPayloadV1::ChatActionTaken(taken) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_message_actions::receive_action_taken(storage, &receive_context.dialog_key, taken)
             }
             omni_types::LogicalEventPayloadV1::MessagePin(event) => {
                 let mut session = load_receive_session(storage, receive_context)?;
@@ -2189,7 +2251,15 @@ fn handle_application_wire_payload(
                 if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
                     return Ok(());
                 }
-                crate::app_message_actions::receive_message_pin(storage, &receive_context.dialog_key, event)
+                crate::app_message_actions::receive_message_pin(storage, &receive_context.dialog_key, event)?;
+                crate::app_message_actions::say_action_taken(
+                    storage,
+                    transport,
+                    &session,
+                    &receive_context.dialog_key,
+                    omni_types::ChatActionTakenV1::Pin { message_id: event.message_id.clone(), at_unix_ms: event.at_unix_ms },
+                );
+                Ok(())
             }
             omni_types::LogicalEventPayloadV1::Reaction(reaction) => {
                 let mut session = load_receive_session(storage, receive_context)?;
@@ -2203,13 +2273,47 @@ fn handle_application_wire_payload(
                     &receive_context.dialog_key,
                     &session.session_address.remote_account_id.0,
                     reaction,
-                )
+                )?;
+                crate::app_message_actions::say_action_taken(
+                    storage,
+                    transport,
+                    &session,
+                    &receive_context.dialog_key,
+                    omni_types::ChatActionTakenV1::Reaction { message_id: reaction.message_id.clone(), at_unix_ms: reaction.at_unix_ms },
+                );
+                Ok(())
             }
             omni_types::LogicalEventPayloadV1::RemoteAccessGrant(grant) => {
                 let mut session = load_receive_session(storage, receive_context)?;
                 storage.store_session_record(&mut session)?;
                 mark_contact_activity_for_dialog(storage, &receive_context.dialog_key, current_unix_ms())?;
-                crate::app_remote_access::handle_incoming_remote_access_grant(storage, &receive_context.dialog_key, grant)
+                crate::app_remote_access::handle_incoming_remote_access_grant(
+                    storage,
+                    &receive_context.dialog_key,
+                    &session.session_address.remote_device_id,
+                    grant,
+                )
+            }
+            omni_types::LogicalEventPayloadV1::ExitSessionRequest(request) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_exit_sessions::handle_incoming_exit_request(
+                    storage,
+                    transport,
+                    &session,
+                    &receive_context.dialog_key,
+                    request,
+                )
+            }
+            omni_types::LogicalEventPayloadV1::ExitGrantNotice(notice) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_exit_sessions::handle_incoming_exit_grant_notice(storage, &session, notice)
+            }
+            omni_types::LogicalEventPayloadV1::ExitSessionAnswer(reply) => {
+                let mut session = load_receive_session(storage, receive_context)?;
+                storage.store_session_record(&mut session)?;
+                crate::app_exit_sessions::handle_incoming_exit_answer(storage, &receive_context.dialog_key, reply)
             }
             omni_types::LogicalEventPayloadV1::RealtimeMediaCapabilities(capabilities) => {
                 let mut session = load_receive_session(storage, receive_context)?;
@@ -2614,6 +2718,7 @@ fn handle_incoming_sent_transcript(
                 offer.content_chunk_size_bytes,
                 offer.created_at_unix_ms,
             )?;
+            storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
             accept_received_attachment_presentation(storage, offer)?;
         }
     }
@@ -2874,9 +2979,14 @@ fn accept_received_attachment_presentation(
         }
         _ => return Ok(()),
     };
-    if let Some(shown) = accepted.as_ref().filter(|_| busy < MAX_INBOUND_ATTACHMENTS_PER_DIALOG) {
+    if let Some(shown) = accepted
+        .as_ref()
+        // A video never asks for itself: it may be of any size.
+        .filter(|shown| shown.kind != omni_types::AttachmentPresentationKindV1::Video)
+        .filter(|shown| busy < MAX_INBOUND_ATTACHMENTS_PER_DIALOG && crate::app_disk_pressure::may_fetch_by_itself(storage, shown.kind))
+    {
         let save_path = storage.shown_file_download_path(&offer.message_id, shown.kind)?;
-        storage.mark_attachment_download_requested(
+        storage.mark_attachment_auto_download_requested(
             &offer.message_id,
             &save_path,
             &next_attachment_transfer_id()?,
@@ -2922,7 +3032,15 @@ fn handle_incoming_attachment_offer(
         offer.content_chunk_size_bytes,
         offer.created_at_unix_ms,
     )?;
+    storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
     accept_received_attachment_presentation(storage, offer)?;
+    // As a text line: the daemon's event plane and the notifications see a file too.
+    record_inbound_message_event(
+        &storage.db_path().to_string_lossy(),
+        &receive_context.dialog_key,
+        &offer.message_id,
+        &offer.body,
+    );
     let contact = storage.resolve_contact_for_dialog(&receive_context.dialog_key)?;
     storage.upsert_message_security_metadata(
         &offer.message_id,
@@ -3324,6 +3442,7 @@ fn open_attachment_receive_writer(
         content_id,
         block_leaves: std::collections::BTreeMap::new(),
         unsaved_blocks: Vec::new(),
+        last_leaf: None,
     })
 }
 
@@ -3515,6 +3634,7 @@ fn write_checked_attachment_chunk(writer: &mut AttachmentReceiveWriter, offset: 
         )));
     }
     let leaf_count = leaves.len();
+    writer.last_leaf = Some(leaf);
     let written = writer.written_leaves.entry(block).or_insert(0);
     if *written & (1 << index_in_block) != 0 {
         return Ok(());
@@ -3723,6 +3843,11 @@ fn persist_attachment_transfer_failed(
     session: &omni_crypto::SessionRecord,
     encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
+    if !storage.get_attachment_runtime_info(&failure.message_id)?
+        .is_some_and(|runtime| runtime.attachment.state.is_active_download())
+    {
+        return Ok(());
+    }
     // A device of ours asked first does not have it: on to the next source now, not at the stall
     // retry. From anyone else the reason means nothing.
     if failure.reason_code.eq_ignore_ascii_case(ATTACHMENT_NOT_HERE_REASON) {
@@ -3754,9 +3879,21 @@ fn persist_attachment_transfer_failed(
     storage.mark_attachment_transfer_failed(
         &failure.message_id,
         next_state,
-        &failure.reason_message,
+        // The bubble knows this one by its code: asking again will not help, only sending it anew.
+        if failure.reason_code == omni_storage::ATTACHMENT_SOURCE_CHANGED {
+            omni_storage::ATTACHMENT_SOURCE_CHANGED
+        } else {
+            &failure.reason_message
+        },
         current_unix_ms(),
     )?;
+    if failure.reason_code == omni_storage::ATTACHMENT_SOURCE_CHANGED {
+        if let Some(partial) = storage.forget_attachment_partial(&failure.message_id)? {
+            if let Err(error) = storage.remove_cancelled_attachment_download(&partial) {
+                omni_app_trace_log("attachment/failed", &format!("message={} partial file stayed: {error}", failure.message_id));
+            }
+        }
+    }
     storage.upsert_message_security_metadata(
         &format!("attachment-failed::{}", failure.message_id),
         &receive_context.dialog_key,
@@ -3833,6 +3970,42 @@ fn persist_attachment_access_revoked(
         current_unix_ms(),
     )?;
     Ok(())
+}
+
+/// The dialog of a contact made while its link already stood learns whose it is from the session: the
+/// link itself came up before there was a contact to tie it to. Untied, it would borrow the session of
+/// whichever device of the contact spoke last. A dialog of another account's contact is left alone.
+fn tie_dialog_to_device(
+    storage: &Storage,
+    dialog_key: &str,
+    account: &AccountId,
+    device: &DeviceId,
+) -> OmniResult<()> {
+    let theirs = storage
+        .resolve_contact_for_dialog(dialog_key)?
+        .is_some_and(|contact| contact.remote_account_id.as_ref() == Some(account));
+    if theirs {
+        storage.set_dialog_link_device(dialog_key, device)?;
+    }
+    Ok(())
+}
+
+/// Tell the device what we let it do: control of this computer, the way out through it. On every link,
+/// so a revocation made while it was offline lands now (remote-access-for-contacts.md), and as soon as
+/// a session with a device we had none with is ready: its link came up before anything could be said.
+/// The session is loaded anew for each: every send advances it.
+fn tell_standing_grants(storage: &Storage, transport: &TransportManager, receive_context: &ReceivedChatContext) {
+    if let Ok(Some(session)) = established_session_for_receive_context(storage, receive_context) {
+        let _ = send_remote_access_grant_for_session(storage, transport, &session, &receive_context.dialog_key);
+    }
+    if let Ok(Some(session)) = established_session_for_receive_context(storage, receive_context) {
+        let _ = crate::app_exit_sessions::send_exit_grant_notice_for_session(
+            storage,
+            transport,
+            &session,
+            &receive_context.dialog_key,
+        );
+    }
 }
 
 fn handle_session_activated(
@@ -3990,21 +4163,9 @@ fn handle_session_activated(
                             session
                         };
                         let _ = send_current_public_profile_sync_for_session(
-                            storage, &transport, &session, None,
+                            storage, &transport, &session, Some(&receive_context.dialog_key),
                         );
-                        // Remote access: re-tell the contact on every link what we let it do, so a
-                        // revocation made while it was offline lands now (remote-access-for-contacts.md).
-                        // Reloaded: the profile sync above may have advanced the session.
-                        if let Ok(Some(session)) =
-                            established_session_for_receive_context(storage, receive_context)
-                        {
-                            let _ = send_remote_access_grant_for_session(
-                                storage,
-                                &transport,
-                                &session,
-                                &receive_context.dialog_key,
-                            );
-                        }
+                        tell_standing_grants(storage, &transport, receive_context);
                         // What we reacted to while the link was down. Reloaded again: the grant above
                         // may have advanced the session.
                         if let Ok(Some(session)) =
@@ -4485,8 +4646,12 @@ fn handle_incoming_attachment_transfer_frame(
     session_lock: &Arc<Mutex<()>>,
     frame: AttachmentTransferFrameV2,
     receive_context: &ReceivedChatContext,
+    control: Option<&AttachmentReceiveControl>,
 ) -> OmniResult<()> {
     let _session_guard = lock_session(session_lock)?;
+    if control.is_some_and(|control| *control.stop.borrow()) {
+        return Ok(());
+    }
     let Some(transport) = clone_active_transport(transport_handle)? else {
         return Ok(());
     };
@@ -5140,7 +5305,11 @@ const ATTACHMENT_COMPLETE_DRAIN_TIMEOUT_MS: u64 = 30_000;
 /// out. Returns either way — a timeout is NOT silently fatal here, because the completion path
 /// downstream already refuses to mark a download verified unless the running hash covered every
 /// byte, so an incomplete transfer fails there with a real reason instead of here with a guess.
-fn wait_for_attachment_receive_completion(db_path: &str, transfer_id: &str) {
+fn wait_for_attachment_receive_completion(
+    db_path: &str,
+    transfer_id: &str,
+    control: Option<&AttachmentReceiveControl>,
+) {
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_millis(ATTACHMENT_COMPLETE_DRAIN_TIMEOUT_MS);
     loop {
@@ -5153,7 +5322,9 @@ fn wait_for_attachment_receive_completion(db_path: &str, transfer_id: &str) {
             // found". Sender-side ordering (all writers joined before Complete) does NOT give
             // receiver-side ordering across independent streams -- that independence is the whole
         // point of using them.
-        if let Some(true) = attachment_receive_is_complete(db_path, transfer_id) {
+        if control.is_some_and(|control| *control.stop.borrow())
+            || attachment_receive_is_complete(db_path, transfer_id) == Some(true)
+        {
             return;
         }
         if std::time::Instant::now() >= deadline {
@@ -5193,8 +5364,8 @@ fn take_died_after_session_store(db_path: &str) -> bool {
     }
 }
 
-/// Tests: the profiles that take a session bootstrap in and never answer it — a peer whose link is
-/// up but who cannot reply. (A signed-out profile no longer does this: signing out stops its mesh.)
+/// Tests: the profiles that take a session bootstrap in and never answer it, nor open a session of their
+/// own (one would deliver what waits) — a peer whose link is up but who cannot reply. (A signed-out profile no longer does this: signing out stops its mesh.)
 #[cfg(test)]
 static SILENT_TO_BOOTSTRAPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

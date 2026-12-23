@@ -32,7 +32,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             SettingsMyOmniIdTextBox.Text = string.Empty;
-            SetDiscoverabilityStatus($"Не удалось получить Omni-ID: {NormalizeUserError(ex)}");
+            SetDiscoverabilityStatus(Loc.F("Не удалось получить Omni-ID: {0}", NormalizeUserError(ex)));
             discoverabilityStatusIsOmniIdError = true;
         }
 
@@ -63,7 +63,7 @@ public sealed partial class MainWindow
         {
             AddByOmniIdSelfHintTextBlock.Text = isPublic
                 ? string.Empty
-                : "Вас самих по ID сейчас не найти: «Находить по Omni-ID» в настройках выключено. На поиск чужого ID это не влияет.";
+                : Loc.T("Вас самих по ID сейчас не найти: «Находить по Omni-ID» в настройках выключено. На поиск чужого ID это не влияет.");
             AddByOmniIdSelfHintTextBlock.Visibility = isPublic
                 ? Microsoft.UI.Xaml.Visibility.Collapsed
                 : Microsoft.UI.Xaml.Visibility.Visible;
@@ -85,7 +85,7 @@ public sealed partial class MainWindow
         DataPackage package = new();
         package.SetText(id);
         Clipboard.SetContent(package);
-        SetDiscoverabilityStatus("Omni-ID скопирован. Дайте его собеседнику.");
+        SetDiscoverabilityStatus(Loc.T("Omni-ID скопирован. Дайте его собеседнику."));
     }
 
     private void OnDiscoverabilityToggled(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
@@ -102,8 +102,8 @@ public sealed partial class MainWindow
             RefreshAddByOmniIdSelfHint(isPublic);
             RefreshNameFindableSetting(isPublic);
             SetDiscoverabilityStatus(isPublic
-                ? "Включено. Через пару минут вас можно будет найти; заявки от незнакомцев ждут вашего «да»."
-                : "Выключено. Через пару минут по ID вас будет не найти — только по приглашению.");
+                ? Loc.T("Включено. Через пару минут вас можно будет найти; заявки от незнакомцев ждут вашего «да».")
+                : Loc.T("Выключено. Через пару минут по ID вас будет не найти — только по приглашению."));
         }
         catch (Exception ex)
         {
@@ -111,7 +111,7 @@ public sealed partial class MainWindow
             suppressDiscoverabilityToggle = true;
             SettingsDiscoverabilityToggle.IsOn = !isPublic;
             suppressDiscoverabilityToggle = false;
-            SetDiscoverabilityStatus($"Не удалось изменить: {NormalizeUserError(ex)}");
+            SetDiscoverabilityStatus(Loc.F("Не удалось изменить: {0}", NormalizeUserError(ex)));
         }
     }
 
@@ -120,7 +120,7 @@ public sealed partial class MainWindow
         string id = AddByOmniIdTextBox.Text?.Trim() ?? string.Empty;
         if (id.Length == 0)
         {
-            SetAddByOmniIdStatus("Введите Omni-ID (omni:…) или имя человека.");
+            SetAddByOmniIdStatus(Loc.T("Введите Omni-ID (omni:…) или имя человека."));
             return;
         }
 
@@ -141,7 +141,7 @@ public sealed partial class MainWindow
 
         ClearFoundPeople();
         AddByOmniIdButton.IsEnabled = false;
-        SetAddByOmniIdStatus("Ищу в сети по Omni-ID…");
+        SetAddByOmniIdStatus(Loc.T("Ищу в сети по Omni-ID…"));
         try
         {
             await Task.Run(() => rustBridge.FindContactByOmniId(id, string.Empty));
@@ -150,12 +150,12 @@ public sealed partial class MainWindow
             // advertised endpoints, but delivery is asynchronous (link-up → hello → bootstrap that
             // carries the request). We cannot claim "отправлена" synchronously — say we're
             // establishing the connection, which is what actually happens now.
-            SetAddByOmniIdStatus("Собеседник найден. Устанавливаем связь и отправляем заявку — он получит её, как только соединение поднимется.");
+            SetAddByOmniIdStatus(Loc.T("Собеседник найден. Устанавливаем связь и отправляем заявку — он получит её, как только соединение поднимется."));
             RefreshContactsList(force: true, selectContactId: null);
         }
         catch (Exception ex)
         {
-            SetAddByOmniIdStatus($"Не удалось найти по ID: {NormalizeUserError(ex)}");
+            SetAddByOmniIdStatus(Loc.F("Не удалось найти по ID: {0}", NormalizeUserError(ex)));
         }
         finally
         {

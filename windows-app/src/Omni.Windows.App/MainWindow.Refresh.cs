@@ -11,9 +11,9 @@ public sealed partial class MainWindow
     {
         if (!rustBridge.IsInitialized || windowState.Onboarding.ShellMode != AppShellMode.Authenticated)
         {
-            QueueSummaryTextBlock.Text = "Очередь сообщений недоступна.";
-            QueueDiagnosticsTextBlock.Text = "Очередь сообщений недоступна.";
-            SecurityDiagnosticsTextBlock.Text = "Сводка безопасности для текущего диалога недоступна.";
+            QueueSummaryTextBlock.Text = Loc.T("Очередь сообщений недоступна.");
+            QueueDiagnosticsTextBlock.Text = Loc.T("Очередь сообщений недоступна.");
+            SecurityDiagnosticsTextBlock.Text = Loc.T("Сводка безопасности для текущего диалога недоступна.");
             lastQueueDiagnosticsSnapshot = null;
             return;
         }
@@ -77,6 +77,9 @@ public sealed partial class MainWindow
         lastMeshReading = null; // another profile's, if there was one
         LoadChatsListAsync(windowState.CurrentPeerKey);
         _ = PreloadWorkspacesAsync();
+        // The keys work from the first moment: the focus starts on the open section (its frame shows
+        // only when the keyboard was used last), not nowhere.
+        DispatcherQueue.TryEnqueue(FocusOpenSectionIfNothing);
     }
 
     // After the boot's own work settles; a visit before that reads for itself.
@@ -378,7 +381,7 @@ public sealed partial class MainWindow
         ToolTipService.SetToolTip(
             ToggleCurrentCallCameraButton,
             canStartCamera
-                ? "Камера. Правой кнопкой — качество."
+                ? Loc.T("Камера. Правой кнопкой — качество.")
                 : callVideoService.LocalCameraUnavailableReason);
         // Screen share drives the same native media session as the camera, so gate it identically —
         // only clickable while that session is live for the current dialog. Was ungated (always

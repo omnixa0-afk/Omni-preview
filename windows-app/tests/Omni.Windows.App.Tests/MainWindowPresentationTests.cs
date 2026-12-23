@@ -50,6 +50,34 @@ public sealed class MainWindowPresentationTests
     }
 
     [Fact]
+    public void A_Download_Shows_Its_Bar_And_Can_Be_Paused_Resumed_Or_Cancelled()
+    {
+        static AttachmentRecord Incoming(string state) => new(
+            MessageId: "m", FileName: "f.bin", FileSizeBytes: 400, MimeType: null, ContentIdHex: "abc",
+            ContentEncryption: "e2ee_media", State: state, BytesTransferred: 100,
+            LocalBlobAvailable: false, LocalServingEnabled: false, RemoteHolderAvailable: true,
+            LocalSavedPath: null, LastError: null);
+        foreach (string running in new[] { "requested", "downloading", "waiting_for_reconnect" })
+        {
+            Assert.True(MainWindowPresentation.ShouldShowAttachmentProgress(Incoming(running)));
+            Assert.True(MainWindowPresentation.IsAttachmentDownloadRunning(Incoming(running)));
+            Assert.True(MainWindowPresentation.CanCancelAttachmentDownload(Incoming(running)));
+            Assert.False(MainWindowPresentation.CanDownloadAttachment(Incoming(running)));
+        }
+        // Paused: the bar stays where it stopped; it can be resumed or cancelled, not asked for anew.
+        AttachmentRecord paused = Incoming("paused");
+        Assert.True(MainWindowPresentation.ShouldShowAttachmentProgress(paused));
+        Assert.Equal("Приостановлено, 25%", MainWindowPresentation.BuildAttachmentStatusText(paused, false));
+        Assert.True(MainWindowPresentation.IsAttachmentDownloadPaused(paused));
+        Assert.False(MainWindowPresentation.IsAttachmentDownloadRunning(paused));
+        Assert.True(MainWindowPresentation.CanCancelAttachmentDownload(paused));
+        Assert.False(MainWindowPresentation.CanDownloadAttachment(paused));
+        // Not asked for yet: nothing to pause or cancel.
+        Assert.False(MainWindowPresentation.CanCancelAttachmentDownload(Incoming("available")));
+        Assert.False(MainWindowPresentation.ShouldShowAttachmentProgress(Incoming("available")));
+    }
+
+    [Fact]
     public void A_Group_File_Coming_From_Several_Members_Says_How_Many()
     {
         static AttachmentRecord Downloading(int sources) => new(
@@ -696,15 +724,15 @@ public sealed class MainWindowPresentationTests
             new NodeConnectivityDto("online_behind_nat", null),
             [
                 Contact("acct-pc", "online_direct", "quic"),
-                Contact("acct-tmp", "online_via_relay", "tcp_door"),
+                Contact("acct-tmp", "online_via_relay", "tcp"),
                 Contact("acct-old", "searching", null),
             ]);
 
         string diagnostics = MainWindowPresentation.BuildTransportDiagnostics(snapshot, mesh);
 
         Assert.Contains("Узел в сети: в сети, за NAT", diagnostics);
-        Assert.Contains("напрямую 1, через сеть 1, ищем 1 (из 3)", diagnostics);
-        Assert.Contains("QUIC 1, TCP-дверь 1", diagnostics);
+        Assert.Contains("напрямую 1, через релей 1, ищем 1 (из 3)", diagnostics);
+        Assert.Contains("QUIC 1, TCP 1", diagnostics);
         Assert.Contains("Активная сессия: PC (4f1c0d2e9a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d)", diagnostics);
         // The old listener's lines are gone: nothing fills them any more.
         Assert.DoesNotContain("Порт приёма", diagnostics);

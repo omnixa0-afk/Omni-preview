@@ -237,7 +237,7 @@ pub(crate) fn apply_open(storage: &Storage, group_id: &str, sender: &MemberCard,
     }
     store_threads(storage, group_id, all)?;
     if !mine {
-        let line = format!("{} начал(а) обсуждение «{topic}»", sender.display_name);
+        let line = omni_types::ui_text("{0} начал(а) обсуждение «{1}»", &[&sender.display_name, topic]);
         super::say_in_feed(storage, group_id, Some(&sender.account_id), Some(&format!("{NEWS_TALK_PREFIX}{thread}")), &line, current_unix_ms())?;
     }
     Ok(())

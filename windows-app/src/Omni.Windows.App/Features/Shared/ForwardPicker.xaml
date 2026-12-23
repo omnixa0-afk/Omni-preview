@@ -4,6 +4,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Shared.ForwardPicker"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   xmlns:shared="using:Omni.Windows.App.Features.Shared"
   IsTabStop="False">
@@ -13,11 +14,11 @@
       <RowDefinition Height="Auto" />
       <RowDefinition Height="*" />
     </Grid.RowDefinitions>
-    <TextBox x:Name="SearchPart" PlaceholderText="Поиск" TextChanged="OnSearchChanged" />
+    <TextBox x:Name="SearchPart" PlaceholderText="{l:Tr Text='Поиск'}" TextChanged="OnSearchChanged" KeyDown="OnSearchKeyDown" />
     <SelectorBar x:Name="TabsPart" Grid.Row="1" SelectionChanged="OnTabChanged">
-      <SelectorBarItem IsSelected="True" Text="Все" />
-      <SelectorBarItem Text="Личные" />
-      <SelectorBarItem Text="Группы" />
+      <SelectorBarItem IsSelected="True" Text="{l:Tr Text='Все'}" />
+      <SelectorBarItem Text="{l:Tr Text='Личные'}" />
+      <SelectorBarItem Text="{l:Tr Text='Группы'}" />
     </SelectorBar>
     <ListView
       x:Name="ListPart"
@@ -68,7 +69,7 @@
       Margin="8,24"
       HorizontalAlignment="Center"
       Foreground="{ThemeResource OmniMutedTextBrush}"
-      Text="Никого не нашлось"
+      Text="{l:Tr Text='Никого не нашлось'}"
       Visibility="Collapsed" />
   </Grid>
 </UserControl>

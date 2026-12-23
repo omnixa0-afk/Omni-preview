@@ -21,7 +21,9 @@ static DAEMON_STARTED: AtomicBool = AtomicBool::new(false);
 static DAEMON_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn daemon_endpoint() -> std::sync::MutexGuard<'static, Option<String>> {
-    DAEMON_ENDPOINT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    DAEMON_ENDPOINT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// The handle the embedded daemon serves now (its address; 0 = none). The daemon runs for the
@@ -33,7 +35,9 @@ static DAEMON_HANDLE: RwLock<usize> = RwLock::new(0);
 
 /// The daemon lets go of `handle` before it is freed.
 pub(crate) fn release_daemon_handle(handle: *mut OmniAppHandle) {
-    let mut current = DAEMON_HANDLE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut current = DAEMON_HANDLE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if *current == handle as usize {
         *current = 0;
     }
@@ -46,7 +50,9 @@ struct HandleApp;
 
 impl omni_daemon::AppAccess for HandleApp {
     fn with_app(&self, f: &mut dyn FnMut(&OmniApp)) {
-        let current = DAEMON_HANDLE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = DAEMON_HANDLE
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *current != 0 {
             // SAFETY: the handle stays alive while the read lock is held — `omni_app_free`
             // clears it under the write lock before dropping it.
@@ -66,10 +72,14 @@ pub(crate) fn daemon_start_impl(
     endpoint: *const c_char,
 ) -> OmniResult<DaemonStartedResponse> {
     if handle.is_null() {
-        return Err(OmniError::InvalidInput("handle must not be null".to_string()));
+        return Err(OmniError::InvalidInput(
+            "handle must not be null".to_string(),
+        ));
     }
     if endpoint.is_null() {
-        return Err(OmniError::InvalidInput("endpoint must not be null".to_string()));
+        return Err(OmniError::InvalidInput(
+            "endpoint must not be null".to_string(),
+        ));
     }
     let endpoint = unsafe { CStr::from_ptr(endpoint) }
         .to_str()
@@ -83,19 +93,31 @@ pub(crate) fn daemon_start_impl(
     // kept and read later (blind audit 2026-11-10). A second live core does not take the daemon
     // from the first: that is not the backup import's case, whose old core is freed first.
     {
-        let mut current = DAEMON_HANDLE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut current = DAEMON_HANDLE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !crate::handle_is_live(handle) {
-            return Err(OmniError::InvalidInput("the core was closed: this handle is no longer valid".to_string()));
+            return Err(OmniError::InvalidInput(
+                "the core was closed: this handle is no longer valid".to_string(),
+            ));
         }
         let served = *current;
-        if served != 0 && served != handle as usize && crate::handle_is_live(served as *mut OmniAppHandle) {
-            return Err(OmniError::InvalidInput("the daemon serves another core that is still open".to_string()));
+        if served != 0
+            && served != handle as usize
+            && crate::handle_is_live(served as *mut OmniAppHandle)
+        {
+            return Err(OmniError::InvalidInput(
+                "the daemon serves another core that is still open".to_string(),
+            ));
         }
         *current = handle as usize;
     }
     if DAEMON_STARTED.swap(true, Ordering::SeqCst) {
         let listening = daemon_endpoint().clone().unwrap_or(endpoint);
-        return Ok(DaemonStartedResponse { ok: true, endpoint: listening });
+        return Ok(DaemonStartedResponse {
+            ok: true,
+            endpoint: listening,
+        });
     }
     *daemon_endpoint() = Some(endpoint.clone());
 
@@ -115,7 +137,8 @@ pub(crate) fn daemon_start_impl(
     std::thread::Builder::new()
         .name("omni-embedded-daemon".to_string())
         .spawn(move || {
-            if let Err(error) = omni_daemon::serve_endpoint(&serve_endpoint, app, on_shutdown, tcp) {
+            if let Err(error) = omni_daemon::serve_endpoint(&serve_endpoint, app, on_shutdown, tcp)
+            {
                 // Bind failure: release the guard so a later retry on a different endpoint works.
                 *daemon_endpoint() = None;
                 DAEMON_STARTED.store(false, Ordering::SeqCst);
@@ -128,7 +151,9 @@ pub(crate) fn daemon_start_impl(
     // A listener that cannot bind fails at once: wait that long before saying it listens. It said
     // «ok» for an endpoint taken by another program (blind audit 2026-11-10).
     if let Ok(error) = failed_rx.recv_timeout(std::time::Duration::from_millis(500)) {
-        return Err(OmniError::Transport(format!("the daemon cannot listen on {endpoint}: {error}")));
+        return Err(OmniError::Transport(format!(
+            "the daemon cannot listen on {endpoint}: {error}"
+        )));
     }
     Ok(DaemonStartedResponse { ok: true, endpoint })
 }

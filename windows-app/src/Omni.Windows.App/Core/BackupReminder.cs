@@ -15,11 +15,11 @@ internal static class BackupReminder
     {
         if (lastBackupAtUnixMs is not long at)
         {
-            return "Копия ещё не сохранялась.";
+            return Loc.T("Копия ещё не сохранялась.");
         }
 
         DateTimeOffset when = DateTimeOffset.FromUnixTimeMilliseconds(at).ToLocalTime();
-        string text = $"Последняя копия: {when:dd.MM.yyyy HH:mm}.";
-        return now - when > RemindAfter ? $"{text} Больше месяца назад — сохраните новую." : text;
+        string text = Loc.F("Последняя копия: {0:dd.MM.yyyy HH:mm}.", when);
+        return now - when > RemindAfter ? Loc.F("{0} Больше месяца назад — сохраните новую.", text) : text;
     }
 }

@@ -1,10 +1,11 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 
-const PUBLIC_PROFILE_AVATAR_TARGET_DIMENSION: u32 = 256;
 const PUBLIC_PROFILE_AVATAR_MAX_INPUT_BYTES: u64 = 20 * 1024 * 1024;
 const PUBLIC_PROFILE_AVATAR_MAX_INPUT_PIXELS: u64 = 16_000_000;
-const PUBLIC_PROFILE_AVATAR_JPEG_QUALITY: u8 = 82;
+/// The first that keeps the picture within what one frame carries: most are fine at the first, a picture
+/// full of detail needs a lower one.
+const PUBLIC_PROFILE_AVATAR_JPEG_STEPS: [(u32, u8); 6] = [(256, 82), (256, 70), (256, 55), (256, 40), (192, 45), (160, 40)];
 
 impl Storage {
     pub(crate) fn hydrate_contact_public_avatar_image_path(
@@ -355,18 +356,33 @@ impl Storage {
     }
 
     pub fn get_local_public_profile_state(&self) -> OmniResult<LocalPublicProfileState> {
+        self.local_public_profile(true)
+    }
+
+    /// The same without the photo's bytes (`avatar_bytes` is `None`; the hash says whether there is a
+    /// photo): what decides whether a contact needs our profile. The queue asks that four times a
+    /// second per linked contact, and reading and decrypting the photo file for it was most of what an
+    /// idle app spent.
+    pub fn get_local_public_profile_summary(&self) -> OmniResult<LocalPublicProfileState> {
+        self.local_public_profile(false)
+    }
+
+    fn local_public_profile(&self, with_picture: bool) -> OmniResult<LocalPublicProfileState> {
         let profile_id = self.require_active_profile_id()?;
         let account = self
             .get_local_account_by_profile_id(&profile_id)?
             .ok_or_else(|| OmniError::Storage("local account is not available".to_string()))?;
 
-        let avatar_bytes = self
-            .resolve_local_public_avatar_image_path(
-                &profile_id,
-                account.public_avatar_hash_hex.as_deref(),
-            )
+        let avatar_path = self.resolve_local_public_avatar_image_path(
+            &profile_id,
+            account.public_avatar_hash_hex.as_deref(),
+        );
+        let avatar_bytes = avatar_path
+            .as_ref()
+            .filter(|_| with_picture)
             .and_then(|path| self.read_media_file(&std::path::PathBuf::from(path)).ok());
-        let (avatar_hash_hex, avatar_mime_type) = if avatar_bytes.is_some() {
+        let has_picture = if with_picture { avatar_bytes.is_some() } else { avatar_path.is_some() };
+        let (avatar_hash_hex, avatar_mime_type) = if has_picture {
             (
                 account.public_avatar_hash_hex.clone(),
                 account.public_avatar_mime_type.clone(),
@@ -384,6 +400,38 @@ impl Storage {
                 .public_profile_updated_at_unix_ms
                 .unwrap_or(account.updated_at_unix_ms),
         })
+    }
+
+    /// A photo set before its size was bounded is made small enough to send; the profile gets a new
+    /// version with it. Without this it stayed a name whose photo never came at every contact.
+    pub fn refit_local_public_avatar(&self, bytes: &[u8], now_unix_ms: i64) -> OmniResult<()> {
+        let profile_id = self.require_active_profile_id()?;
+        let state = self.get_local_public_profile_summary()?;
+        let decoded = image::load_from_memory(bytes)
+            .map_err(|error| OmniError::Storage(format!("the stored avatar cannot be read: {error}")))?;
+        let smaller = encode_avatar_within(
+            &decoded,
+            omni_protocol::PUBLIC_PROFILE_AVATAR_MAX_BYTES,
+            &PUBLIC_PROFILE_AVATAR_JPEG_STEPS,
+        );
+        if smaller.is_empty() {
+            return Err(OmniError::Storage("the stored avatar cannot be made small enough to send".to_string()));
+        }
+        let hash = hex::encode(sha2::Sha256::digest(&smaller));
+        self.write_avatar_file(&self.local_public_avatar_path_for_profile(&profile_id, &hash)?, &smaller)?;
+        self.with_immediate_transaction("refit_local_public_avatar", |storage| {
+            storage.write_local_public_profile(
+                &profile_id,
+                &state.display_name,
+                Some(&hash),
+                Some("image/jpeg"),
+                now_unix_ms.max(state.updated_at_unix_ms + 1),
+            )
+        })?;
+        if let Some(previous) = self.resolve_local_public_avatar_image_path(&profile_id, state.avatar_hash_hex.as_deref()) {
+            let _ = best_effort_remove_file(Path::new(&previous));
+        }
+        Ok(())
     }
 
     pub fn update_local_public_profile(
@@ -848,12 +896,12 @@ struct NormalizedPublicAvatarImage {
 }
 
 fn normalize_public_avatar_image(source_path: &Path) -> OmniResult<NormalizedPublicAvatarImage> {
-    normalize_avatar_image(source_path, PUBLIC_PROFILE_AVATAR_TARGET_DIMENSION)
+    normalize_avatar_image(source_path, &PUBLIC_PROFILE_AVATAR_JPEG_STEPS)
 }
 
 /// A group's picture rides in the group's MLS meta — in every Welcome and in the Commit that sets
 /// it — so it is smaller than a profile one: 128 px JPEG, a few KB.
-const GROUP_AVATAR_TARGET_DIMENSION: u32 = 128;
+const GROUP_AVATAR_JPEG_STEPS: [(u32, u8); 1] = [(128, 82)];
 
 /// The picture an admin chose for a group, normalized: (JPEG bytes, sha256 hex).
 /// The profile photo as small as `budget` bytes allow: the largest of a few sizes and qualities that
@@ -869,10 +917,24 @@ pub fn shrink_avatar_for_group_card(avatar_jpeg: &[u8], budget: usize) -> Vec<u8
     shrink_avatar_along(avatar_jpeg, budget, &[(128, 80), (128, 65), (96, 65), (96, 50), (64, 50)])
 }
 
+/// The profile photo for the account's passport, which shares its one frame with the contacts: a small
+/// one as it is, a bigger one smaller.
+pub fn shrink_avatar_for_passport(avatar_jpeg: &[u8], budget: usize) -> Vec<u8> {
+    if avatar_jpeg.len() <= budget {
+        return avatar_jpeg.to_vec();
+    }
+    shrink_avatar_along(avatar_jpeg, budget, &[(256, 60), (192, 70), (192, 50), (128, 65), (128, 45), (96, 40)])
+}
+
 fn shrink_avatar_along(avatar_jpeg: &[u8], budget: usize, steps: &[(u32, u8)]) -> Vec<u8> {
-    let Ok(decoded) = image::load_from_memory(avatar_jpeg) else {
-        return Vec::new();
-    };
+    match image::load_from_memory(avatar_jpeg) {
+        Ok(decoded) => encode_avatar_within(&decoded, budget, steps),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The square JPEG of the first step that fits `budget`; empty if none does.
+fn encode_avatar_within(decoded: &image::DynamicImage, budget: usize, steps: &[(u32, u8)]) -> Vec<u8> {
     for &(side, quality) in steps {
         let rgb = decoded.resize_to_fill(side, side, FilterType::Lanczos3).to_rgb8();
         let mut bytes = Vec::new();
@@ -884,11 +946,11 @@ fn shrink_avatar_along(avatar_jpeg: &[u8], budget: usize, steps: &[(u32, u8)]) -
 }
 
 pub fn normalize_group_avatar_image(source_path: &Path) -> OmniResult<(Vec<u8>, String)> {
-    let normalized = normalize_avatar_image(source_path, GROUP_AVATAR_TARGET_DIMENSION)?;
+    let normalized = normalize_avatar_image(source_path, &GROUP_AVATAR_JPEG_STEPS)?;
     Ok((normalized.bytes, normalized.sha256_hex))
 }
 
-fn normalize_avatar_image(source_path: &Path, dimension: u32) -> OmniResult<NormalizedPublicAvatarImage> {
+fn normalize_avatar_image(source_path: &Path, steps: &[(u32, u8)]) -> OmniResult<NormalizedPublicAvatarImage> {
     // The pixel count is checked from the header, before decoding (it used to be checked after a
     // full decode — a small file claiming a huge picture was decoded first).
     let decoded = crate::photo::decode_picked_picture(
@@ -897,16 +959,10 @@ fn normalize_avatar_image(source_path: &Path, dimension: u32) -> OmniResult<Norm
         PUBLIC_PROFILE_AVATAR_MAX_INPUT_PIXELS,
     )?;
 
-    let resized = decoded.resize_to_fill(dimension, dimension, FilterType::Lanczos3);
-    let rgb = resized.to_rgb8();
-    let mut bytes = Vec::new();
-    JpegEncoder::new_with_quality(&mut bytes, PUBLIC_PROFILE_AVATAR_JPEG_QUALITY)
-        .encode_image(&rgb)
-        .map_err(|error| {
-            OmniError::Storage(format!(
-                "failed to encode normalized avatar as JPEG: {error}"
-            ))
-        })?;
+    let bytes = encode_avatar_within(&decoded, omni_protocol::PUBLIC_PROFILE_AVATAR_MAX_BYTES, steps);
+    if bytes.is_empty() {
+        return Err(OmniError::Storage("the avatar could not be encoded small enough to send".to_string()));
+    }
 
     Ok(NormalizedPublicAvatarImage {
         sha256_hex: hex::encode(sha2::Sha256::digest(&bytes)),

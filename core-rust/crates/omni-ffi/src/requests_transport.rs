@@ -57,6 +57,35 @@ pub(crate) struct MediaFileRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ChatClearRequest {
+    pub(crate) dialog_key: String,
+    #[serde(default)]
+    pub(crate) for_both: bool,
+    /// Absent: up to now.
+    #[serde(default)]
+    pub(crate) up_to_unix_ms: Option<i64>,
+}
+
+/// Which of a chat's files: all, or those dated up to a time and no smaller than a size.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ChatFilesRequest {
+    pub(crate) dialog_key: String,
+    #[serde(default)]
+    pub(crate) up_to_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub(crate) at_least_bytes: Option<i64>,
+}
+
+impl ChatFilesRequest {
+    pub(crate) fn filter(&self) -> omni_storage::ChatFilesFilter {
+        omni_storage::ChatFilesFilter {
+            up_to_unix_ms: self.up_to_unix_ms,
+            at_least_bytes: self.at_least_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MessageDeleteRequest {
     pub(crate) message_id: String,
     #[serde(default)]

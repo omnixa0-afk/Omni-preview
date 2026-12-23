@@ -1,8 +1,8 @@
-//! A congestion-controller wrapper for a QUIC connection that rides TCP (a door, a relay's TCP
-//! carrier): it holds our queue in front of the TCP pipe to a delay budget.
+//! A congestion-controller wrapper for a QUIC connection that rides TCP (a TCP listener, a relay's TCP
+//! transport): it holds our queue in front of the TCP pipe to a delay budget.
 //!
 //! Over TCP the QUIC controller never sees a loss — TCP repairs it underneath — so a loss-driven
-//! window only grows, and BBR's grew to hundreds of MB: the door's RTT under load was 1.6-1.9 s,
+//! window only grows, and BBR's grew to hundreds of MB: the TCP listener's RTT under load was 1.6-1.9 s,
 //! every message and call on the link waiting behind the file (live 2026-10-16,
 //! docs/bugs/door-throughput.md). What the pipe can carry is decided by the OS's TCP below us, not by
 //! us; the one thing left to decide is how much waits in front of it.
@@ -11,7 +11,7 @@
 //! window from a measured delivery rate, and over TCP that rate is whatever TCP's own retransmits,
 //! head-of-line stalls and CUBIC cut-backs let through in the sample. One bad stretch, a small
 //! estimate, a small window that cannot show the path is faster — live 2026-10-17 it sat at its
-//! 8-packet floor, 0.5 MB/s on a door that did 4.
+//! 8-packet floor, 0.5 MB/s on a TCP listener that did 4.
 //!
 //! This one needs no rate at all: the window grows while the RTT stays under `min_rtt + budget` and
 //! is cut back in proportion when it goes over, at most once per RTT. It follows whatever TCP drains
@@ -105,6 +105,10 @@ pub struct DelayCappedController {
 }
 
 impl DelayCappedController {
+    pub(crate) fn into_inner(self) -> Box<dyn Controller> {
+        self.inner
+    }
+
     fn new(inner: Box<dyn Controller>, budget: Duration, current_mtu: u16) -> Self {
         let window = inner.initial_window();
         Self { inner, budget, mtu: u64::from(current_mtu), window, base_rtt: BaseRtt::default(), last_cut: None, in_flight: 0 }
@@ -170,6 +174,13 @@ impl Controller for DelayCappedController {
 
     fn window(&self) -> u64 {
         self.inner.window().min(self.window)
+    }
+
+    // The pace is the wrapped controller's: this wrapper only lowers the window. Without this a
+    // wrapped BBR is paced from its window again, at twice the bottleneck rate
+    // (docs/bugs/quic-sender-twice-the-receiver.md).
+    fn pacing_rate(&self) -> Option<u64> {
+        self.inner.pacing_rate()
     }
 
     fn metrics(&self) -> ControllerMetrics {

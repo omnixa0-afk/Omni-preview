@@ -21,7 +21,7 @@ pub extern "C" fn omni_trace_write(category: *const c_char, message: *const c_ch
         }
         let category = unsafe { CStr::from_ptr(category) }.to_string_lossy();
         let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
-        let (category, message) = shell_trace_fields(&category, &message);
+        // A tab or a line break inside a field (an exception text) is the sink's to flatten.
         omni_net_primitives::trace::trace_line(&category, &message);
     }));
 }
@@ -40,11 +40,4 @@ pub extern "C" fn omni_trace_set_file(path: *const c_char) {
             .map(std::path::PathBuf::from);
         omni_net_primitives::trace::set_trace_file(path);
     }));
-}
-
-/// One record per line, three tab-separated fields: a newline or a tab inside a shell field (an
-/// exception text, say) would split the record or shift its columns, so they become spaces.
-fn shell_trace_fields(category: &str, message: &str) -> (String, String) {
-    let flatten = |field: &str| field.replace(['\r', '\n', '\t'], " ");
-    (flatten(category), flatten(message))
 }

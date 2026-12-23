@@ -42,14 +42,14 @@ impl TransportMode {
     }
 }
 
-/// The carrier of OUR hop — the link from this node to the next one, whether that is a relay or the
+/// The transport of OUR hop — the link from this node to the next one, whether that is a relay or the
 /// contact itself (owner, 2026-10-11: «A auto/tcp/quic B»). What the next node does onwards is its
 /// own policy. Surfaced in the GUI as «Авто / TCP / QUIC». See docs/decisions/connection-quality-ladder.md.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum CarrierPolicy {
-    /// «TCP» — every hop of ours over TLS-over-TCP: the relay through its TCP bridge, a contact
-    /// through its TCP door. No UDP dial, no climb; we advertise our door, not our UDP addresses.
+pub enum TransportPolicy {
+    /// «TCP» — every hop of ours over TLS-over-TCP: the relay through its TCP listener, a contact
+    /// through its TCP listener. No UDP dial, no climb; we advertise our TCP listener, not our UDP addresses.
     /// A contact's raw-UDP dial is refused too. Survives a network that cuts UDP; slower
     /// (head-of-line blocking).
     Tcp,
@@ -57,12 +57,12 @@ pub enum CarrierPolicy {
     /// it degrades, on every hop.
     #[default]
     Auto,
-    /// «QUIC» — every hop of ours over QUIC/UDP; no TCP relay carrier, no door, and a dialer coming
+    /// «QUIC» — every hop of ours over QUIC/UDP; no TCP relay transport, no TCP listener, and a dialer coming
     /// through one is refused. Fastest; dead where UDP is blocked.
     Quic,
 }
 
-impl CarrierPolicy {
+impl TransportPolicy {
     pub fn as_db_value(self) -> &'static str {
         match self {
             Self::Tcp => "tcp",
@@ -79,7 +79,7 @@ impl CarrierPolicy {
             "auto" => Ok(Self::Auto),
             "quic" | "quic_forced" => Ok(Self::Quic),
             other => Err(OmniError::InvalidInput(format!(
-                "unsupported carrier policy '{}'",
+                "unsupported transport policy '{}'",
                 other
             ))),
         }
@@ -89,8 +89,57 @@ impl CarrierPolicy {
 // NB: the connection-quality ladder's privacy axis ("never reveal my IP — relay only" vs
 // "direct allowed") is NOT a separate type here — it is unified into the existing
 // `omni_app::ConnectionPrivacyMode` (Auto / DirectOnly / RelayOnly), the one privacy knob, to
-// avoid two contradictory settings for the same direct-vs-relay choice. `CarrierPolicy` above is
+// avoid two contradictory settings for the same direct-vs-relay choice. `TransportPolicy` above is
 // the orthogonal speed/reliability axis. See docs/decisions/connection-quality-ladder.md §"Settings".
+
+/// The server name sent in the TLS handshake: for the QUIC ClientHello (and the TCP hop's TLS).
+/// This only chooses what name to present: the peer/relay authenticates identity with the in-tunnel
+/// ed25519 challenge and uses an accept-any TLS verifier that ignores this name, so changing it is
+/// safe **unilaterally** — it never breaks connectivity with any peer. It does NOT change the ALPN
+/// (a separate axis that must match on both ends). Surfaced in the GUI as
+/// «Стандартное / Случайное / Своё». See docs/decisions/tls-server-name.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TlsServerName {
+    /// «Стандартное» — the built-in placeholder name.
+    #[default]
+    Standard,
+    /// «Своё» — a fixed user-supplied name (e.g. a real domain the user chooses).
+    Custom(String),
+    /// «Случайное» — a fresh random name per connection.
+    Random,
+}
+
+impl TlsServerName {
+    /// Serialize for the per-profile sidecar (a single line). `Custom` encodes the host inline.
+    pub fn to_db_value(&self) -> String {
+        match self {
+            Self::Standard => "standard".to_string(),
+            Self::Random => "random".to_string(),
+            Self::Custom(host) => format!("custom:{host}"),
+        }
+    }
+
+    pub fn from_db_value(value: &str) -> OmniResult<Self> {
+        let value = value.trim();
+        if let Some(host) = value.strip_prefix("custom:") {
+            let host = host.trim();
+            if host.is_empty() {
+                return Err(OmniError::InvalidInput(
+                    "custom server name must not be empty".to_string(),
+                ));
+            }
+            return Ok(Self::Custom(host.to_string()));
+        }
+        match value {
+            "standard" => Ok(Self::Standard),
+            "random" => Ok(Self::Random),
+            other => Err(OmniError::InvalidInput(format!(
+                "unsupported server name '{}'",
+                other
+            ))),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportSnapshot {
@@ -157,29 +206,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carrier_policy_db_round_trips_all_variants() {
+    fn transport_policy_db_round_trips_all_variants() {
         for p in [
-            CarrierPolicy::Tcp,
-            CarrierPolicy::Auto,
-            CarrierPolicy::Quic,
+            TransportPolicy::Tcp,
+            TransportPolicy::Auto,
+            TransportPolicy::Quic,
         ] {
-            assert_eq!(CarrierPolicy::from_db_value(p.as_db_value()).unwrap(), p);
+            assert_eq!(TransportPolicy::from_db_value(p.as_db_value()).unwrap(), p);
         }
     }
 
     #[test]
     fn db_value_is_trimmed_and_rejects_unknown() {
         assert_eq!(
-            CarrierPolicy::from_db_value("  auto ").unwrap(),
-            CarrierPolicy::Auto
+            TransportPolicy::from_db_value("  auto ").unwrap(),
+            TransportPolicy::Auto
         );
-        assert!(CarrierPolicy::from_db_value("bogus").is_err());
-        assert!(CarrierPolicy::from_db_value("").is_err());
+        assert!(TransportPolicy::from_db_value("bogus").is_err());
+        assert!(TransportPolicy::from_db_value("").is_err());
     }
 
     #[test]
     fn default_carrier_is_reliable_base_then_opportunistic_climb() {
         // Default = come up on the rock-solid TCP base, then climb to the fastest healthy rung.
-        assert_eq!(CarrierPolicy::default(), CarrierPolicy::Auto);
+        assert_eq!(TransportPolicy::default(), TransportPolicy::Auto);
+    }
+
+    #[test]
+    fn tls_server_name_db_round_trips_including_custom_host() {
+        for m in [
+            TlsServerName::Standard,
+            TlsServerName::Random,
+            TlsServerName::Custom("www.example.com".to_string()),
+        ] {
+            assert_eq!(TlsServerName::from_db_value(&m.to_db_value()).unwrap(), m);
+        }
+        assert_eq!(TlsServerName::default(), TlsServerName::Standard);
+        // Custom trims and rejects empty; unknown values rejected.
+        assert_eq!(
+            TlsServerName::from_db_value("custom:  host.tld ").unwrap(),
+            TlsServerName::Custom("host.tld".to_string())
+        );
+        assert!(TlsServerName::from_db_value("custom:").is_err());
+        assert!(TlsServerName::from_db_value("custom:   ").is_err());
+        assert!(TlsServerName::from_db_value("bogus").is_err());
     }
 }

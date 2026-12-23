@@ -5,7 +5,7 @@ param(
     [switch]$Clean,
     [switch]$NoTest,
     [switch]$UseLibWebRtc,
-    [string]$WebRtcSrc = "D:\OmniDeps\webrtc\src",
+    [string]$WebRtcSrc = "",
     [string]$WebRtcOut = ""
 )
 
@@ -32,6 +32,19 @@ if (![string]::IsNullOrWhiteSpace($Generator)) {
 }
 
 if ($UseLibWebRtc) {
+    if ([string]::IsNullOrWhiteSpace($WebRtcSrc)) {
+        # OMNI_WEBRTC_SRC first, then the first usual checkout whose default output is built: a
+        # machine may keep a stale or unbuilt copy on another drive.
+        $candidates = @($env:OMNI_WEBRTC_SRC, "E:\OmniDeps\webrtc\src", "D:\OmniDeps\webrtc\src") |
+            Where-Object { ![string]::IsNullOrWhiteSpace($_) }
+        $WebRtcSrc = $candidates |
+            Where-Object { Test-Path -LiteralPath "$_\out\omni-win-x64-noh264\obj\webrtc.lib" } |  # Join-Path throws on a missing drive
+            Select-Object -First 1
+        if ([string]::IsNullOrWhiteSpace($WebRtcSrc)) {
+            throw "No built WebRTC checkout found (tried: $($candidates -join ', ')); pass -WebRtcSrc or set OMNI_WEBRTC_SRC"
+        }
+    }
+
     if ([string]::IsNullOrWhiteSpace($WebRtcOut)) {
         $WebRtcOut = Join-Path $WebRtcSrc "out\omni-win-x64-noh264"
     }

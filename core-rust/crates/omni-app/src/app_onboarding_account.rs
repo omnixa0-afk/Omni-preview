@@ -254,23 +254,35 @@ impl OmniApp {
             .profile_gate_summary(profile_id)
     }
 
-    pub fn get_current_profile_gate_summary(&self) -> OmniResult<Option<ProfileGateSummary>> {
-        let profile_id = match self
-            .profile_lifecycle_coordinator()
-            .current_profile_id_required()
-        {
-            Ok(value) => value,
-            Err(error) => {
-                if error.code == ProfileLifecycleErrorCode::RuntimeContextUnavailable {
-                    return Ok(None);
-                }
-                if error.code == ProfileLifecycleErrorCode::NoActiveProfile
-                    || error.code == ProfileLifecycleErrorCode::ActiveProfileSwitchRequired
-                {
-                    return Ok(None);
-                }
-                return Err(ProfileLifecycleDomainError::into_omni_error(error));
+    /// The current profile for a question about it; none is an answer, not an error: none chosen,
+    /// or the last one deleted (that answered "profile deleted" and left Android unable to start).
+    /// An active profile that no longer resolves is damage, and stays an error.
+    fn current_profile_id_if_any(&self) -> OmniResult<Option<LocalProfileId>> {
+        match self.profile_lifecycle_coordinator().current_profile_id_required() {
+            Ok(value) => Ok(Some(value)),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ProfileLifecycleErrorCode::RuntimeContextUnavailable
+                        | ProfileLifecycleErrorCode::NoActiveProfile
+                        | ProfileLifecycleErrorCode::ActiveProfileSwitchRequired
+                ) =>
+            {
+                Ok(None)
             }
+            Err(error)
+                if error.code == ProfileLifecycleErrorCode::ProfileDeleted
+                    && self.storage.get_active_profile_id()?.is_none() =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(ProfileLifecycleDomainError::into_omni_error(error)),
+        }
+    }
+
+    pub fn get_current_profile_gate_summary(&self) -> OmniResult<Option<ProfileGateSummary>> {
+        let Some(profile_id) = self.current_profile_id_if_any()? else {
+            return Ok(None);
         };
         self.profile_lifecycle_coordinator()
             .profile_gate_summary(&profile_id)
@@ -287,22 +299,8 @@ impl OmniApp {
     pub fn get_current_profile_lifecycle_summary(
         &self,
     ) -> OmniResult<Option<ProfileLifecycleSummary>> {
-        let profile_id = match self
-            .profile_lifecycle_coordinator()
-            .current_profile_id_required()
-        {
-            Ok(value) => value,
-            Err(error) => {
-                if error.code == ProfileLifecycleErrorCode::RuntimeContextUnavailable {
-                    return Ok(None);
-                }
-                if error.code == ProfileLifecycleErrorCode::NoActiveProfile
-                    || error.code == ProfileLifecycleErrorCode::ActiveProfileSwitchRequired
-                {
-                    return Ok(None);
-                }
-                return Err(ProfileLifecycleDomainError::into_omni_error(error));
-            }
+        let Some(profile_id) = self.current_profile_id_if_any()? else {
+            return Ok(None);
         };
         self.profile_lifecycle_coordinator()
             .profile_lifecycle_summary(&profile_id)
@@ -465,6 +463,31 @@ impl OmniApp {
             .reveal_profile_recovery_phrase_with_password(&profile_id, password.as_ref())
     }
 
+    /// The current profile's password replaced by its phrase (see
+    /// `Storage::reset_local_profile_password_with_phrase`).
+    pub fn reset_current_profile_password_with_phrase(
+        &self,
+        mnemonic: impl AsRef<str>,
+        new_password: Option<&str>,
+    ) -> OmniResult<PasswordProtectionSummary> {
+        let profile_id = self
+            .profile_lifecycle_coordinator()
+            .current_profile_id_required()
+            .map_err(ProfileLifecycleDomainError::into_omni_error)?;
+        self.storage
+            .reset_local_profile_password_with_phrase(&profile_id, mnemonic.as_ref(), new_password)
+    }
+
+    /// The current profile's phrase without a password: see
+    /// `Storage::reveal_profile_recovery_phrase_on_device` (the shell confirms the device owner).
+    pub fn reveal_current_profile_recovery_phrase_on_device(&self) -> OmniResult<RecoveryPhraseV2> {
+        let profile_id = self
+            .profile_lifecycle_coordinator()
+            .current_profile_id_required()
+            .map_err(ProfileLifecycleDomainError::into_omni_error)?;
+        self.storage.reveal_profile_recovery_phrase_on_device(&profile_id)
+    }
+
     pub fn get_local_profile_footprint_summary(
         &self,
         profile_id: &LocalProfileId,
@@ -534,13 +557,6 @@ impl OmniApp {
         self.profile_lifecycle_coordinator()
             .confirm_delete_local_profile(&profile_id, confirmation_token)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
-    }
-
-    pub fn preview_revoke_current_device_and_wipe(
-        &self,
-        profile_id: &LocalProfileId,
-    ) -> OmniResult<Option<DangerousActionPreview>> {
-        self.storage.preview_revoke_current_device_and_wipe(profile_id)
     }
 
     pub fn delete_local_profile(&self, profile_id: &LocalProfileId) -> OmniResult<()> {

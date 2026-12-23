@@ -225,6 +225,11 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
         "durable mesh feed frames of this node"
     ),
     ownership_entry!(
+        "durable_done",
+        DeviceScoped,
+        "durable mesh frames this node has handled and no longer holds"
+    ),
+    ownership_entry!(
         "durable_feed_seq",
         DeviceScoped,
         "durable mesh feed counters of this node"
@@ -300,7 +305,47 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
     ownership_entry!(
         "contact_remote_access",
         ProfileOwned,
-        "standing remote access per contact, both directions (remote-access-for-contacts.md)"
+        "whom we let control this computer, by contact (remote-access-for-contacts.md)"
+    ),
+    ownership_entry!(
+        "remote_access_offers",
+        ProfileOwned,
+        "which devices of contacts let us control them, by device (remote-access-for-contacts.md)"
+    ),
+    ownership_entry!(
+        "exit_grants",
+        ProfileOwned,
+        "which contact devices this device lets out to the internet, by device (friend-exit-proxy.md)"
+    ),
+    ownership_entry!(
+        "exit_offers",
+        ProfileOwned,
+        "what contact devices said about our exit through them, for the UI (friend-exit-proxy.md)"
+    ),
+    ownership_entry!(
+        "exit_local_proxy",
+        ProfileOwned,
+        "the local proxy's port, its system-proxy and couriers flags and «Всё остальное» of its rules, kept across connects (friend-exit-proxy.md)"
+    ),
+    ownership_entry!(
+        "proxy_rules",
+        ProfileOwned,
+        "the ordered rules of this device's local proxy: via the friend, direct or blocked (proxy-rules-on-the-client.md)"
+    ),
+    ownership_entry!(
+        "notification_settings",
+        ProfileOwned,
+        "the profile's general notification settings: what notifies, how, which sounds (notifications.md)"
+    ),
+    ownership_entry!(
+        "notification_chat_settings",
+        ProfileOwned,
+        "a chat's or group's notifications: muted until, its own sound (notifications.md)"
+    ),
+    ownership_entry!(
+        "exit_settings",
+        ProfileOwned,
+        "this device's way out for contacts' proxy sessions (friend-exit-proxy.md)"
     ),
     ownership_entry!(
         "local_account",
@@ -428,11 +473,6 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
         "profile-scoped queue state for local delivery"
     ),
     ownership_entry!(
-        "inbound_dedup",
-        ProfileOwned,
-        "profile-scoped inbound duplicate suppression cache"
-    ),
-    ownership_entry!(
         "delivery_receipts",
         ProfileOwned,
         "profile-scoped delivery receipt cache"
@@ -488,7 +528,6 @@ const PROFILE_OWNED_TABLES: &[&str] = &[
     "group_invitee_welcomes",
     "contact_block_periods",
     "outbound_queue",
-    "inbound_dedup",
     "delivery_receipts",
     "message_security_metadata",
     "call_sessions",
@@ -528,6 +567,14 @@ const PROFILE_OWNED_TABLES: &[&str] = &[
     "group_feed_outbox",
     "group_sent_invites",
     "contact_remote_access",
+    "remote_access_offers",
+    "exit_grants",
+    "exit_settings",
+    "exit_offers",
+    "exit_local_proxy",
+    "proxy_rules",
+    "notification_settings",
+    "notification_chat_settings",
 ];
 
 const ACCOUNT_DEVICE_SCOPED_TABLES: &[&str] = &[
@@ -573,7 +620,6 @@ pub const PROFILE_DELETE_TABLES: &[&str] = &[
     "sessions",
     "replay_windows",
     "outbound_queue",
-    "inbound_dedup",
     "delivery_receipts",
     "message_security_metadata",
     "call_participants",
@@ -620,6 +666,14 @@ pub const PROFILE_DELETE_TABLES: &[&str] = &[
     "group_feed_outbox",
     "group_sent_invites",
     "contact_remote_access",
+    "remote_access_offers",
+    "exit_grants",
+    "exit_settings",
+    "exit_offers",
+    "exit_local_proxy",
+    "proxy_rules",
+    "notification_settings",
+    "notification_chat_settings",
 ];
 
 pub const PROFILE_WIPE_TABLE_ORDER: &[&str] = &[
@@ -665,6 +719,14 @@ pub const PROFILE_WIPE_TABLE_ORDER: &[&str] = &[
     "group_feed_outbox",
     "group_sent_invites",
     "contact_remote_access",
+    "remote_access_offers",
+    "exit_grants",
+    "exit_settings",
+    "exit_offers",
+    "exit_local_proxy",
+    "proxy_rules",
+    "notification_settings",
+    "notification_chat_settings",
     "message_attachments",
     "messages",
     "message_security_metadata",
@@ -676,7 +738,6 @@ pub const PROFILE_WIPE_TABLE_ORDER: &[&str] = &[
     "contact_presence",
     "contacts",
     "outbound_queue",
-    "inbound_dedup",
     "delivery_receipts",
     "sessions",
     "replay_windows",

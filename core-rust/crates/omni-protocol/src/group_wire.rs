@@ -522,6 +522,10 @@ pub struct GroupAttachmentPullV1 {
     /// The member named for these blocks did not come through: send them, name no one (stage 4).
     #[serde(default)]
     pub insist: bool,
+    /// The asker plays the file from this byte: that first, and the stream already serving it this
+    /// transfer ends (docs/decisions/media-messages.md §7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_from_bytes: Option<u64>,
 }
 
 /// Blocks of the largest file the protocol allows (2 TB in 16 MiB blocks).

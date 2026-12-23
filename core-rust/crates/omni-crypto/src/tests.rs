@@ -181,25 +181,26 @@ mod tests {
     fn invite_bootstrap_secret_is_deterministic_and_domain_separated() {
         // First-contact bootstrap: both sides derive the SAME secret from the invite nonce (so they
         // meet on the same blinded bootstrap topic), it's non-trivial, and it is domain-separated
-        // from the durable pair secret — feeding the same 32 bytes through both derivations must yield
+        // from the durable pair secret — feeding the same bytes through both derivations must yield
         // DIFFERENT secrets, so a bootstrap topic can never alias a durable one. See
         // docs/decisions/invite-bootstrap-rendezvous.md.
-        let nonce = [0x5au8; 32];
+        let nonce = [0x5au8; 16];
         let inviter = crate::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
         let importer = crate::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
         assert_eq!(inviter, importer, "both sides derive the identical bootstrap secret");
         assert_ne!(inviter, [0u8; 32], "secret is not the trivial value");
-        assert_ne!(inviter, nonce, "secret is the HKDF output, not the raw nonce");
+        let mut padded = [0u8; 32];
+        padded[..16].copy_from_slice(&nonce);
         assert_ne!(
             crate::derive_rendezvous_bootstrap_secret(&nonce).unwrap(),
-            crate::derive_rendezvous_pair_secret(&nonce).unwrap(),
+            crate::derive_rendezvous_pair_secret(&padded).unwrap(),
             "bootstrap and durable derivations are domain-separated"
         );
     }
 
     /// The knock key is the same on every derivation from one seed (a restarted device still opens
     /// knocks sealed to the key its beacon carried), its public half matches, and it is neither the
-    /// seed nor any invite's reply key from that seed.
+    /// seed nor the invite reply key from that seed.
     #[test]
     fn the_knock_key_is_stable_and_apart_from_invite_reply_keys() {
         let seed = [0x31u8; 32];
@@ -208,7 +209,34 @@ mod tests {
         assert_eq!(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(secret)).to_bytes(), public);
         assert_ne!(secret, seed);
         assert_ne!(crate::derive_knock_key(&[0x32u8; 32]).unwrap().1, public, "another device, another key");
-        assert_ne!(crate::derive_invite_reply_key(&seed, &[0u8; 32]).unwrap().0, secret);
+        assert_ne!(crate::invite_reply_key(&seed).0, secret);
+    }
+
+    /// The invite reply key: an importer computes its public half from the inviter's signing public key
+    /// alone, and a beacon sealed to it with the importer's own key agrees with what the inviter derives
+    /// from its seed. Another identity's key agrees on nothing; bytes that are no Ed25519 point fail.
+    #[test]
+    fn the_invite_reply_key_is_the_x25519_form_of_the_identity_key() {
+        let seed = [0x44u8; 32];
+        let signing_public = crate::Ed25519SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let (secret, public) = crate::invite_reply_key(&seed);
+        assert_eq!(crate::invite_reply_public(&signing_public).unwrap(), public);
+        assert_eq!(crate::invite_reply_key(&seed), (secret, public), "re-derivable, never stored");
+        let importer = crate::StaticSecret::from([0x77u8; 32]);
+        let at_importer = importer.diffie_hellman(&crate::X25519PublicKey::from(public)).to_bytes();
+        let at_inviter = crate::StaticSecret::from(secret)
+            .diffie_hellman(&crate::X25519PublicKey::from(&importer))
+            .to_bytes();
+        assert_eq!(at_importer, at_inviter);
+        let other = crate::invite_reply_key(&[0x45u8; 32]).0;
+        assert_ne!(
+            crate::StaticSecret::from(other).diffie_hellman(&crate::X25519PublicKey::from(&importer)).to_bytes(),
+            at_importer
+        );
+        // y = 2 has no x on the curve: not a point.
+        let mut not_a_point = [0u8; 32];
+        not_a_point[0] = 2;
+        assert!(crate::invite_reply_public(&not_a_point).is_err());
     }
 
     /// The claim a request carries for an invite: it checks out for the request it was made for, and
@@ -216,12 +244,12 @@ mod tests {
     /// another invite, not the bare nonce-derived bootstrap secret, not garbage.
     #[test]
     fn an_invite_claim_holds_only_for_its_own_invite_and_request() {
-        let nonce = [0x5au8; 32];
+        let nonce = [0x5au8; 16];
         let claim = hex::encode(crate::invite_claim(&nonce, "sign-a", "eph-a").unwrap());
         assert!(crate::invite_claim_matches(&nonce, "sign-a", "eph-a", &claim));
         assert!(!crate::invite_claim_matches(&nonce, "sign-b", "eph-a", &claim), "another sender");
         assert!(!crate::invite_claim_matches(&nonce, "sign-a", "eph-b", &claim), "another request of the same sender");
-        assert!(!crate::invite_claim_matches(&[0x5bu8; 32], "sign-a", "eph-a", &claim), "another invite");
+        assert!(!crate::invite_claim_matches(&[0x5bu8; 16], "sign-a", "eph-a", &claim), "another invite");
         let secret = hex::encode(crate::derive_rendezvous_bootstrap_secret(&nonce).unwrap());
         assert!(!crate::invite_claim_matches(&nonce, "sign-a", "eph-a", &secret), "the topic secret is not a claim");
         assert!(!crate::invite_claim_matches(&nonce, "sign-a", "eph-a", "zz"));

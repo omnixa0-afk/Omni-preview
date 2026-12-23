@@ -64,7 +64,7 @@ public sealed partial class DiagnosticsSectionControl : UserControl
         HelpWaitingRows.Children.Clear();
         foreach ((string dialogKey, string title, string text) in waiting)
         {
-            Button open = new() { Content = "Открыть", Tag = "chat:" + dialogKey };
+            Button open = new() { Content = Loc.T("Открыть"), Tag = "chat:" + dialogKey };
             open.Click += OnHelpActionClicked;
             HelpWaitingRows.Children.Add(new Shared.SettingRow { Header = title, Description = text, Control = open });
         }
@@ -98,7 +98,7 @@ public sealed partial class DiagnosticsSectionControl : UserControl
         string tag = (DiagnosticsNavList.SelectedItem as ListViewItem)?.Tag as string ?? "help";
         foreach (FrameworkElement section in new FrameworkElement[]
                  {
-                     DiagnosticsSection_help, DiagnosticsSection_network, DiagnosticsSection_delivery, DiagnosticsSection_security,
+                     DiagnosticsSection_help, DiagnosticsSection_keys, DiagnosticsSection_network, DiagnosticsSection_delivery, DiagnosticsSection_security,
                      DiagnosticsSection_video, DiagnosticsSection_tools,
                  })
         {

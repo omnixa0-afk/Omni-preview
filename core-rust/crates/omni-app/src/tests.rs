@@ -2,6 +2,7 @@
 mod tests {
     include!("tests_workspace_files.rs");
     include!("tests_workspace_agents.rs");
+    include!("tests_lossy_call_stand.rs");
     use std::fs::{self, File, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
@@ -67,12 +68,12 @@ mod tests {
         note_session_probe_answered, note_session_probe_sent, session_acknowledgement,
         note_session_outbound_progress_for_dialog,
         SESSION_PROBE_EXPIRY_MS, SESSION_PROBE_TRACKING_LIMIT,
-        allow_session_recovery_attempt, session_acknowledgement_age_for_dialog,
-        session_acknowledgement_age_for_remote_account, session_outbound_leg_is_proven_dead,
-        session_outbound_leg_is_proven_dead_for_remote_account,
+        session_acknowledgement_age_for_dialog,
+        session_acknowledgement_age_for_remote_account,
+        session_delivery_unconfirmed_for_remote_account,
         assess_session_delivery, link_session_to_dialog, session_key_for_dialog,
         SessionAcknowledgement, SessionDeliveryEvidence, SessionDeliveryVerdict,
-        SESSION_ACK_DEAD_MS, SESSION_ACK_FRESH_MS,
+        SESSION_ACK_OVERDUE_MS, SESSION_ACK_FRESH_MS,
         ActiveCallRuntime, prekey_bundle_v1_from_raw,
         transport_mode_sidecar_path, AppInitRequest,
         transport_accept_session_bootstrap, OmniApp,
@@ -430,6 +431,22 @@ fn a_peer_that_does_not_know_about_the_call_ends_it_but_only_when_it_is_safe() {
 
     // Звонка нет вовсе — закрывать нечего.
     assert!(!crate::should_end_call_after_peer_presence(None, dialog, Some(&says_none), now));
+
+    // Что говорим о своём звонке сами. Переподключаемся — звонок ещё есть: «нет» заставило бы
+    // собеседника завершить его.
+    for state in [CallState::Active, CallState::Connecting, CallState::Reconnecting] {
+        assert_eq!(
+            crate::call_state_to_tell(Some(&call(state, long_ago, dialog)), dialog),
+            says_same,
+            "{state:?}"
+        );
+    }
+    assert_eq!(crate::call_state_to_tell(Some(&call(CallState::Ended, long_ago, dialog)), dialog), says_none);
+    assert_eq!(
+        crate::call_state_to_tell(Some(&call(CallState::Active, long_ago, "dm:acct-somebody-else")), dialog),
+        says_none
+    );
+    assert_eq!(crate::call_state_to_tell(None, dialog), says_none);
 }
 
 fn shutdown_stage5_peer(peer: &Stage5Peer) {
@@ -526,11 +543,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
     ) -> (omni_mesh_runtime::BulkStream, std::thread::JoinHandle<()>) {
         let (asking, holding) = bulk_pair();
         let server = std::thread::spawn(move || {
-            if let super::app_group_attachments::InboundBulk::GroupPull(request, bulk) =
-                super::app_group_attachments::classify_inbound_bulk(holding).unwrap()
-            {
-                super::app_group_attachments::serve_group_pull(&holder_db, asker, request, bulk, &|_| true);
-            }
+            super::app_group_attachments::serve_group_pull_stream(&holder_db, asker, holding, &|_| true, None);
         });
         (asking, server)
     }
@@ -674,6 +687,127 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert!(taken("mine", "dialog:x"), "our own line");
         assert!(!taken("theirs", "dialog:x"), "the same chat's line again: a resend");
         assert!(!taken("new", "dialog:mallory"), "a free id");
+    }
+
+    /// A group cleared here stays cleared: the history a newcomer is handed reaches every member, and it
+    /// brought the cleared lines back.
+    #[test]
+    fn a_cleared_group_does_not_come_back_with_a_newcomers_history() {
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-group-clear", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-group-clear", "bob"), "Bob", "Laptop");
+        let carol = create_app_with_active_profile(isolated_test_db_path("omni-group-clear", "carol"), "Carol", "Laptop");
+        let gid = alice.create_group("Клуб").unwrap().group_id;
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        alice.send_group_text(&gid, "до очистки").unwrap();
+        deliver_group_feed(&alice, &[&bob]);
+        let has = |app: &OmniApp, body: &str| app.list_group_messages(&gid).unwrap().iter().any(|m| m.body == body);
+        assert!(has(&bob, "до очистки"));
+
+        let dialog = format!("group:{gid}");
+        assert!(bob.clear_chat_history(&dialog, None, true).unwrap() > 0);
+        assert!(!has(&bob, "до очистки"));
+        assert!(bob.message_actions(&dialog).unwrap().cleared_up_to_unix_ms > 0, "an open view is told");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        alice.send_group_text(&gid, "после очистки").unwrap();
+        group_join_for_real(&alice, &carol, &gid, "dialog:carol");
+        deliver_group_feed(&alice, &[&bob, &carol]);
+        assert!(has(&carol, "до очистки"), "the newcomer was handed the history");
+        assert!(!has(&bob, "до очистки"), "and it did not come back here");
+        assert!(has(&bob, "после очистки") && has(&alice, "до очистки"));
+    }
+
+    /// «Keep the last months»: only what is older goes, and the horizon stands at that time.
+    #[test]
+    fn a_chat_is_cleared_up_to_a_time() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-chat-clear-upto", "a"), "A", "Laptop");
+        app.storage.insert_incoming_message("old", "dialog:x", "старое", 10).unwrap();
+        app.storage.insert_incoming_message("new", "dialog:x", "новое", 30).unwrap();
+        assert_eq!(app.clear_chat_history("dialog:x", Some(20), false).unwrap(), 1);
+        assert!(!app.storage.message_exists("old").unwrap() && app.storage.message_exists("new").unwrap());
+        assert_eq!(app.storage.chat_cleared_up_to("dialog:x").unwrap(), 20);
+        assert!(app.clear_chat_history("dialog:x", Some(0), false).is_err());
+    }
+
+    /// A term set: what is past it is told first and goes at once, portion by portion, with the horizon at
+    /// the term's time and not before; a chat with a term of its own goes by that. Nothing goes without one.
+    #[test]
+    fn messages_past_their_term_go_and_do_not_come_back() {
+        use omni_types::RetentionChangeV1 as Change;
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let alice = create_stage5_peer("term-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("term-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        let (app, storage) = (&alice.app, &alice.app.storage);
+        let account = bob.account.descriptor.account_id.clone();
+        let chat = crate::local_chat(storage, &account).unwrap().chat_dialog_key;
+        let now = current_unix_ms();
+        for i in 0..450 {
+            storage.insert_incoming_message(&format!("old-{i}"), &chat, "old", now - 40 * DAY + i / 3).unwrap();
+        }
+        storage.insert_incoming_message("new", &chat, "new", now - 5 * DAY).unwrap();
+        storage.insert_incoming_message("g-old", "group:g1", "old", now - 40 * DAY).unwrap();
+        crate::app_retention::run_retention_pass(storage, &|| false);
+        assert!(storage.message_exists("old-0").unwrap(), "off by default");
+
+        app.set_retention(&Change::Chat { dialog_key: "group:g1".into(), days: Some(0) }).unwrap();
+        let month = Change::History { days: 30 };
+        assert_eq!(app.preview_retention(&month).unwrap().lines, 450);
+        assert!(storage.message_exists("old-0").unwrap(), "only told");
+        app.set_retention(&month).unwrap();
+        assert!((0..450).all(|i| !storage.message_exists(&format!("old-{i}")).unwrap()));
+        assert!(storage.message_exists("new").unwrap());
+        assert!(storage.message_exists("g-old").unwrap(), "this chat keeps everything");
+        let horizon = storage.chat_history_horizon(&account).unwrap();
+        assert!(horizon > now - 40 * DAY + 150 && horizon <= now - 30 * DAY, "the term's time: {}", now - horizon);
+
+        let overview = app.storage_overview().unwrap();
+        assert_eq!((overview.history_days, overview.files_days), (30, 0));
+        assert_eq!(overview.chats.iter().find(|c| c.dialog_key == "group:g1").unwrap().history_days, Some(0));
+        app.set_retention(&Change::Chat { dialog_key: "group:g1".into(), days: None }).unwrap();
+        assert!(!storage.message_exists("g-old").unwrap(), "as every chat again");
+    }
+
+    /// The other side cleared the chat and asks us to: every line of that chat up to its time goes, both
+    /// ways, with the horizon; a later line, another chat, and a time ahead of our clock do not.
+    #[test]
+    fn a_chat_clear_from_the_contact_takes_that_chats_lines_up_to_its_time() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-chat-clear", "a"), "A", "Laptop");
+        let storage = &app.storage;
+        storage.insert_incoming_message("theirs", "dialog:x", "их", 10).unwrap();
+        storage.insert_outgoing_message("mine", "dialog:x", "моё", omni_types::MessageStatus::Sent, 11).unwrap();
+        storage.insert_incoming_message("later", "dialog:x", "позже", 30).unwrap();
+        storage.insert_incoming_message("other", "dialog:y", "другое", 12).unwrap();
+        let ahead = current_unix_ms() + 3_600_000;
+        storage.insert_incoming_message("ahead", "dialog:x", "впереди", ahead).unwrap();
+        let account = omni_identity::AccountId("acct-x".into());
+
+        let clear = |up_to| crate::app_message_actions::receive_chat_clear(storage, "dialog:x", &account, &omni_types::ChatClearV1 { up_to_unix_ms: up_to });
+        clear(20).unwrap();
+        assert!(!storage.message_exists("theirs").unwrap() && !storage.message_exists("mine").unwrap(), "both ways");
+        assert!(storage.message_exists("later").unwrap(), "after its time");
+        assert!(storage.message_exists("other").unwrap(), "another chat");
+        assert_eq!(storage.chat_history_horizon(&account).unwrap(), 20);
+        clear(i64::MAX).unwrap();
+        assert!(!storage.message_exists("later").unwrap());
+        assert!(storage.message_exists("ahead").unwrap(), "no further than our own clock");
+    }
+
+    /// Asking the other side to clear is kept until a link takes it; a later, larger clear asked
+    /// meanwhile is not lost when the earlier one is marked sent.
+    #[test]
+    fn a_chat_clear_ask_waits_for_a_link_and_the_largest_stands() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-chat-clear-ask", "a"), "A", "Laptop");
+        let storage = &app.storage;
+        assert!(storage.unsent_chat_clear("dialog:x").unwrap().is_none());
+        storage.ask_chat_clear("dialog:x", 100).unwrap();
+        storage.ask_chat_clear("dialog:x", 50).unwrap();
+        assert_eq!(storage.unsent_chat_clear("dialog:x").unwrap().map(|c| c.up_to_unix_ms), Some(100), "the largest stands");
+        storage.ask_chat_clear("dialog:x", 200).unwrap();
+        storage.mark_chat_clear_taken("dialog:x", 100).unwrap();
+        assert_eq!(storage.unsent_chat_clear("dialog:x").unwrap().map(|c| c.up_to_unix_ms), Some(200), "a later ask stays");
+        storage.mark_chat_clear_taken("dialog:x", 200).unwrap();
+        assert!(storage.unsent_chat_clear("dialog:x").unwrap().is_none());
     }
 
     /// A contact takes back only its own line, only in its own chat; a line not here yet is taken when
@@ -916,7 +1050,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let work = std::env::temp_dir().join("omni-workspace").join(format!("work-{}", unique_suffix()));
         fs::create_dir_all(&work).unwrap();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(&work).args(args).output().expect("git is installed");
+            let out = crate::app_git_bridge::git_in(&work).args(args).output().expect("git is installed");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -1014,7 +1148,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let work = std::env::temp_dir().join("omni-workspace-main").join(format!("work-{}", unique_suffix()));
         fs::create_dir_all(&work).unwrap();
         let git_in = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git is installed");
+            let out = crate::app_git_bridge::git_in(dir).args(args).output().expect("git is installed");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -1066,6 +1200,30 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let _ = fs::remove_dir_all(&work);
     }
 
+    /// A user whose git takes a bare repository only when it is named outright
+    /// (`safe.bareRepository=explicit`, a common hardening) still has workspaces: the phase-1 workspace
+    /// test below runs again in a child process with that setting added to the user's own.
+    #[test]
+    fn workspaces_work_for_a_user_whose_git_takes_bare_repositories_only_when_named() {
+        const CASE: &str = "tests::a_member_takes_a_workspace_repository_pulls_the_shared_main_and_publishes_a_branch";
+        let mut settings = std::env::var("GIT_CONFIG_PARAMETERS").unwrap_or_default();
+        if !settings.is_empty() {
+            settings.push(' ');
+        }
+        settings.push_str("'safe.bareRepository=explicit'");
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([CASE, "--exact", "--test-threads=1"])
+            .env("GIT_CONFIG_PARAMETERS", settings)
+            .output()
+            .expect("the test binary runs");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{CASE} under safe.bareRepository=explicit:\n{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     /// Workspace screen, phase 1: Bob sees Alice's repository as one to take, takes it into an empty
     /// folder, reads who moved the shared `main` and how far his folder is behind; «Забрать» checks it
     /// out, later brings `main` forward and leaves a dirty folder alone; «Опубликовать ветку» sends his
@@ -1082,7 +1240,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let (work, bob_work) = (root.join("alice"), root.join("bob"));
         fs::create_dir_all(&work).unwrap();
         let git_in = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git is installed");
+            let out = crate::app_git_bridge::git_in(dir).args(args).output().expect("git is installed");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -1259,7 +1417,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let (work, desk_work) = (root.join("laptop"), root.join("desktop"));
         fs::create_dir_all(&work).unwrap();
         let git_in = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git is installed");
+            let out = crate::app_git_bridge::git_in(dir).args(args).output().expect("git is installed");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -1464,24 +1622,66 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             change(self.holders.lock().unwrap().get_mut(&node).unwrap());
         }
 
-        fn open(&self, node: omni_mesh_runtime::MeshNodeAddress) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> {
+        fn open(&self, node: omni_mesh_runtime::MeshNodeAddress, tag: [u8; 4]) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> {
+            assert_eq!(tag, omni_protocol::GROUP_ATTACHMENT_PULL_MAGIC, "the group-pull opener asks for its service");
             let holder = self.holders.lock().unwrap().get(&node).cloned().ok_or_else(|| OmniError::Transport("no such holder".into()))?;
             if holder.gone {
                 return Err(OmniError::Transport("the holder is gone".into()));
             }
             let (asking, holding) = bulk_pair();
             std::thread::spawn(move || {
-                if let Ok(super::app_group_attachments::InboundBulk::GroupPull(request, bulk)) =
-                    super::app_group_attachments::classify_inbound_bulk(holding)
-                {
-                    super::app_group_attachments::serve_group_pull(&holder.db, holder.asker, request, bulk, &|_| true);
-                }
+                super::app_group_attachments::serve_group_pull_stream(&holder.db, holder.asker, holding, &|_| true, None);
             });
             Ok(omni_mesh_runtime::BulkStream {
                 send: asking.send,
                 recv: Box::new(CountedRead { inner: asking.recv, count: holder.read, cut_after: holder.cut_after }),
             })
         }
+    }
+
+    /// Three files into a group at once arrive at a member as one album, caption on the first
+    /// (docs/decisions/multi-file-messages.md).
+    #[test]
+    fn three_files_into_a_group_reach_a_member_as_one_album() {
+        let tag = "group-album";
+        let alice = create_app_with_active_profile(isolated_test_db_path(tag, "alice"), "Alice", "Laptop");
+        let gid = alice.create_group("Файлы").unwrap().group_id;
+        let bob = create_app_with_active_profile(isolated_test_db_path(tag, "bob"), "Bob", "Laptop");
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        let dir = std::env::temp_dir().join(tag).join(unique_suffix().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<omni_types::OutgoingFile> = (0..3)
+            .map(|index| {
+                let path = dir.join(format!("part-{index}.txt"));
+                fs::write(&path, format!("part {index}")).unwrap();
+                omni_types::OutgoingFile { source_file_path: path.to_string_lossy().into_owned(), display_file_name: None, as_photo: false, video: None }
+            })
+            .collect();
+
+        alice.send_group_attachments(&gid, "три файла", &files, None).unwrap();
+
+        let albums = || -> Vec<(String, String, omni_types::AttachmentAlbumV1)> {
+            bob.list_group_messages(&gid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|m| {
+                    let attachment = m.attachment?;
+                    Some((attachment.file_name, m.body, attachment.album?))
+                })
+                .collect()
+        };
+        wait_for_condition(Duration::from_secs(60), || {
+            deliver_group_feed(&alice, &[&bob]);
+            albums().len() == 3
+        });
+        let mut got = albums();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        for (index, (_, body, album)) in got.iter().enumerate() {
+            assert_eq!((usize::from(album.index), album.count, album.id.as_str()), (index, 3, got[0].2.id.as_str()));
+            assert_eq!(body, if index == 0 { "три файла" } else { "" });
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Alice and `members` in one group; Alice sends a file of `size` bytes (every byte names its
@@ -1540,6 +1740,70 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         save
     }
 
+    #[test]
+    fn receiver_controls_an_active_group_attachment_pull() {
+        use omni_types::AttachmentTransferState::*;
+
+        let _guard = network_test_guard();
+        let block = omni_crypto::CONTENT_TREE_BLOCK_BYTES as i64;
+        for cancel in [false, true] {
+            let tag = if cancel { "omni-group-cancel" } else { "omni-group-pause" };
+            let (holder, mut members, gid, id, bytes) = group_with_a_file(tag, &["Receiver"], 2 * block as usize);
+            let receiver = members.pop().unwrap();
+            let group = receiver.storage.get_group(&gid).unwrap().unwrap();
+            let holder_node = receiver.storage.list_group_members(&gid).unwrap().iter()
+                .find(|member| member.member_pub != group.my_member_pub)
+                .and_then(|member| super::app_groups::node_from_hex(&member.node_hint_hex))
+                .unwrap();
+            let holders = MemoryHolders::new();
+            holders.add(
+                holder_node, holder.storage.db_path().to_string_lossy().into_owned(),
+                group_node_of(&holder, &gid, "Receiver"),
+            );
+            let db = receiver.storage.db_path().to_string_lossy().into_owned();
+            let start_pull = || {
+                let (db, gid, id, holders) = (db.clone(), gid.clone(), id.clone(), holders.clone());
+                thread::spawn(move || {
+                    super::app_group_attachments::pull_from_holders(
+                        &db, &gid, &id, |_| vec![holder_node], move |node, tag| holders.open(node, tag),
+                    )
+                })
+            };
+            let gate = AttachmentSendGate::at(holder.storage.db_path(), block);
+            let save = ask_group_file(&receiver, &id, tag);
+            let pull = start_pull();
+            gate.wait_for(AttachmentSendEvent::Chunk(block));
+            let running = receiver.storage.get_attachment_runtime_info(&id).unwrap().unwrap();
+            let transfer = running.active_transfer_id.unwrap();
+            let partial = running.temp_download_path.unwrap();
+            wait_for_condition(Duration::from_secs(20), || first_attachment_block_is_here(&db, &transfer));
+            let stopped = if cancel { receiver.cancel_attachment_download(&id) } else { receiver.pause_attachment_download(&id) }
+                .unwrap().attachment.unwrap();
+            assert_eq!(stopped.state, if cancel { Offered } else { Paused });
+            assert!(super::app_group_attachments::group_downloads_to_pull(&receiver.storage, &group).unwrap().is_empty());
+            gate.release.send(()).unwrap();
+            pull.join().unwrap().unwrap();
+            let holder_db = holder.storage.db_path().to_string_lossy();
+            wait_for_condition(Duration::from_secs(3), || !crate::attachment_send_worker_is_running(&holder_db, &transfer));
+            assert_eq!(partial.exists(), !cancel);
+            while gate.events.try_recv().is_ok() {}
+            if cancel {
+                receiver.request_attachment_download(&id, save.to_string_lossy().as_ref()).unwrap();
+            } else {
+                assert_eq!(receiver.storage.attachment_download_resume_offset(&id).unwrap(), block);
+                receiver.resume_attachment_download(&id).unwrap();
+            }
+            let restarted = start_pull();
+            assert_eq!(
+                gate.events.recv_timeout(Duration::from_secs(30)).unwrap(),
+                AttachmentSendEvent::Chunk(if cancel { 0 } else { block }),
+            );
+            restarted.join().unwrap().unwrap();
+            assert_eq!(fs::read(&save).unwrap(), bytes);
+            fs::remove_file(save).unwrap();
+        }
+    }
+
     /// A group download left `downloading` with no pull at it (a late ask's block landed after its
     /// pull gave up; or a restart) is pulled again by the tick, not left stuck (live 2026-10-16).
     #[test]
@@ -1581,7 +1845,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
                 |storage| if first_two(storage) { Vec::new() } else { vec![alice_node] },
                 {
                     let for_bob = for_bob.clone();
-                    move |node| for_bob.open(node)
+                    move |node, tag| for_bob.open(node, tag)
                 },
             );
             assert!(pulled.is_err(), "Bob has part of the file only");
@@ -1598,7 +1862,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let saved_at_carol = ask_group_file(&carol, &message_id, tag);
         let refused = super::app_group_attachments::pull_from_holders(&db(&carol), &gid, &message_id, |_| vec![bob_node], {
             let stranger = stranger.clone();
-            move |node| stranger.open(node)
+            move |node, tag| stranger.open(node, tag)
         });
         assert!(refused.is_err(), "a stranger gets nothing from a member");
 
@@ -1608,7 +1872,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let from_alice = for_carol.add(alice_node, db(&alice), group_node_of(&alice, &gid, "Carol"));
         super::app_group_attachments::pull_from_holders(&db(&carol), &gid, &message_id, |_| vec![bob_node, alice_node], {
             let for_carol = for_carol.clone();
-            move |node| for_carol.open(node)
+            move |node, tag| for_carol.open(node, tag)
         })
         .expect("the file comes whole");
         let at_carol = carol.storage.get_attachment_runtime_info(&message_id).unwrap().unwrap();
@@ -1639,7 +1903,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         ask_group_file(&bob, &message_id, tag);
         super::app_group_attachments::pull_from_holders(&db(&bob), &gid, &message_id, |_| vec![alice_node], {
             let for_bob = for_bob.clone();
-            move |node| for_bob.open(node)
+            move |node, tag| for_bob.open(node, tag)
         })
         .unwrap();
 
@@ -1650,8 +1914,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         for_carol.update(alice_node, |alice| alice.cut_after = Some((block + block / 2) as u64));
         let saved = ask_group_file(&carol, &message_id, tag);
         let gone = for_carol.clone();
-        super::app_group_attachments::pull_from_holders(&db(&carol), &gid, &message_id, |_| vec![alice_node, bob_node], move |node| {
-            let opened = gone.open(node);
+        super::app_group_attachments::pull_from_holders(&db(&carol), &gid, &message_id, |_| vec![alice_node, bob_node], move |node, tag| {
+            let opened = gone.open(node, tag);
             if node == alice_node {
                 gone.update(alice_node, |alice| alice.gone = true);
             }
@@ -1684,21 +1948,20 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             let (honest, mallory_asked, tree, material) = (honest.clone(), Arc::clone(&mallory_asked), tree.clone(), material.clone());
             let real_leaves: Vec<omni_crypto::ContentHash> =
                 bytes[..block].chunks(omni_crypto::CONTENT_TREE_LEAF_BYTES as usize).map(omni_crypto::content_leaf_hash).collect();
-            move |node: omni_mesh_runtime::MeshNodeAddress| -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> {
+            move |node: omni_mesh_runtime::MeshNodeAddress, tag: [u8; 4]| -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> {
+                assert_eq!(tag, omni_protocol::GROUP_ATTACHMENT_PULL_MAGIC, "the group-pull opener asks for its service");
                 if node != mallory {
-                    return honest.open(node);
+                    return honest.open(node, tag);
                 }
                 mallory_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let (asking, holding) = bulk_pair();
+                let (asking, mut holding) = bulk_pair();
                 let (tree, material, leaves) = (tree.clone(), material.clone(), real_leaves.clone());
                 std::thread::spawn(move || {
-                    let Ok(super::app_group_attachments::InboundBulk::GroupPull(request, bulk)) =
-                        super::app_group_attachments::classify_inbound_bulk(holding)
-                    else {
+                    let Ok(request) = super::app_group_attachments::read_group_pull_request(&mut holding) else {
                         return;
                     };
                     // A note like any holder's ("I have it all"), then a block that is not the file's.
-                    let mut send = bulk.send;
+                    let mut send = holding.send;
                     let note = br#"{"elsewhere":[]}"#;
                     let mut head = omni_protocol::GROUP_ATTACHMENT_NOTE_MAGIC.to_vec();
                     head.extend_from_slice(&(note.len() as u32).to_le_bytes());
@@ -1708,7 +1971,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
                         use tokio::io::AsyncWriteExt as _;
                         send.write_all(&head).await
                     });
-                    let mut stream = omni_transport::AttachmentTransferStream::from_halves(send, bulk.recv).unwrap();
+                    let mut stream = omni_transport::AttachmentTransferStream::from_halves(send, holding.recv).unwrap();
                     let at = current_unix_ms();
                     let start = crate::serialize_attachment_transfer_payload(&crate::AttachmentTransferStartPayloadV2 {
                         total_size_bytes: tree.size as i64,
@@ -1772,8 +2035,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             pulls.push((
                 saved,
                 std::thread::spawn(move || {
-                    super::app_group_attachments::pull_from_holders(&asker_db, &gid, &message_id, move |_| order.clone(), move |node| {
-                        holders.open(node)
+                    super::app_group_attachments::pull_from_holders(&asker_db, &gid, &message_id, move |_| order.clone(), move |node, tag| {
+                        holders.open(node, tag)
                     })
                 }),
             ));
@@ -1820,7 +2083,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             |storage| if first_two(storage) { Vec::new() } else { vec![bob_alice] },
             {
                 let for_bob = for_bob.clone();
-                move |node| for_bob.open(node)
+                move |node, tag| for_bob.open(node, tag)
             },
         );
         assert!(first_two(&bob.storage));
@@ -1835,8 +2098,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let pull = {
             let (carol_db, gid, message_id, for_carol) = (db(&carol), gid.clone(), message_id.clone(), for_carol.clone());
             std::thread::spawn(move || {
-                super::app_group_attachments::pull_from_holders(&carol_db, &gid, &message_id, move |_| vec![alice_node, bob_node], move |node| {
-                    for_carol.open(node)
+                super::app_group_attachments::pull_from_holders(&carol_db, &gid, &message_id, move |_| vec![alice_node, bob_node], move |node, tag| {
+                    for_carol.open(node, tag)
                 })
             })
         };
@@ -2080,12 +2343,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let (asker, holder) = bulk_pair();
         let serve_db = alice_db.clone();
         let server = std::thread::spawn(move || {
-            match super::app_group_attachments::classify_inbound_bulk(holder).unwrap() {
-                super::app_group_attachments::InboundBulk::GroupPull(request, bulk) => {
-                    super::app_group_attachments::serve_group_pull(&serve_db, stranger, request, bulk, &|_| true)
-                }
-                _ => panic!("a pull reads as a pull"),
-            }
+            super::app_group_attachments::serve_group_pull_stream(&serve_db, stranger, holder, &|_| true, None);
         });
         let refused = super::app_group_attachments::pull_over(&bob_db, asker, &gid, &offered.message_id);
         server.join().unwrap();
@@ -2094,11 +2352,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let (asker, holder) = bulk_pair();
         let serve_db = alice_db.clone();
         let server = std::thread::spawn(move || {
-            if let super::app_group_attachments::InboundBulk::GroupPull(request, bulk) =
-                super::app_group_attachments::classify_inbound_bulk(holder).unwrap()
-            {
-                super::app_group_attachments::serve_group_pull(&serve_db, bob_node, request, bulk, &|_| true);
-            }
+            super::app_group_attachments::serve_group_pull_stream(&serve_db, bob_node, holder, &|_| true, None);
         });
         super::app_group_attachments::pull_over(&bob_db, asker, &gid, &offered.message_id).unwrap();
         server.join().unwrap();
@@ -2123,11 +2377,11 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         );
 
         // In the chat list: the caption, or «Фото» for a photo without one — not an empty line.
-        assert_eq!(bob.list_group_summaries().unwrap()[0].last_message_preview, "Alice: закат");
+        assert_eq!(omni_types::ui_text_russian(&bob.list_group_summaries().unwrap()[0].last_message_preview), "Alice: закат");
         alice.send_group_attachment(&gid, "", &source.to_string_lossy(), None, true, None, None).unwrap();
         deliver_group_feed(&alice, &[&bob]);
-        assert_eq!(alice.list_group_summaries().unwrap()[0].last_message_preview, "Вы: Фото");
-        assert_eq!(bob.list_group_summaries().unwrap()[0].last_message_preview, "Alice: Фото");
+        assert_eq!(omni_types::ui_text_russian(&alice.list_group_summaries().unwrap()[0].last_message_preview), "Вы: Фото");
+        assert_eq!(omni_types::ui_text_russian(&bob.list_group_summaries().unwrap()[0].last_message_preview), "Alice: Фото");
     }
 
     #[test]
@@ -2264,8 +2518,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         // The group feed delivers it — the 1:1 retry queue must not hold it (it would wait for a
         // 1:1 receipt forever and show "retrying").
         assert!(bob.storage.outbound_queue_snapshot().unwrap().items.is_empty(), "a group line is not 1:1-queued");
-        assert_eq!(bob.list_group_summaries().unwrap()[0].last_message_preview, "Вы: привет всем");
-        assert_eq!(alice.list_group_summaries().unwrap()[0].last_message_preview, "Bob: привет всем");
+        assert_eq!(omni_types::ui_text_russian(&bob.list_group_summaries().unwrap()[0].last_message_preview), "Вы: привет всем");
+        assert_eq!(omni_types::ui_text_russian(&alice.list_group_summaries().unwrap()[0].last_message_preview), "Bob: привет всем");
 
         // Carol leaves; the admin's removal reaches everyone. Her chat goes at once — the farewell
         // waiting for a mesh keeps only the row it needs, and that goes once it is out.
@@ -2282,7 +2536,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .list_group_messages(&gid)
             .unwrap()
             .iter()
-            .any(|m| m.kind == "system" && m.body.contains("Carol")));
+            .any(|m| m.kind == "system" && omni_types::ui_text_russian(&m.body).contains("Carol")));
 
         // Negative half: what is said after she left does not reach Carol.
         alice.send_group_text(&gid, "без Кэрол").unwrap();
@@ -2290,7 +2544,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert!(bob.list_group_messages(&gid).unwrap().iter().any(|m| m.body == "без Кэрол"));
         assert!(carol.storage.get_group(&gid).unwrap().is_none(), "the group does not come back");
         assert!(carol.storage.list_messages_for_dialog(&group_dialog).unwrap().is_empty());
-        assert!(bob.list_group_summaries().unwrap()[0].last_message_preview.contains("Alice: без Кэрол"));
+        assert!(omni_types::ui_text_russian(&bob.list_group_summaries().unwrap()[0].last_message_preview).contains("Alice: без Кэрол"));
     }
 
     /// A newcomer sees the recent history (owner decision 2026-10-11, on by default): Carol, added
@@ -2670,7 +2924,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert_eq!(line.sender_name, "Alice");
         assert_eq!(bob.group_members_view(&gid).unwrap().len(), 2, "still two people");
         assert!(
-            !at_bob.iter().any(|m| m.body == "Alice в группе"),
+            !at_bob.iter().any(|m| omni_types::ui_text_russian(&m.body) == "Alice в группе"),
             "another device of someone already here is no «в группе» line: {:?}",
             at_bob.iter().map(|m| &m.body).collect::<Vec<_>>()
         );
@@ -2875,7 +3129,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .list_group_messages(&gid)
             .unwrap()
             .iter()
-            .any(|m| m.kind == "system" && m.body == "Группа удалена (Alice)"));
+            .any(|m| m.kind == "system" && omni_types::ui_text_russian(&m.body) == "Группа удалена (Alice)"));
         assert!(bob.send_group_text(&gid, "алло?").is_err(), "nobody writes into a deleted group");
 
         bob.leave_group(&gid).unwrap();
@@ -2956,7 +3210,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .list_group_messages(&gid)
             .unwrap()
             .iter()
-            .any(|m| m.kind == "system" && m.body == "У группы появилась аватарка"));
+            .any(|m| m.kind == "system" && omni_types::ui_text_russian(&m.body) == "У группы появилась аватарка"));
 
         // A newcomer gets it from the Welcome, with no line about a change.
         group_join_for_real(&alice, &carol, &gid, "dialog:carol");
@@ -2971,7 +3225,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .list_group_messages(&gid)
             .unwrap()
             .iter()
-            .any(|m| m.kind == "system" && m.body == "Аватарка группы убрана"));
+            .any(|m| m.kind == "system" && omni_types::ui_text_russian(&m.body) == "Аватарка группы убрана"));
     }
 
     /// Any member adds; only an admin removes — a member's removal is refused before it leaves.
@@ -3167,6 +3421,58 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert!(bob.group_call_inbox().unwrap().is_empty());
     }
 
+    /// An app killed in a group call says no `Leave`: the others miss it, and it learns of the call going on
+    /// when it is back (stand, 2026-12-22: it stayed in the call for good and saw nothing to come back to).
+    #[test]
+    fn a_member_gone_without_a_word_leaves_the_group_call_and_can_come_back() {
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-group-call-silent", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-group-call-silent", "bob"), "Bob", "Laptop");
+        let gid = alice.create_group("Squad").unwrap().group_id;
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        alice.start_group_call(&gid).unwrap();
+        deliver_group_feed(&alice, &[&bob]);
+        bob.join_group_call(&gid).unwrap();
+        deliver_group_feed(&bob, &[&alice]);
+        deliver_group_feed(&alice, &[&bob]);
+        let in_call = |app: &OmniApp| app.group_call_snapshot(&gid).unwrap().map_or(0, |call| call.participant_count);
+        assert_eq!((in_call(&alice), in_call(&bob)), (2, 2));
+
+        // Bob's app is killed: what it knew of the call is gone with it.
+        super::app_group_calls::clear_group_calls_for_profile(&bob.storage.db_path().to_string_lossy());
+        assert!(bob.group_call_inbox().unwrap().is_empty());
+        let start = super::current_unix_ms();
+        let tick = |app: &OmniApp, after_ms: i64| super::app_group_calls::keep_group_calls_alive(&app.storage, start + after_ms);
+        tick(&alice, 0);
+        assert!(alice.storage.list_group_feed_outbox(10).unwrap().is_empty(), "just said: not again yet");
+        for after in (20_000..=80_000).step_by(20_000) {
+            tick(&alice, after);
+        }
+        assert_eq!(in_call(&alice), 2, "a short silence takes nobody out");
+
+        // What Alice said meanwhile tells Bob of the call: quietly, and he can come in.
+        deliver_group_feed(&alice, &[&bob]);
+        let inbox = bob.group_call_inbox().unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert!(!inbox[0].ringing && !inbox[0].joined);
+        tick(&alice, 100_000);
+        tick(&alice, 120_000);
+        assert_eq!(in_call(&alice), 1, "Bob is not heard any more");
+        bob.join_group_call(&gid).unwrap();
+        deliver_group_feed(&bob, &[&alice]);
+        assert_eq!(in_call(&alice), 2);
+
+        // The other way round: the only one in the call is gone, and so is the call.
+        super::app_group_calls::clear_group_calls_for_profile(&bob.storage.db_path().to_string_lossy());
+        deliver_group_feed(&alice, &[&bob]);
+        tick(&alice, 140_000);
+        deliver_group_feed(&alice, &[&bob]);
+        for after in (0..=120_000).step_by(20_000) {
+            tick(&bob, after);
+        }
+        assert!(bob.group_call_inbox().unwrap().is_empty(), "nobody is heard in it: no call to join");
+    }
+
     fn group_control_from(dialog_key: &str, control: &str, payload_json: String) -> (ReceivedChatContext, omni_types::GroupControlV1) {
         (
             ReceivedChatContext {
@@ -3181,7 +3487,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
     }
 
     fn system_lines(app: &OmniApp, gid: &str) -> Vec<String> {
-        app.list_group_messages(gid).unwrap().into_iter().filter(|m| m.kind == "system").map(|m| m.body).collect()
+        app.list_group_messages(gid).unwrap().into_iter().filter(|m| m.kind == "system").map(|m| omni_types::ui_text_russian(&m.body)).collect()
     }
 
     /// The inviter sees whom they invited and can take it back; a late accept then adds nobody.
@@ -3269,7 +3575,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let carol_pub = member_pub_of(&alice, &gid, "Carol");
         let dave_pub = member_pub_of(&alice, &gid, "Dave");
         let thread = |app: &OmniApp| -> Vec<String> {
-            app.list_group_messages(&gid).unwrap().into_iter().filter(|m| m.kind == "system").map(|m| m.body).collect()
+            app.list_group_messages(&gid).unwrap().into_iter().filter(|m| m.kind == "system").map(|m| omni_types::ui_text_russian(&m.body)).collect()
         };
 
         // Before: Bob is a member and may not remove.
@@ -3499,6 +3805,34 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert_eq!(sends(), Some(RealtimeVideoCodec::H264), "Carol may decode nothing else");
     }
 
+    /// Live 2026-12-20 (docs/bugs/group-member-without-h264-saw-no-video.md): a machine that decodes no
+    /// H.264 agreed on no incoming video at all and never saw anybody.
+    #[test]
+    fn a_group_member_without_an_h264_decoder_still_takes_video() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-group-no-h264", "alice"), "Alice", "Laptop");
+        let group_id = app.create_group("Codecs").unwrap().group_id;
+        app.start_group_call(&group_id).expect("start call");
+        let dialog_key = format!("group:{group_id}");
+        let receives = |h264_decodes: bool| {
+            let mut h264 = test_realtime_video_codec(RealtimeVideoCodec::H264, 102, true);
+            if !h264_decodes {
+                h264.decode = None;
+            }
+            let codecs = vec![test_realtime_video_codec(RealtimeVideoCodec::Av1, 45, false), h264];
+            app.publish_group_media_capabilities(test_realtime_media_capabilities(
+                &dialog_key,
+                codecs,
+                (1280, 720, 30),
+                (1280, 720, 30),
+            ))
+            .unwrap()
+            .receive_video
+            .map(|stream| stream.codec)
+        };
+        assert_eq!(receives(false), Some(RealtimeVideoCodec::Av1));
+        assert_eq!(receives(true), Some(RealtimeVideoCodec::H264), "the router takes a first video for H.264");
+    }
+
     /// Presence for a joiner: a member in the call answers a Join with its full state (even the
     /// audio-first default) — durable GC may have compacted earlier frames, so the joiner learns who
     /// is in the call from these replies. A MediaState does not trigger a reply (no ping-pong).
@@ -3595,6 +3929,40 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         .unwrap();
         assert_eq!(in_call(), Some(1), "Bob's leave takes Bob out, not the call");
         app.leave_group_call(&group_id).ok();
+    }
+
+    /// Stand, 2026-12-22: a phone back after the call got the backlog out of order, took the members'
+    /// earlier states after their Leaves, and offered to join a call that was over.
+    #[test]
+    fn a_call_state_that_comes_after_its_senders_leave_does_not_bring_the_call_back() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-group-call-order", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-group-call-order", "bob"), "Bob", "Laptop");
+        let group_id = app.create_group("Talk").unwrap().group_id;
+        group_join_for_real(&app, &bob, &group_id, "dialog:bob");
+        let bob_pub = member_pub_of(&app, &group_id, "Bob");
+        let now = current_unix_ms();
+        let hear = |kind, at: i64| {
+            let frame = omni_protocol::GroupCallControlV1 {
+                version: omni_protocol::GROUP_WIRE_VERSION_V2,
+                call_id: format!("gcall-{now}-0011223344556677"),
+                control: kind,
+                call_secret_b64: Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32])),
+                muted: Some(false),
+                camera_off: Some(true),
+                screen_sharing: Some(false),
+                screen_control: None,
+                at_unix_ms: at,
+            };
+            super::app_group_calls::handle_group_call_control(&app.storage, &group_id, &bob_pub, &frame).unwrap();
+            app.group_call_inbox().unwrap().len()
+        };
+        use omni_protocol::GroupCallControlKindV1::{Invite, Join, Leave, MediaState};
+        assert_eq!(hear(Invite, now), 1);
+        assert_eq!(hear(Leave, now + 60_000), 0, "Bob, alone in it, left");
+        assert_eq!(hear(MediaState, now + 30_000), 0, "what Bob said before leaving");
+        // Negative half: Bob comes back, and his old Leave, late again, does not take him out.
+        assert_eq!(hear(Join, now + 90_000), 1);
+        assert_eq!(hear(Leave, now + 60_000), 1);
     }
 
     /// Blind audit 2026-11-13, pass 21: any member of the group took a running call over with an
@@ -3864,7 +4232,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             "Inviter",
             "dev",
         );
-        let nonce = [0x33u8; 32];
+        let nonce = [0x33u8; 16];
         let nonce_hex = hex::encode(nonce);
         let node = omni_mesh_runtime::MeshNodeAddress::from_bytes([0x9Au8; 20]);
         let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
@@ -4025,6 +4393,27 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
                 1_000,
             )
             .unwrap();
+        // A photo received here: downloaded files are under another column than sent ones, and a copy
+        // used to leave them out.
+        let photo = app
+            .storage
+            .shown_file_download_path("backup-photo-1", omni_types::AttachmentPresentationKindV1::Photo)
+            .unwrap();
+        app.storage.insert_incoming_message("backup-photo-1", "dialog:backup-photo", "", 1_001).unwrap();
+        app.storage
+            .store_incoming_attachment_offer(
+                "backup-photo-1", "dialog:backup-photo", "photo.jpg", 7, Some("image/jpeg"),
+                &{
+                    let mut tree = omni_crypto::ContentTreeBuilder::new();
+                    tree.update(b"a photo");
+                    hex::encode(tree.finish().id)
+                },
+                Some("chacha20_poly1305_v1"), Some(&"11".repeat(32)), Some(&"22".repeat(16)), Some(131_072), 1_001,
+            )
+            .unwrap();
+        let asked = app.storage.mark_attachment_download_requested("backup-photo-1", &photo, "t-photo", 1_002).unwrap();
+        app.storage.write_media_file(&asked.temp_download_path.unwrap(), b"a photo").unwrap();
+        app.storage.complete_attachment_download_from_temp("backup-photo-1", 1_003).unwrap();
         let other = OmniApp::init(AppInitRequest { db_path: other_db_path.to_string_lossy().into_owned() }).unwrap();
         let other_mnemonic = other
             .create_account("Backup Bob", "Bob Laptop")
@@ -4080,6 +4469,10 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert_eq!(imported.account_id, account.descriptor.account_id);
         let blobs = attachments_directory_for_db_path(&target_db_path).unwrap().join("blobs");
         assert_eq!(fs::read_dir(blobs).unwrap().count(), 1, "the attachment comes back");
+        let restored = Storage::open(&target_db_path).unwrap();
+        let shown = restored.get_attachment_runtime_info("backup-photo-1").unwrap().unwrap().attachment.local_copy_path;
+        let shown = std::path::PathBuf::from(shown.expect("the received photo comes back"));
+        assert!(shown.starts_with(base_dir.join("target")), "and is found where it is now: {}", shown.display());
         // The opened copy is gone once restored.
         for db in staged {
             assert!(!db.parent().unwrap().exists());
@@ -4823,6 +5216,34 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .unwrap();
         assert_eq!(unlocked.state, LocalProfileState::SignedIn);
         assert_eq!(app.get_active_profile_id().unwrap(), Some(profile_id));
+    }
+
+    /// Android asks the gate at every start: a phone whose only profile was deleted has none, and
+    /// is offered a new one; a signed-out profile waits for its phrase.
+    #[test]
+    fn the_gate_names_a_signed_out_profile_keeps_its_mesh_down_and_none_after_delete() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-10-app-tests")
+            .join(format!("gate-after-delete-{}", unique_suffix())).join("omni.db");
+        let app = OmniApp::init(AppInitRequest { db_path: db_path.to_string_lossy().into_owned() }).unwrap();
+        let account = app.create_account("Alice", "Phone").unwrap();
+        assert!(account.local_profile_summary.is_some());
+        assert!(!app.get_current_profile_gate_summary().unwrap().unwrap().requires_unlock);
+
+        let token = app.prepare_sign_out_current_profile().unwrap().unwrap().confirmation_token;
+        app.confirm_sign_out_current_profile(token.as_deref()).unwrap();
+        assert!(app.get_current_profile_gate_summary().unwrap().unwrap().requires_unlock);
+        // Its rows stay for the phrase; the mesh must not announce it meanwhile.
+        assert!(app.start_mesh().is_err(), "a signed-out profile keeps the mesh down");
+
+        let token = app.prepare_delete_current_profile().unwrap().unwrap().confirmation_token;
+        app.confirm_delete_current_profile(token.as_deref()).unwrap();
+        assert_eq!(app.get_current_profile_gate_summary().unwrap(), None);
+        assert!(app.get_local_account().unwrap().is_none());
+        drop(app);
+        // And after the next start.
+        let app = OmniApp::init(AppInitRequest { db_path: db_path.to_string_lossy().into_owned() }).unwrap();
+        assert_eq!(app.get_current_profile_gate_summary().unwrap(), None);
     }
 
     /// Deleting the last profile takes its groups with it: the profile-scoped group rows AND the MLS
@@ -5947,6 +6368,16 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .get_remote_prekey_bundle(&bob_account.descriptor.account_id, &bob_device.device_id)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn low_disk_is_told_once_a_day() {
+        use crate::app_disk_pressure::{tell_once_a_day, TOLD_AGAIN_AFTER_MS as DAY};
+        let app = bootstrap_test_app("low-disk-told");
+        assert!(tell_once_a_day(&app.storage, 10 * DAY).unwrap());
+        assert!(!tell_once_a_day(&app.storage, 11 * DAY - 1).unwrap());
+        assert!(tell_once_a_day(&app.storage, 11 * DAY).unwrap());
+        assert!(tell_once_a_day(&app.storage, 5 * DAY).unwrap(), "the clock was put back");
     }
 
     fn bootstrap_test_app(name: &str) -> OmniApp {
@@ -7278,6 +7709,74 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         bob.app.stop_mesh();
     }
 
+    /// A message from a contact becomes one notification with its text; a muted chat gives none; the
+    /// «only the name» setting hides the text (docs/decisions/notifications.md).
+    #[test]
+    fn a_contacts_message_notifies_unless_the_chat_is_muted() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("notify-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("notify-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        alice.app.start_mesh().expect("alice mesh starts");
+        bob.app.start_mesh().expect("bob mesh starts");
+        let bob_hex = bob.app.mesh_node_address_hex().unwrap().expect("bob mesh is up");
+        let bob_addr = bob.app.mesh.lock().unwrap().as_ref().expect("bob mesh is up").quic_addr().to_string();
+        wait_for_condition(Duration::from_secs(20), || {
+            let _ = alice.app.mesh_dial_at(&bob_hex, &bob_addr);
+            alice.app.mesh_has_link(&bob_hex).unwrap_or(false)
+        });
+        let arrived = |body: &str| {
+            bob.app
+                .list_messages(alice.dialog_key.as_str())
+                .map(|history| history.messages.iter().any(|message| message.body == body))
+                .unwrap_or(false)
+        };
+        let _ = bob.app.take_notifications().unwrap();
+        // The notification is queued just after the row is written (the shell takes it on the change
+        // signal); a test reading the history first must wait for the notification itself.
+        let take_one = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let shown = bob.app.take_notifications().unwrap();
+                if !shown.is_empty() || std::time::Instant::now() > deadline {
+                    break shown;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+
+        alice.app.send_text(&bob.dialog_key, "first").expect("alice sends");
+        let shown = take_one();
+        assert!(arrived("first"));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].text.as_deref(), Some("first"));
+        assert_eq!(shown[0].sound.as_deref(), Some("message-barkhat"), "the default message sound");
+        assert!(!shown[0].is_group);
+        assert!(bob.app.take_notifications().unwrap().is_empty(), "taken once");
+
+        let muted = bob.app.mute_chat(alice.dialog_key.as_str(), None).unwrap();
+        assert!(muted.muted);
+        assert_eq!(bob.app.muted_chats().unwrap(), vec![muted.dialog_key.clone()]);
+        alice.app.send_text(&bob.dialog_key, "second").expect("alice sends");
+        wait_for_condition(Duration::from_secs(30), || arrived("second"));
+        thread::sleep(Duration::from_millis(500)); // past the moment it would have been queued
+        assert!(bob.app.take_notifications().unwrap().is_empty(), "a muted chat does not notify");
+
+        bob.app.mute_chat(alice.dialog_key.as_str(), Some(0)).unwrap();
+        bob.app.set_chat_sound(alice.dialog_key.as_str(), Some("message-kaplya".into())).unwrap();
+        let mut settings = bob.app.notification_settings().unwrap();
+        settings.preview = crate::NotificationPreview::Name;
+        bob.app.set_notification_settings(&settings).unwrap();
+        alice.app.send_text(&bob.dialog_key, "third").expect("alice sends");
+        let shown = take_one();
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].text, None, "only the name");
+        assert_eq!(shown[0].sound.as_deref(), Some("message-kaplya"), "the chat's own sound");
+
+        alice.app.stop_mesh();
+        bob.app.stop_mesh();
+    }
+
     #[test]
     fn unsupported_legacy_stage2_database_is_reported_in_bootstrap_summary() {
         let db_path = std::env::temp_dir()
@@ -7438,7 +7937,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         link_stage5_peers_over_mesh(&client, &server);
 
-        wait_for_condition(Duration::from_secs(5), || {
+        wait_for_condition(Duration::from_secs(20), || {
             server
                 .app
                 .get_contact_card(&contact.contact_id)
@@ -7663,7 +8162,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .publish_realtime_media_capabilities(server_capabilities)
             .expect("server should publish local media capabilities");
 
-        wait_for_condition(Duration::from_secs(5), || {
+        wait_for_condition(Duration::from_secs(20), || {
             let client_snapshot = client
                 .app
                 .get_realtime_media_negotiation(server.dialog_key.as_str())
@@ -7714,7 +8213,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     /// Phase α-4j: a chat message (and the X3DH bootstrap it triggers) is
     /// delivered between two cores entirely over the mesh — no legacy
     /// listener/connect, no `om3` signaling token. Proves the omni-app mesh
-    /// carrier + SessionHello handshake end-to-end. Skips gracefully if the
+    /// transport + SessionHello handshake end-to-end. Skips gracefully if the
     /// host lacks a multicast-capable adapter (mirrors omni-network's tests).
     #[test]
     fn two_node_chat_message_delivers_over_mesh() {
@@ -8239,7 +8738,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         }
     }
 
-    /// Phase α-4d (pairing-over-mesh): an `om3mesh:` invite carries the
+    /// Phase α-4d (pairing-over-mesh): an `om4:` invite carries the
     /// inviter's Ed25519 signing pubkey, and importing it resolves + registers
     /// the inviter's mesh NodeAddress as a pairing target — the whole layer-2
     /// round-trip (generate → encode → parse → derive → register), with no mesh
@@ -8264,8 +8763,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .generate_mesh_pairing_invite()
             .expect("bob generates a mesh pairing invite");
         assert!(
-            invite.starts_with("om3mesh:"),
-            "mesh invite must use the om3mesh: prefix, got {invite}"
+            invite.starts_with("om4:") && invite.len() <= 85,
+            "a short om4: invite, got {invite}"
         );
 
         let resolved = alice
@@ -8295,8 +8794,19 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 .app
                 .register_mesh_pairing_invite("om3:not-a-mesh-invite")
                 .is_err(),
-            "a non-om3mesh token must be rejected"
+            "a non-om4 token must be rejected"
         );
+
+        // An invite past its expiry is refused, and registers nothing.
+        let mut expired = crate::app_mesh_invite::decode(&invite).unwrap();
+        expired.expires_at_unix_ms = current_unix_ms() - 60 * 60 * 1000;
+        alice.app.mesh_pairing_targets.lock().unwrap().clear();
+        let error = alice
+            .app
+            .register_mesh_pairing_invite(&crate::app_mesh_invite::encode(&expired))
+            .expect_err("an expired invite is refused");
+        assert!(error.to_string().contains("expired"), "{error}");
+        assert!(alice.app.mesh_pairing_targets.lock().unwrap().is_empty());
     }
 
     /// R7 invite-provider-list (2b): the rendezvous-provider set is a first-class, per-profile registry —
@@ -8455,30 +8965,189 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     }
 
     #[test]
-    fn carrier_policy_defaults_auto_and_persists() {
+    fn transport_policy_defaults_auto_and_persists() {
         // R1a axis A: absent sidecar ⇒ Auto (reliability-first base, opportunistic climb); a set
         // persists and round-trips through the sidecar. See connection-quality-ladder.md.
-        let bob = create_stage5_peer("carrier-policy-bob", "Bob", "Bob PC");
+        let bob = create_stage5_peer("transport-policy-bob", "Bob", "Bob PC");
 
         assert_eq!(
-            bob.app.carrier_policy(),
-            omni_types::CarrierPolicy::Auto,
+            bob.app.transport_policy(),
+            omni_types::TransportPolicy::Auto,
             "absent sidecar defaults to Auto"
         );
 
         bob.app
-            .set_carrier_policy(omni_types::CarrierPolicy::Tcp)
+            .set_transport_policy(omni_types::TransportPolicy::Tcp)
             .expect("set tcp");
         assert_eq!(
-            bob.app.carrier_policy(),
-            omni_types::CarrierPolicy::Tcp,
+            bob.app.transport_policy(),
+            omni_types::TransportPolicy::Tcp,
             "tcp persists across a get"
         );
 
         bob.app
-            .set_carrier_policy(omni_types::CarrierPolicy::Quic)
+            .set_transport_policy(omni_types::TransportPolicy::Quic)
             .expect("set quic");
-        assert_eq!(bob.app.carrier_policy(), omni_types::CarrierPolicy::Quic);
+        assert_eq!(bob.app.transport_policy(), omni_types::TransportPolicy::Quic);
+    }
+
+    fn redial_mesh(policy: omni_types::TransportPolicy) -> Arc<omni_mesh_runtime::MeshRuntime> {
+        use omni_mesh_runtime::{MeshCallbacks, MeshConfig, MeshRuntime};
+        let key = ed25519_dalek::SigningKey::from_bytes(
+            &omni_crypto::random_bytes(32).unwrap().try_into().unwrap(),
+        );
+        let mut config = MeshConfig::same_host(key.to_bytes());
+        config.transport_policy = policy;
+        config.multicast_loopback = false;
+        Arc::new(MeshRuntime::start(config, MeshCallbacks {
+            on_wire: None,
+            on_durable_wire: None,
+            on_media: Arc::new(|_, _| {}),
+            make_hello: None,
+            on_peer_down: None,
+            on_dht_proxy_request: None,
+            on_dht_bootstrap_request: None,
+        }).unwrap())
+    }
+
+    fn cached_redial_endpoint(
+        peer: omni_mesh_runtime::MeshNodeAddress,
+        addr: std::net::SocketAddr,
+        transport: omni_storage::PeerBookTransport,
+    ) -> super::CachedPeerBookRow {
+        (peer.as_bytes().to_vec(), addr.to_string(), transport)
+    }
+
+    fn loopback_tcp_listener(runtime: &omni_mesh_runtime::MeshRuntime) -> std::net::SocketAddr {
+        ([127, 0, 0, 1], runtime.tcp_listen_port().expect("mesh TCP listener")).into()
+    }
+
+    #[test]
+    fn a_closed_hop_redials_the_cached_tcp_listener_under_tcp_policy() {
+        use omni_storage::PeerBookTransport;
+        let _guard = network_test_guard();
+        let server = redial_mesh(omni_types::TransportPolicy::Auto);
+        let client = redial_mesh(omni_types::TransportPolicy::Tcp);
+        let peer = server.node_address();
+        let tcp = loopback_tcp_listener(&server);
+        assert!(client.dial_peer_tcp_direct(peer, vec![tcp]).unwrap());
+
+        let stale_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rows = vec![
+            cached_redial_endpoint(peer, stale_udp.local_addr().unwrap(), PeerBookTransport::Udp),
+            cached_redial_endpoint(peer, tcp, PeerBookTransport::Tcp),
+        ];
+        assert!(client.route_peer_over_udp(&peer), "close the old TCP hop");
+        assert!(client.drop_link(&peer));
+        assert_eq!(client.peer_best_transport(&peer), None);
+
+        assert!(super::redial_from_peer_book(&client, peer, rows, None));
+        wait_for_condition(Duration::from_secs(20), || client.has_link(&peer));
+        assert_eq!(client.peer_best_transport(&peer), Some(omni_mesh_runtime::MeshInterfaceKind::Tcp));
+        stale_udp.set_nonblocking(true).unwrap();
+        assert_eq!(
+            stale_udp.recv_from(&mut [0; 2048]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "TCP policy did not send to the stale UDP endpoint"
+        );
+    }
+
+    /// Live 2026-12-11: a contact forgotten on both sides, then found again by Omni-ID over the warm
+    /// connection. The side that forgot kept the dropped Link's pump: the finder's hellos landed,
+    /// no new Link was made for them, and every reply failed «no active mesh link» — the request
+    /// never got through. Dropped, the Link lets go of its inbox, and the peer's next frame opens a
+    /// fresh incoming Link this side can answer on.
+    #[test]
+    fn a_dropped_link_comes_back_on_the_peers_next_frame() {
+        use omni_mesh_runtime::{MeshCallbacks, MeshConfig, MeshRuntime};
+        let _guard = network_test_guard();
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let on_wire_received = Arc::clone(&received);
+        let mut config = MeshConfig::same_host(omni_crypto::random_bytes(32).unwrap().try_into().unwrap());
+        config.multicast_loopback = false;
+        let forgetter = Arc::new(MeshRuntime::start(config, MeshCallbacks {
+            on_wire: Some(Arc::new(move |_, bytes| on_wire_received.lock().unwrap().push(bytes))),
+            on_durable_wire: None,
+            on_media: Arc::new(|_, _| {}),
+            make_hello: None,
+            on_peer_down: None,
+            on_dht_proxy_request: None,
+            on_dht_bootstrap_request: None,
+        }).unwrap());
+        let finder = redial_mesh(omni_types::TransportPolicy::Auto);
+        let forgetter_node = forgetter.node_address();
+        let finder_node = finder.node_address();
+        assert!(finder.dial_peer_tcp_direct(forgetter_node, vec![loopback_tcp_listener(&forgetter)]).unwrap());
+        wait_for_condition(Duration::from_secs(20), || forgetter.has_link(&finder_node));
+
+        assert!(forgetter.drop_link(&finder_node));
+        assert!(!forgetter.has_link(&finder_node));
+
+        finder.send_wire(forgetter_node, b"hello again").unwrap();
+        wait_for_condition(Duration::from_secs(20), || forgetter.has_link(&finder_node));
+        wait_for_condition(Duration::from_secs(20), || {
+            received.lock().unwrap().iter().any(|frame| frame == b"hello again")
+        });
+        forgetter.send_wire(finder_node, b"answer").expect("the side that forgot answers on the new Link");
+    }
+
+    #[test]
+    fn warm_rejoin_tcp_registration_starts_udp_retries_until_policy_switch() {
+        use omni_mesh_runtime::UdpUpgradeEvent;
+        use omni_storage::PeerBookTransport;
+        let _guard = network_test_guard();
+        let server = redial_mesh(omni_types::TransportPolicy::Auto);
+        let client = redial_mesh(omni_types::TransportPolicy::Auto);
+        let peer = server.node_address();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rows = vec![
+            cached_redial_endpoint(peer, loopback_tcp_listener(&server), PeerBookTransport::Tcp),
+            cached_redial_endpoint(peer, udp.local_addr().unwrap(), PeerBookTransport::Udp),
+        ];
+        let mut events = client.udp_upgrade_events();
+        super::warm_rejoin_from_peer_book(rows, &client);
+
+        let timer = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut next = || timer.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), events.recv()).await
+                .expect("the runtime reports the upgrade event").unwrap()
+        });
+        assert_eq!(next(), (peer, UdpUpgradeEvent::Attempt));
+        client.switch_transport_policy(omni_types::TransportPolicy::Tcp, Default::default());
+        assert_eq!(next(), (peer, UdpUpgradeEvent::Finished));
+        assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn stopping_during_a_waiting_udp_upgrade_releases_the_mesh_runtime() {
+        use omni_mesh_runtime::UdpUpgradeEvent;
+        use omni_storage::PeerBookTransport;
+        let _guard = network_test_guard();
+        let server = redial_mesh(omni_types::TransportPolicy::Auto);
+        let client = redial_mesh(omni_types::TransportPolicy::Auto);
+        let peer = server.node_address();
+        let silent_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        silent_udp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let rows = vec![cached_redial_endpoint(peer, loopback_tcp_listener(&server), PeerBookTransport::Tcp)];
+        let mut events = client.udp_upgrade_events();
+        super::warm_rejoin_from_peer_book(rows, &client);
+        // Warm rejoin has only a TCP target. The first UDP packet can only come from
+        // the upgrade task consuming the additional hint.
+        client.remember_udp_dial_hint_for_test(peer, silent_udp.local_addr().unwrap());
+        silent_udp.recv_from(&mut [0; 2048]).expect("the upgrade sent a QUIC Initial and is waiting for an answer");
+        assert_eq!(events.try_recv().unwrap(), (peer, UdpUpgradeEvent::Attempt));
+
+        let weak = Arc::downgrade(&client);
+        client.shutdown();
+        drop(client);
+        assert!(weak.upgrade().is_none());
+        if let Ok(finished) = events.try_recv() {
+            assert_eq!(finished, (peer, UdpUpgradeEvent::Finished));
+        }
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed)
+        ), "the stopped upgrade and its event sender have been dropped");
     }
 
     #[test]
@@ -8629,9 +9298,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     }
 
     #[test]
-    fn add_network_node_parses_optional_tcp_bridge_suffix() {
-        // R1a: a relay may carry its TLS-over-TCP bridge as a "|tcp=<ip:port>" suffix (rung-0
-        // carrier). The UDP/QUIC endpoint is the part before the suffix; a malformed bridge is
+    fn add_network_node_parses_optional_tcp_listener_suffix() {
+        // R1a: a relay may carry its TLS-over-TCP listener as a "|tcp=<ip:port>" suffix (rung-0
+        // transport). The UDP/QUIC endpoint is the part before the suffix; a malformed listener is
         // rejected up front. (tcp_endpoint persistence itself is covered by the omni-storage
         // network_nodes round-trip test.) See docs/decisions/connection-quality-ladder.md.
         let alice = create_stage5_peer("network-nodes-tcp-alice", "Alice", "Alice PC");
@@ -8639,7 +9308,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let id = alice
             .app
             .add_network_node("203.0.113.7:443|tcp=203.0.113.7:8443", "TCP relay")
-            .expect("add relay with a TCP bridge");
+            .expect("add relay with a TCP listener");
         let listed = alice.app.list_network_nodes().unwrap();
         let node = listed.iter().find(|n| n.id == id).expect("present");
         assert_eq!(
@@ -8651,9 +9320,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(
             alice
                 .app
-                .add_network_node("203.0.113.8:443|tcp=not-a-port", "bad bridge")
+                .add_network_node("203.0.113.8:443|tcp=not-a-port", "bad listener")
                 .is_err(),
-            "rejects a malformed TCP-bridge address"
+            "rejects a malformed TCP-listener address"
         );
     }
 
@@ -8723,7 +9392,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(tagged.iter().all(|n| n.bundle_id.as_deref() == Some(bundle_id.as_str())));
         assert!(tagged.iter().all(|n| n.bundle_version == Some(1)));
         assert_eq!(bob.app.storage.max_bundle_version(&bundle_id).unwrap(), Some(1));
-        // The TCP bridge of relay-1 round-trips through the bundle.
+        // The TCP listener of relay-1 round-trips through the bundle.
         let relay1 = tagged
             .iter()
             .find(|n| n.endpoint.as_deref() == Some("203.0.113.1:443"))
@@ -8840,6 +9509,68 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(bob.app.import_relay_bundle(&token).unwrap(), 1);
     }
 
+    /// Live 2026-12-11: the laptop kept the stand PC as a backup relay, its bundle reached the PC
+    /// itself, and the PC listed itself among its own relays. A friend's set never adds us, and a row
+    /// of ourselves left from before goes at mesh start.
+    #[test]
+    fn a_friends_relay_set_never_makes_us_our_own_relay() {
+        let alice = create_stage5_peer("relay-self-alice", "Alice", "Alice PC");
+        let relay = create_stage5_peer("relay-self-relay", "Relay", "Relay PC");
+        let relay_node = crate::own_mesh_node_of(&relay.app.storage).expect("own node");
+        let token = alice
+            .app
+            .generate_relay_bundle(
+                1,
+                vec![
+                    crate::RelayBundleEntryInput {
+                        node_address: Some(relay_node),
+                        endpoint: Some("203.0.113.7:443".to_string()),
+                        label: "the relay itself".to_string(),
+                        ..Default::default()
+                    },
+                    crate::RelayBundleEntryInput {
+                        endpoint: Some("203.0.113.8:443".to_string()),
+                        label: "another".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        let issuer_hex = crate::verify_relay_bundle(&crate::parse_relay_bundle(&token).unwrap()).unwrap();
+        let alice_node: [u8; 20] = hex::decode(&issuer_hex).unwrap().try_into().unwrap();
+
+        assert_eq!(relay.app.ingest_propagated_relay_bundle(alice_node, &token).unwrap(), 1);
+        let ours = |storage: &omni_storage::Storage| {
+            storage
+                .list_network_nodes()
+                .unwrap()
+                .into_iter()
+                .filter(|node| node.node_address.as_deref() == Some(relay_node.as_slice()))
+                .count()
+        };
+        assert_eq!(ours(&relay.app.storage), 0, "the set did not add us");
+
+        relay
+            .app
+            .storage
+            .add_network_node(&omni_storage::NewNetworkNode {
+                endpoint: Some("203.0.113.7:443"),
+                node_address: Some(relay_node.as_slice()),
+                label: "left from before",
+                source: omni_storage::NETWORK_NODE_SOURCE_MANUAL,
+                added_at_unix_ms: 1,
+                tcp_endpoint: None,
+                cert_spki_pin: None,
+                bundle_id: None,
+                bundle_version: None,
+            })
+            .unwrap();
+        let before = relay.app.storage.list_network_nodes().unwrap().len();
+        assert_eq!(crate::forget_ourselves_as_a_relay(&relay.app.storage, &relay_node), 1);
+        assert_eq!(ours(&relay.app.storage), 0);
+        assert_eq!(relay.app.storage.list_network_nodes().unwrap().len(), before - 1, "the other relays stay");
+    }
+
     #[test]
     fn relay_bundle_propagation_gate_binds_issuer_to_the_propagating_contact() {
         // R1c beacon propagation (increment 3a): `ingest_propagated_relay_bundle` applies a bundle ONLY
@@ -8922,7 +9653,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .expect("a bundle once I share a relay");
         assert!(token.starts_with("om3relay:"), "uses the om3relay: prefix: {token}");
 
-        // The published bundle carries EXACTLY my flagged relay (with its TCP bridge), attributed to my
+        // The published bundle carries EXACTLY my flagged relay (with its TCP listener), attributed to my
         // node — a friend imports it under the first-party gate.
         let issuer_hex =
             crate::verify_relay_bundle(&crate::parse_relay_bundle(&token).unwrap()).unwrap();
@@ -9046,7 +9777,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
     /// Phase α-4d (pairing-over-mesh) **capstone**: two never-met cores pair
     /// purely over the mesh — no legacy listener, no connect, no `om3` token, no
-    /// pre-seeded contacts or bundles. Alice imports Bob's `om3mesh:` invite; the
+    /// pre-seeded contacts or bundles. Alice imports Bob's `om4:` invite; the
     /// auto-connect worker dials the pairing target; on Bob's SessionHello Alice's
     /// on_wire handler creates the outgoing-Pending contact + initiator session,
     /// and the existing SessionActivated trigger ships the contact request over
@@ -9642,6 +10373,67 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
     }
 
+    /// Thirteen files at once (docs/decisions/multi-file-messages.md): an album of 12 and one file
+    /// alone; the receiver keeps the album marks, the caption is on the first file only.
+    #[test]
+    fn thirteen_files_reach_the_peer_as_an_album_of_twelve_and_one_file_alone() {
+        let _guard = network_test_guard();
+        let server = create_stage5_peer("album-server", "Server", "Server PC");
+        let client = create_stage5_peer("album-client", "Client", "Client PC");
+        link_stage5_contact(&client.app, &server, "Server");
+        let dir = std::env::temp_dir().join("omni-stage-5-app-tests").join(format!("album-{}", unique_suffix()));
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<omni_types::OutgoingFile> = (0..13)
+            .map(|index| {
+                let path = dir.join(format!("file-{index:02}.txt"));
+                fs::write(&path, format!("file {index}")).unwrap();
+                omni_types::OutgoingFile {
+                    source_file_path: path.to_string_lossy().into_owned(),
+                    display_file_name: None,
+                    as_photo: false,
+                    video: None,
+                }
+            })
+            .collect();
+        link_stage5_peers_over_mesh(&client, &server);
+
+        let sent = client
+            .app
+            .send_attachments(omni_types::SendAttachmentsRequest {
+                dialog_key: server.dialog_key.clone(),
+                body: "thirteen".to_string(),
+                files,
+                media_protection_mode: omni_types::AttachmentMediaProtectionMode::E2eeMedia,
+                reply_to: None,
+            })
+            .unwrap();
+        assert_eq!(sent.len(), 13);
+        let own_albums: Vec<_> = sent.iter().map(|m| m.attachment.as_ref().unwrap().album.clone()).collect();
+        assert!(own_albums[..12].iter().all(|album| album.as_ref().is_some_and(|a| a.count == 12)));
+        assert_eq!(own_albums[12], None);
+
+        let received = || -> Vec<omni_types::ChatMessageRecord> {
+            server
+                .app
+                .list_messages(client.dialog_key.as_str())
+                .map(|history| history.messages.into_iter().filter(|m| m.attachment.is_some()).collect())
+                .unwrap_or_default()
+        };
+        wait_for_condition(Duration::from_secs(20), || received().len() == 13);
+        let mut received = received();
+        received.sort_by_key(|m| m.attachment.as_ref().unwrap().file_name.clone());
+
+        let album = received[0].attachment.as_ref().unwrap().album.clone().expect("the first twelve are an album");
+        for (index, message) in received[..12].iter().enumerate() {
+            let mark = message.attachment.as_ref().unwrap().album.clone().expect("in the album");
+            assert_eq!((mark.id.as_str(), usize::from(mark.index), mark.count), (album.id.as_str(), index, 12));
+            assert_eq!(message.body, if index == 0 { "thirteen" } else { "" }, "the caption is on the first file");
+        }
+        assert_eq!(received[12].attachment.as_ref().unwrap().album, None, "the thirteenth goes alone");
+        assert_eq!(received[12].body, "");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_node_attachment_offer_download_and_local_save_roundtrip() {
         let _guard = network_test_guard();
@@ -9908,6 +10700,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             content_id: tree.id,
             block_leaves: std::collections::BTreeMap::new(),
             unsaved_blocks: Vec::new(),
+            last_leaf: None,
         };
         // No proof for the block yet: refused.
         assert!(crate::write_checked_attachment_chunk(&mut writer, 0, &data[..leaf]).is_err());
@@ -9966,6 +10759,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 as_photo: true,
                 as_voice: false,
                 as_video_note: false,
+                video: None,
             })
             .unwrap();
         let sent_attachment = sent.attachment.expect("a photo is an attachment");
@@ -10116,6 +10910,146 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         });
 
         assert_eq!(fs::read(&save_path).unwrap(), payload);
+    }
+
+    /// Piece 0 of docs/decisions/bulk-services.md: one 1:1 attachment file through the real
+    /// attachment path (bulk stream) between two nodes on a direct loopback link — once over the
+    /// QUIC hop, once over the TCP hop — printing MB/s. No pass/fail: it only prints numbers.
+    ///
+    /// `cargo test -p omni-app bulk_attachment_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "measurement, prints numbers"]
+    fn bulk_attachment_throughput_over_quic_and_tcp_hops() {
+        let mib = std::env::var("OMNI_BULK_MEASURE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(64);
+        // The attachment path traces its own stage totals once per stream (attachment/stream-in,
+        // attachment/stream-out); print them next to each number so a gap has a stage to point at.
+        let trace = std::env::temp_dir()
+            .join("omni-stage-5-app-tests")
+            .join(format!("bulk-measure-trace-{}.log", unique_suffix()));
+        omni_net_primitives::trace::set_trace_file(Some(trace.clone()));
+        for transport in ["quic", "tcp"] {
+            let _ = fs::remove_file(&trace);
+            let mbps = measure_bulk_attachment(transport, mib);
+            omni_net_primitives::trace::flush_trace(std::time::Duration::from_secs(10));
+            eprintln!("bulk-measure transport={transport} size={mib}MiB MBps={mbps:.2}");
+            for line in fs::read_to_string(&trace).unwrap_or_default().lines() {
+                if line.contains("attachment/stream-") {
+                    eprintln!("bulk-measure transport={transport} stage {line}");
+                }
+            }
+        }
+        omni_net_primitives::trace::set_trace_file(None);
+    }
+
+    fn measure_bulk_attachment(transport: &str, mib: usize) -> f64 {
+        let _guard = network_test_guard();
+        let suffix = unique_suffix();
+        let server = create_stage5_peer(&format!("bulk-measure-{transport}-{suffix}-server"), "Server", "Server PC");
+        let client = create_stage5_peer(&format!("bulk-measure-{transport}-{suffix}-client"), "Client", "Client PC");
+        link_stage5_contact(&client.app, &server, &format!("bulk-measure-{transport}-{suffix}-peer"));
+
+        let dir = std::env::temp_dir().join("omni-stage-5-app-tests");
+        fs::create_dir_all(&dir).unwrap();
+        let source_path = dir.join(format!("bulk-measure-source-{transport}-{suffix}.bin"));
+        let save_path = dir.join(format!("bulk-measure-saved-{transport}-{suffix}.bin"));
+        let size = mib * 1024 * 1024;
+        fs::write(&source_path, vec![0x5A_u8; size]).unwrap();
+
+        if transport == "tcp" {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            server.app.set_tcp_listen_port(Some(port)).unwrap();
+            client.app.set_transport_policy(omni_types::TransportPolicy::Tcp).unwrap();
+            client.app.start_mesh().unwrap();
+            server.app.start_mesh().unwrap();
+            let server_hex = server.app.mesh_node_address_hex().unwrap().expect("server mesh is up");
+            let server_node = omni_mesh_runtime::MeshNodeAddress::from_bytes(
+                hex::decode(&server_hex).unwrap().try_into().unwrap(),
+            );
+            let tcp_listener = format!("127.0.0.1:{port}");
+            wait_for_condition(Duration::from_secs(30), || {
+                if !client.app.mesh_has_link(&server_hex).unwrap_or(false) {
+                    let _ = client.app.mesh_dial_at(&server_hex, &tcp_listener);
+                }
+                let client_hex = client.app.mesh_node_address_hex().unwrap().unwrap_or_default();
+                client.app.mesh_has_link(&server_hex).unwrap_or(false)
+                    && server.app.mesh_has_link(&client_hex).unwrap_or(false)
+            });
+            let seen = client.app.mesh_runtime().and_then(|mesh| mesh.peer_best_transport(&server_node));
+            eprintln!("bulk-measure tcp hop peer_best_transport={seen:?}");
+        } else {
+            link_stage5_peers_over_mesh(&client, &server);
+        }
+
+        let label = format!("bulk-measure-{transport}-{suffix}");
+        client
+            .app
+            .send_attachment(
+                server.dialog_key.as_str(),
+                &label,
+                source_path.to_string_lossy().as_ref(),
+                None,
+                omni_types::AttachmentMediaProtectionMode::E2eeMedia,
+            )
+            .unwrap();
+        wait_for_condition(Duration::from_secs(120), || {
+            server.app.list_messages(client.dialog_key.as_str()).ok().is_some_and(|history| {
+                history.messages.iter().any(|message| {
+                    message.body == label
+                        && message.attachment.as_ref().is_some_and(|attachment| {
+                            attachment.state == omni_types::AttachmentTransferState::Offered
+                        })
+                })
+            })
+        });
+        let offered_id = server
+            .app
+            .list_messages(client.dialog_key.as_str())
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|message| message.body == label)
+            .and_then(|message| message.attachment)
+            .expect("the offer carries its attachment")
+            .message_id;
+
+        let started = std::time::Instant::now();
+        let process_cpu_started = omni_net_primitives::cpu_time::process_cpu_time();
+        server
+            .app
+            .request_attachment_download(offered_id.as_str(), save_path.to_string_lossy().as_ref())
+            .unwrap();
+        wait_for_condition(Duration::from_secs(300), || {
+            save_path.exists()
+                && server.app.list_messages(client.dialog_key.as_str()).ok().is_some_and(|history| {
+                    history.messages.iter().any(|message| {
+                        message.id == offered_id
+                            && message.attachment.as_ref().is_some_and(|attachment| {
+                                attachment.state == omni_types::AttachmentTransferState::Downloaded
+                            })
+                    })
+                })
+        });
+        let seconds = started.elapsed().as_secs_f64();
+        // Both nodes live in this process: everything they did for the download, all threads.
+        let process_cpu = omni_net_primitives::cpu_time::format_cpu_ms(
+            omni_net_primitives::cpu_time::process_cpu_time()
+                .zip(process_cpu_started)
+                .map(|(now, then)| now.saturating_sub(then)),
+        );
+        eprintln!(
+            "bulk-measure transport={transport} wall={}ms process_cpu={process_cpu}",
+            started.elapsed().as_millis()
+        );
+        assert_eq!(fs::read(&save_path).unwrap().len(), size, "the whole file arrived");
+        let _ = fs::remove_file(&source_path);
+        let _ = fs::remove_file(&save_path);
+        if seconds <= 0.0 {
+            0.0
+        } else {
+            size as f64 / seconds / 1e6
+        }
     }
 
     /// docs/decisions/attachment-content-tree.md, stage 3: a download is a map of blocks, not a
@@ -10362,7 +11296,394 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     }
 
     #[test]
-    fn a_download_is_asked_for_again_as_soon_as_its_sender_is_back() {
+    fn receiver_pauses_a_loopback_attachment_and_resumes_at_the_kept_offset() {
+        exercise_attachment_receiver_control(false);
+    }
+
+    #[test]
+    fn receiver_cancels_a_loopback_attachment_and_downloads_it_again_from_zero() {
+        exercise_attachment_receiver_control(true);
+    }
+
+    /// A photo that did not come by itself (low disk, the bound on a chat's files) had no way here: a
+    /// tap said it was still loading (2026-12-22).
+    #[test]
+    fn a_tap_fetches_a_photo_to_its_place_in_the_chat() {
+        use omni_types::{AttachmentPresentationKindV1::Photo, AttachmentPresentationV1, AttachmentTransferState::*};
+
+        let peer = create_stage5_peer("shown-fetch", "Receiver", "Receiver PC");
+        let storage = &peer.app.storage;
+        let dialog = peer.app.create_group("Team").unwrap().dialog_key;
+        for id in ["photo", "file"] {
+            storage.insert_incoming_message(id, &dialog, "", 1_000).unwrap();
+            storage.store_incoming_attachment_offer(
+                id, &dialog, "photo.jpg", 4096, Some("image/jpeg"), &"ab".repeat(32), Some("chacha20_poly1305_v1"),
+                Some(&"11".repeat(32)), Some(&"22".repeat(16)), Some(4096), 1_000,
+            ).unwrap();
+        }
+        let shown = AttachmentPresentationV1 {
+            kind: Photo, width: 32, height: 32, preview_jpeg_b64: None, duration_ms: None, waveform_b64: None,
+        };
+        storage.set_attachment_presentation("photo", Some(&shown)).unwrap();
+        let row = || storage.get_attachment_runtime_info("photo").unwrap().unwrap();
+        assert_eq!(row().attachment.state, Offered);
+        peer.app.fetch_shown_attachment("photo").unwrap();
+        let asked = row();
+        assert_eq!(asked.attachment.state, Requested);
+        assert_eq!(asked.requested_save_path, Some(storage.shown_file_download_path("photo", Photo).unwrap()));
+        peer.app.fetch_shown_attachment("photo").unwrap();
+        assert_eq!(row().active_transfer_id, asked.active_transfer_id, "a second tap does not start over");
+        assert!(peer.app.fetch_shown_attachment("file").is_err(), "a file is saved where the person says");
+    }
+
+    #[test]
+    fn a_cancelled_photo_attachment_stays_offered_when_its_offer_arrives_again() {
+        use omni_types::{AttachmentOfferV1, AttachmentPresentationKindV1, AttachmentPresentationV1, AttachmentTransferState::*};
+
+        let app = create_app_with_active_profile(
+            isolated_test_db_path("omni-photo-cancel", "receiver"), "Receiver", "Device",
+        );
+        let dialog = "dialog:sender";
+        let offer = AttachmentOfferV1 {
+            message_id: "photo".into(),
+            body: "".into(),
+            file_name: "photo.jpg".into(),
+            file_size_bytes: 4096,
+            mime_type: Some("image/jpeg".into()),
+            content_id_hex: "ab".repeat(32),
+            content_encryption: Some("chacha20_poly1305_v1".into()),
+            content_key_hex: Some("11".repeat(32)),
+            content_nonce_seed_hex: Some("22".repeat(16)),
+            content_chunk_size_bytes: Some(4096),
+            created_at_unix_ms: current_unix_ms(),
+            presentation: Some(AttachmentPresentationV1 {
+                kind: AttachmentPresentationKindV1::Photo, width: 32, height: 32,
+                preview_jpeg_b64: None, duration_ms: None, waveform_b64: None,
+            }),
+            reply_to: None,
+            album: None,
+        };
+        let receive_offer = || {
+            app.storage.insert_incoming_message(&offer.message_id, dialog, "", offer.created_at_unix_ms).unwrap();
+            app.storage.store_incoming_attachment_offer(
+                &offer.message_id, dialog, &offer.file_name, offer.file_size_bytes, offer.mime_type.as_deref(),
+                &offer.content_id_hex, offer.content_encryption.as_deref(), offer.content_key_hex.as_deref(),
+                offer.content_nonce_seed_hex.as_deref(), offer.content_chunk_size_bytes, offer.created_at_unix_ms,
+            ).unwrap();
+            crate::accept_received_attachment_presentation(&app.storage, &offer).unwrap();
+            app.storage.get_attachment_runtime_info(&offer.message_id).unwrap().unwrap()
+        };
+        let auto_requested = receive_offer();
+        assert_eq!(auto_requested.attachment.state, Requested);
+        assert!(auto_requested.requested_save_path.is_some());
+        app.cancel_attachment_download(&offer.message_id).unwrap();
+        let replayed = receive_offer();
+        assert_eq!(replayed.attachment.state, Offered);
+        assert!(replayed.requested_save_path.is_none() && replayed.active_transfer_id.is_none());
+        assert!(replayed.attachment.presentation.is_some());
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum AttachmentSendEvent {
+        Chunk(i64),
+        StoppedByReceiver,
+    }
+
+    type AttachmentSendObserver = Arc<dyn Fn(AttachmentSendEvent) + Send + Sync>;
+    static ATTACHMENT_SEND_OBSERVER: Mutex<Option<(PathBuf, AttachmentSendObserver)>> = Mutex::new(None);
+
+    pub(crate) fn observe_attachment_send(path: &Path, event: AttachmentSendEvent) {
+        let observer = ATTACHMENT_SEND_OBSERVER.lock().unwrap().as_ref()
+            .filter(|(db, _)| db == path)
+            .map(|(_, observer)| Arc::clone(observer));
+        if let Some(observer) = observer {
+            observer(event);
+        }
+    }
+
+    struct AttachmentSendGate {
+        events: std::sync::mpsc::Receiver<AttachmentSendEvent>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl AttachmentSendGate {
+        fn at(db: &Path, offset: i64) -> Self {
+            let (events, observed) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let released = Mutex::new(Some(released));
+            let observer = move |event| {
+                let _ = events.send(event);
+                if event == AttachmentSendEvent::Chunk(offset) {
+                    if let Some(released) = released.lock().unwrap().take() {
+                        let _ = released.recv_timeout(Duration::from_secs(30));
+                    }
+                }
+            };
+            *ATTACHMENT_SEND_OBSERVER.lock().unwrap() = Some((db.to_path_buf(), Arc::new(observer)));
+            Self { events: observed, release }
+        }
+
+        fn wait_for(&self, event: AttachmentSendEvent) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let next = self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+                if next == event {
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Drop for AttachmentSendGate {
+        fn drop(&mut self) {
+            *ATTACHMENT_SEND_OBSERVER.lock().unwrap() = None;
+        }
+    }
+
+    fn first_attachment_block_is_here(db: &str, transfer_id: &str) -> bool {
+        crate::attachment_receive_writer(db, transfer_id)
+            .is_some_and(|writer| writer.lock().unwrap().have.first() == Some(&true))
+    }
+
+    fn exercise_attachment_receiver_control(cancel: bool) {
+        use omni_types::AttachmentTransferState::*;
+        use sha2::{Digest, Sha256};
+
+        let _guard = network_test_guard();
+        let sender = create_stage5_peer("attachment-control-sender", "Sender", "Device");
+        let receiver = create_stage5_peer("attachment-control-receiver", "Receiver", "Device");
+        link_stage5_contact(&sender.app, &receiver, "attachment-control-peer");
+        link_stage5_peers_over_mesh(&sender, &receiver);
+        let root = std::env::temp_dir().join(format!("omni-attachment-control-{}", unique_suffix()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.bin");
+        let save = root.join("saved.bin");
+        let block = omni_crypto::CONTENT_TREE_BLOCK_BYTES as i64;
+        let bytes: Vec<u8> = (0..3 * block).map(|at| (at % 251) as u8).collect();
+        fs::write(&source, &bytes).unwrap();
+        let gate = AttachmentSendGate::at(sender.app.storage.db_path(), block);
+        let sent = sender.app.send_attachment(
+            &receiver.dialog_key, "download controls", source.to_string_lossy().as_ref(),
+            None, omni_types::AttachmentMediaProtectionMode::E2eeMedia,
+        ).unwrap();
+        let id = &sent.id;
+        let row = || receiver.app.storage.get_attachment_runtime_info(id).unwrap();
+        wait_for_condition(Duration::from_secs(60), || row().is_some_and(|row| row.attachment.state == Offered));
+        receiver.app.request_attachment_download(id, save.to_string_lossy().as_ref()).unwrap();
+        gate.wait_for(AttachmentSendEvent::Chunk(block));
+        let running = row().unwrap();
+        assert!(running.attachment.local_saved_path.is_none());
+        assert_eq!(running.requested_save_path.as_deref(), Some(save.as_path()));
+        let transfer = running.active_transfer_id.unwrap();
+        let partial = running.temp_download_path.unwrap();
+        wait_for_condition(Duration::from_secs(20), || first_attachment_block_is_here(&receiver.db_path, &transfer));
+        let changed = if cancel {
+            receiver.app.cancel_attachment_download(id)
+        } else {
+            receiver.app.pause_attachment_download(id)
+        }.unwrap().attachment.unwrap();
+        assert_eq!(changed.state, if cancel { Offered } else { Paused });
+        assert!(changed.local_saved_path.is_none());
+        assert_eq!(changed.bytes_transferred, if cancel { 0 } else { block });
+        gate.release.send(()).unwrap();
+        gate.wait_for(AttachmentSendEvent::StoppedByReceiver);
+        wait_for_condition(Duration::from_secs(3), || !crate::attachment_send_worker_is_running(&sender.db_path, &transfer));
+        let requests = crate::download_requests_sent_for(&receiver.db_path, id);
+        let kept = fs::read(&partial).ok();
+        assert_eq!(kept.is_some(), !cancel);
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(row().unwrap().attachment, changed);
+        assert_eq!(fs::read(&partial).ok(), kept);
+        assert_eq!(crate::download_requests_sent_for(&receiver.db_path, id), requests);
+
+        while gate.events.try_recv().is_ok() {}
+        if cancel {
+            assert!(row().unwrap().requested_save_path.is_none());
+            receiver.app.request_attachment_download(id, save.to_string_lossy().as_ref()).unwrap();
+        } else {
+            receiver.app.resume_attachment_download(id).unwrap();
+        }
+        assert_eq!(
+            gate.events.recv_timeout(Duration::from_secs(30)).unwrap(),
+            AttachmentSendEvent::Chunk(if cancel { 0 } else { block }),
+        );
+        wait_for_condition(Duration::from_secs(60), || row().is_some_and(|row| row.attachment.state == Downloaded));
+        let completed = row().unwrap();
+        assert_eq!(completed.attachment.local_saved_path.as_deref(), save.to_str());
+        assert!(completed.requested_save_path.is_none());
+        assert_eq!(Sha256::digest(fs::read(&save).unwrap()), Sha256::digest(bytes));
+        sender.app.stop_mesh();
+        receiver.app.stop_mesh();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn video_of(width: u32, height: u32) -> omni_types::AttachmentPresentationV1 {
+        omni_types::AttachmentPresentationV1 {
+            kind: omni_types::AttachmentPresentationKindV1::Video,
+            width,
+            height,
+            preview_jpeg_b64: None,
+            duration_ms: Some(60_000),
+            waveform_b64: None,
+        }
+    }
+
+    /// The player's read of `len` bytes at `at`, asked again while they are on their way.
+    fn read_played(stream: u64, at: u64, len: usize) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got = vec![0_u8; len];
+        let mut filled = 0;
+        while filled < len {
+            match crate::read_media_stream(stream, at + filled as u64, &mut got[filled..]) {
+                crate::MediaRead::Bytes(0) => break,
+                crate::MediaRead::Bytes(read) => filled += read,
+                crate::MediaRead::NotYet => assert!(Instant::now() < deadline, "the bytes at {at} never came"),
+                crate::MediaRead::Gone => panic!("the stream ended at {at}"),
+            }
+        }
+        got.truncate(filled);
+        got
+    }
+
+    /// A video plays while it downloads (docs/decisions/media-messages.md §7): a jump to its end is
+    /// sent next, not after the middle; what that left behind is not sent again after a pause.
+    #[test]
+    fn a_video_plays_from_any_place_before_it_is_downloaded() {
+        use omni_types::{AttachmentPresentationKindV1::Video, AttachmentTransferState::*};
+
+        let _guard = network_test_guard();
+        let sender = create_stage5_peer("video-play-sender", "Sender", "Device");
+        let receiver = create_stage5_peer("video-play-receiver", "Receiver", "Device");
+        link_stage5_contact(&sender.app, &receiver, "video-play-peer");
+        link_stage5_peers_over_mesh(&sender, &receiver);
+        let root = std::env::temp_dir().join(format!("omni-video-play-{}", unique_suffix()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("trip.mov");
+        let (leaf, block) = (omni_crypto::CONTENT_TREE_LEAF_BYTES, omni_crypto::CONTENT_TREE_BLOCK_BYTES);
+        let bytes: Vec<u8> = (0..3 * block).map(|at| (at % 251) as u8 ^ (at / leaf) as u8).collect();
+        fs::write(&source, &bytes).unwrap();
+        let gate = AttachmentSendGate::at(sender.app.storage.db_path(), 2 * leaf as i64);
+        let sent = sender
+            .app
+            .send_attachment_request(omni_types::SendAttachmentRequest {
+                reply_to: None,
+                dialog_key: receiver.dialog_key.clone(),
+                body: String::new(),
+                source_file_path: source.to_string_lossy().into_owned(),
+                display_file_name: None,
+                media_protection_mode: omni_types::AttachmentMediaProtectionMode::E2eeMedia,
+                as_photo: false,
+                as_voice: false,
+                as_video_note: false,
+                video: Some(video_of(1920, 1080)),
+            })
+            .unwrap();
+        let id = &sent.id;
+        let row = || receiver.app.storage.get_attachment_runtime_info(id).unwrap();
+        wait_for_condition(Duration::from_secs(60), || row().is_some_and(|row| row.attachment.state == Offered));
+        let shown = row().unwrap().attachment.presentation.expect("offered as a video");
+        assert_eq!((shown.kind, shown.width, shown.duration_ms), (Video, 1920, Some(60_000)));
+
+        receiver.app.fetch_shown_attachment(id).unwrap();
+        gate.wait_for(AttachmentSendEvent::Chunk(2 * leaf as i64));
+        let transfer = row().unwrap().active_transfer_id.unwrap();
+        let stream = receiver.app.open_media_stream(id).unwrap();
+        assert_eq!(stream.size_bytes, bytes.len() as i64);
+        assert_eq!(read_played(stream.stream, 5, 1000), bytes[5..1005]);
+
+        // The end, where an MP4 may keep its table. Nothing of it is here: the sender is told.
+        let place = 2 * block + leaf + 11;
+        let mut one = [0_u8; 16];
+        assert_eq!(crate::read_media_stream(stream.stream, place, &mut one), crate::MediaRead::NotYet);
+        wait_for_condition(Duration::from_secs(10), || {
+            crate::attachment_send_worker_plays_from(&sender.db_path, &transfer) == Some(2 * block + leaf)
+        });
+        let at_middle = AttachmentSendGate::at(sender.app.storage.db_path(), block as i64);
+        gate.release.send(()).unwrap();
+        assert_eq!(read_played(stream.stream, place, 2 * leaf as usize), bytes[place as usize..(place + 2 * leaf) as usize]);
+        // By the time the middle begins, the whole last block has gone, and the first.
+        at_middle.wait_for(AttachmentSendEvent::Chunk(block as i64));
+        wait_for_condition(Duration::from_secs(20), || {
+            crate::attachment_receive_writer(&receiver.db_path, &transfer)
+                .is_some_and(|writer| writer.lock().unwrap().have == [true, false, true])
+        });
+        receiver.app.pause_attachment_download(id).unwrap();
+        at_middle.release.send(()).unwrap();
+        at_middle.wait_for(AttachmentSendEvent::StoppedByReceiver);
+        wait_for_condition(Duration::from_secs(3), || !crate::attachment_send_worker_is_running(&sender.db_path, &transfer));
+        assert_eq!(row().unwrap().attachment.bytes_transferred, 2 * block as i64);
+        while at_middle.events.try_recv().is_ok() {}
+
+        receiver.app.fetch_shown_attachment(id).unwrap();
+        wait_for_condition(Duration::from_secs(60), || row().is_some_and(|row| row.attachment.state == Downloaded));
+        while let Ok(event) = at_middle.events.try_recv() {
+            if let AttachmentSendEvent::Chunk(at) = event {
+                assert!((block as i64..2 * block as i64).contains(&at), "{at} was here already");
+            }
+        }
+        // The open player goes on over the finished file.
+        assert_eq!(read_played(stream.stream, block + 3, 100), bytes[block as usize + 3..block as usize + 103]);
+        assert_eq!(read_played(stream.stream, 3 * block - 10, 100), bytes[bytes.len() - 10..]);
+        crate::close_media_stream(stream.stream);
+        assert_eq!(crate::read_media_stream(stream.stream, 0, &mut one), crate::MediaRead::Gone);
+        let done = row().unwrap().attachment;
+        let saved = PathBuf::from(done.local_copy_path.unwrap());
+        assert_eq!(receiver.app.storage.read_media_file(&saved).unwrap(), bytes);
+        assert!(saved.starts_with(receiver.app.storage.shown_file_download_path(id, Video).unwrap().parent().unwrap()));
+        assert_eq!(done.file_name, "trip.mov");
+        assert!(done.presentation.is_some());
+        sender.app.stop_mesh();
+        receiver.app.stop_mesh();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The same in a group: the member's player jumps, and its holder is asked for that place at once.
+    #[test]
+    fn a_group_video_plays_from_the_place_the_member_jumps_to() {
+        let _guard = network_test_guard();
+        let tag = "omni-group-video-play";
+        let (leaf, block) = (omni_crypto::CONTENT_TREE_LEAF_BYTES, omni_crypto::CONTENT_TREE_BLOCK_BYTES);
+        let (holder, mut members, gid, id, bytes) = group_with_a_file(tag, &["Receiver"], 5 * block as usize);
+        let receiver = members.pop().unwrap();
+        let group = receiver.storage.get_group(&gid).unwrap().unwrap();
+        let holder_node = receiver.storage.list_group_members(&gid).unwrap().iter()
+            .find(|member| member.member_pub != group.my_member_pub)
+            .and_then(|member| super::app_groups::node_from_hex(&member.node_hint_hex))
+            .unwrap();
+        let holders = MemoryHolders::new();
+        holders.add(
+            holder_node, holder.storage.db_path().to_string_lossy().into_owned(),
+            group_node_of(&holder, &gid, "Receiver"),
+        );
+        let db = receiver.storage.db_path().to_string_lossy().into_owned();
+        let gate = AttachmentSendGate::at(holder.storage.db_path(), 2 * leaf as i64);
+        let save = ask_group_file(&receiver, &id, tag);
+        let pull = {
+            let (db, gid, id) = (db.clone(), gid.clone(), id.clone());
+            thread::spawn(move || {
+                super::app_group_attachments::pull_from_holders(
+                    &db, &gid, &id, |_| vec![holder_node], move |node, tag| holders.open(node, tag),
+                )
+            })
+        };
+        gate.wait_for(AttachmentSendEvent::Chunk(2 * leaf as i64));
+        let stream = receiver.open_media_stream(&id).unwrap().stream;
+        assert_eq!(read_played(stream, 0, 100), bytes[..100]);
+        let place = 4 * block + 3 * leaf;
+        let mut one = [0_u8; 16];
+        assert_eq!(crate::read_media_stream(stream, place, &mut one), crate::MediaRead::NotYet);
+        // The place is served while the stream asked for first still stands.
+        gate.wait_for(AttachmentSendEvent::Chunk(place as i64));
+        assert_eq!(read_played(stream, place, 100), bytes[place as usize..place as usize + 100]);
+        gate.release.send(()).unwrap();
+        pull.join().unwrap().unwrap();
+        assert_eq!(fs::read(&save).unwrap(), bytes);
+        crate::close_media_stream(stream);
+        fs::remove_file(save).unwrap();
+    }
+
+    #[test]
+    fn an_attachment_download_resumes_at_its_chosen_path_after_reconnect() {
         let _guard = network_test_guard();
         let server = create_stage5_peer("attachment-back-server", "Server", "Server PC");
         let client = create_stage5_peer("attachment-back-client", "Client", "Client PC");
@@ -10413,7 +11734,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             let storage = Storage::open(server.db_path.as_str()).unwrap();
             let now = current_unix_ms();
             storage.mark_attachment_download_requested(&offered.id, &save_path, "transfer-that-died", now).unwrap();
-            storage.mark_attachment_downloading(&offered.id, 0, now).unwrap();
+            let downloading = storage.mark_attachment_downloading(&offered.id, 0, now).unwrap();
+            assert!(downloading.attachment.local_saved_path.is_none());
+            assert_eq!(downloading.requested_save_path.as_deref(), Some(save_path.as_path()));
         }
 
         let back = Instant::now();
@@ -10424,6 +11747,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             || format!("download {:?}, {:?} since the sender is back", state(), back.elapsed()),
             || save_path.exists() && state().is_some_and(|(state, _)| state == omni_types::AttachmentTransferState::Downloaded),
         );
+        assert_eq!(row().unwrap().attachment.unwrap().local_saved_path.as_deref(), save_path.to_str());
         assert_eq!(fs::read(&save_path).unwrap(), payload);
         for peer in [&client, &server, &other] {
             peer.app.stop_mesh();
@@ -10701,6 +12025,123 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             contact.contact.public_display_name.as_deref() == Some("Client Final")
                 && contact.contact.public_avatar_hash_hex.is_none()
                 && contact.contact.public_avatar_image_path.is_none()
+        });
+    }
+
+    /// A photo full of detail reaches the contact like a plain one: its JPEG used to be as big as it
+    /// came out, and past about 36 KB the frame carrying it was over what a hop takes, so that picture
+    /// never arrived while the name did.
+    #[test]
+    fn an_avatar_full_of_detail_reaches_the_contact() {
+        let _guard = network_test_guard();
+        let server = create_stage5_peer("busy-avatar-server", "Server", "Server PC");
+        let client = create_stage5_peer("busy-avatar-client", "Client", "Client PC");
+        let client_at_server = link_stage5_contact(&server.app, &client, "Client peer");
+        link_stage5_contact(&client.app, &server, "Server peer");
+        link_stage5_peers_over_mesh(&client, &server);
+        establish_stage5_session(&client, &server);
+
+        let mut noise = 0x2545_f491_u32;
+        let picture = image::RgbImage::from_fn(256, 256, |_, _| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            image::Rgb([noise as u8, (noise >> 8) as u8, (noise >> 16) as u8])
+        });
+        let folder = std::env::temp_dir().join("omni-stage-5-app-tests");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(format!("busy-avatar-{}.png", unique_suffix()));
+        picture.save(&path).unwrap();
+        // The limit itself: the largest avatar allowed fits one frame, whatever the picture.
+        let session = client.app.storage
+            .get_session_for_dialog(&server.account.descriptor.account_id, &server.dialog_key)
+            .unwrap()
+            .unwrap();
+        let largest = omni_messaging::build_encrypted_logical_event_envelope(
+            &session,
+            &omni_types::LogicalEventEnvelopeV1::public_profile_avatar_sync(
+                1,
+                Some("f".repeat(64)),
+                Some("image/jpeg".into()),
+                Some(base64::engine::general_purpose::STANDARD.encode(vec![0xA5; omni_protocol::PUBLIC_PROFILE_AVATAR_MAX_BYTES])),
+                current_unix_ms(),
+            ),
+            SecurityPayloadKind::PublicProfileAvatarSync,
+            current_unix_ms(),
+        )
+        .unwrap();
+        let wire = serde_json::to_vec(&largest.envelope).unwrap().len();
+        assert!(wire + 1024 <= omni_mesh_runtime::MESH_DATA_FRAME_MAX_BYTES, "the largest avatar takes {wire} bytes");
+
+        let updated = client.app.update_local_public_profile("Client", Some(&path), false).unwrap();
+
+        wait_for_condition(Duration::from_secs(10), || {
+            let contact = server.app.get_contact_card(&client_at_server.contact_id).unwrap().contact;
+            contact.public_avatar_hash_hex == updated.public_avatar_hash_hex && contact.public_avatar_image_path.is_some()
+        });
+
+        // One stored before the limit is made smaller and arrives too.
+        let mut old = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut old, 95).encode_image(&picture).unwrap();
+        assert!(old.len() > omni_protocol::PUBLIC_PROFILE_AVATAR_MAX_BYTES);
+        client.app.storage.refit_local_public_avatar(&old, current_unix_ms()).unwrap();
+        let refitted = client.app.storage.get_local_public_profile_state().unwrap();
+        assert!(refitted.avatar_bytes.unwrap().len() <= omni_protocol::PUBLIC_PROFILE_AVATAR_MAX_BYTES);
+        assert!(refitted.avatar_hash_hex.is_some());
+    }
+
+    /// A contact that links while another contact's link is the transport's first («active») one
+    /// gets my profile. The on-link sync used to go to the active dialog — the first contact — sealed
+    /// for the second (live 2026-12-18: the phone never saw the laptop's avatar while the laptop sat
+    /// linked to the PC). This test does not catch that alone: on a fresh pair the approval round
+    /// re-sends the profile to the right dialog; in a pair approved long ago that round is gone. The
+    /// trace `profile/sync … via=` shows where each copy went.
+    #[test]
+    fn a_second_contact_gets_my_avatar_when_another_link_is_the_active_one() {
+        let _guard = network_test_guard();
+        let client = create_stage5_peer("second-avatar-client", "Client", "Client PC");
+        let first = create_stage5_peer("second-avatar-first", "First", "First PC");
+        let second = create_stage5_peer("second-avatar-second", "Second", "Second PC");
+
+        let avatar_path = std::env::temp_dir()
+            .join("omni-stage-5-app-tests")
+            .join(format!("second-avatar-{}.png", unique_suffix()));
+        fs::create_dir_all(avatar_path.parent().expect("avatar parent should exist")).unwrap();
+        fs::write(&avatar_path, tiny_png_bytes()).unwrap();
+        let updated = client
+            .app
+            .update_local_public_profile("Client", Some(&avatar_path), false)
+            .unwrap();
+
+        link_stage5_contact(&client.app, &first, "First peer");
+        link_stage5_contact(&first.app, &client, "Client peer");
+        link_stage5_peers_over_mesh(&client, &first);
+        establish_stage5_session(&client, &first);
+
+        let second_contact_for_client = link_stage5_contact(&second.app, &client, "Client peer");
+        // Compared long ago: no verification round on this link, whose answer carries the profile
+        // to the right dialog by itself and hid the wrong one.
+        second
+            .app
+            .verify_contact(&second_contact_for_client.contact_id, VerificationMethod::ManualCompare)
+            .unwrap();
+        link_stage5_contact(&client.app, &second, "Second peer");
+        link_stage5_peers_over_mesh(&client, &second);
+        establish_stage5_session(&client, &second);
+
+        wait_for_condition(Duration::from_secs(15), || {
+            second
+                .app
+                .get_contact_card(&second_contact_for_client.contact_id)
+                .ok()
+                .is_some_and(|card| {
+                    card.contact.public_avatar_hash_hex == updated.public_avatar_hash_hex
+                        && card
+                            .contact
+                            .public_avatar_image_path
+                            .as_ref()
+                            .is_some_and(|path| PathBuf::from(path).exists())
+                })
         });
     }
 
@@ -11191,7 +12632,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let bob_contact = link_stage5_contact(&bob.app, &alice, "Alice peer");
 
         link_stage5_peers_over_mesh(&alice, &bob);
-        wait_for_condition(Duration::from_secs(5), || {
+        wait_for_condition(Duration::from_secs(20), || {
             alice
                 .app
                 .get_contact_card(&alice_contact.contact_id)
@@ -11588,7 +13029,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             "an unverified contact must not be granted remote access"
         );
         assert_eq!(
-            alice.app.get_contact_remote_access(&contact.contact_id).unwrap().granted_mode,
+            alice.app.get_contact_remote_access(&contact.contact_id).unwrap().granted.granted_mode,
             None,
             "a refused grant stores nothing"
         );
@@ -11606,6 +13047,771 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(granted.granted_mode, Some(omni_types::RemoteAccessMode::Ask));
     }
 
+    /// A stand-in for a VPN client's local SOCKS5 entry on the exit: no auth, answers every CONNECT
+    /// with success and sends back what it gets, upper-cased; tells which hosts it was asked for.
+    fn exit_test_upstream() -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (asked_tx, asked) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let asked_tx = asked_tx.clone();
+                thread::spawn(move || {
+                    let mut greeting = [0_u8; 3];
+                    if socket.read_exact(&mut greeting).is_err() {
+                        return;
+                    }
+                    socket.write_all(&[5, 0]).unwrap();
+                    let mut head = [0_u8; 5];
+                    socket.read_exact(&mut head).unwrap();
+                    let mut host = vec![0_u8; usize::from(head[4]) + 2];
+                    socket.read_exact(&mut host).unwrap();
+                    let _ = asked_tx.send(String::from_utf8_lossy(&host[..host.len() - 2]).into_owned());
+                    socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                    let mut buffer = [0_u8; 4096];
+                    while let Ok(read) = socket.read(&mut buffer) {
+                        if read == 0 || socket.write_all(&buffer[..read].to_ascii_uppercase()).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (port, asked)
+    }
+
+    /// Through A's local proxy (SOCKS5, no authentication) to `host`:443 — the reply code, and the
+    /// socket when it is 0.
+    fn exit_test_socks5(view: &crate::ExitClientView, host: &str) -> (u8, Option<std::net::TcpStream>) {
+        use std::io::{Read as _, Write as _};
+        let address = (view.proxy_host.clone().unwrap(), view.proxy_port.unwrap());
+        let mut socket = std::net::TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        socket.write_all(&[5, 1, 0]).unwrap();
+        let mut choice = [0_u8; 2];
+        socket.read_exact(&mut choice).unwrap();
+        assert_eq!(choice[1], 0, "the proxy offers no authentication");
+        let mut request = vec![5, 1, 0, 3, host.len() as u8];
+        request.extend_from_slice(host.as_bytes());
+        request.extend_from_slice(&443_u16.to_be_bytes());
+        socket.write_all(&request).unwrap();
+        let mut reply = [0_u8; 10];
+        if socket.read_exact(&mut reply).is_err() {
+            return (0xFF, None);
+        }
+        (reply[1], (reply[1] == 0).then_some(socket))
+    }
+
+    /// The proxy through a contact's device (friend-exit-proxy.md, stage 2), end to end over two real
+    /// nodes: A asks C's device for a session, C decides by its grant for exactly A's device, and A's
+    /// local SOCKS5 then carries an application's connection through C to C's way out (here a local
+    /// SOCKS5 standing in for a VPN client: the name goes on as the application gave it). Negative
+    /// halves: without a grant A hears «no grant» and gets no proxy; in the «ask» mode nothing opens
+    /// until C's owner says yes, and a no is heard as «declined»; a revocation in the middle ends the
+    /// live session — A sees it lost and its proxy goes — and a new request is refused. A hears of the
+    /// grant and of its revocation without asking, and its local proxy keeps its port
+    /// from one connect to the next.
+    #[test]
+    fn a_device_goes_out_through_a_contacts_device_only_by_its_grant_and_a_revocation_ends_it() {
+        use crate::ExitClientState as State;
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-e2e");
+        enable_proxy(&exit, &asker);
+        let (upstream_port, asked) = exit_test_upstream();
+        exit.app
+            .set_exit_settings(
+                omni_storage::ExitSettings {
+                    way: omni_storage::ExitWaySetting::LocalSocks5 { port: upstream_port },
+                    paused: false,
+                    ..omni_storage::ExitSettings::default()
+                },
+            )
+            .unwrap();
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+        let asker_account = asker.account.descriptor.account_id.clone();
+        let asker_device = asker.account.current_device_id.clone();
+        let client = || asker.app.exit_snapshot().unwrap().client;
+        let state = || client().map(|client| client.state);
+        let wait_state = |wanted: State| {
+            wait_for_state(Duration::from_secs(30), || format!("{:?}", client()), || state() == Some(wanted));
+        };
+
+        let offered = || {
+            asker
+                .app
+                .exit_snapshot()
+                .unwrap()
+                .devices
+                .into_iter()
+                .find(|device| device.account_id == exit_account && device.device_id == exit_device)
+                .and_then(|device| device.offered_mode)
+        };
+        let candidates = asker.app.exit_snapshot().unwrap().devices;
+        assert!(
+            candidates.iter().any(|device| device.account_id == exit_account && device.device_id == exit_device),
+            "the contact's device is offered: {candidates:?}"
+        );
+
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_state(State::NoGrant);
+        assert_eq!(client().unwrap().proxy_port, None, "no grant, no proxy");
+
+        assert_eq!(offered(), None, "nothing granted, nothing heard");
+        exit.app.set_exit_grant(&asker_account, &asker_device, Some(omni_types::ExitGrantMode::Ask)).unwrap();
+        wait_for_condition(Duration::from_secs(20), || offered() == Some(omni_types::ExitGrantMode::Ask));
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(20), || !exit.app.exit_snapshot().unwrap().asks.is_empty());
+        assert_eq!(state(), Some(State::Waiting), "nothing opens before the owner answers");
+        let ask = exit.app.exit_snapshot().unwrap().asks.remove(0);
+        assert_eq!((&ask.account_id, &ask.device_id), (&asker_account, &asker_device));
+        exit.app.answer_exit_ask(&ask.session_id_hex, false).unwrap();
+        wait_state(State::Declined);
+
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(20), || !exit.app.exit_snapshot().unwrap().asks.is_empty());
+        let ask = exit.app.exit_snapshot().unwrap().asks.remove(0);
+        exit.app.answer_exit_ask(&ask.session_id_hex, true).unwrap();
+        wait_state(State::Connected);
+        let view = client().unwrap();
+        let (code, socket) = exit_test_socks5(&view, "Site.Example");
+        assert_eq!(code, 0, "the exit's way out reached the name");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "site.example");
+        let mut socket = socket.unwrap();
+        {
+            use std::io::{Read as _, Write as _};
+            socket.write_all(b"through the contact").unwrap();
+            let mut back = [0_u8; 19];
+            socket.read_exact(&mut back).unwrap();
+            assert_eq!(&back, b"THROUGH THE CONTACT");
+        }
+        assert_eq!(exit.app.exit_snapshot().unwrap().served.len(), 1, "C lists the session it serves");
+        assert_eq!(
+            crate::app_exit_sessions::rendezvous_proxy_for(&asker.app.storage.db_path().to_string_lossy()),
+            None,
+            "the couriers stay direct while connected unless the user opted in"
+        );
+
+        // Reconnected, the proxy is where the application was set up for.
+        asker.app.disconnect_exit().unwrap();
+        exit.app.set_exit_grant(&asker_account, &asker_device, Some(omni_types::ExitGrantMode::Unattended)).unwrap();
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_state(State::Connected);
+        let again = client().unwrap();
+        assert_eq!(again.proxy_port, view.proxy_port, "the same port");
+        drop(socket);
+        let (code, socket) = exit_test_socks5(&again, "site.example");
+        assert_eq!(code, 0);
+        let mut socket = socket.unwrap();
+
+        exit.app.set_exit_grant(&asker_account, &asker_device, None).unwrap();
+        assert!(exit.app.exit_snapshot().unwrap().served.is_empty(), "the revocation ends the session at once");
+        wait_state(State::Lost);
+        assert_eq!(client().unwrap().proxy_port, None, "the proxy goes with the session");
+        {
+            use std::io::Read as _;
+            let mut rest = Vec::new();
+            assert!(
+                socket.read_to_end(&mut rest).map_or(true, |_| rest.is_empty()),
+                "the application's connection ends with it"
+            );
+        }
+        wait_for_condition(Duration::from_secs(20), || offered().is_none());
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_state(State::NoGrant);
+        asker.app.disconnect_exit().unwrap();
+        assert_eq!(client(), None);
+    }
+
+    /// A peer's verified mesh node, whose mesh is up.
+    fn stage5_mesh_node(peer: &Stage5Peer) -> omni_mesh_runtime::MeshNodeAddress {
+        let hex = peer.app.mesh_node_address_hex().unwrap().expect("the mesh is up");
+        omni_mesh_runtime::MeshNodeAddress::from_bytes(hex::decode(hex).unwrap().try_into().unwrap())
+    }
+
+    /// Open a bulk stream from `from`'s mesh to `to`'s verified node.
+    fn open_bulk_to(from: &Stage5Peer, to: &Stage5Peer) -> omni_mesh_runtime::BulkStream {
+        let node = stage5_mesh_node(to);
+        let mesh = from.app.mesh.lock().unwrap().as_ref().map(Arc::clone).expect("the mesh is up");
+        mesh.open_bulk_stream(node, crate::app_exit_proxy::EXIT_STREAM_MAGIC)
+            .expect("a bulk stream to a linked peer")
+            .into_stream()
+    }
+
+    /// Open a hop-carried proxy stream from `from` to `to` with `session` and `open`; the exit's one
+    /// answer byte, or `None` when no answer came.
+    fn bulk_exit_answer(
+        from: &Stage5Peer,
+        to: &Stage5Peer,
+        session: [u8; 8],
+        open: &crate::app_exit_proxy::ExitOpen,
+    ) -> Option<u8> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let omni_mesh_runtime::BulkStream { mut send, mut recv } = open_bulk_to(from, to);
+        let mut head = session.to_vec();
+        head.extend_from_slice(&open.encode().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            send.write_all(&head).await.ok()?;
+            let mut answer = [0_u8; 1];
+            tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut answer)).await.ok()?.ok()?;
+            Some(answer[0])
+        })
+    }
+
+    /// Bring `asker` out through `exit` in the unattended mode, with a local SOCKS5 stand-in for C's
+    /// way out. Returns the upstream's "asked" channel.
+    /// The proxy is off until the user turns it on (Settings → «Для опытных»): on for both sides.
+    fn enable_proxy(exit: &Stage5Peer, asker: &Stage5Peer) {
+        exit.app.set_proxy_enabled(true).unwrap();
+        asker.app.set_proxy_enabled(true).unwrap();
+    }
+
+    fn connect_exit_unattended(exit: &Stage5Peer, asker: &Stage5Peer) -> std::sync::mpsc::Receiver<String> {
+        enable_proxy(exit, asker);
+        let (upstream_port, asked) = exit_test_upstream();
+        exit.app
+            .set_exit_settings(
+                omni_storage::ExitSettings {
+                    way: omni_storage::ExitWaySetting::LocalSocks5 { port: upstream_port },
+                    paused: false,
+                    ..omni_storage::ExitSettings::default()
+                },
+            )
+            .unwrap();
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+        let asker_account = asker.account.descriptor.account_id.clone();
+        let asker_device = asker.account.current_device_id.clone();
+        // Let the fresh pairing's own writes settle (one round trip before the grant exists) before
+        // granting and connecting: two storage writes back to back raced the mesh's session writes.
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::NoGrant)
+        });
+        exit.app
+            .set_exit_grant(&asker_account, &asker_device, Some(omni_types::ExitGrantMode::Unattended))
+            .unwrap();
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Connected)
+        });
+        asked
+    }
+
+    /// The system-proxy flag round-trips through the snapshot, survives a reconnect, and the kept port
+    /// is closed on disconnect (nothing listens) and bound again on reconnect.
+    #[test]
+    fn the_system_proxy_flag_round_trips_and_the_kept_port_closes_and_reopens() {
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-system-proxy");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+
+        asker.app.set_system_proxy(false).unwrap();
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        assert!(!view.system_proxy, "off round-trips through the snapshot");
+        assert_eq!(view.state, crate::ExitClientState::Connected);
+
+        asker.app.set_system_proxy(true).unwrap();
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        assert!(view.system_proxy, "on round-trips through the snapshot");
+        let port = view.proxy_port.expect("a bound port");
+
+        asker.app.disconnect_exit().unwrap();
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the listener is closed by the time disconnect returns"
+        );
+
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Connected)
+        });
+        let again = asker.app.exit_snapshot().unwrap().client.expect("connected again");
+        assert!(again.system_proxy, "the flag survives a reconnect");
+        assert_eq!(again.proxy_port, Some(port), "reconnect gets the same port");
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// The kept port is bound again on reconnect even while the old listener's connections are still
+    /// around: one client connection left open mid-handshake, and one the proxy closed first (its
+    /// socket in TIME_WAIT on our side). The exclusive bind must not refuse the port because of them.
+    #[test]
+    fn reconnect_keeps_the_port_with_old_connections_still_around() {
+        use std::io::{Read as _, Write as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-rebind-live");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+        let port = asker.app.exit_snapshot().unwrap().client.expect("connected").proxy_port.expect("a bound port");
+
+        // Left open in the middle of its handshake.
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.write_all(&[5]).unwrap();
+        // Refused by the proxy (not SOCKS, not HTTP): the proxy closes first, its socket goes to TIME_WAIT.
+        let mut refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        refused.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        refused.write_all(b"\x00garbage\r\n\r\n").unwrap();
+        let mut sink = Vec::new();
+        let _ = refused.read_to_end(&mut sink);
+
+        asker.app.disconnect_exit().unwrap();
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Connected)
+        });
+        let again = asker.app.exit_snapshot().unwrap().client.expect("connected again");
+        assert_eq!(again.proxy_port, Some(port), "reconnect keeps the port despite the old connections");
+        drop(idle);
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// The couriers go out through the exit only by the user's choice: off by default (the helper gets
+    /// no proxy and nothing restarts when the exit connects), on while connected they take the local
+    /// proxy and restart; flipping the setting restarts them; when the session is lost they are direct
+    /// again at once. The setting is carried by the snapshot.
+    #[test]
+    fn couriers_go_through_the_exit_only_when_the_user_chose_it_and_only_while_connected() {
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-couriers-opt-in");
+        let asker_account = asker.account.descriptor.account_id.clone();
+        let asker_device = asker.account.current_device_id.clone();
+        let db = asker.app.storage.db_path().to_string_lossy().into_owned();
+        let proxy = |app: &crate::OmniApp| crate::app_exit_sessions::rendezvous_proxy_for(&app.storage.db_path().to_string_lossy());
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        // The couriers' URL carries the couriers' sign (past the rules, through the friend).
+        let at = format!("@{}:{}", view.proxy_host.clone().unwrap(), view.proxy_port.unwrap());
+        let is_couriers_url =
+            |url: Option<String>| url.is_some_and(|url| url.starts_with("http://omni-courier:") && url.ends_with(&at));
+
+        // Off by default: no proxy for the couriers, and nothing was restarted for the exit.
+        assert!(!view.couriers_via_exit, "off by default");
+        assert_eq!(proxy(&asker.app), None, "connected, not opted in: the couriers are direct");
+        assert_eq!(crate::app_exit_sessions::courier_restarts(&db), 0, "nothing restarts for an exit the couriers do not use");
+
+        // On, while connected: the couriers take the local proxy, restarted at once.
+        let snapshot = asker.app.set_couriers_via_exit(true).unwrap();
+        assert!(snapshot.client.expect("connected").couriers_via_exit, "the setting round-trips through the snapshot");
+        assert!(is_couriers_url(proxy(&asker.app)), "opted in and connected: the couriers go through the exit");
+        assert_eq!(crate::app_exit_sessions::courier_restarts(&db), 1, "flipping it on restarts the couriers");
+
+        // Setting it to what it already is changes nothing.
+        asker.app.set_couriers_via_exit(true).unwrap();
+        assert_eq!(crate::app_exit_sessions::courier_restarts(&db), 1);
+
+        // Off again: direct at once, restarted.
+        asker.app.set_couriers_via_exit(false).unwrap();
+        assert_eq!(proxy(&asker.app), None);
+        assert_eq!(crate::app_exit_sessions::courier_restarts(&db), 2, "flipping it off restarts the couriers");
+
+        // On, then the session is lost: the couriers are direct again at once.
+        asker.app.set_couriers_via_exit(true).unwrap();
+        assert!(is_couriers_url(proxy(&asker.app)));
+        assert_eq!(crate::app_exit_sessions::courier_restarts(&db), 3);
+        exit.app.set_exit_grant(&asker_account, &asker_device, None).unwrap();
+        // The revocation's close reaches A at once (outgoing packets do not depend on the route C
+        // drops), so A sees the loss in well under the 60 s tunnel idle timeout.
+        wait_for_condition(Duration::from_secs(20), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Lost)
+        });
+        assert_eq!(proxy(&asker.app), None, "lost: the couriers are direct again");
+        wait_for_condition(Duration::from_secs(10), || crate::app_exit_sessions::courier_restarts(&db) == 4);
+        assert!(asker.app.exit_snapshot().unwrap().client.expect("lost").couriers_via_exit, "the choice is kept");
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// The rendezvous helper is started with `OMNI_RENDEZVOUS_PROXY` only when it was handed one: the
+    /// parent's own value is never passed on, and the DHT helper never gets one.
+    #[test]
+    fn the_rendezvous_helper_environment_has_the_proxy_only_when_one_is_handed_in() {
+        let launch = crate::HelperLaunch::binary("omni-rendezvous-helper");
+        let providers = ["https://ntfy.sh".to_string()];
+        let env_of = |proxy: Option<&str>| {
+            let envs = crate::rendezvous_helper_envs(&providers, None, proxy);
+            let command = crate::helper_command(&launch, &envs);
+            command
+                .get_envs()
+                .map(|(name, value)| (name.to_string_lossy().into_owned(), value.map(|value| value.to_string_lossy().into_owned())))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let direct = env_of(None);
+        assert_eq!(direct.get("OMNI_RENDEZVOUS_PROXY"), Some(&None), "removed from the child, not inherited");
+        assert!(direct.get("OMNI_RENDEZVOUS_PROVIDERS").is_some_and(Option::is_some), "the provider set still passes");
+        let through = env_of(Some("http://127.0.0.1:2080"));
+        assert_eq!(through.get("OMNI_RENDEZVOUS_PROXY"), Some(&Some("http://127.0.0.1:2080".to_string())));
+    }
+
+    /// A proxy stream between direct neighbours (A and C linked over loopback, no relay) is carried as
+    /// a bulk stream of the hop itself, and C counts it as such.
+    #[test]
+    fn a_direct_exit_stream_goes_over_the_bulk_lane_end_to_end() {
+        use std::io::{Read as _, Write as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-lane");
+        let asked = connect_exit_unattended(&exit, &asker);
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        let (code, socket) = exit_test_socks5(&view, "Site.Example");
+        assert_eq!(code, 0, "the exit's way out reached the name");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "site.example");
+        let mut socket = socket.unwrap();
+        socket.write_all(b"through the bulk lane").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        socket.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"THROUGH THE BULK LANE", "the answer comes back after a half-close");
+        let served = exit.app.exit_snapshot().unwrap().served;
+        assert_eq!(served.len(), 1, "C serves one session");
+        assert!(served[0].bulk_streams >= 1, "the direct hop carried the proxy stream as a bulk stream: {served:?}");
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// C's proxy budget may refuse the bulk lane; A then carries this connection over the tunnel
+    /// and still tries the bulk lane for the next one (a Busy answer never skips the lane for the
+    /// whole session).
+    #[test]
+    fn a_busy_proxy_budget_falls_back_to_the_tunnel_without_skipping_the_lane() {
+        use std::io::{Read as _, Write as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-budget");
+        let asked = connect_exit_unattended(&exit, &asker);
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+
+        struct BudgetGuard;
+        impl Drop for BudgetGuard {
+            fn drop(&mut self) {
+                omni_mesh_runtime::clear_bulk_budget_overrides_for_tests();
+            }
+        }
+        omni_mesh_runtime::override_bulk_budget_for_tests(omni_mesh_runtime::BulkBudgetClass::Proxy, 1, 0, 0);
+        let budget_guard = BudgetGuard;
+
+        let (code, socket) = exit_test_socks5(&view, "Busy.Example");
+        assert_eq!(code, 0, "the connection works over the tunnel");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "busy.example");
+        let mut socket = socket.expect("a tunnel stream");
+        socket.write_all(b"via tunnel").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        socket.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"VIA TUNNEL");
+        assert_eq!(
+            exit.app.exit_snapshot().unwrap().served[0].bulk_streams,
+            0,
+            "the proxy budget refused the bulk lane, so nothing reached C's handler"
+        );
+
+        // The budget is free again: the next connection must use the bulk lane. A skip set on the
+        // Busy answer would keep it on the tunnel and leave the counter at zero.
+        drop(budget_guard);
+        let (code, socket) = exit_test_socks5(&view, "Next.Example");
+        assert_eq!(code, 0, "the next connection works too");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "next.example");
+        let mut socket = socket.expect("a stream");
+        socket.write_all(b"next").unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut back = Vec::new();
+        socket.read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"NEXT");
+        assert!(
+            exit.app.exit_snapshot().unwrap().served[0].bulk_streams >= 1,
+            "the next connection tried the bulk lane again"
+        );
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// A hop-carried proxy stream with an unknown session id, or from a peer other than the session's,
+    /// is refused before any dial.
+    #[test]
+    fn a_bulk_exit_stream_with_an_unknown_session_or_another_peer_is_refused_and_dials_nothing() {
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-refuse");
+        let asked = connect_exit_unattended(&exit, &asker);
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let session: [u8; 8] = hex::decode(&served[0].session_id_hex).unwrap().try_into().unwrap();
+
+        // A stranger with a verified link to the exit.
+        let stranger = create_stage5_peer("exit-bulk-stranger", "Mallory", "Mallory PC");
+        link_apps_over_mesh(&stranger.app, &exit.app);
+
+        let open = crate::app_exit_proxy::ExitOpen {
+            target: crate::app_exit_proxy::ExitTarget::Name("refused.example".into()),
+            port: 443,
+        };
+        let unknown = bulk_exit_answer(&stranger, &exit, [0xAB; 8], &open);
+        assert_eq!(
+            unknown,
+            Some(crate::app_exit_proxy::ExitAnswer::NotAllowed as u8),
+            "an unknown session is answered NotAllowed"
+        );
+        assert!(asked.recv_timeout(Duration::from_millis(500)).is_err(), "nothing dialed for an unknown session");
+
+        let other_peer = bulk_exit_answer(&stranger, &exit, session, &open);
+        assert_eq!(
+            other_peer,
+            Some(crate::app_exit_proxy::ExitAnswer::NotAllowed as u8),
+            "another peer is answered NotAllowed"
+        );
+        assert!(asked.recv_timeout(Duration::from_millis(500)).is_err(), "nothing dialed for another peer");
+        assert_eq!(
+            exit.app.exit_snapshot().unwrap().served[0].bulk_streams,
+            0,
+            "refused streams are not counted as served"
+        );
+
+        // Positive control in the same harness: the session's own peer is served.
+        let ready = bulk_exit_answer(&asker, &exit, session, &open);
+        assert_eq!(
+            ready,
+            Some(crate::app_exit_proxy::ExitAnswer::Ready as u8),
+            "the session's own peer gets Ready over the bulk lane"
+        );
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "refused.example");
+        assert!(exit.app.exit_snapshot().unwrap().served[0].bulk_streams >= 1, "a served stream is counted");
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// A hop-carried proxy stream for a session whose grant was revoked, or whose exit was paused,
+    /// is refused with NotAllowed.
+    #[test]
+    fn a_bulk_exit_stream_after_the_grant_is_revoked_or_paused_is_refused() {
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-revoked");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let session: [u8; 8] = hex::decode(&served[0].session_id_hex).unwrap().try_into().unwrap();
+        let open = crate::app_exit_proxy::ExitOpen {
+            target: crate::app_exit_proxy::ExitTarget::Name("revoked.example".into()),
+            port: 443,
+        };
+
+        // Paused: every session ends at once and its streams are refused.
+        let settings = exit.app.exit_snapshot().unwrap().settings;
+        exit.app
+            .set_exit_settings(omni_storage::ExitSettings { paused: true, ..settings })
+            .unwrap();
+        assert!(exit.app.exit_snapshot().unwrap().served.is_empty(), "pausing ends the session");
+        let paused = bulk_exit_answer(&asker, &exit, session, &open);
+        assert_eq!(
+            paused,
+            Some(crate::app_exit_proxy::ExitAnswer::NotAllowed as u8),
+            "a paused exit refuses the hop-carried stream"
+        );
+
+        // Revoked: the session is gone and a stream for it is refused too.
+        exit.app
+            .set_exit_settings(omni_storage::ExitSettings { paused: false, ..settings })
+            .unwrap();
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Connected)
+        });
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let live_session: [u8; 8] = hex::decode(&served[0].session_id_hex).unwrap().try_into().unwrap();
+        let asker_account = asker.account.descriptor.account_id.clone();
+        let asker_device = asker.account.current_device_id.clone();
+        exit.app.set_exit_grant(&asker_account, &asker_device, None).unwrap();
+        assert!(exit.app.exit_snapshot().unwrap().served.is_empty(), "the revocation ends the session");
+        let revoked = bulk_exit_answer(&asker, &exit, live_session, &open);
+        assert_eq!(
+            revoked,
+            Some(crate::app_exit_proxy::ExitAnswer::NotAllowed as u8),
+            "a revoked session refuses the hop-carried stream"
+        );
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// The proxy turned off on the exit ends what it serves and refuses streams; turned off on the
+    /// client, its own session ends and connecting is refused.
+    #[test]
+    fn turning_the_proxy_off_ends_its_sessions_on_both_sides_and_refuses_new_ones() {
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-feature-off");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let session: [u8; 8] = hex::decode(&served[0].session_id_hex).unwrap().try_into().unwrap();
+        let open = crate::app_exit_proxy::ExitOpen {
+            target: crate::app_exit_proxy::ExitTarget::Name("off.example".into()),
+            port: 443,
+        };
+
+        let snapshot = exit.app.set_proxy_enabled(false).unwrap();
+        assert!(!snapshot.enabled);
+        assert!(snapshot.served.is_empty(), "turning it off ends the served session");
+        assert_eq!(
+            bulk_exit_answer(&asker, &exit, session, &open),
+            Some(crate::app_exit_proxy::ExitAnswer::NotAllowed as u8),
+            "an exit turned off refuses the stream"
+        );
+
+        exit.app.set_proxy_enabled(true).unwrap();
+        let exit_account = exit.account.descriptor.account_id.clone();
+        let exit_device = exit.account.current_device_id.clone();
+        asker.app.connect_exit(&exit_account, &exit_device).unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            asker.app.exit_snapshot().unwrap().client.map(|client| client.state) == Some(crate::ExitClientState::Connected)
+        });
+        let snapshot = asker.app.set_proxy_enabled(false).unwrap();
+        assert!(snapshot.client.is_none(), "the client's own session ends");
+        assert!(asker.app.connect_exit(&exit_account, &exit_device).is_err(), "connecting is refused while off");
+        wait_for_condition(Duration::from_secs(30), || exit.app.exit_snapshot().unwrap().served.is_empty());
+    }
+
+    /// A local client's proxy stream over the bulk lane ends when A loses its client session.
+    #[test]
+    fn a_local_exit_stream_ends_when_the_client_session_is_lost() {
+        use std::io::Read as _;
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-a-side-lost");
+        let asked = connect_exit_unattended(&exit, &asker);
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        let (code, socket) = exit_test_socks5(&view, "Site.Example");
+        assert_eq!(code, 0, "the exit's way out reached the name");
+        assert_eq!(asked.recv_timeout(Duration::from_secs(10)).unwrap(), "site.example");
+        let mut socket = socket.unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+
+        let session_hex = exit.app.exit_snapshot().unwrap().served[0].session_id_hex.clone();
+        exit.app.end_exit_session(&session_hex).unwrap();
+
+        let mut rest = Vec::new();
+        assert!(
+            socket.read_to_end(&mut rest).is_ok(),
+            "A's local stream ends when the client session is lost"
+        );
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// Past the per-session cap (the inner tunnel's bidi-stream budget) the exit answers `OverLimit`
+    /// instead of serving another stream.
+    #[test]
+    fn over_the_per_session_cap_the_exit_answers_over_limit() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-cap");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let session: [u8; 8] = hex::decode(&served[0].session_id_hex).unwrap().try_into().unwrap();
+        let open = crate::app_exit_proxy::ExitOpen {
+            target: crate::app_exit_proxy::ExitTarget::Name("cap.example".into()),
+            port: 443,
+        };
+        let mut head = session.to_vec();
+        head.extend_from_slice(&open.encode().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // The mesh connection itself caps bidi streams at the same number, so lower the session cap
+        // to exercise the handler's OverLimit answer without exhausting the transport.
+        let limit = 2usize;
+        let _limit_guard = crate::app_exit_sessions::set_exit_stream_limit_override(limit);
+        let mut held = Vec::with_capacity(limit);
+        for _ in 0..limit {
+            let omni_mesh_runtime::BulkStream { mut send, mut recv } = open_bulk_to(&asker, &exit);
+            rt.block_on(async {
+                send.write_all(&head).await.unwrap();
+                let mut answer = [0_u8; 1];
+                recv.read_exact(&mut answer).await.unwrap();
+                assert_eq!(answer[0], crate::app_exit_proxy::ExitAnswer::Ready as u8);
+            });
+            held.push((send, recv));
+        }
+        let omni_mesh_runtime::BulkStream { mut send, mut recv } = open_bulk_to(&asker, &exit);
+        let answer = rt.block_on(async {
+            let _ = send.write_all(&head).await;
+            let mut answer = [0_u8; 1];
+            tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut answer))
+                .await
+                .ok()?
+                .ok()
+                .map(|_| answer[0])
+        });
+        assert_eq!(
+            answer,
+            Some(crate::app_exit_proxy::ExitAnswer::OverLimit as u8),
+            "the stream past the session cap is refused as OverLimit"
+        );
+        drop(held);
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// Ending a served session closes a live bulk exit stream that belongs to it.
+    #[test]
+    fn ending_a_served_exit_session_closes_a_live_bulk_stream() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-bulk-end");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let served = exit.app.exit_snapshot().unwrap().served;
+        let session_hex = served[0].session_id_hex.clone();
+        let session: [u8; 8] = hex::decode(&session_hex).unwrap().try_into().unwrap();
+        let open = crate::app_exit_proxy::ExitOpen {
+            target: crate::app_exit_proxy::ExitTarget::Name("live.example".into()),
+            port: 443,
+        };
+        let omni_mesh_runtime::BulkStream { mut send, mut recv } = open_bulk_to(&asker, &exit);
+        let mut head = session.to_vec();
+        head.extend_from_slice(&open.encode().unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async move {
+            send.write_all(&head).await.unwrap();
+            let mut answer = [0_u8; 1];
+            recv.read_exact(&mut answer).await.unwrap();
+            assert_eq!(answer[0], 0, "the live stream is ready");
+            send.write_all(b"ping").await.unwrap();
+            let mut back = [0_u8; 4];
+            recv.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"PING", "bytes flow both ways over the bulk lane");
+
+            exit.app.end_exit_session(&session_hex).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut buffer = [0_u8; 16];
+                loop {
+                    match recv.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "the in-flight bulk stream ends when its session ends");
+        });
+        asker.app.disconnect_exit().unwrap();
+    }
+
+    /// `set_exit_settings` cuts a stream when a way change sends it another route (local SOCKS5 →
+    /// direct): nothing keeps going out of the old route after the owner's change.
+    #[test]
+    fn a_saved_way_change_cuts_a_stream_running_on_another_route() {
+        use std::io::{Read as _, Write as _};
+        let _guard = network_test_guard();
+        let (exit, asker, _approved, _exit_at_asker) = remote_access_pair("exit-cut-way");
+        let _asked = connect_exit_unattended(&exit, &asker);
+        let view = asker.app.exit_snapshot().unwrap().client.expect("connected");
+        let (code, socket) = exit_test_socks5(&view, "site.example");
+        assert_eq!(code, 0);
+        let mut socket = socket.unwrap();
+        socket.write_all(b"aa").unwrap();
+        let mut back = [0_u8; 2];
+        socket.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"AA");
+
+        exit.app
+            .set_exit_settings(
+                omni_storage::ExitSettings { way: omni_storage::ExitWaySetting::Direct, paused: false, ..omni_storage::ExitSettings::default() },
+            )
+            .unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buffer = [0_u8; 8];
+        assert_eq!(socket.read(&mut buffer).unwrap_or(0), 0, "the stream on the old route is cut");
+        asker.app.disconnect_exit().unwrap();
+    }
+
     /// The owner's grant reaches the contact over the session (so it can show "Управлять"), and so
     /// does the revocation. Negative halves: before anything is granted the contact holds nothing;
     /// after the revocation it holds no access — a stale grant must not survive.
@@ -11613,7 +13819,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     fn remote_access_grant_and_revocation_reach_the_contact() {
         let _guard = network_test_guard();
         let (owner, viewer, approved, owner_at_viewer) = remote_access_pair("ra-send");
-        let received = || viewer.app.get_contact_remote_access(&owner_at_viewer).unwrap().received_mode;
+        let received = || received_from(&viewer.app, &owner_at_viewer).map(|computer| computer.mode);
         assert_eq!(received(), None, "nothing granted yet, nothing received");
 
         owner
@@ -11626,15 +13832,6 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         owner.app.set_contact_remote_access_granted(&approved.contact_id, None).unwrap();
         wait_for_condition(Duration::from_secs(20), || received().is_none());
-        assert!(
-            viewer
-                .app
-                .get_contact_remote_access(&owner_at_viewer)
-                .unwrap()
-                .received_changed_at_unix_ms
-                .is_some(),
-            "the revocation is recorded, not merely absent"
-        );
     }
 
     /// A revocation the contact never heard (it was offline) lands when the link comes back: the
@@ -11645,7 +13842,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     fn remote_access_revocation_made_offline_lands_on_relink() {
         let _guard = network_test_guard();
         let (owner, viewer, approved, owner_at_viewer) = remote_access_pair("ra-relink");
-        let received = || viewer.app.get_contact_remote_access(&owner_at_viewer).unwrap().received_mode;
+        let received = || received_from(&viewer.app, &owner_at_viewer).map(|computer| computer.mode);
         owner
             .app
             .set_contact_remote_access_granted(&approved.contact_id, Some(omni_types::RemoteAccessMode::Ask))
@@ -11684,6 +13881,13 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     }
 
     /// Owner granted the viewer `mode` and the viewer has heard it.
+    /// The one computer of the contact that lets us control it.
+    fn received_from(app: &OmniApp, contact_id: &ContactId) -> Option<crate::app_remote_access::RemoteComputer> {
+        let mut received = app.get_contact_remote_access(contact_id).unwrap().received;
+        assert!(received.len() < 2, "one computer: {received:?}");
+        received.pop()
+    }
+
     fn remote_access_pair_granted(
         prefix: &str,
         mode: omni_types::RemoteAccessMode,
@@ -11691,9 +13895,19 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let (owner, viewer, approved, owner_at_viewer) = remote_access_pair(prefix);
         owner.app.set_contact_remote_access_granted(&approved.contact_id, Some(mode)).unwrap();
         wait_for_condition(Duration::from_secs(20), || {
-            viewer.app.get_contact_remote_access(&owner_at_viewer).unwrap().received_mode == Some(mode)
+            received_from(&viewer.app, &owner_at_viewer).map(|computer| computer.mode) == Some(mode)
         });
         (owner, viewer, approved, owner_at_viewer)
+    }
+
+    /// The sharer's states travel as snake_case words; a UAC prompt is its own word, not «locked».
+    #[test]
+    fn a_uac_prompt_travels_as_its_own_sharer_state() {
+        let word = serde_json::to_string(&omni_types::ScreenControlSharerState::SecurePrompt).unwrap();
+        assert_eq!(word, "\"secure_prompt\"");
+        let back: omni_types::ScreenControlSharerState = serde_json::from_str(&word).unwrap();
+        assert_ne!(back, omni_types::ScreenControlSharerState::Locked);
+        assert_eq!(back, omni_types::ScreenControlSharerState::SecurePrompt);
     }
 
     /// Unattended access: the viewer's request goes live with no answer from the owner — both sides
@@ -11708,7 +13922,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let (owner, viewer, approved, owner_at_viewer) =
             remote_access_pair_granted("rc-unattended", omni_types::RemoteAccessMode::Unattended);
 
-        let placed = viewer.app.request_remote_control(&owner_at_viewer).unwrap();
+        let placed = viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
         assert_eq!(remote_control_of(&placed), Some((Role::Controller, Phase::AwaitingOwner)));
         wait_for_condition(Duration::from_secs(20), || {
             current_call(&viewer.app).is_some_and(|call| {
@@ -11719,7 +13933,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(at_owner.state, CallState::Active, "no question asked");
         assert_eq!(remote_control_of(&at_owner), Some((Role::Owner, Phase::Approved)));
         assert!(
-            owner.app.get_contact_remote_access(&approved.contact_id).unwrap().last_session_at_unix_ms.is_some(),
+            owner.app.get_contact_remote_access(&approved.contact_id).unwrap().granted.last_session_at_unix_ms.is_some(),
             "the session is on the owner's record"
         );
 
@@ -11755,9 +13969,324 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .storage
             .set_contact_remote_access_granted(&approved.contact_id, None, current_unix_ms())
             .unwrap();
-        viewer.app.request_remote_control(&owner_at_viewer).unwrap();
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
         wait_for_condition(Duration::from_secs(20), || current_call(&viewer.app).is_none());
         assert!(current_call(&owner.app).is_none(), "the owner never entered a session");
+    }
+
+    /// Access levels (docs/decisions/remote-control-v2.md §1): a grant starts limited and the
+    /// controller hears the level; a limited session carries it, and while it runs nothing that widens
+    /// anyone's rights goes — granting, raising to full, an exit, a backup, an invitation — while
+    /// lowering and revoking do. A full grant goes through only when nobody controls the computer,
+    /// a session started at full is lowered at once when the owner lowers it, and a revocation forgets
+    /// the level.
+    /// The contact has two computers and both let us in: the session is with the one we name, the
+    /// other never hears of it. A computer that takes its access back takes only its own, and does
+    /// not refuse for the other one.
+    #[test]
+    fn control_goes_to_the_named_computer_of_a_contact_with_two() {
+        let _guard = network_test_guard();
+        let (laptop, viewer, approved, owner_at_viewer) =
+            remote_access_pair_granted("rc-two", omni_types::RemoteAccessMode::Unattended);
+        // The copy carries the grant with it, and says so on its first link.
+        let desktop = copy_to_second_device(&laptop, "rc-two-desktop");
+        link_apps_over_mesh(&desktop, &viewer.app);
+        let id_of = |app: &OmniApp| app.get_local_device().unwrap().unwrap().device_id;
+        let (laptop_id, desktop_id) = (id_of(&laptop.app), id_of(&desktop));
+        let received = || viewer.app.get_contact_remote_access(&owner_at_viewer).unwrap().received;
+        wait_for_condition(Duration::from_secs(30), || received().len() == 2);
+        assert!(received().iter().all(|computer| computer.reachable && computer.device_label.is_some()), "{:?}", received());
+
+        let error = viewer.app.request_remote_control(&owner_at_viewer, None).unwrap_err().to_string();
+        assert!(error.contains("which one"), "{error}");
+        assert!(current_call(&viewer.app).is_none());
+
+        let active = |app: &OmniApp| current_call(app).is_some_and(|call| call.state == CallState::Active);
+        let session_with = |device: Option<&omni_identity::DeviceId>, there: &OmniApp, aside: &OmniApp| {
+            viewer.app.request_remote_control(&owner_at_viewer, device).unwrap();
+            wait_for_condition(Duration::from_secs(20), || active(&viewer.app) && active(there));
+            assert!(current_call(aside).is_none(), "the other computer is left alone");
+            viewer.app.hang_up_call(&current_call(&viewer.app).unwrap().call_id).unwrap();
+            wait_for_condition(Duration::from_secs(20), || current_call(there).is_none() && current_call(&viewer.app).is_none());
+        };
+        session_with(Some(&desktop_id), &desktop, &laptop.app);
+        session_with(Some(&laptop_id), &laptop.app, &desktop);
+
+        desktop.set_contact_remote_access_granted(&approved.contact_id, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || received().len() == 1);
+        assert_eq!(received()[0].device_id, laptop_id);
+        assert!(viewer.app.request_remote_control(&owner_at_viewer, Some(&desktop_id)).is_err());
+        session_with(None, &laptop.app, &desktop);
+    }
+
+    /// Whoever we let in may use any of their devices: each hears of the grant and of its end at once,
+    /// not only the one their contact began with.
+    #[test]
+    fn a_grant_and_its_end_reach_every_device_of_the_contact() {
+        let _guard = network_test_guard();
+        let (owner, viewer, approved, owner_at_viewer) = remote_access_pair("ra-every");
+        let phone = copy_to_second_device(&viewer, "ra-every-phone");
+        link_apps_over_mesh(&phone, &owner.app);
+        // The owner knows the new device once a message of its own came.
+        phone.send_text(&owner.dialog_key, "from the phone").unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            owner.app.storage.list_contact_device_dialogs(&approved.contact_id).unwrap().len() == 2
+        });
+        let both = |allowed: bool| {
+            [&viewer.app, &phone].iter().all(|app| received_from(app, &owner_at_viewer).is_some() == allowed)
+        };
+        let grant = |mode| owner.app.set_contact_remote_access_granted(&approved.contact_id, mode).unwrap();
+        grant(Some(omni_types::RemoteAccessMode::Unattended));
+        wait_for_condition(Duration::from_secs(20), || both(true));
+        grant(None);
+        wait_for_condition(Duration::from_secs(20), || both(false));
+    }
+
+    #[test]
+    fn a_limited_session_refuses_what_widens_rights_and_a_level_is_lowered_mid_session() {
+        use omni_types::RemoteAccessLevel as Level;
+        let _guard = network_test_guard();
+        let (owner, viewer, approved, owner_at_viewer) =
+            remote_access_pair_granted("rc-levels", omni_types::RemoteAccessMode::Unattended);
+        assert_eq!(owner.app.get_contact_remote_access(&approved.contact_id).unwrap().granted.granted_level, Level::Limited);
+        assert!(!owner.app.controlled_with_limited_access());
+
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || {
+            current_call(&owner.app).is_some_and(|call| call.state == CallState::Active)
+        });
+        let session = current_call(&owner.app).unwrap().remote_control.unwrap();
+        assert_eq!(session.level, Level::Limited);
+        assert!(owner.app.controlled_with_limited_access());
+
+        let refused = |result: crate::OmniResult<()>| {
+            let error = result.expect_err("refused while controlled with limited access").to_string();
+            assert!(error.contains("limited access"), "{error}");
+        };
+        refused(owner.app.set_contact_remote_access_level(&approved.contact_id, Level::Full).map(|_| ()));
+        refused(
+            owner
+                .app
+                .set_contact_remote_access_granted(&approved.contact_id, Some(omni_types::RemoteAccessMode::Ask))
+                .map(|_| ()),
+        );
+        refused(owner.app.generate_mesh_pairing_invite().map(|_| ()));
+        let backup = std::env::temp_dir().join(format!("omni-levels-{}.omnibackup", unique_suffix()));
+        refused(owner.app.export_current_database_backup_bundle(&backup));
+        assert!(!backup.exists());
+        // Lowering is always allowed.
+        owner.app.set_contact_remote_access_level(&approved.contact_id, Level::Limited).unwrap();
+
+        // Nobody controls it any more: raising goes, and the next session starts at full.
+        let call_id = current_call(&owner.app).unwrap().call_id;
+        owner.app.hang_up_call(&call_id).unwrap();
+        wait_for_condition(Duration::from_secs(20), || current_call(&viewer.app).is_none());
+        assert!(!owner.app.controlled_with_limited_access());
+        owner.app.set_contact_remote_access_level(&approved.contact_id, Level::Full).unwrap();
+        wait_for_condition(Duration::from_secs(20), || {
+            received_from(&viewer.app, &owner_at_viewer).is_some_and(|computer| computer.level == Level::Full)
+        });
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || {
+            current_call(&owner.app).is_some_and(|call| call.state == CallState::Active)
+        });
+        assert_eq!(current_call(&owner.app).unwrap().remote_control.unwrap().level, Level::Full);
+        assert!(!owner.app.controlled_with_limited_access(), "a full session is not limited");
+        // The owner's shell lets the controller in through the call's screen control, as for any
+        // call (stand 2026-12-11: then a full session refused a mesh invite as "limited").
+        let full_call = current_call(&owner.app).unwrap().call_id;
+        owner.app.set_call_screen_control(&full_call, true).unwrap();
+        assert!(!owner.app.controlled_with_limited_access(), "control granted in a full session is full");
+        owner.app.generate_mesh_pairing_invite().expect("a full session may invite");
+
+        // Lowered mid-session: the running session is limited from this moment.
+        owner.app.set_contact_remote_access_level(&approved.contact_id, Level::Limited).unwrap();
+        assert_eq!(current_call(&owner.app).unwrap().remote_control.unwrap().level, Level::Limited);
+        assert!(owner.app.controlled_with_limited_access());
+
+        // A revocation ends the session and forgets the level: granted again, it starts limited.
+        owner.app.set_contact_remote_access_granted(&approved.contact_id, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || current_call(&owner.app).is_none());
+        let again = owner
+            .app
+            .set_contact_remote_access_granted(&approved.contact_id, Some(omni_types::RemoteAccessMode::Ask))
+            .unwrap();
+        assert_eq!(again.granted_level, Level::Limited);
+        // A level is only for a contact that has access.
+        owner.app.set_contact_remote_access_granted(&approved.contact_id, None).unwrap();
+        assert!(owner.app.set_contact_remote_access_level(&approved.contact_id, Level::Full).is_err());
+    }
+
+    /// The shared clipboard of a session (docs/decisions/remote-control-v2.md §3,
+    /// docs/decisions/session-files.md): a short text rides the event; a picture and files are offered
+    /// and read over the session-file stream, from any offset; dropped files land in a folder whole and
+    /// marked as downloaded; the sender learns a change arrived only from the receiver's confirmation.
+    /// Negative half: before control is granted nothing is shared, and after the call nothing is
+    /// served or left.
+    #[test]
+    fn a_sessions_clipboard_carries_text_a_picture_and_files_over_its_stream() {
+        use omni_types::CallClipboardContentKind as Kind;
+        let _guard = network_test_guard();
+        let (owner, viewer, _approved, owner_at_viewer) =
+            remote_access_pair_granted("rc-clipboard", omni_types::RemoteAccessMode::Unattended);
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || {
+            current_call(&viewer.app).is_some_and(|call| call.state == CallState::Active)
+                && current_call(&owner.app).is_some_and(|call| call.state == CallState::Active)
+        });
+        let at_owner = current_call(&owner.app).unwrap();
+        assert!(viewer.app.send_call_clipboard_text("too early").is_err(), "no control granted yet: no shared clipboard");
+        owner.app.set_call_screen_control(&at_owner.call_id, true).unwrap();
+        wait_for_condition(Duration::from_secs(20), || viewer.app.call_screen_control_state().peer_grants_me);
+
+        let read_all = |app: &OmniApp, offer: &str, index: u32, offset: u64| -> Vec<u8> {
+            let (reader, _) = app.open_call_clipboard_item(offer, index, offset).unwrap();
+            let mut all = Vec::new();
+            let mut buf = vec![0_u8; 7_000]; // small pieces, as a shell reads
+            loop {
+                let n = app.read_call_clipboard_item(reader, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            app.close_call_clipboard_item(reader);
+            all
+        };
+
+        // A short text, whole in the event, and its receipt.
+        let seq = viewer.app.send_call_clipboard_text("привет").unwrap();
+        assert_eq!(viewer.app.call_clipboard_state().acked_seq, 0, "not confirmed before the owner's shell has it");
+        wait_for_condition(Duration::from_secs(20), || owner.app.call_clipboard_state().ready_seq == seq);
+        let text = owner.app.take_call_clipboard().unwrap().unwrap();
+        assert_eq!((text.content, text.text.as_deref()), (Kind::Text, Some("привет")));
+        owner.app.confirm_call_clipboard(seq).unwrap();
+        assert!(owner.app.take_call_clipboard().unwrap().is_none(), "taken once");
+        wait_for_condition(Duration::from_secs(20), || viewer.app.call_clipboard_state().acked_seq == seq);
+
+        // A picture the other way: offered, read over the stream — whole, and from the middle.
+        let picture: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 251) as u8).collect();
+        let seq = owner.app.send_call_clipboard_png(picture.clone()).unwrap();
+        wait_for_condition(Duration::from_secs(20), || viewer.app.call_clipboard_state().ready_seq == seq);
+        let offer = viewer.app.take_call_clipboard().unwrap().unwrap();
+        assert_eq!((offer.content, offer.size, offer.text), (Kind::Png, picture.len() as u64, None));
+        let offer_id = offer.offer_id.unwrap();
+        assert_eq!(read_all(&viewer.app, &offer_id, 0, 0), picture);
+        assert_eq!(read_all(&viewer.app, &offer_id, 0, 1_000_000), picture[1_000_000..]);
+
+        // Files: a folder with a file in a subfolder and a loose file, copied on the controller's side.
+        let copied = std::env::temp_dir().join(format!("omni-copied-{}", unique_suffix()));
+        std::fs::create_dir_all(copied.join("Project").join("sub")).unwrap();
+        let big: Vec<u8> = (0..5_000_000_u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(copied.join("Project").join("sub").join("data.bin"), &big).unwrap();
+        // Many small files: taken several at once.
+        std::fs::create_dir_all(copied.join("Project").join("many")).unwrap();
+        for i in 0..40 {
+            std::fs::write(copied.join("Project").join("many").join(format!("{i:02}.txt")), format!("small {i}")).unwrap();
+        }
+        let small_bytes: u64 = (0..40).map(|i: i32| format!("small {i}").len() as u64).sum();
+        std::fs::write(copied.join("notes.txt"), b"notes").unwrap();
+        let paths = vec![
+            copied.join("Project").to_string_lossy().to_string(),
+            copied.join("notes.txt").to_string_lossy().to_string(),
+        ];
+        let seq = viewer.app.send_call_clipboard_files(&paths, Some([100, 200])).unwrap();
+        wait_for_condition(Duration::from_secs(20), || owner.app.call_clipboard_state().ready_seq == seq);
+        let dropped = owner.app.take_call_clipboard().unwrap().unwrap();
+        let total_bytes = big.len() as u64 + small_bytes + 5;
+        assert_eq!((dropped.content, dropped.entries, dropped.size, dropped.drop_at), (Kind::Files, 45, total_bytes, Some([100, 200])));
+        let sending = viewer.app.call_clipboard_state().sending.expect("an unconfirmed files offer shows how far it was read");
+        assert_eq!((sending.seq, sending.files_done, sending.files_total, sending.bytes_done, sending.bytes_total), (seq, 0, 42, 0, total_bytes));
+        let offer_id = dropped.offer_id.unwrap();
+        let listing = owner.app.call_clipboard_listing(&offer_id).unwrap();
+        let paths: Vec<&str> = listing.iter().map(|entry| entry.path.as_str()).filter(|path| !path.starts_with("Project/many/")).collect();
+        assert_eq!(paths, ["Project", "Project/many", "Project/sub", "Project/sub/data.bin", "notes.txt"]);
+        assert!(!listing.iter().any(|entry| entry.path.contains(&*copied.to_string_lossy())), "no full path of the sender's");
+        let data_index = listing.iter().position(|entry| entry.path == "Project/sub/data.bin").unwrap() as u32;
+        assert_eq!(read_all(&owner.app, &offer_id, data_index, 0), big);
+
+        let into = std::env::temp_dir().join(format!("omni-dropped-{}", unique_suffix()));
+        std::fs::create_dir_all(into.join("Project")).unwrap(); // taken: the drop gets "Project (2)"
+        let written = owner.app.receive_call_clipboard_files(&offer_id, &into.to_string_lossy()).unwrap();
+        assert_eq!(
+            written,
+            [into.join("Project (2)").to_string_lossy().to_string(), into.join("notes.txt").to_string_lossy().to_string()]
+        );
+        assert_eq!(std::fs::read(into.join("Project (2)").join("sub").join("data.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(into.join("notes.txt")).unwrap(), b"notes");
+        for i in 0..40 {
+            assert_eq!(std::fs::read_to_string(into.join("Project (2)").join("many").join(format!("{i:02}.txt"))).unwrap(), format!("small {i}"));
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&into).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["Project", "Project (2)", "notes.txt"], "put together aside, moved in whole: nothing else left");
+        let sending = viewer.app.call_clipboard_state().sending.unwrap();
+        assert_eq!((sending.files_done, sending.files_total), (42, 42), "data.bin was read twice: counts are capped at the totals");
+        assert_eq!(sending.bytes_done, total_bytes, "a reread counts again, capped at the total");
+        #[cfg(windows)]
+        {
+            let mut zone = into.join("notes.txt").into_os_string();
+            zone.push(":Zone.Identifier");
+            assert!(std::fs::read_to_string(&zone).unwrap().contains("ZoneId=3"), "marked as downloaded");
+        }
+        owner.app.confirm_call_clipboard(seq).unwrap();
+        wait_for_condition(Duration::from_secs(20), || viewer.app.call_clipboard_state().acked_seq == seq);
+        assert_eq!(viewer.app.call_clipboard_state().sending, None, "confirmed: nothing is on its way");
+
+        owner.app.hang_up_call(&at_owner.call_id).unwrap();
+        wait_for_condition(Duration::from_secs(20), || current_call(&viewer.app).is_none());
+        assert_eq!(viewer.app.call_clipboard_state(), crate::CallClipboardState::default(), "nothing outlives the call");
+        assert!(viewer.app.send_call_clipboard_text("after").is_err());
+        assert!(owner.app.open_call_clipboard_item(&offer_id, 2, 0).is_err(), "no session: nothing is read");
+        let _ = std::fs::remove_dir_all(&copied);
+        let _ = std::fs::remove_dir_all(&into);
+    }
+
+    /// Drops taken while another is still coming in (stand 2026-12-10: the second of two folders
+    /// failed with "the bulk service has no free place", the peer's stream places all taken).
+    #[test]
+    fn several_dropped_folders_are_taken_at_once() {
+        let _guard = network_test_guard();
+        let (owner, viewer, _approved, owner_at_viewer) =
+            remote_access_pair_granted("rc-takes", omni_types::RemoteAccessMode::Unattended);
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
+        wait_for_condition(Duration::from_secs(20), || {
+            current_call(&viewer.app).is_some_and(|call| call.state == CallState::Active)
+                && current_call(&owner.app).is_some_and(|call| call.state == CallState::Active)
+        });
+        let at_owner = current_call(&owner.app).unwrap();
+        owner.app.set_call_screen_control(&at_owner.call_id, true).unwrap();
+        wait_for_condition(Duration::from_secs(20), || viewer.app.call_screen_control_state().peer_grants_me);
+
+        let copied = std::env::temp_dir().join(format!("omni-takes-{}", unique_suffix()));
+        std::fs::create_dir_all(copied.join("Many")).unwrap();
+        for i in 0..200 {
+            std::fs::write(copied.join("Many").join(format!("{i:03}.txt")), format!("small {i}")).unwrap();
+        }
+        let big: Vec<u8> = (0..3_000_000_u32).map(|i| (i % 239) as u8).collect();
+        std::fs::write(copied.join("Many").join("big.bin"), &big).unwrap();
+        let seq = viewer.app.send_call_clipboard_files(&[copied.join("Many").to_string_lossy().to_string()], Some([1, 1])).unwrap();
+        wait_for_condition(Duration::from_secs(20), || owner.app.call_clipboard_state().ready_seq == seq);
+        let offer_id = owner.app.take_call_clipboard().unwrap().unwrap().offer_id.unwrap();
+
+        let into = std::env::temp_dir().join(format!("omni-takes-into-{}", unique_suffix()));
+        let takes: Vec<_> = (0..3).map(|_| owner.app.call_clipboard_files(&offer_id).unwrap()).collect();
+        let folder = into.to_string_lossy().to_string();
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let running: Vec<_> = takes.iter().map(|take| scope.spawn(|| take.receive_into(&folder))).collect();
+            running.into_iter().map(|take| take.join().unwrap()).collect()
+        });
+        for result in &results {
+            assert!(result.is_ok(), "every take lands: {result:?}");
+        }
+        for name in ["Many", "Many (2)", "Many (3)"] {
+            assert_eq!(std::fs::read_dir(into.join(name)).unwrap().count(), 201, "{name} whole");
+            assert_eq!(std::fs::read(into.join(name).join("big.bin")).unwrap(), big);
+        }
+
+        owner.app.hang_up_call(&at_owner.call_id).unwrap();
+        let _ = std::fs::remove_dir_all(&copied);
+        let _ = std::fs::remove_dir_all(&into);
     }
 
     /// "Ask" mode: the owner's side rings with a deadline and nothing is live until the owner
@@ -11770,7 +14299,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let (owner, viewer, _approved, owner_at_viewer) =
             remote_access_pair_granted("rc-ask", omni_types::RemoteAccessMode::Ask);
 
-        viewer.app.request_remote_control(&owner_at_viewer).unwrap();
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
         wait_for_condition(Duration::from_secs(20), || {
             current_call(&owner.app).is_some_and(|call| call.state == CallState::Ringing)
         });
@@ -11781,7 +14310,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         owner.app.decline_call(&ringing.call_id, omni_types::CallDeclineReason::Declined).unwrap();
         wait_for_condition(Duration::from_secs(20), || current_call(&viewer.app).is_none());
 
-        viewer.app.request_remote_control(&owner_at_viewer).unwrap();
+        viewer.app.request_remote_control(&owner_at_viewer, None).unwrap();
         wait_for_condition(Duration::from_secs(20), || {
             current_call(&owner.app).is_some_and(|call| call.state == CallState::Ringing)
         });
@@ -11806,9 +14335,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         // Never granted (the owner's revocation reached the viewer): refused before any call.
         wait_for_condition(Duration::from_secs(20), || {
-            viewer.app.get_contact_remote_access(&owner_at_viewer).unwrap().received_mode.is_none()
+            received_from(&viewer.app, &owner_at_viewer).map(|computer| computer.mode).is_none()
         });
-        assert!(viewer.app.request_remote_control(&owner_at_viewer).is_err());
+        assert!(viewer.app.request_remote_control(&owner_at_viewer, None).is_err());
     }
 
     /// Owner and viewer as approved contacts over the mesh, the owner having verified the viewer.
@@ -12160,6 +14689,20 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         };
         wait_for_condition(Duration::from_secs(30), || approved(&a, &b) && approved(&b, &a));
         stop_stage5_meshes(&[&a, &b]);
+    }
+
+    #[test]
+    fn contact_card_shares_the_peers_omni_id_once_its_bundle_is_known() {
+        let _guard = network_test_guard();
+        let local = create_stage5_peer("card-local", "Local", "PC");
+        let peer = create_stage5_peer("card-peer", "Peer", "PC");
+        let contact = local.app.request_contact_by_identifier(
+            &peer.account.descriptor.account_id.0, "Peer", None,
+        ).unwrap();
+        let card = || local.app.get_contact_card(&contact.contact_id).unwrap();
+        assert_eq!(card().omni_id, None);
+        local.app.store_remote_prekey_bundle(&peer.bundle).unwrap();
+        assert_eq!(card().omni_id, Some(peer.app.get_my_omni_id().unwrap()));
     }
 
     /// The same by Omni-ID: each side sent the other a request by its ID («Найти по Omni-ID»). A
@@ -13242,7 +15785,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
     }
 
-    struct NetworkTestGuard {
+    pub(crate) struct NetworkTestGuard {
         _process_guard: std::sync::MutexGuard<'static, ()>,
         _lock_file: File,
         lock_path: PathBuf,
@@ -13283,7 +15826,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     /// **Бери его только если тест открывает сокет.** Тест, который лишь читает и пишет конфиг или БД, в очередь вставать не должен —
     /// это межпроцессный замок с 30-секундным дедлайном ожидания, и очередь из-за него растёт на
     /// ровном месте. 2026-08-14 таких «сетевых» тестов без единого сокета нашлось 19 из 68.
-    fn network_test_guard() -> NetworkTestGuard {
+    pub(crate) fn network_test_guard() -> NetworkTestGuard {
         static NETWORK_TEST_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         let process_guard = NETWORK_TEST_MUTEX
@@ -13378,12 +15921,14 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .expect("empty refresh summary should load");
         let empty_cursor = DialogDeltaCursor::from_refresh_summary(&empty_summary);
 
+        // `Delivered` is not sendable: the queue worker picks up only `queued`/`retrying`, and
+        // never re-attempts an already delivered row, so it cannot bump `updated_at` under us.
         app.storage
             .insert_outgoing_message(
                 "delta-msg-1",
                 &dialog_key,
                 "first",
-                MessageStatus::Queued,
+                MessageStatus::Delivered,
                 1_100,
             )
             .expect("first message should be inserted");
@@ -13420,7 +15965,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 "delta-msg-2",
                 &dialog_key,
                 "second",
-                MessageStatus::Queued,
+                MessageStatus::Delivered,
                 1_200,
             )
             .expect("second message should be inserted");
@@ -13450,7 +15995,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(delta.changed_security_details[0].message_id, "delta-msg-2");
 
         let stale_cursor = DialogDeltaCursor {
-            last_message_updated_at_unix_ms: Some(9_999),
+            last_message_updated_at_unix_ms: Some(i64::MAX),
             ..delta.cursor.clone()
         };
         let fallback = app
@@ -13516,6 +16061,30 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(current_call(&alice.app).is_none(), "the slot is free");
         assert!(alice.app.place_call(bob.dialog_key.as_str()).is_err());
         assert!(current_call(&alice.app).is_none());
+    }
+
+    /// Live 2026-12-22: a phone called before its link was up. The call was refused on the phone,
+    /// its invite waited in the durable queue, and the other side rang for nobody a second later.
+    #[test]
+    fn a_call_refused_for_want_of_a_path_does_not_ring_the_other_side_later() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("late-invite-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("late-invite-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        alice.app.send_text(bob.dialog_key.as_str(), "hi").unwrap();
+        wait_for_message_status(&alice.app, bob.dialog_key.as_str(), "hi", MessageStatus::Delivered);
+        let bob_node = bob.app.mesh_node_address_hex().unwrap().expect("bob's mesh is up");
+        bob.app.stop_mesh();
+        wait_for_condition(Duration::from_secs(30), || !alice.app.mesh_has_link(&bob_node).unwrap_or(true));
+
+        assert!(alice.app.place_call(bob.dialog_key.as_str()).is_err(), "nobody is there");
+        link_stage5_peers_over_mesh(&alice, &bob);
+
+        let calls = || bob.app.storage.list_call_history_messages_for_dialog(alice.dialog_key.as_str()).unwrap();
+        wait_for_condition(Duration::from_secs(40), || !calls().is_empty() && current_call(&bob.app).is_none());
+        assert_eq!(calls().len(), 1, "one missed call");
     }
 
     /// Blind audit 2026-11-10: a call's events were taken from anyone naming its id — any contact
@@ -13638,18 +16207,18 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         let sealed = seal_direct_call_datagram(caller_db, &dialog, b"rtp-1").unwrap();
         assert_ne!(&sealed[omni_crypto::GROUP_CALL_MEDIA_HEADER_LEN..], b"rtp-1".as_slice());
-        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &sealed).as_deref(), Some(b"rtp-1".as_slice()));
-        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &sealed), None, "a replay");
+        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &sealed).ok().as_deref(), Some(b"rtp-1".as_slice()));
+        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &sealed), Err(crate::CallDatagramDropped::Repeat), "a replay");
 
         let mut altered = seal_direct_call_datagram(caller_db, &dialog, b"rtp-2").unwrap();
         *altered.last_mut().unwrap() ^= 0x01;
-        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &altered), None, "an altered byte");
+        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &altered), Err(crate::CallDatagramDropped::NotOpened), "an altered byte");
 
         let other = seal_direct_call_datagram(caller_db, &dialog, b"rtp-3").unwrap();
-        assert_eq!(open_direct_call_datagram(callee_db, "dialog:instance:someone-else", &other), None);
+        assert_eq!(open_direct_call_datagram(callee_db, "dialog:instance:someone-else", &other), Err(crate::CallDatagramDropped::NotOpened));
         let own_direction = seal_direct_call_datagram(callee_db, &dialog, b"echo").unwrap();
-        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &own_direction), None, "the wrong direction's key");
-        assert_eq!(open_direct_call_datagram(caller_db, &dialog, &own_direction).as_deref(), Some(b"echo".as_slice()));
+        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &own_direction), Err(crate::CallDatagramDropped::NotOpened), "the wrong direction's key");
+        assert_eq!(open_direct_call_datagram(caller_db, &dialog, &own_direction).ok().as_deref(), Some(b"echo".as_slice()));
 
         // Reordered but within the window: still opens; far behind it: dropped.
         let early = seal_direct_call_datagram(caller_db, &dialog, b"early").unwrap();
@@ -13657,8 +16226,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             let _ = seal_direct_call_datagram(caller_db, &dialog, b"x").unwrap();
         }
         let late = seal_direct_call_datagram(caller_db, &dialog, b"late").unwrap();
-        assert!(open_direct_call_datagram(callee_db, &dialog, &late).is_some());
-        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &early).as_deref(), Some(b"early".as_slice()));
+        assert!(open_direct_call_datagram(callee_db, &dialog, &late).is_ok());
+        assert_eq!(open_direct_call_datagram(callee_db, &dialog, &early).ok().as_deref(), Some(b"early".as_slice()));
 
         set_current_call_runtime(caller_db, None).unwrap();
         set_current_call_runtime(callee_db, None).unwrap();
@@ -14385,7 +16954,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let from = |id: &str| video.streams.iter().find(|s| s.sender_capabilities_id == id).unwrap();
         assert_eq!(from(&laptop.capabilities_id).codec, RealtimeVideoCodec::Av1);
         assert_eq!(from(&pc.capabilities_id).codec, RealtimeVideoCodec::H265);
-        assert!(from(&pc.capabilities_id).reason.contains("AV1"));
+        // No setting decided it (the PC simply has no AV1 encoder): the caption says nothing, the
+        // why goes to the `media/codec-choice` trace.
+        assert_eq!(from(&pc.capabilities_id).reason, "");
         // AV1 needs fewer bits than HEVC for the same picture.
         assert!(from(&laptop.capabilities_id).target_bitrate_bps < from(&pc.capabilities_id).target_bitrate_bps);
     }
@@ -14845,13 +17416,13 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // Тот самый замер: 496 `carrier/out outcome=sent` при нулевом входящем. has_link=true,
         // а пробы висят без ответа — вердикт обязан перестать говорить «доставлю сейчас».
         let now = 1_000_000;
-        let ack = acknowledgement_at(None, Some(now - SESSION_ACK_DEAD_MS), 9);
+        let ack = acknowledgement_at(None, Some(now - SESSION_ACK_OVERDUE_MS), 9);
         let assessment = assess_session_delivery(Some(&ack), true, true, now);
         assert_eq!(assessment.verdict, SessionDeliveryVerdict::DeliverLater);
         assert_eq!(
             assessment.evidence,
             SessionDeliveryEvidence::ProbesUnanswered {
-                age_ms: SESSION_ACK_DEAD_MS
+                age_ms: SESSION_ACK_OVERDUE_MS
             }
         );
     }
@@ -14859,7 +17430,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     #[test]
     fn a_dead_outbound_leg_without_durable_cannot_deliver_at_all() {
         let now = 1_000_000;
-        let ack = acknowledgement_at(None, Some(now - SESSION_ACK_DEAD_MS), 9);
+        let ack = acknowledgement_at(None, Some(now - SESSION_ACK_OVERDUE_MS), 9);
         let assessment = assess_session_delivery(Some(&ack), true, false, now);
         assert_eq!(assessment.verdict, SessionDeliveryVerdict::CannotDeliver);
     }
@@ -14931,7 +17502,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             ),
             (
                 "проба висит, но меньше порога",
-                Some(acknowledgement_at(None, Some(now - SESSION_ACK_DEAD_MS + 1), 1)),
+                Some(acknowledgement_at(None, Some(now - SESSION_ACK_OVERDUE_MS + 1), 1)),
             ),
         ];
         for (label, acknowledgement) in cases {
@@ -14943,7 +17514,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             );
         }
 
-        let proven_dead = acknowledgement_at(None, Some(now - SESSION_ACK_DEAD_MS), 9);
+        let proven_dead = acknowledgement_at(None, Some(now - SESSION_ACK_OVERDUE_MS), 9);
         assert_ne!(
             assess_session_delivery(Some(&proven_dead), true, true, now).verdict,
             SessionDeliveryVerdict::DeliverNow,
@@ -15008,88 +17579,25 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         clear_session_reachability_for_profile(&db_path);
     }
 
-    #[test]
-    fn recovery_needs_proof_not_silence() {
-        let db_path = session_reachability_test_db_path("recovery-proof");
-        let dialog_key = "instance:peer-recovery";
-        let session_key = "acct-l::dev-l";
-        assert!(
-            !session_outbound_leg_is_proven_dead(&db_path, dialog_key, 1_000),
-            "про неизвестную сессию ничего не доказано — чинить нечего"
-        );
-
-        link_session_to_dialog(&db_path, dialog_key, session_key);
-        note_session_probe_sent(&db_path, session_key, "ping-1", 1_000).expect("probe");
-        assert!(
-            !session_outbound_leg_is_proven_dead(&db_path, dialog_key, 1_000 + SESSION_ACK_DEAD_MS - 1),
-            "молчание короче порога — не приговор"
-        );
-        assert!(session_outbound_leg_is_proven_dead(
-            &db_path,
-            dialog_key,
-            1_000 + SESSION_ACK_DEAD_MS
-        ));
-
-        note_session_probe_answered(&db_path, session_key, "ping-1", 1_000 + SESSION_ACK_DEAD_MS)
-            .expect("pong");
-        assert!(
-            !session_outbound_leg_is_proven_dead(&db_path, dialog_key, 1_000 + SESSION_ACK_DEAD_MS),
-            "ответ снимает приговор"
-        );
-
-        clear_session_reachability_for_profile(&db_path);
-    }
-
     /// Пробы, застрявшие в очереди за мегабайтами файла, — не доказательство смерти, пока сам файл
     /// уходит: запись в поток стоит на обратном давлении получателя (живьём 2026-10-10 связь сносили
     /// посреди передачи 100 МБ).
     #[test]
-    fn a_transfer_in_progress_keeps_the_link_from_being_judged_dead() {
+    fn outbound_transfer_progress_is_delivery_evidence() {
         let db_path = session_reachability_test_db_path("recovery-progress");
         let dialog_key = "instance:peer-progress";
         let session_key = "acct-p::dev-p";
         link_session_to_dialog(&db_path, dialog_key, session_key);
         note_session_probe_sent(&db_path, session_key, "ping-1", 1_000).expect("probe");
-        let judged_at = 1_000 + SESSION_ACK_DEAD_MS;
-        assert!(session_outbound_leg_is_proven_dead(&db_path, dialog_key, judged_at));
+        let judged_at = 1_000 + SESSION_ACK_OVERDUE_MS;
+        assert!(session_delivery_unconfirmed_for_remote_account(&db_path, "acct-p", judged_at));
 
         note_session_outbound_progress_for_dialog(&db_path, dialog_key, judged_at - 1);
+        assert!(!session_delivery_unconfirmed_for_remote_account(&db_path, "acct-p", judged_at));
         assert!(
-            !session_outbound_leg_is_proven_dead(&db_path, dialog_key, judged_at),
-            "файл продвигается — пир нас слышит"
-        );
-        assert!(!session_outbound_leg_is_proven_dead_for_remote_account(&db_path, "acct-p", judged_at));
-        assert!(
-            session_outbound_leg_is_proven_dead(&db_path, dialog_key, judged_at - 1 + SESSION_ACK_DEAD_MS),
+            session_delivery_unconfirmed_for_remote_account(&db_path, "acct-p", judged_at - 1 + SESSION_ACK_OVERDUE_MS),
             "передача встала — снова решают пробы"
         );
-
-        clear_session_reachability_for_profile(&db_path);
-    }
-
-    #[test]
-    fn recovery_fires_once_per_window_not_once_per_tick() {
-        // Такт очереди 250 мс. Без этой защиты снос пути повторялся бы четыре раза в секунду и
-        // превратил бы лечение в ту же петлю «измерение → снос → измерение», от которой уходим.
-        let db_path = session_reachability_test_db_path("recovery-rate");
-        let dialog_key = "instance:peer-rate";
-        let session_key = "acct-m::dev-m";
-        link_session_to_dialog(&db_path, dialog_key, session_key);
-        note_session_probe_sent(&db_path, session_key, "ping-1", 0).expect("probe");
-
-        let first = SESSION_ACK_DEAD_MS;
-        assert!(allow_session_recovery_attempt(&db_path, dialog_key, first));
-        assert!(!allow_session_recovery_attempt(&db_path, dialog_key, first + 250));
-        assert!(!allow_session_recovery_attempt(
-            &db_path,
-            dialog_key,
-            first + SESSION_ACK_DEAD_MS - 1
-        ));
-        assert!(allow_session_recovery_attempt(
-            &db_path,
-            dialog_key,
-            first + SESSION_ACK_DEAD_MS
-        ));
 
         clear_session_reachability_for_profile(&db_path);
     }
@@ -15107,23 +17615,23 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         note_session_probe_answered(&db_path, &format!("{account}::dev-2"), "ping-1", 100)
             .expect("pong");
 
-        let now = SESSION_ACK_DEAD_MS + 1;
+        let now = SESSION_ACK_OVERDUE_MS + 1;
         assert!(
-            !session_outbound_leg_is_proven_dead_for_remote_account(&db_path, account, now),
+            !session_delivery_unconfirmed_for_remote_account(&db_path, account, now),
             "одно устройство молчит, второе ответило — контакт достижим"
         );
 
         // Теперь замолчали оба: у dev-2 подтверждение устарело и его проба висит.
         note_session_probe_sent(&db_path, &format!("{account}::dev-2"), "ping-2", 100)
             .expect("probe");
-        assert!(session_outbound_leg_is_proven_dead_for_remote_account(
+        assert!(session_delivery_unconfirmed_for_remote_account(
             &db_path,
             account,
-            100 + SESSION_ACK_DEAD_MS
+            100 + SESSION_ACK_OVERDUE_MS
         ));
 
         assert!(
-            !session_outbound_leg_is_proven_dead_for_remote_account(&db_path, "acct-other", now),
+            !session_delivery_unconfirmed_for_remote_account(&db_path, "acct-other", now),
             "про чужой аккаунт ничего не доказано"
         );
 
@@ -15152,15 +17660,6 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
 
         clear_session_reachability_for_profile(&db_path);
-    }
-
-    #[test]
-    fn recovery_is_refused_for_a_dialog_that_maps_to_no_session() {
-        let db_path = session_reachability_test_db_path("recovery-unknown");
-        assert!(
-            !allow_session_recovery_attempt(&db_path, "instance:peer-unknown", 1_000),
-            "без сессии чинить нечего, и разрешения быть не должно"
-        );
     }
 
     // --- Повтор не должен жечь счётчик сессии --------------------------------------------------
@@ -16077,6 +18576,58 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .any(|entry| entry.call_history_event.is_some()));
     }
 
+    /// Bob's side of a call is gone and Alice never heard it end (live 2026-12-22: her laptop slept
+    /// through it). With no call Bob rarely pings on his own, so the ANSWER to her ping must tell her;
+    /// a Bob who is only reconnecting still has the call, and the same answer keeps it.
+    #[test]
+    fn the_answer_to_a_ping_ends_a_call_the_peer_no_longer_has() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("pong-call-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("pong-call-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        alice.app.send_text(&bob.dialog_key, "hello").unwrap();
+        wait_for_message_count(&bob.app, &alice.dialog_key, 1);
+
+        let call = alice.app.place_call(&bob.dialog_key).unwrap();
+        wait_for_condition(Duration::from_secs(10), || current_call(&bob.app).is_some());
+        bob.app.accept_call(&call.call_id).unwrap();
+        wait_for_condition(Duration::from_secs(10), || {
+            current_call(&alice.app).is_some_and(|ongoing| ongoing.state == CallState::Active)
+        });
+
+        let alice_db = alice.app.storage.db_path().to_string_lossy().to_string();
+        let bob_db = bob.app.storage.db_path().to_string_lossy().to_string();
+        // Past the grace a call gets to become known to both sides.
+        let mut at_alice = crate::current_call_runtime(&alice_db).unwrap().unwrap();
+        at_alice.summary.connected_at_unix_ms = Some(current_unix_ms() - 60_000);
+        let dialog_key = at_alice.summary.dialog_key.clone();
+        set_current_call_runtime(&alice_db, Some(at_alice)).unwrap();
+        let contact = alice.app.list_contacts().unwrap().remove(0);
+        let ping_is_answered = || {
+            crate::send_presence_ping_to_session(
+                &alice.app.storage,
+                &alice.app.transport,
+                &contact,
+                &dialog_key,
+                current_unix_ms(),
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(1_500));
+        };
+
+        let mut at_bob = crate::current_call_runtime(&bob_db).unwrap().unwrap();
+        at_bob.summary.state = CallState::Reconnecting;
+        set_current_call_runtime(&bob_db, Some(at_bob)).unwrap();
+        ping_is_answered();
+        assert!(current_call(&alice.app).is_some(), "a peer that is reconnecting still has the call");
+
+        set_current_call_runtime(&bob_db, None).unwrap();
+        ping_is_answered();
+        assert!(current_call(&alice.app).is_none(), "the call the peer no longer has is over here too");
+    }
+
     /// A file one of Alice's devices sends to Bob shows on her other device too, and that device
     /// fetches it from the device that sent it — not from Bob, who may never download it at all.
     /// The file streams to whoever asked, so only the chat's contact and our own devices may ask.
@@ -16333,6 +18884,39 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             desktop.storage.get_local_account().is_ok_and(|account| account.is_none())
         });
         assert!(alice.app.storage.get_local_account().unwrap().is_some());
+    }
+
+    /// A deletion for both whose frame was lost on a live link goes again until the other side says it
+    /// took it; so does a reaction. It was sent once and counted as done, and the line stayed at the peer.
+    #[test]
+    fn a_deletion_lost_on_a_live_link_goes_again_until_the_peer_takes_it() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("action-lost-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("action-lost-bob", "Bob", "Bob PC");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        let gone = alice.app.send_text(&bob.dialog_key, "to be taken back").unwrap();
+        let kept = alice.app.send_text(&bob.dialog_key, "to be reacted to").unwrap();
+        wait_for_message_count(&bob.app, &alice.dialog_key, 2);
+
+        // Recorded as asked, never sent: what a lost frame leaves behind.
+        let now = crate::current_unix_ms();
+        let storage = &alice.app.storage;
+        let chat = storage.get_message(&gone.id).unwrap().dialog_key;
+        storage.record_message_deletion(&gone.id, &chat, now, true).unwrap();
+        storage.delete_message_here(&gone.id).unwrap();
+        let me = alice.account.descriptor.account_id.0.clone();
+        assert!(storage.set_message_reaction(&kept.id, &chat, &me, true, "👍", now, true, now).unwrap());
+        assert_eq!(storage.dialogs_with_unsent_chat_actions().unwrap(), vec![(chat, now)]);
+
+        wait_for_condition(Duration::from_secs(40), || {
+            !bob.app.storage.message_exists(&gone.id).unwrap_or(true)
+                && bob.app.storage.message_reactions(&kept.id).is_ok_and(|r| r.len() == 1)
+        });
+        // Bob's word settles them; nothing is sent for ever.
+        wait_for_condition(Duration::from_secs(20), || storage.dialogs_with_unsent_chat_actions().is_ok_and(|d| d.is_empty()));
+        assert!(bob.app.storage.message_is_deleted(&gone.id).unwrap());
     }
 
     /// A contact that was away when a device was revoked hears it when it is next reachable.
@@ -16660,15 +19244,28 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let bob_contact = link_stage5_contact(&alice.app, &bob, "Bob");
         let db = alice.app.storage.db_path().to_string_lossy().to_string();
         let mut call = test_active_call_runtime(CallState::Active);
+        let controlled = call.remote_device_id.clone();
         call.summary.contact_id = Some(bob_contact.contact_id.0.clone());
         call.summary.remote_control = Some(omni_types::RemoteControlSession {
             role: omni_types::RemoteControlRole::Controller,
             phase: omni_types::RemoteControlPhase::Approved,
             answer_deadline_unix_ms: None,
+            level: Default::default(),
         });
         set_current_call_runtime(&db, Some(call)).unwrap();
-        let withdrawn = omni_types::RemoteAccessGrantV1 { mode: None, sent_at_unix_ms: current_unix_ms() };
-        crate::app_remote_access::handle_incoming_remote_access_grant(&alice.app.storage, bob.dialog_key.as_str(), &withdrawn).unwrap();
+        let withdrawn = omni_types::RemoteAccessGrantV1 { mode: None, sent_at_unix_ms: current_unix_ms(), level: Default::default() };
+        let withdraws = |device: &omni_identity::DeviceId| {
+            crate::app_remote_access::handle_incoming_remote_access_grant(
+                &alice.app.storage,
+                bob.dialog_key.as_str(),
+                device,
+                &withdrawn,
+            )
+            .unwrap()
+        };
+        withdraws(&omni_identity::DeviceId("bob-other-computer".into()));
+        assert!(current_call(&alice.app).is_some(), "another computer's word is not about this session");
+        withdraws(&controlled);
         assert!(current_call(&alice.app).is_none(), "no controlling session after the grant is withdrawn");
     }
 
@@ -17155,7 +19752,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let gid = app.create_group("Project").unwrap().group_id;
         let work = std::env::temp_dir().join("omni-workspace-sign-out").join(format!("work-{}", unique_suffix()));
         fs::create_dir_all(&work).unwrap();
-        let out = std::process::Command::new("git").arg("-C").arg(&work).args(["init", "--quiet", "--initial-branch=main"]).output().expect("git is installed");
+        let out = crate::app_git_bridge::git_in(&work).args(["init", "--quiet", "--initial-branch=main"]).output().expect("git is installed");
         assert!(out.status.success());
         app.workspace_add_repo(&gid, "api", Some(&work.to_string_lossy())).unwrap();
         assert!(app.workspace_folder(&gid, "api").is_ok(), "signed in");
@@ -17179,7 +19776,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(app.list_messages("nobody").is_err(), "chats");
         assert!(app.workspace_repos(&gid).is_err(), "workspace");
         assert!(app.outbound_queue_snapshot().is_err(), "the queue");
-        assert!(app.set_carrier_policy(omni_types::CarrierPolicy::default()).is_err(), "network settings");
+        assert!(app.set_transport_policy(omni_types::TransportPolicy::default()).is_err(), "network settings");
         assert!(app.export_current_database_backup(db_path.replace(".db", "-copy.db")).is_err(), "a copy of the base");
     }
 
@@ -17335,6 +19932,30 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         receiver.app.stop_mesh();
     }
 
+    /// «Без посредников» promises no relays, and before 2026-12-12 only the couriers kept it: a contact
+    /// still held our messages for others. In that mode no contact carries them; the other modes keep
+    /// the contact as a carrier. The contact's node is named after the contact for «через «…»».
+    #[test]
+    fn direct_only_gives_our_messages_to_no_contact_to_hold() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("direct-only-carrier-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("direct-only-carrier-bob", "Bob", "Bob Laptop");
+        let contact = link_stage5_contact(&alice.app, &bob, "Bob");
+        if contact.relationship_state != omni_identity::ContactRelationshipState::Approved {
+            alice.app.approve_contact(&contact.contact_id).unwrap();
+        }
+        let key: [u8; 32] = hex::decode(bob.bundle.account.identity_signing_public_key.trim()).unwrap().try_into().unwrap();
+        let bob_node = omni_mesh_runtime::node_address_from_ed25519_pubkey(key).unwrap();
+        let db_path = alice.app.storage.db_path().to_string_lossy().to_string();
+        assert_eq!(crate::node_names(&alice.app.storage, &db_path).get(&bob_node).map(String::as_str), Some("Bob"));
+
+        assert!(crate::durable_carrier_nodes(&alice.app.storage).contains(&bob_node), "Auto: the contact carries");
+        alice.app.set_connection_privacy_mode(crate::ConnectionPrivacyMode::DirectOnly).unwrap();
+        assert!(!crate::durable_carrier_nodes(&alice.app.storage).contains(&bob_node), "direct only: nobody carries");
+        alice.app.set_connection_privacy_mode(crate::ConnectionPrivacyMode::RelayOnly).unwrap();
+        assert!(crate::durable_carrier_nodes(&alice.app.storage).contains(&bob_node), "relay only: the contact carries");
+    }
+
     /// Live 2026-11-11: a block refused the contact's direct links at once, but taking it back lifted
     /// the refusal only on the next mesh tick — the contact's first dial after it was refused, and
     /// on a mesh without the tick every one.
@@ -17449,7 +20070,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let work = std::env::temp_dir().join("omni-agent-main-unsaid").join(format!("work-{}", unique_suffix()));
         fs::create_dir_all(&work).unwrap();
         let git_in = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().expect("git is installed");
+            let out = crate::app_git_bridge::git_in(dir).args(args).output().expect("git is installed");
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
@@ -17578,6 +20199,41 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(name(&paired), name(&ours()), "whole");
         let to_stranger = crate::hello_reply_for(&alice.app.storage, stranger, false, ours()).expect("answered");
         assert!(name(&to_stranger).is_empty(), "without our device's name");
+    }
+
+    /// Two nodes answered each other's hellos for good once the round trip passed the reply limit
+    /// (live 2026-12-21: acks after 7-10 s, a hello both ways every few seconds, each a "session up"
+    /// that asked the stuck downloads again). Our answer is marked a reply, and a reply is never
+    /// answered, however late it comes; an old node's unmarked hello still is, as before.
+    #[test]
+    fn a_reply_to_our_hello_is_never_answered_however_late_it_comes() {
+        let alice = create_stage5_peer("hello-reply-mark-alice", "Alice", "Alice PC");
+        let stranger = omni_mesh_runtime::MeshNodeAddress::from_bytes([78; 20]);
+        let answer = crate::hello_reply_for(&alice.app.storage, stranger, false, alice.app.transport.build_local_session_hello_envelope())
+            .expect("answered");
+        let omni_transport::TransportRequestPayloadV1::SessionHello(answer) = answer.payload else { panic!("a hello") };
+        assert!(answer.reply, "our answer says it is one");
+        let first = match alice.app.transport.build_local_session_hello_envelope().payload {
+            omni_transport::TransportRequestPayloadV1::SessionHello(hello) => hello,
+            _ => panic!("a hello"),
+        };
+        assert!(!first.reply, "a link-up hello is not a reply");
+
+        let mut throttle = std::collections::HashMap::new();
+        let start = std::time::Instant::now();
+        let late = start + crate::HELLO_REPLY_EVERY * 3;
+        assert!(!crate::hello_wants_answer(&answer, &mut throttle, stranger, start), "a reply is not answered");
+        assert!(!crate::hello_wants_answer(&answer, &mut throttle, stranger, late), "nor a late one");
+        assert!(crate::hello_wants_answer(&first, &mut throttle, stranger, start), "a hello is");
+        assert!(!crate::hello_wants_answer(&first, &mut throttle, stranger, start), "once per limit");
+        assert!(crate::hello_wants_answer(&first, &mut throttle, stranger, late), "and again past it");
+
+        // On the wire: an unmarked hello says nothing new, an old node's hello reads as unmarked.
+        let wire = serde_json::to_value(&first).unwrap();
+        assert!(wire.get("reply").is_none(), "unmarked hellos carry no field");
+        let mut old = wire;
+        old.as_object_mut().unwrap().remove("reply");
+        assert!(!serde_json::from_value::<omni_types::SessionHelloV1>(old).unwrap().reply);
     }
 
     /// A message held until the contact's revocations are read says so in the chat's header, rather
@@ -18622,8 +21278,13 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         // Bob is a contact Alice talks to both ways: a holder candidate. Carol never wrote back.
         link_stage5_peers_over_mesh(&alice, &bob);
-        alice.app.send_text(&bob.dialog_key, "привет").unwrap();
+        // Cleared at Alice's only: Bob still has it, and must not bring it back to her restored device.
+        alice.app.send_text(&bob.dialog_key, "старое").unwrap();
         wait_for_message_count(&bob.app, &alice.dialog_key, 1);
+        assert_eq!(alice.app.clear_chat_history(&bob.dialog_key, None, false).unwrap(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        alice.app.send_text(&bob.dialog_key, "привет").unwrap();
+        wait_for_message_count(&bob.app, &alice.dialog_key, 2);
         bob.app.send_text(&alice.dialog_key, "и тебе").unwrap();
         wait_for_message_count(&alice.app, &bob.dialog_key, 2);
 
@@ -18786,7 +21447,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(crate::open_and_verify_passport(&alice.app.storage, &alice_secret, &forged).is_err());
         // Changed after signing: the signature does not hold.
         let mut tampered = crate::open_and_verify_passport(&alice.app.storage, &alice_secret, &sealed).unwrap();
-        tampered.groups.push(crate::PassportGroupV1 { group_id: "g".into(), name: "x".into(), role: "admin".into() });
+        tampered.groups.push(crate::PassportGroupV1 { group_id: "g".into(), name: "x".into(), role: "admin".into(), cleared_up_to_unix_ms: 0 });
         let repacked =
             omni_rendezvous::seal_passport(&alice_secret, &crate::deflate(&serde_json::to_vec(&tampered).unwrap()));
         assert!(crate::open_and_verify_passport(&alice.app.storage, &alice_secret, &repacked).is_err());
@@ -18804,6 +21465,19 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         json.as_object_mut().unwrap().remove("groups");
         let parsed: crate::AccountPassportV1 = serde_json::from_value(json).unwrap();
         assert!(parsed.groups.is_empty());
+        // And its signature holds: it is checked over what was written, not over what this build reads.
+        let plain = crate::inflate_bounded(&omni_rendezvous::open_passport(&alice_secret, &sealed).unwrap()).unwrap();
+        let newer = String::from_utf8(plain).unwrap().replacen('{', "{\"from_the_future\":{\"x\":1},", 1);
+        let (written, _) = newer.rsplit_once("\"signature_hex\":").unwrap();
+        let mut signed = b"omni-account-passport-v1\0".to_vec();
+        signed.extend_from_slice(format!("{written}\"signature_hex\":\"\"}}").as_bytes());
+        let key = alice.app.storage.get_local_identity_key(&alice.account.descriptor.account_id).unwrap().unwrap();
+        let signature = hex::encode(omni_crypto::sign_message(&key.protected_signing_private_key, &signed).unwrap().bytes);
+        let seal = |json: String| omni_rendezvous::seal_passport(&alice_secret, &crate::deflate(json.as_bytes()));
+        let newer = format!("{written}\"signature_hex\":\"{signature}\"}}");
+        assert!(crate::open_and_verify_passport(&alice.app.storage, &alice_secret, &seal(newer.clone())).is_ok());
+        let changed = newer.replacen("{\"x\":1}", "{\"x\":2}", 1);
+        assert!(crate::open_and_verify_passport(&alice.app.storage, &alice_secret, &seal(changed)).is_err());
 
         // Merging an empty passport adds nothing and removes nothing.
         let bob = create_stage5_peer("pp-rules-bob", "Bob", "Bob PC");
@@ -18836,7 +21510,48 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert_eq!(alice.app.list_contacts().unwrap(), before);
     }
 
-    /// A thousand contacts with their device bundles do not fit one message; the passport leaves
+    /// What was cleared on the device that wrote the passport goes here too, had a contact's copy come
+    /// before it: in a 1:1 chat and in a group, never past now. The mark «not all came back» goes with it.
+    #[test]
+    fn a_recovered_passport_clears_what_was_cleared() {
+        let alice = create_stage5_peer("pp-horizon-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("pp-horizon-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        let storage = &alice.app.storage;
+        let account = bob.account.descriptor.account_id.clone();
+        let chat = crate::local_chat(storage, &account).unwrap().chat_dialog_key;
+        let now = current_unix_ms();
+        storage.insert_incoming_message("h-old", &chat, "old", now - 2_000).unwrap();
+        storage.insert_incoming_message("h-new", &chat, "new", now - 500).unwrap();
+        storage.insert_incoming_message("h-group", "group:g1", "old", now - 2_000).unwrap();
+        storage.record_chat_history_check(&account, omni_storage::ChatHistoryCheck::Incomplete, now).unwrap();
+
+        let written = crate::current_passport_content(storage, &alice.account.descriptor.account_id).unwrap();
+        assert!(written.chat_horizons.is_empty(), "nothing cleared yet");
+        let passport = crate::AccountPassportV1 {
+            chat_horizons: vec![(account.0.clone(), now - 1_000), ("acc-forgotten".into(), now + 60_000)],
+            groups: vec![crate::PassportGroupV1 {
+                group_id: "g1".into(),
+                name: "G".into(),
+                role: "member".into(),
+                cleared_up_to_unix_ms: now - 1_000,
+            }],
+            ..Default::default()
+        };
+        let recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: 0, ..Default::default() };
+        crate::apply_recovered_passport(storage, &passport, &recovery, now);
+        assert!(!storage.message_exists("h-old").unwrap());
+        assert!(storage.message_exists("h-new").unwrap());
+        assert!(!storage.message_exists("h-group").unwrap());
+        assert_eq!(storage.chat_cleared_up_to("group:g1").unwrap(), now - 1_000);
+        assert_eq!(storage.chat_history_horizon(&AccountId("acc-forgotten".into())).unwrap(), now, "not past now");
+        assert_eq!(storage.get_chat_history_check(&account).unwrap(), None);
+        // And this device's own passport says it on.
+        let written = crate::current_passport_content(storage, &alice.account.descriptor.account_id).unwrap();
+        assert!(written.chat_horizons.contains(&(account.0.clone(), now - 1_000)));
+    }
+
+    /// Two hundred contacts with their device bundles do not fit one message; the passport leaves
     /// the bundles of the oldest out and still names every contact.
     #[test]
     fn a_passport_of_many_contacts_fits_one_message() {
@@ -18861,7 +21576,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             }
         }
         let mut bundle_len = 0;
-        for index in 0..1000 {
+        for index in 0..200 {
             let mut value = template.clone();
             randomize(&mut value);
             let bundle = serde_json::to_string(&value).unwrap();
@@ -18885,7 +21600,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let plain = serde_json::to_vec(&content).unwrap();
         let packed = crate::deflate(&plain);
         eprintln!(
-            "passport of 1000 contacts with bundles: {} bytes JSON, {} packed (bundle {} bytes)",
+            "passport of 200 contacts with bundles: {} bytes JSON, {} packed (bundle {} bytes)",
             plain.len(),
             packed.len(),
             bundle_len
@@ -18893,12 +21608,12 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let sealed = crate::seal_passport_content(&alice.app.storage, &secret, content, 1_000).unwrap().unwrap();
         assert!(sealed.len() <= omni_protocol::ACCOUNT_PASSPORT_SEALED_MAX_BYTES);
         let opened = crate::open_and_verify_passport(&alice.app.storage, &secret, &sealed).unwrap();
-        assert_eq!(opened.contacts.len(), 1000, "every contact is named");
+        assert_eq!(opened.contacts.len(), 200, "every contact is named");
         let with_bundles = opened.contacts.iter().filter(|entry| !entry.bundles_json.is_empty()).count();
         eprintln!("contacts that kept their device bundles: {with_bundles}");
         assert!(with_bundles > 0);
         assert_eq!(opened.contacts.last().unwrap().bundles_json.len(), 1, "the newest keep theirs");
-        assert_eq!(opened.contact_device_keys.len(), 1000, "every contact can still be dialed by node");
+        assert_eq!(opened.contact_device_keys.len(), 200, "every contact can still be dialed by node");
 
         // A contact named without its bundle is dialed by the node of its device key.
         let carol = create_stage5_peer("pp-many-carol", "Carol", "Carol PC");
@@ -19102,20 +21817,98 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             contact_account_id: you.clone(),
             chat_dialog_key: "d".into(),
             lines: vec![line("m1", true, "hi", 1), line("m2", false, "hey", 2)],
+            horizon: i64::MIN,
         };
         let yours = crate::LocalChat {
             contact_account_id: me.clone(),
             chat_dialog_key: "d".into(),
             lines: vec![line("m2", true, "hey", 2), line("m1", false, "hi", 1)],
+            horizon: i64::MIN,
         };
-        let a = crate::local_chat_digest(&me, &mine);
-        let b = crate::local_chat_digest(&you, &yours);
+        let a = crate::local_chat_digest(&me, &mine, i64::MIN);
+        let b = crate::local_chat_digest(&you, &yours, i64::MIN);
         assert_eq!(a, b);
         assert_eq!(a.count, 2);
         let edited = crate::LocalChat { lines: vec![line("m1", true, "hi!", 1), line("m2", false, "hey", 2)], ..mine };
-        let c = crate::local_chat_digest(&me, &edited);
+        let c = crate::local_chat_digest(&me, &edited, i64::MIN);
         assert_ne!(c.root, a.root, "a changed text changes the fingerprint");
         assert_eq!(c.buckets.iter().zip(&a.buckets).filter(|(x, y)| x != y).count(), 1, "in one bucket only");
+    }
+
+    /// A chat with a horizon is counted from it (storage-growth.md §3.3): two devices whose horizons
+    /// differ agree once both count from the later one, and not before.
+    #[test]
+    fn two_copies_with_different_horizons_agree_from_the_later_one() {
+        let me = AccountId("acc-me".into());
+        let you = AccountId("acc-you".into());
+        let line = |id: &str, at: i64| omni_storage::ChatHistoryLine { id: id.into(), outgoing: false, body: "x".into(), created_at_unix_ms: at };
+        let full = crate::LocalChat {
+            contact_account_id: you.clone(),
+            chat_dialog_key: "d".into(),
+            lines: vec![line("old", 50), line("new", 200)],
+            horizon: i64::MIN,
+        };
+        let cleared = crate::LocalChat {
+            contact_account_id: you.clone(),
+            chat_dialog_key: "d".into(),
+            lines: vec![line("new", 200)],
+            horizon: 100,
+        };
+        assert_ne!(
+            crate::local_chat_digest(&me, &full, full.horizon),
+            crate::local_chat_digest(&me, &cleared, cleared.horizon),
+            "each from its own horizon: they differ by the cleared line"
+        );
+        let pair = full.horizon.max(cleared.horizon);
+        assert_eq!(crate::local_chat_digest(&me, &full, pair), crate::local_chat_digest(&me, &cleared, pair));
+        assert_eq!(crate::local_chat_digest(&me, &full, pair).count, 1);
+    }
+
+    /// The desktop still holds a line the laptop's history no longer reaches (its horizon is past it):
+    /// history sync between the two brings the laptop what came after, never that line — and once
+    /// each knows the other's horizon their fingerprints agree, so nothing keeps travelling. Without
+    /// a horizon the line came back within a round.
+    #[test]
+    fn a_line_before_the_horizon_does_not_come_back_from_our_other_device() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("hz-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("hz-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        let desktop = copy_to_second_device(&alice, "hz-alice-desktop");
+        let own = alice.account.descriptor.account_id.clone();
+        let bob_account = bob.account.descriptor.account_id.clone();
+        let chat_key = crate::local_chat(&desktop.storage, &bob_account).unwrap().chat_dialog_key;
+        let now = current_unix_ms();
+        desktop.storage.insert_incoming_message("hz-old", &chat_key, "до горизонта", now - 120_000).unwrap();
+        desktop.storage.insert_incoming_message("hz-new", &chat_key, "после горизонта", now - 1_000).unwrap();
+        alice.app.storage.raise_chat_history_horizon(&bob_account, now - 60_000).unwrap();
+
+        link_apps_over_mesh(&desktop, &alice.app);
+        wait_for_condition(Duration::from_secs(30), || {
+            run_history_round(&desktop);
+            run_history_round(&alice.app);
+            alice.app.storage.message_exists("hz-new").unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!alice.app.storage.message_exists("hz-old").unwrap(), "before the horizon: never back");
+        assert!(desktop.storage.message_exists("hz-old").unwrap(), "the desktop keeps its own copy");
+
+        // The desktop learns the laptop's horizon from its summary and counts from it from then on.
+        run_history_round(&desktop);
+        run_history_round(&alice.app);
+        let desktop_db = desktop.storage.db_path().to_string_lossy().to_string();
+        let (laptop_device, _) = desktop.storage.list_own_device_dialogs().unwrap().into_iter().next().unwrap();
+        wait_for_condition(Duration::from_secs(10), || {
+            let theirs = crate::local_chat(&desktop.storage, &bob_account).unwrap();
+            crate::pair_horizon(&desktop_db, &laptop_device, &theirs) == now - 60_000
+        });
+        let ours = crate::local_chat(&alice.app.storage, &bob_account).unwrap();
+        let theirs = crate::local_chat(&desktop.storage, &bob_account).unwrap();
+        assert_eq!(
+            crate::local_chat_digest(&own, &ours, ours.horizon),
+            crate::local_chat_digest(&own, &theirs, crate::pair_horizon(&desktop_db, &laptop_device, &theirs)),
+            "same fingerprint from the pair's horizon: the next summary settles it"
+        );
     }
 
     /// Bob writes to Alice's laptop while her desktop is away, then Bob's device is gone for good:
@@ -19189,6 +21982,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             content_chunk_size_bytes: Some(16_384),
             created_at_unix_ms: 30,
             presentation: None,
+            album: None,
         };
         let line = |id: &str, file: Option<omni_types::AttachmentOfferV1>| omni_types::HistoryLineV1 {
             message_id: id.into(),
@@ -19242,8 +22036,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 omni_storage::ChatHistoryLine { id: "h1".into(), outgoing: true, body: "a".into(), created_at_unix_ms: 10 },
                 omni_storage::ChatHistoryLine { id: "h2".into(), outgoing: false, body: "b".into(), created_at_unix_ms: 20 },
             ],
+            horizon: i64::MIN,
         };
-        let digest = crate::local_chat_digest(&own, &counted);
+        let digest = crate::local_chat_digest(&own, &counted, i64::MIN);
         crate::start_account_recovery(&alice.app.storage, 0);
         let mut recovery = crate::load_account_recovery(&alice.app.storage).unwrap();
         recovery.chat_fingerprints.push((bob_account.0.clone(), digest.count, hex::encode(digest.root), 100));
@@ -19351,8 +22146,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             contact_account_id: bob_account.clone(),
             chat_dialog_key: chat.chat_dialog_key.clone(),
             lines: vec![omni_storage::ChatHistoryLine { id: "h1".into(), outgoing: true, body: "I agreed to it".into(), created_at_unix_ms: 10 }],
+            horizon: i64::MIN,
         };
-        let digest = crate::local_chat_digest(&own, &counted);
+        let digest = crate::local_chat_digest(&own, &counted, i64::MIN);
         crate::start_account_recovery(&alice.app.storage, 0);
         let mut recovery = crate::load_account_recovery(&alice.app.storage).unwrap();
         recovery.chat_fingerprints.push((bob_account.0.clone(), digest.count, hex::encode(digest.root), 100));

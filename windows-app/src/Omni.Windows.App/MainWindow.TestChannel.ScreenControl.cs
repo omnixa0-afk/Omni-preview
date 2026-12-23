@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Omni.Windows.App.Core;
@@ -158,6 +158,9 @@ public sealed partial class MainWindow
         builder.AppendLine();
         builder.AppendLine($"i_grant={callScreenControlState.IGrant.ToString().ToLowerInvariant()}");
         builder.AppendLine($"peer_grants_me={callScreenControlState.PeerGrantsMe.ToString().ToLowerInvariant()}");
+        builder.AppendLine(sessionClipboard is { Active: true } clipboard
+            ? $"clipboard=on sent={clipboard.Sent} received={clipboard.Received} pastes_held={screenControlViewer?.PastesHeld ?? 0}" + (clipboard.LastError.Length > 0 ? $" last_error={clipboard.LastError}" : string.Empty)
+            : "clipboard=off");
         builder.AppendLine(callVideoService.SharedMonitor is { } monitor
             ? $"shared_monitor={monitor.Left},{monitor.Top},{monitor.Width}x{monitor.Height}"
             : "shared_monitor=none");
@@ -170,6 +173,10 @@ public sealed partial class MainWindow
         builder.AppendLine($"media_for_call_dialog={(call is not null && callVideoService.IsActiveForDialog(call.DialogKey)).ToString().ToLowerInvariant()}");
         builder.AppendLine($"screen_sharing={callVideoService.IsScreenSharing.ToString().ToLowerInvariant()}");
         builder.AppendLine($"injector={screenControlInjector?.Diagnostics ?? "none"}");
+        // The cursor apart from the picture (docs/decisions/remote-cursor.md): what the sharer sent,
+        // what the controller got and drew.
+        builder.AppendLine($"cursor_sender={screenCursorSender?.Diagnostics ?? "none"}");
+        builder.AppendLine($"cursor_view={remoteCursorView?.Diagnostics ?? "none"}");
         builder.AppendLine($"viewer={screenControlViewer?.Diagnostics ?? "none"}");
         builder.AppendLine(callVideoService.RemotePresentedSize is { } picture
             ? $"presented={picture.Width}x{picture.Height}"

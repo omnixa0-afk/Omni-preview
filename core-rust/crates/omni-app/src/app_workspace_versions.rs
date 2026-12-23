@@ -1013,11 +1013,11 @@ pub(super) fn follow(dir: &Path, repo: &str, work: &Path, target: &Content, keep
     // A version stored before its paths were checked as they are now (`.git/…`), or one whose paths
     // clash on this disk by letter case: nothing of it is written.
     if let Some(path) = target_tree.keys().find(|path| validate_workspace_file_path(path).is_err()) {
-        outcome.problem = Some(format!("{path}: такой путь в проекте не допускается — версия не применяется"));
+        outcome.problem = Some(omni_types::ui_text("{0}: такой путь в проекте не допускается — версия не применяется", &[&path.to_string()]));
         return Ok(outcome);
     }
     if let Some((one, other)) = case_clash(&target_tree) {
-        outcome.problem = Some(format!("{one} и {other}: на диске без различия регистра это один файл — версия не применяется"));
+        outcome.problem = Some(omni_types::ui_text("{0} и {1}: на диске без различия регистра это один файл — версия не применяется", &[&one.to_string(), &other.to_string()]));
         return Ok(outcome);
     }
     let here = scan(dir, work)?;
@@ -1070,7 +1070,7 @@ pub(super) fn follow(dir: &Path, repo: &str, work: &Path, target: &Content, keep
     // A folder of the project that is a link (symlink, junction) would take the version's files
     // somewhere outside it: nothing is written, the folder says why.
     if let Some((path, _)) = writes.iter().find(|(path, _)| through_link(work, path)) {
-        outcome.problem = Some(format!("{path}: одна из папок на пути — ссылка за пределы проекта; уберите её"));
+        outcome.problem = Some(omni_types::ui_text("{0}: одна из папок на пути — ссылка за пределы проекта; уберите её", &[&path.to_string()]));
         return Ok(outcome);
     }
     // One application's own folder (`.omni-apply~<tag>`, Omni's name — never read as the project's):
@@ -1132,7 +1132,7 @@ pub(super) fn follow(dir: &Path, repo: &str, work: &Path, target: &Content, keep
             match stop {
                 Stop::Open(path) => outcome.waiting_open = vec![path],
                 Stop::Changed(path) => outcome.waiting_changed = vec![path],
-                Stop::Moved => outcome.problem = Some("версия папки сменилась во время обновления".into()),
+                Stop::Moved => outcome.problem = Some(omni_types::ui_text("версия папки сменилась во время обновления", &[])),
                 Stop::Failed(error) => return Err(error),
                 Stop::Died => {}
             }
@@ -2034,7 +2034,7 @@ mod tests {
         assert!(refused.problem.as_deref().is_some_and(|p| p.contains("регистр")), "{refused:?}");
         assert!(!work.join("docs").exists() && !work.join("Docs").exists());
 
-        // A version with `.git/config` is refused at the door now; one stored before is not applied.
+        // A version with `.git/config` is refused at the TCP listener now; one stored before is not applied.
         assert!(on_top(4_000, &[".git/config"]).is_err());
         let file_and_folder = on_top(5_000, &["b", "B/c"]).unwrap();
         assert!(follow(&dir, "model", &work, &file_and_folder, false).unwrap().problem.is_some());

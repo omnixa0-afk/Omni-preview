@@ -2,6 +2,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Chats.ChatsSectionControl"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
   xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -92,23 +93,23 @@
             <TextBlock
               VerticalAlignment="Center"
               Style="{StaticResource CardTitleTextStyle}"
-              Text="Чаты" />
+              Text="{l:Tr Text='Чаты'}" />
             <Button
               x:Name="NewGroupButton"
               Style="{StaticResource PaneHeaderButtonStyle}"
               AutomationProperties.AutomationId="NewGroupButton"
-              AutomationProperties.Name="Новый чат"
-              ToolTipService.ToolTip="Написать контакту или создать группу">
+              AutomationProperties.Name="{l:Tr Text='Новый чат'}"
+              ToolTipService.ToolTip="{l:Tr Text='Написать контакту или создать группу'}">
               <StackPanel Orientation="Horizontal" Spacing="6">
                 <FontIcon FontSize="12" Glyph="&#xE710;" />
-                <TextBlock Text="Новый" />
+                <TextBlock Text="{l:Tr Text='Новый'}" />
               </StackPanel>
             </Button>
           </Grid>
           <TextBox
             x:Name="ChatSearchBox"
             AutomationProperties.AutomationId="ChatSearchBox"
-            PlaceholderText="Поиск" />
+            PlaceholderText="{l:Tr Text='Поиск'}" />
         </StackPanel>
         <ListView
           x:Name="ChatsListView"
@@ -158,16 +159,16 @@
               <Button
                 x:Name="ReconnectContactButton"
                 VerticalAlignment="Center"
-                Content="Подключиться"
-                ToolTipService.ToolTip="Найти контакт в сети и подключиться сейчас, не дожидаясь автоматической попытки"
+                Content="{l:Tr Text='Подключиться'}"
+                ToolTipService.ToolTip="{l:Tr Text='Найти контакт в сети и подключиться сейчас, не дожидаясь автоматической попытки'}"
                 Visibility="Collapsed" />
               <!-- Standing remote access (docs/decisions/remote-access-for-contacts.md): shown only when
                    this contact lets us control its computer; disabled while it is offline. -->
               <Button
                 x:Name="StartCurrentChatRemoteControlButton"
-                AutomationProperties.Name="Управлять компьютером"
+                AutomationProperties.Name="{l:Tr Text='Управлять компьютером'}"
                 Style="{StaticResource GhostIconButtonStyle}"
-                ToolTipService.ToolTip="Управлять компьютером"
+                ToolTipService.ToolTip="{l:Tr Text='Управлять компьютером'}"
                 Visibility="Collapsed">
                 <FontIcon
                   FontSize="16"
@@ -175,7 +176,7 @@
               </Button>
               <Button
                 x:Name="StartCurrentChatCallButton"
-                AutomationProperties.Name="Позвонить"
+                AutomationProperties.Name="{l:Tr Text='Позвонить'}"
                 Style="{StaticResource GhostIconButtonStyle}">
                 <FontIcon
                   FontSize="16"
@@ -184,7 +185,7 @@
               <Button
                 x:Name="DeleteChatContactButton"
                 AutomationProperties.AutomationId="ChatHeaderMenuButton"
-                AutomationProperties.Name="Ещё действия"
+                AutomationProperties.Name="{l:Tr Text='Ещё действия'}"
                 Style="{StaticResource GhostIconButtonStyle}"
                 Visibility="Collapsed">
                 <FontIcon
@@ -215,7 +216,7 @@
                 FontSize="11.5"
                 FontWeight="SemiBold"
                 Opacity="0.9"
-                Text="Статус: диалог не выбран" />
+                Text="{l:Tr Text='Статус: диалог не выбран'}" />
             </StackPanel>
             <TextBlock
               x:Name="ChatTrustWarningTextBlock"
@@ -261,12 +262,15 @@
                     ForwardRequested="OnMessageForwardRequested"
                     PhotoClicked="OnAttachmentPhotoClicked"
                     PhotoSaveClicked="OnAttachmentPhotoSaveClicked"
+                    DownloadToggled="OnAttachmentDownloadToggled"
+                    DownloadCancelled="OnAttachmentDownloadCancelled"
                     PinRequested="OnMessagePinRequested"
                     QuoteOpened="OnMessageQuoteOpened"
                     ReactionChosen="OnMessageReactionChosen"
                     ReplyRequested="OnMessageReplyRequested"
                     SelectRequested="OnMessageSelectRequested"
                     SelectionToggled="OnMessageSelectionToggled"
+                    AlbumDownloadRequested="OnAlbumDownloadRequested"
                     Row="{Binding}" />
                 </DataTemplate>
               </ListView.ItemTemplate>
@@ -278,6 +282,10 @@
                        on either side: in the middle of the gap. -->
                   <Setter Property="Padding" Value="16,0,20,0" />
                   <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                  <!-- An album's other files draw nothing (their head shows them): no empty slot. -->
+                  <Setter Property="MinHeight" Value="0" />
+                  <!-- The message draws its own keyboard focus, along the bubble (MessageBubble). -->
+                  <Setter Property="UseSystemFocusVisuals" Value="False" />
                 </Style>
               </ListView.ItemContainerStyle>
             </ListView>
@@ -295,17 +303,17 @@
                   FontSize="17"
                   FontWeight="SemiBold"
                   TextAlignment="Center"
-                  Text="Выберите диалог" />
+                  Text="{l:Tr Text='Выберите диалог'}" />
                 <TextBlock
                   x:Name="MessagesEmptyStateTextBlock"
                   Opacity="0.7"
                   TextAlignment="Center"
-                  Text="Выберите чат слева, чтобы увидеть историю переписки."
+                  Text="{l:Tr Text='Выберите чат слева, чтобы увидеть историю переписки.'}"
                   TextWrapping="WrapWholeWords" />
                 <!-- No chats at all: the way to the first one, here in the middle where the eye is
                      (it was a box at the foot of the chat list — owner, 2026-10-13: UI/UX pass). -->
                 <Border x:Name="ChatsEmptyStateBorder" Margin="0,12,0,0" HorizontalAlignment="Center" Visibility="Collapsed">
-                  <Button x:Name="OpenContactsFromChatsButton" Content="Добавить контакт" Style="{StaticResource AccentPrimaryButtonStyle}" />
+                  <Button x:Name="OpenContactsFromChatsButton" Content="{l:Tr Text='Добавить контакт'}" Style="{StaticResource AccentPrimaryButtonStyle}" />
                 </Border>
               </StackPanel>
             </Border>
@@ -325,7 +333,7 @@
                 <TextBlock
                   FontSize="16"
                   FontWeight="SemiBold"
-                  Text="Перетащите файл, чтобы прикрепить его к сообщению" />
+                  Text="{l:Tr Text='Перетащите файл, чтобы прикрепить его к сообщению'}" />
               </Border>
             </Border>
           </Grid>
@@ -341,7 +349,7 @@
                   Margin="4,0,4,8"
                   FontSize="12"
                   Opacity="0.74"
-                  Text="Ожидание запроса"
+                  Text="{l:Tr Text='Ожидание запроса'}"
                   TextWrapping="WrapWholeWords"
                   Visibility="Collapsed" />
             </StackPanel>
@@ -376,12 +384,12 @@
           <RowDefinition Height="*" />
         </Grid.RowDefinitions>
         <Grid Margin="16,3,8,4" MinHeight="40">
-          <TextBlock VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold" Text="Сведения о контакте" />
+          <TextBlock VerticalAlignment="Center" FontSize="16" FontWeight="SemiBold" Text="{l:Tr Text='Сведения о контакте'}" />
           <Button
             x:Name="ChatContactInfoCloseButton"
             HorizontalAlignment="Right"
             VerticalAlignment="Center"
-            AutomationProperties.Name="Закрыть сведения о контакте"
+            AutomationProperties.Name="{l:Tr Text='Закрыть сведения о контакте'}"
             Style="{StaticResource GhostIconButtonStyle}">
             <FontIcon FontSize="14" Glyph="&#xE711;" />
           </Button>

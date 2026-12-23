@@ -1,3 +1,20 @@
+// Android confirms the words before committing a profile. No pending secret on disk.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn omni_identity_prepare_mnemonic(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| {
+        to_result_payload(require_handle(handle).and_then(|handle| {
+            if handle.inner.get_local_account_sanitized()?.is_some() {
+                return Err(OmniError::InvalidInput("profile already exists".into()));
+            }
+            omni_identity::encode_root_to_mnemonic_v2(&omni_identity::generate_random_account_root())
+        }))
+    })) {
+        Ok(payload) => payload,
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn omni_identity_get_current_account_export_manifest(
     handle: *mut OmniAppHandle,
@@ -443,6 +460,22 @@ pub extern "C" fn omni_identity_unlock_current_profile_with_password(
 }
 
 #[no_mangle]
+pub extern "C" fn omni_identity_reset_current_profile_password_with_phrase(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| {
+        identity_reset_current_profile_password_with_phrase_impl(handle, request_json)
+    })) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn omni_identity_reveal_current_profile_recovery_phrase_with_password(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
@@ -608,22 +641,6 @@ pub extern "C" fn omni_identity_prepare_delete_current_profile(
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
         identity_prepare_delete_current_profile_impl(handle)
-    })) {
-        Ok(payload) => payload,
-        Err(_) => to_c_string_payload(&ErrorEnvelope {
-            ok: false,
-            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
-        }),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn omni_identity_preview_revoke_current_device_and_wipe(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        identity_preview_revoke_current_device_and_wipe_impl(handle, request_json)
     })) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {
@@ -847,6 +864,23 @@ pub extern "C" fn omni_contacts_set_remote_access_granted(
     request_json: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| contacts_set_remote_access_granted_impl(handle, request_json))) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
+/// What a granted contact may do here: `limited` or `full` (remote-control-v2.md §1). The shell asks
+/// the system's elevation prompt before raising; the core refuses raising while this computer is
+/// controlled with limited access.
+#[no_mangle]
+pub extern "C" fn omni_contacts_set_remote_access_level(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| contacts_set_remote_access_level_impl(handle, request_json))) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {
             ok: false,

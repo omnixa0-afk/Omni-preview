@@ -25,6 +25,7 @@ pub(crate) const UPLOAD_SLOTS_PER_FILE: usize = 4;
 pub(crate) const UPLOAD_SLICE: Duration = Duration::from_secs(30);
 /// Checked blocks kept per file while it has holders (16 MiB each).
 const SHARED_BLOCKS_PER_FILE: usize = 4;
+const QUEUED_STREAM_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct Line {
@@ -57,10 +58,11 @@ static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct UploadSlot {
     file: String,
     since: Instant,
+    held: bool,
 }
 
 /// Waits for a slot of `file` (first come, first served).
-pub(crate) fn acquire_upload_slot(file: &str) -> UploadSlot {
+pub(crate) fn acquire_upload_slot(file: &str, check_stream: &mut dyn FnMut() -> OmniResult<()>) -> OmniResult<UploadSlot> {
     let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
     let slots = slots();
     let mut lines = slots.lines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -72,31 +74,45 @@ pub(crate) fn acquire_upload_slot(file: &str) -> UploadSlot {
             line.holders += 1;
             break;
         }
-        lines = slots.turn.wait(lines).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (waiting, _) = slots.turn.wait_timeout(lines, QUEUED_STREAM_CHECK_INTERVAL)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(waiting);
+        let stream = check_stream();
+        lines = slots.lines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = stream {
+            let line = lines.get_mut(file).expect("a waiting ticket keeps its line");
+            line.waiting.retain(|queued| *queued != ticket);
+            if line.holders == 0 && line.waiting.is_empty() {
+                lines.remove(file);
+            }
+            slots.turn.notify_all();
+            return Err(error);
+        }
     }
     // The next in line may fit as well.
     slots.turn.notify_all();
-    UploadSlot { file: file.to_string(), since: Instant::now() }
+    Ok(UploadSlot { file: file.to_string(), since: Instant::now(), held: true })
 }
 
 impl UploadSlot {
     /// At a block boundary: after `slice`, if someone waits for this file, step to the back of the
     /// line (the stream pauses until its turn comes round again).
-    pub(crate) fn take_turns(&mut self, slice: Duration) {
+    pub(crate) fn take_turns(&mut self, slice: Duration, check_stream: &mut dyn FnMut() -> OmniResult<()>) -> OmniResult<()> {
         if self.since.elapsed() < slice || !someone_waits(&self.file) {
-            return;
+            return Ok(());
         }
-        let file = self.file.clone();
-        release(&file, false);
-        let next = acquire_upload_slot(&file);
-        self.since = next.since;
-        std::mem::forget(next); // this slot carries on as the one it replaced
+        release(&self.file, false);
+        self.held = false;
+        *self = acquire_upload_slot(&self.file, check_stream)?;
+        Ok(())
     }
 }
 
 impl Drop for UploadSlot {
     fn drop(&mut self) {
-        release(&self.file, true);
+        if self.held {
+            release(&self.file, true);
+        }
     }
 }
 
@@ -149,6 +165,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    fn acquire(file: &str) -> UploadSlot {
+        acquire_upload_slot(file, &mut || Ok(())).unwrap()
+    }
+
     fn file(name: &str) -> String {
         format!("{name}-{}", NEXT_TICKET.fetch_add(1, Ordering::Relaxed))
     }
@@ -156,11 +176,11 @@ mod tests {
     #[test]
     fn a_file_streams_to_four_at_a_time_and_the_fifth_waits_its_turn() {
         let file = file("slots");
-        let held: Vec<UploadSlot> = (0..UPLOAD_SLOTS_PER_FILE).map(|_| acquire_upload_slot(&file)).collect();
+        let held: Vec<UploadSlot> = (0..UPLOAD_SLOTS_PER_FILE).map(|_| acquire(&file)).collect();
         let fifth = {
             let file = file.clone();
             std::thread::spawn(move || {
-                let _slot = acquire_upload_slot(&file);
+                let _slot = acquire(&file);
             })
         };
         std::thread::sleep(Duration::from_millis(100));
@@ -169,20 +189,20 @@ mod tests {
         drop(held);
         fifth.join().unwrap();
         // Another file is not held up by this one's line.
-        let _other = acquire_upload_slot(&super::tests::file("other"));
+        let _other = acquire(&super::tests::file("other"));
     }
 
     #[test]
     fn a_holder_steps_back_after_its_slice_only_when_someone_waits() {
         let file = file("turns");
-        let mut holders: Vec<UploadSlot> = (0..UPLOAD_SLOTS_PER_FILE).map(|_| acquire_upload_slot(&file)).collect();
+        let mut holders: Vec<UploadSlot> = (0..UPLOAD_SLOTS_PER_FILE).map(|_| acquire(&file)).collect();
         // Nobody waits: the slice changes nothing.
-        holders[0].take_turns(Duration::ZERO);
+        holders[0].take_turns(Duration::ZERO, &mut || Ok(())).unwrap();
         let served = Arc::new(AtomicUsize::new(0));
         let waiter = {
             let (file, served) = (file.clone(), Arc::clone(&served));
             std::thread::spawn(move || {
-                let _slot = acquire_upload_slot(&file);
+                let _slot = acquire(&file);
                 served.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(50));
             })
@@ -191,10 +211,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         // Within its slice a holder keeps streaming.
-        holders[0].take_turns(Duration::from_secs(3600));
+        holders[0].take_turns(Duration::from_secs(3600), &mut || Ok(())).unwrap();
         assert_eq!(served.load(Ordering::SeqCst), 0);
         // Past it, it lets the waiter in — and gets its slot back once the waiter is done.
-        holders[0].take_turns(Duration::ZERO);
+        holders[0].take_turns(Duration::ZERO, &mut || Ok(())).unwrap();
         assert_eq!(served.load(Ordering::SeqCst), 1);
         waiter.join().unwrap();
         drop(holders);
@@ -205,8 +225,8 @@ mod tests {
     #[test]
     fn a_block_read_for_one_holder_is_kept_for_the_others_of_the_same_file() {
         let file = file("blocks");
-        let _a = acquire_upload_slot(&file);
-        let _b = acquire_upload_slot(&file);
+        let _a = acquire(&file);
+        let _b = acquire(&file);
         let reads = AtomicUsize::new(0);
         let read = || {
             reads.fetch_add(1, Ordering::SeqCst);

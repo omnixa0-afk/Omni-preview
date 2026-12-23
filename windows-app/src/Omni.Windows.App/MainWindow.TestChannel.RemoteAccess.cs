@@ -1,4 +1,5 @@
-﻿using System.Text;
+using System.Linq;
+using System.Text;
 using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Omni.Windows.App.Core;
@@ -12,7 +13,7 @@ namespace Omni.Windows.App;
 ///   verify.mine                 — my verification payload, base64 (hand it to the other machine)
 ///   verify.confirm &lt;base64&gt;     — confirm the open chat's contact against that payload
 ///   ra.grant ask|unattended|off — the contact card switch (no warning dialog: scripts cannot click)
-///   rc.request                  — "Управлять компьютером"
+///   rc.request [device id]      — "Управлять компьютером"
 ///   rc.state                    — session role/phase, sharing, control, the access record
 /// </summary>
 public sealed partial class MainWindow
@@ -53,7 +54,7 @@ public sealed partial class MainWindow
             }
 
             case "rc.request":
-                StartRemoteControlWith(contact);
+                StartRemoteControlWith(contact, args.FirstOrDefault());
                 RefreshCallInbox();
                 return BuildRemoteControlUiTestState();
 
@@ -85,7 +86,7 @@ public sealed partial class MainWindow
 
             case "ui.settings":
                 AuthenticatedNavigationView.SelectedItem = SettingsNavigationItem;
-                // ui.settings <section> opens it (profile|devices|privacy|network|calls|general|advanced);
+                // ui.settings <section> opens it (profile|devices|privacy|network|calls|storage|general|advanced);
                 // remote is a group of «Приватность», couriers of «Связь».
                 if (args.Count > 0)
                 {
@@ -178,17 +179,18 @@ public sealed partial class MainWindow
         builder.AppendLine(call?.RemoteControl is { } session
             ? $"session role={session.Role} phase={session.Phase}"
             : "session=none");
-        builder.AppendLine($"sharing={callVideoService.IsScreenSharing.ToString().ToLowerInvariant()} mic_disabled={callVideoService.MicrophoneDisabled.ToString().ToLowerInvariant()}");
+        builder.AppendLine($"sharing={callVideoService.IsScreenSharing.ToString().ToLowerInvariant()} sound={callVideoService.Sound} volume={callVideoService.PlaybackVolume:0.00}");
         builder.AppendLine($"controlling={(screenControlViewer is not null).ToString().ToLowerInvariant()} view_only={remoteControlViewOnly.ToString().ToLowerInvariant()}");
         builder.AppendLine($"bar_visible={(remoteControlBar?.IsVisible == true).ToString().ToLowerInvariant()} window_visible={AppWindow.IsVisible.ToString().ToLowerInvariant()}");
         builder.AppendLine($"status={ActionStatusTextBlock.Text}");
         builder.AppendLine($"peer_state={callScreenControlState.PeerState ?? "none"} notice={(RemoteControlNoticeBorder.Visibility == Visibility.Visible ? RemoteControlNoticeText.Text : "none")}");
         builder.AppendLine($"overlay_state={ChatCallStateTextBlock.Text}");
+        builder.AppendLine($"session_handle={CallOverlayHost.RemoteSessionHandleShown.ToString().ToLowerInvariant()} session_panel={CallOverlayHost.RemoteSessionPanelOpen.ToString().ToLowerInvariant()}");
         ContactSnapshot? contact = currentChatHeaderSummary?.ContactCard?.Contact;
         if (contact is not null)
         {
             ContactRemoteAccessRecord access = rustBridge.GetContactRemoteAccess(contact.ContactId);
-            builder.AppendLine($"access granted={access.GrantedMode ?? "none"} received={access.ReceivedMode ?? "none"} last_session={access.LastSessionAtUnixMs?.ToString() ?? "none"}");
+            builder.AppendLine($"access granted={access.GrantedMode ?? "none"} received={(access.Received is { Count: > 0 } computers ? string.Join(',', computers.Select(c => $"{c.DeviceId}:{c.Name}:{c.Mode}:{(c.Reachable ? "online" : "offline")}")) : "none")} last_session={access.LastSessionAtUnixMs?.ToString() ?? "none"}");
             builder.AppendLine($"header_button={StartCurrentChatRemoteControlButton.Visibility} enabled={StartCurrentChatRemoteControlButton.IsEnabled}");
         }
 

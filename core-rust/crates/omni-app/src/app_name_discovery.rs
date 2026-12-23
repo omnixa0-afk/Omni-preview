@@ -353,19 +353,47 @@ impl OmniApp {
 
     /// Search people by name on the couriers (web ones — names never go to the BT-DHT).
     pub fn search_people_by_name(&self, query: &str) -> OmniResult<NameSearchResultV1> {
+        self.name_search(query)?.run()
+    }
+
+    /// What a search by name needs from the app, taken now; the search itself runs without it.
+    pub fn name_search(&self, query: &str) -> OmniResult<NameSearch> {
         let _ = self.ensure_runtime_profile_active("search_people_by_name")?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let rendezvous = crate::profile_rendezvous_runtime(&db_path)?;
         let my_omni_id = self
             .storage
             .get_local_account()?
             .and_then(|account| self.storage.get_account_keys(&account.descriptor.account_id).ok().flatten())
             .map(|keys| omni_crypto::omni_id_bytes(&keys.master_public_key));
-        let storage = &self.storage;
-        let is_contact = |account_id: &omni_identity::AccountId| {
-            storage.find_contact_by_remote_account_id(account_id).ok().flatten().is_some()
-        };
-        let result = search_by_name_via(rendezvous.helper.as_ref(), query, my_omni_id, &is_contact)?;
+        let contacts = self
+            .storage
+            .list_contacts()?
+            .into_iter()
+            .filter_map(|contact| contact.remote_account_id)
+            .collect();
+        Ok(NameSearch {
+            rendezvous: crate::profile_rendezvous_runtime(&db_path)?,
+            query: query.to_string(),
+            my_omni_id,
+            contacts,
+        })
+    }
+}
+
+/// A search by name taken out of the app: it waits on every courier, and under the app's lock (and
+/// the shell's bridge lock) the window froze until they answered.
+pub struct NameSearch {
+    rendezvous: crate::RendezvousRuntime,
+    query: String,
+    my_omni_id: Option<[u8; 20]>,
+    /// Our contacts' accounts when the search began.
+    contacts: std::collections::HashSet<omni_identity::AccountId>,
+}
+
+impl NameSearch {
+    pub fn run(self) -> OmniResult<NameSearchResultV1> {
+        let is_contact = |account_id: &omni_identity::AccountId| self.contacts.contains(account_id);
+        let result = search_by_name_via(self.rendezvous.helper.as_ref(), &self.query, self.my_omni_id, &is_contact)?;
         omni_app_trace_log("name/search", &format!("status={} people={}", result.status, result.people.len()));
         Ok(result)
     }

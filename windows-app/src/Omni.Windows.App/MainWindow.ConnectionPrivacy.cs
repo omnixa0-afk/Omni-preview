@@ -31,38 +31,16 @@ public sealed partial class MainWindow
         ComboBox combo = SettingsConnectionPrivacyComboBox;
         if (combo.Items.Count == 0)
         {
-            combo.Items.Add(new ComboBoxItem
-            {
-                Content = "Напрямую, когда можно",
-                Tag = "auto",
-            });
-            combo.Items.Add(new ComboBoxItem
-            {
-                Content = "Только через релей",
-                Tag = "relay-only",
-            });
-            combo.Items.Add(new ComboBoxItem
-            {
-                Content = "Без посредников",
-                Tag = "direct-only",
-            });
+            combo.Items.Add(Loc.Item("Напрямую, когда можно", "auto"));
+            combo.Items.Add(Loc.Item("Только через релей", "relay-only"));
+            combo.Items.Add(Loc.Item("Без посредников", "direct-only"));
             combo.SelectionChanged += OnConnectionPrivacySelectionChanged;
         }
-
-        RefreshConnectionPrivacySelection();
     }
 
     private void RefreshConnectionPrivacySelection()
     {
-        string mode;
-        try
-        {
-            mode = rustBridge.GetConnectionPrivacyMode();
-        }
-        catch (Exception)
-        {
-            mode = "auto"; // best-effort: fall back to the default if the core can't be read yet
-        }
+        string mode = rustBridge.GetConnectionPrivacyMode();
 
         suppressConnectionPrivacySelection = true;
         try
@@ -108,7 +86,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsConnectionPrivacySummaryTextBlock.Text = $"Не удалось изменить режим: {ex.Message}";
+            SettingsConnectionPrivacySummaryTextBlock.Text = Loc.F("Не удалось изменить режим: {0}", ex.Message);
         }
     }
 
@@ -117,11 +95,11 @@ public sealed partial class MainWindow
         SettingsConnectionPrivacySummaryTextBlock.Text = mode switch
         {
             "direct-only" =>
-                "Без ящиков и релеев: только локальная сеть и проброшенный порт. Новых контактов — по коду связи.",
+                Loc.T("Без ящиков и релеев: только локальная сеть и проброшенный порт. Новых контактов — по коду связи."),
             "relay-only" =>
-                "Контакты не видят ваш IP. Медленнее, и без релея не соединиться.",
+                Loc.T("Контакты не видят ваш IP. Медленнее, и без релея не соединиться."),
             _ =>
-                "Напрямую, а если не выходит — через релей. При прямой связи контакт видит ваш IP.",
+                Loc.T("Напрямую, а если не выходит — через релей. При прямой связи контакт видит ваш IP."),
         };
     }
 }

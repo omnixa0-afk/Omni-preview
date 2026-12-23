@@ -2,11 +2,6 @@ use std::io::Read;
 
 use omni_types::AttachmentMediaProtectionMode;
 
-#[cfg(not(test))]
-const MANAGED_ATTACHMENT_COPY_MAX_BYTES: i64 = 512 * 1024 * 1024;
-#[cfg(test)]
-const MANAGED_ATTACHMENT_COPY_MAX_BYTES: i64 = 1024;
-
 /// A download's map of blocks (see [`Storage::attachment_received_blocks`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceivedBlocks {
@@ -40,6 +35,8 @@ impl ReceivedBlocks {
 /// Why a preparation pass ended without a tree: it was asked to stop, or its row is no longer
 /// `Preparing` (cancelled, the chat deleted).
 pub const ATTACHMENT_PREPARATION_STOPPED: &str = "attachment preparation stopped";
+/// A progress or state update for a download the receiver paused or cancelled meanwhile.
+pub const ATTACHMENT_DOWNLOAD_NOT_ACTIVE: &str = "attachment download is not active";
 
 /// How often a preparation keeps the blocks it has read (`preparation_checkpoint`): a restart
 /// loses at most this much reading. By time, not by bytes: the layer written grows with the file
@@ -62,6 +59,9 @@ pub struct PreparedAttachmentSource {
     picked: AttachmentSourceMetadata,
     tree: omni_crypto::ContentTreeLayer,
 }
+
+/// Why a download is refused: the name it is saved under is another message's file here.
+const ANOTHER_MESSAGES_FILE: &str = "Файл с этим именем принадлежит другому сообщению";
 
 impl Storage {
     fn build_attachment_content_crypto_defaults(
@@ -99,9 +99,8 @@ impl Storage {
     }
 
     fn attachment_profile_folder(&self) -> OmniResult<String> {
-        // Profile ids in imported databases are opaque strings, never path components.
         let profile = self.resolve_transition_profile_id()?;
-        Ok(hex::encode(profile.0.as_bytes()))
+        Ok(attachment_folder_of_profile(&profile))
     }
 
     fn attachments_blobs_dir(&self) -> OmniResult<PathBuf> {
@@ -132,11 +131,15 @@ impl Storage {
         message_id: &str,
         source_path: &Path,
     ) -> OmniResult<(PathBuf, omni_types::AttachmentPresentationV1)> {
+        #[cfg(target_os = "android")]
+        let prepared = crate::photo::prepare_mobile_photo(self.open_media_file(source_path)?)?;
+        #[cfg(not(target_os = "android"))]
         let prepared = crate::photo::prepare_photo(source_path)?;
         let staged = self
             .attachments_temp_dir()?
             .join(format!("{}.photo.jpg", message_file_stem(message_id)));
         self.write_media_file(&staged, &prepared.jpeg)?;
+        self.drop_staged_outgoing_file(source_path);
         Ok((staged, prepared.presentation))
     }
 
@@ -162,6 +165,7 @@ impl Storage {
         let temp = self.attachments_temp_dir()?;
         let staged = temp.join(format!("{}.voice.ogg", message_file_stem(message_id)));
         self.write_media_file(&staged, &bytes)?;
+        self.drop_staged_outgoing_file(source_path);
         if source_path.starts_with(&temp) {
             let _ = fs::remove_file(source_path);
         }
@@ -193,6 +197,7 @@ impl Storage {
         let temp = self.attachments_temp_dir()?;
         let staged = temp.join(format!("{}.video-note.mp4", message_file_stem(message_id)));
         self.write_media_file(&staged, &bytes)?;
+        self.drop_staged_outgoing_file(source_path);
         if source_path.starts_with(&temp) {
             let _ = fs::remove_file(source_path);
         }
@@ -210,6 +215,8 @@ impl Storage {
             omni_types::AttachmentPresentationKindV1::Photo => ("photos", "jpg"),
             omni_types::AttachmentPresentationKindV1::Voice => ("voices", "ogg"),
             omni_types::AttachmentPresentationKindV1::VideoNote => ("video-notes", "mp4"),
+            // Of any format, and the sender's word on which stays out of the name.
+            omni_types::AttachmentPresentationKindV1::Video => ("videos", "video"),
         };
         let dir = self.attachments_root_dir()?.join(folder).join(self.attachment_profile_folder()?);
         fs::create_dir_all(&dir).map_err(|error| {
@@ -321,10 +328,10 @@ impl Storage {
             return Ok(());
         }
         let probe_path = temp_download_path.parent().unwrap_or(temp_download_path);
-        let Some(available_bytes) = attachment_available_space_bytes(probe_path)? else {
+        let Some(available_bytes) = available_space_bytes(probe_path)? else {
             return Ok(());
         };
-        if available_bytes < required_bytes {
+        if available_bytes < required_bytes.saturating_add(DOWNLOAD_KEEPS_FREE_BYTES) {
             return Err(OmniError::Storage(format!(
                 "not enough free disk space for attachment download '{}': required {} bytes, available {} bytes",
                 temp_download_path.display(),
@@ -350,6 +357,12 @@ impl Storage {
         &self,
         runtime: &AttachmentRuntimeInfo,
     ) -> OmniResult<PathBuf> {
+        if runtime.attachment.last_error.as_deref() == Some(ATTACHMENT_SOURCE_CHANGED) {
+            return Err(OmniError::Storage(format!(
+                "attachment source of '{}' changed after it was offered",
+                runtime.attachment.message_id
+            )));
+        }
         if !runtime.attachment.local_serving_enabled {
             return Err(OmniError::Storage(
                 "attachment is not available for download".to_string(),
@@ -373,7 +386,9 @@ impl Storage {
                 )));
             }
         }
-        if !runtime.local_blob_managed {
+        // A sealed copy is ours alone, and moving the store may date it anew; a link changes with the
+        // original.
+        if !runtime.local_blob_managed || !omni_crypto::is_file_at_rest(&path) {
             if let Some(expected_modified_unix_ms) = runtime.local_source_modified_unix_ms {
                 if actual.modified_unix_ms != expected_modified_unix_ms {
                     return Err(OmniError::Storage(format!(
@@ -591,8 +606,10 @@ impl Storage {
         if !blocks.have.iter().any(|have| *have) {
             return Ok(blocks);
         }
-        let len = match runtime.temp_download_path.as_ref().map(fs::metadata) {
-            Some(Ok(metadata)) => metadata.len(),
+        let on_disk = runtime.temp_download_path.as_ref().map(|path| fs::metadata(path).map(|_| path));
+        let len = match on_disk {
+            // Of the plaintext: the map counts it, and an encrypted partial file is longer.
+            Some(Ok(path)) => omni_crypto::file_at_rest_len(path)?,
             Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(OmniError::Storage(format!("failed to inspect temporary download file: {error}")));
             }
@@ -659,8 +676,9 @@ impl Storage {
     fn existing_local_attachment_copy_path(
         local_blob_path: Option<&Path>,
         local_saved_path: Option<&Path>,
+        local_source_path: Option<&Path>,
     ) -> Option<PathBuf> {
-        [local_blob_path, local_saved_path]
+        [local_blob_path, local_saved_path, local_source_path]
             .into_iter()
             .flatten()
             .find(|path| path.is_file())
@@ -699,7 +717,12 @@ impl Storage {
                     local_source_size_bytes,
                     local_source_modified_unix_ms,
                     presentation_json,
-                    (SELECT reply_to FROM message_replies r WHERE r.message_id = message_attachments.message_id AND r.profile_id = message_attachments.profile_id)
+                    (SELECT reply_to FROM message_replies r WHERE r.message_id = message_attachments.message_id AND r.profile_id = message_attachments.profile_id),
+                    requested_save_path,
+                    local_source_path,
+                    album_id,
+                    album_index,
+                    album_count
                 FROM message_attachments
                 WHERE message_id = ?1
                   AND profile_id = ?2
@@ -711,9 +734,17 @@ impl Storage {
                     let local_saved_path = row.get::<_, Option<String>>(11)?;
                     let local_blob_path = local_blob_path.map(PathBuf::from);
                     let local_saved_path = local_saved_path.map(PathBuf::from);
+                    let local_source_path = row.get::<_, Option<String>>(25)?.map(PathBuf::from);
+                    // A link to a large file opens as the person's own file, not as a copy of it.
+                    let size_bytes: i64 = row.get(3)?;
+                    let original = local_source_path.as_deref().filter(|source| {
+                        size_bytes > LINKED_FILE_MIN_BYTES
+                            && fs::metadata(source).is_ok_and(|meta| meta.is_file() && meta.len() as i64 == size_bytes)
+                    });
                     let local_copy_path = Self::existing_local_attachment_copy_path(
-                        local_blob_path.as_deref(),
+                        original.or(local_blob_path.as_deref()),
                         local_saved_path.as_deref(),
+                        local_source_path.as_deref(),
                     );
                     let state = parse_attachment_state(&row.get::<_, String>(6)?)
                         .map_err(into_sqlite_error)?;
@@ -748,12 +779,23 @@ impl Storage {
                                 .map(|path| path.to_string_lossy().into_owned()),
                             source_count: 0,
                             opens_as_program,
+                            album: match (
+                                row.get::<_, Option<String>>(26)?,
+                                row.get::<_, Option<u8>>(27)?,
+                                row.get::<_, Option<u8>>(28)?,
+                            ) {
+                                (Some(id), Some(index), Some(count)) => {
+                                    Some(omni_types::AttachmentAlbumV1 { id, index, count })
+                                }
+                                _ => None,
+                            },
                         },
                         dialog_key: row.get(1)?,
                         local_blob_path,
                         local_blob_managed: row.get::<_, i64>(19)? != 0,
+                        local_source_path,
                         temp_download_path: temp_download_path.map(PathBuf::from),
-                        requested_save_path: local_saved_path,
+                        requested_save_path: row.get::<_, Option<String>>(24)?.map(PathBuf::from),
                         active_transfer_id: row.get(13)?,
                         content_encryption: row.get(15)?,
                         content_key_hex: row.get(16)?,
@@ -813,7 +855,9 @@ impl Storage {
         let Some(runtime) = self.get_attachment_runtime_info(message_id)? else {
             return Ok(None);
         };
-        if !runtime.attachment.local_serving_enabled {
+        if !runtime.attachment.local_serving_enabled
+            && runtime.attachment.last_error.as_deref() != Some(ATTACHMENT_SOURCE_CHANGED)
+        {
             return Ok(None);
         }
 
@@ -1009,7 +1053,7 @@ impl Storage {
                     local_blob_path,
                     local_serving_enabled,
                     remote_holder_available,
-                    local_saved_path,
+                    local_source_path,
                     temp_download_path,
                     active_transfer_id,
                     last_error,
@@ -1039,7 +1083,8 @@ impl Storage {
                     local_blob_path = excluded.local_blob_path,
                     local_serving_enabled = excluded.local_serving_enabled,
                     remote_holder_available = excluded.remote_holder_available,
-                    local_saved_path = excluded.local_saved_path,
+                    local_source_path = excluded.local_source_path,
+                    requested_save_path = NULL,
                     temp_download_path = excluded.temp_download_path,
                     active_transfer_id = excluded.active_transfer_id,
                     last_error = excluded.last_error,
@@ -1107,7 +1152,7 @@ impl Storage {
         if runtime.attachment.state != AttachmentTransferState::Preparing {
             return Err(OmniError::Storage(ATTACHMENT_PREPARATION_STOPPED.to_string()));
         }
-        let source_path = runtime.requested_save_path.clone().ok_or_else(|| {
+        let source_path = runtime.local_source_path.ok_or_else(|| {
             OmniError::Storage(format!("attachment '{message_id}' has no source file"))
         })?;
         let picked = AttachmentSourceMetadata {
@@ -1171,7 +1216,7 @@ impl Storage {
             .query_row(
                 "
                 SELECT content_tree_blocks FROM message_attachments
-                WHERE profile_id = ?1 AND state = ?2 AND local_saved_path = ?3
+                WHERE profile_id = ?1 AND state = ?2 AND local_source_path = ?3
                   AND local_source_size_bytes = ?4 AND local_source_modified_unix_ms = ?5
                   AND content_tree_blocks IS NOT NULL
                 ORDER BY length(content_tree_blocks) DESC
@@ -1211,7 +1256,7 @@ impl Storage {
             .execute(
                 "
                 UPDATE message_attachments SET content_tree_blocks = ?1
-                WHERE profile_id = ?2 AND state = ?3 AND local_saved_path = ?4
+                WHERE profile_id = ?2 AND state = ?3 AND local_source_path = ?4
                   AND local_source_size_bytes = ?5 AND local_source_modified_unix_ms = ?6
                 ",
                 params![
@@ -1240,7 +1285,7 @@ impl Storage {
             .prepare(
                 "
                 SELECT message_id, file_name FROM message_attachments
-                WHERE profile_id = ?1 AND state = ?2 AND local_saved_path = ?3
+                WHERE profile_id = ?1 AND state = ?2 AND local_source_path = ?3
                   AND local_source_size_bytes = ?4 AND local_source_modified_unix_ms = ?5
                 ORDER BY created_at_unix_ms ASC, message_id ASC
                 ",
@@ -1274,7 +1319,7 @@ impl Storage {
             .query_row(
                 "
                 SELECT message_id FROM message_attachments
-                WHERE profile_id = ?1 AND local_saved_path = ?2 AND state != ?3
+                WHERE profile_id = ?1 AND local_source_path = ?2 AND state != ?3
                   AND local_source_size_bytes = ?4 AND local_source_modified_unix_ms = ?5
                   AND content_tree_blocks IS NOT NULL AND content_id_hex != ''
                 ORDER BY updated_at_unix_ms DESC
@@ -1311,11 +1356,33 @@ impl Storage {
         let profile_id = self.resolve_transition_profile_id()?;
         let content_id_hex = hex::encode(tree.id);
         let file_size_bytes = tree.size as i64;
-        let should_copy_into_managed_blob = file_size_bytes <= MANAGED_ATTACHMENT_COPY_MAX_BYTES;
+        let managed_blob_path = self.managed_blob_path_for_attachment(&content_id_hex, file_name)?;
+        let kept_before = managed_blob_path.exists();
+        // Taken in for this message, or already another message's copy in our store (a forward): the one
+        // file serves every message that names it and goes with the last of them.
+        let ours = self.is_staged_outgoing_file(source_path)?
+            || (self.is_internal_media_path(source_path) && self.is_a_messages_copy(source_path)?);
+        let linked = !ours
+            && file_size_bytes > LINKED_FILE_MIN_BYTES
+            && self.link_original_into_store(source_path, &managed_blob_path)?;
         let (local_blob_path, local_blob_managed, local_source_metadata, managed_blob_created) =
-            if should_copy_into_managed_blob {
-                let managed_blob_path =
-                    self.managed_blob_path_for_attachment(&content_id_hex, file_name)?;
+            if ours {
+                (source_path.to_path_buf(), true, source_metadata, false)
+            } else if linked {
+                if !kept_before {
+                    self.remove_after_rollback(AfterCommit::AttachmentFile(managed_blob_path.clone()));
+                }
+                let managed_metadata = Self::attachment_source_metadata(&managed_blob_path)?;
+                // The link may have taken the place of one to another file of the same content.
+                self.connection
+                    .execute(
+                        "UPDATE message_attachments SET local_source_size_bytes = ?2, local_source_modified_unix_ms = ?3
+                         WHERE local_blob_path = ?1 AND local_blob_managed = 1",
+                        params![managed_blob_path.to_string_lossy(), managed_metadata.size_bytes, managed_metadata.modified_unix_ms],
+                    )
+                    .map_err(map_sqlite_error)?;
+                (managed_blob_path, true, managed_metadata, !kept_before)
+            } else if file_size_bytes <= COPIED_FILE_MAX_BYTES {
                 let managed_blob_created =
                     self.copy_into_managed_blob_if_needed(source_path, &managed_blob_path)?;
                 if managed_blob_created {
@@ -1387,8 +1454,8 @@ impl Storage {
                 UPDATE message_attachments
                 SET bytes_transferred = ?2, updated_at_unix_ms = ?3
                 WHERE profile_id = ?4 AND state = ?5
-                  AND (local_saved_path, local_source_size_bytes, local_source_modified_unix_ms) = (
-                      SELECT local_saved_path, local_source_size_bytes, local_source_modified_unix_ms
+                  AND (local_source_path, local_source_size_bytes, local_source_modified_unix_ms) = (
+                      SELECT local_source_path, local_source_size_bytes, local_source_modified_unix_ms
                       FROM message_attachments WHERE message_id = ?1 AND profile_id = ?4
                   )
                 ",
@@ -1406,7 +1473,7 @@ impl Storage {
             .connection
             .prepare(
                 "
-                SELECT message_id, COALESCE(local_saved_path, '') FROM message_attachments
+                SELECT message_id, COALESCE(local_source_path, '') FROM message_attachments
                 WHERE profile_id = ?1 AND state = ?2
                 ORDER BY created_at_unix_ms ASC, message_id ASC
                 ",
@@ -1593,6 +1660,59 @@ impl Storage {
         Ok(())
     }
 
+    /// The album of a file we send (docs/decisions/multi-file-messages.md). Set before its offer
+    /// is built: the offer carries it.
+    pub fn set_outgoing_attachment_album(
+        &self,
+        message_id: &str,
+        album: &omni_types::AttachmentAlbumV1,
+    ) -> OmniResult<()> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        let changed = self
+            .connection
+            .execute(
+                "UPDATE message_attachments SET album_id = ?1, album_index = ?2, album_count = ?3
+                 WHERE message_id = ?4 AND profile_id = ?5",
+                params![album.id, album.index, album.count, message_id, profile_id.0],
+            )
+            .map_err(map_sqlite_error)?;
+        if changed == 0 {
+            return Err(OmniError::Storage(format!("attachment '{message_id}' was not found")));
+        }
+        Ok(())
+    }
+
+    /// The album a received offer names, kept only on that very file of that very chat (the same
+    /// guard as `store_incoming_attachment_offer`'s): an offer cannot put another chat's file into
+    /// its album.
+    pub fn remember_received_attachment_album(
+        &self,
+        dialog_key: &str,
+        offer: &omni_types::AttachmentOfferV1,
+    ) -> OmniResult<()> {
+        let Some(album) = offer.album.as_ref() else {
+            return Ok(());
+        };
+        omni_protocol::validate_attachment_album_v1(album)?;
+        let profile_id = self.resolve_transition_profile_id()?;
+        self.connection
+            .execute(
+                "UPDATE message_attachments SET album_id = ?1, album_index = ?2, album_count = ?3
+                 WHERE message_id = ?4 AND profile_id = ?5 AND dialog_key = ?6 AND content_id_hex = ?7",
+                params![
+                    album.id,
+                    album.index,
+                    album.count,
+                    offer.message_id,
+                    profile_id.0,
+                    normalize_dialog_key(dialog_key),
+                    offer.content_id_hex
+                ],
+            )
+            .map_err(map_sqlite_error)?;
+        Ok(())
+    }
+
     pub fn set_attachment_content_chunk_size(
         &self,
         message_id: &str,
@@ -1759,11 +1879,93 @@ impl Storage {
         transfer_id: &str,
         updated_at_unix_ms: i64,
     ) -> OmniResult<AttachmentRuntimeInfo> {
-        let existing = self
-            .get_attachment_runtime_info(message_id)?
-            .ok_or_else(|| {
-                OmniError::Storage(format!("attachment '{}' was not found", message_id))
+        let existing = self.attachment_for_download_control(message_id)?;
+        if existing.attachment.state == AttachmentTransferState::Paused {
+            return Err(OmniError::InvalidInput("resume the paused attachment download".into()));
+        }
+        self.request_attachment_download(&existing, save_path, transfer_id, updated_at_unix_ms)
+    }
+
+    pub fn resume_attachment_download(
+        &self,
+        message_id: &str,
+        transfer_id: &str,
+        updated_at_unix_ms: i64,
+    ) -> OmniResult<AttachmentRuntimeInfo> {
+        self.with_immediate_transaction("resume_attachment_download", |storage| {
+            let existing = storage.attachment_for_download_control(message_id)?;
+            if existing.attachment.state != AttachmentTransferState::Paused {
+                return Err(OmniError::InvalidInput("attachment download is not paused".into()));
+            }
+            let save_path = existing.requested_save_path.as_deref().ok_or_else(|| {
+                OmniError::InvalidInput("attachment download has no save path".into())
             })?;
+            storage.request_attachment_download(&existing, save_path, transfer_id, updated_at_unix_ms)
+        })
+    }
+
+    pub fn mark_attachment_auto_download_requested(
+        &self,
+        message_id: &str,
+        save_path: &Path,
+        transfer_id: &str,
+        updated_at_unix_ms: i64,
+    ) -> OmniResult<()> {
+        self.with_immediate_transaction("auto_download_attachment", |storage| {
+            let eligible = storage.connection.query_row(
+                "SELECT 1 FROM message_attachments WHERE message_id = ?1 AND profile_id = ?2
+                 AND state = 'offered' AND auto_download_suppressed = 0",
+                params![message_id, storage.resolve_transition_profile_id()?.0],
+                |_| Ok(()),
+            ).optional().map_err(map_sqlite_error)?.is_some();
+            if eligible {
+                storage.mark_attachment_download_requested(message_id, save_path, transfer_id, updated_at_unix_ms)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Is `path` another message's file here: its saved copy, the file it was sent from, its blob, or
+    /// the target of its download under way? A download never replaces one.
+    fn save_path_is_another_messages_file(&self, message_id: &str, path: &Path) -> OmniResult<bool> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM message_attachments
+                 WHERE (message_id != ?1 OR profile_id != ?3)
+                   AND (local_saved_path = ?2 OR local_blob_path = ?2 OR local_source_path = ?2
+                        OR (requested_save_path = ?2 AND state IN
+                            ('requested', 'downloading', 'waiting_for_reconnect', 'paused', 'verifying')))
+                 LIMIT 1",
+                params![message_id, path.to_string_lossy(), profile_id.0],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .is_some())
+    }
+
+    fn attachment_for_download_control(&self, message_id: &str) -> OmniResult<AttachmentRuntimeInfo> {
+        self.get_attachment_runtime_info(message_id)?
+            .ok_or_else(|| OmniError::InvalidInput("attachment message was not found".into()))
+    }
+
+    fn request_attachment_download(
+        &self,
+        existing: &AttachmentRuntimeInfo,
+        save_path: &Path,
+        transfer_id: &str,
+        updated_at_unix_ms: i64,
+    ) -> OmniResult<AttachmentRuntimeInfo> {
+        let message_id = existing.attachment.message_id.as_str();
+        // Before the first byte, not after the whole file: the completion refuses to replace another
+        // message's file, and a download aimed at one came all the way only to fail there, leaving
+        // its full `.part` behind (a 75 MB build sent twice under one name, 2026-12-21). The save
+        // dialog's "replace?" does not settle it: that file is the other message's only copy.
+        if self.save_path_is_another_messages_file(message_id, save_path)? {
+            return Err(OmniError::InvalidInput(format!("{ANOTHER_MESSAGES_FILE}: выберите другое имя")));
+        }
         if let Some(parent) = save_path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 OmniError::Storage(format!(
@@ -1797,7 +1999,7 @@ impl Storage {
                 UPDATE message_attachments
                 SET state = ?2,
                     bytes_transferred = ?3,
-                    local_saved_path = ?4,
+                    requested_save_path = ?4,
                     temp_download_path = ?5,
                     active_transfer_id = ?6,
                     last_error = NULL,
@@ -1822,6 +2024,70 @@ impl Storage {
             .ok_or_else(|| {
                 OmniError::Storage(format!("attachment '{}' was not updated", message_id))
             })
+    }
+
+    pub fn pause_attachment_download(
+        &self,
+        message_id: &str,
+        updated_at_unix_ms: i64,
+    ) -> OmniResult<()> {
+        let changed = self.connection.execute(
+            "UPDATE message_attachments SET state = 'paused', active_transfer_id = NULL,
+                    last_error = NULL, updated_at_unix_ms = ?3
+             WHERE message_id = ?1 AND profile_id = ?2
+               AND state IN ('requested', 'downloading', 'waiting_for_reconnect')",
+            params![message_id, self.resolve_transition_profile_id()?.0, updated_at_unix_ms],
+        ).map_err(map_sqlite_error)?;
+        if changed == 0 {
+            return Err(OmniError::InvalidInput("attachment download is not active".into()));
+        }
+        Ok(())
+    }
+
+    /// Cancel a download: the row goes back to `offered`, and the partial file it named is returned
+    /// for the caller to delete once its stream has let go of it (a file still open will not delete
+    /// on Windows, and a failed delete must not undo the cancel).
+    pub fn cancel_attachment_download(
+        &self,
+        message_id: &str,
+        updated_at_unix_ms: i64,
+    ) -> OmniResult<Option<PathBuf>> {
+        self.with_immediate_transaction("cancel_attachment_download", |storage| {
+            let existing = storage.attachment_for_download_control(message_id)?;
+            let state = existing.attachment.state;
+            if !state.is_active_download() && state != AttachmentTransferState::Paused {
+                return Err(OmniError::InvalidInput("attachment download is not active or paused".into()));
+            }
+            storage.connection.execute(
+                "UPDATE message_attachments SET state = 'offered', bytes_transferred = 0,
+                        requested_save_path = NULL, temp_download_path = NULL, active_transfer_id = NULL,
+                        content_blocks_have = NULL, content_tree_blocks = NULL, last_error = NULL,
+                        auto_download_suppressed = 1, updated_at_unix_ms = ?3
+                 WHERE message_id = ?1 AND profile_id = ?2",
+                params![message_id, storage.resolve_transition_profile_id()?.0, updated_at_unix_ms],
+            ).map_err(map_sqlite_error)?;
+            Ok(existing.temp_download_path)
+        })
+    }
+
+    /// A failed download that cannot be continued (the sender's file changed): its partial file is
+    /// forgotten and returned for the caller to delete, as in [`Self::cancel_attachment_download`].
+    pub fn forget_attachment_partial(&self, message_id: &str) -> OmniResult<Option<PathBuf>> {
+        self.with_immediate_transaction("forget_attachment_partial", |storage| {
+            let partial = storage.get_attachment_runtime_info(message_id)?.and_then(|runtime| runtime.temp_download_path);
+            storage.connection.execute(
+                "UPDATE message_attachments SET bytes_transferred = 0, requested_save_path = NULL,
+                        temp_download_path = NULL, content_blocks_have = NULL, content_tree_blocks = NULL
+                 WHERE message_id = ?1 AND profile_id = ?2 AND state = 'failed'",
+                params![message_id, storage.resolve_transition_profile_id()?.0],
+            ).map_err(map_sqlite_error)?;
+            Ok(partial)
+        })
+    }
+
+    /// The partial file of a cancelled download, deleted unless some row names it again.
+    pub fn remove_cancelled_attachment_download(&self, partial: &Path) -> OmniResult<()> {
+        self.remove_unnamed_attachment_file(partial)
     }
 
     /// Before a request (or a stream's start is checked): the map as the temp file allows, the
@@ -1885,11 +2151,8 @@ impl Storage {
             .ok_or_else(|| {
                 OmniError::Storage(format!("attachment '{}' was not found", message_id))
             })?;
-        let local_copy_path = Self::existing_local_attachment_copy_path(
-            runtime.local_blob_path.as_deref(),
-            runtime.requested_save_path.as_deref(),
-        )
-        .ok_or_else(|| OmniError::Storage("attachment is not available locally".to_string()))?;
+        let local_copy_path = runtime.attachment.local_copy_path.map(PathBuf::from)
+            .ok_or_else(|| OmniError::Storage("attachment is not available locally".to_string()))?;
 
         if let Some(parent) = save_path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
@@ -1966,6 +2229,7 @@ impl Storage {
                     updated_at_unix_ms = ?5
                 WHERE message_id = ?1
                   AND profile_id = ?6
+                  AND state IN ('requested', 'downloading', 'waiting_for_reconnect')
                 ",
                 params![
                     message_id,
@@ -2007,6 +2271,7 @@ impl Storage {
                     updated_at_unix_ms = ?5
                 WHERE message_id = ?1
                   AND profile_id = ?6
+                  AND state IN ('requested', 'downloading', 'waiting_for_reconnect', 'verifying')
                 ",
                 params![
                     message_id,
@@ -2113,7 +2378,10 @@ impl Storage {
                     updated_at_unix_ms,
                 )?;
                 return Err(OmniError::Storage(
-                    "downloaded attachment size does not match the offered file".to_string(),
+                    format!(
+                    "downloaded attachment size does not match the offered file: {file_size_bytes} of {}",
+                    verified.size
+                ),
                 ));
             }
             verified.clone()
@@ -2170,20 +2438,12 @@ impl Storage {
             }
         }
         let requested_save_matches_temp = temp_download_path == requested_save_path;
-        // A file another message keeps is never replaced by this one's download.
-        let anothers = self
-            .connection
-            .query_row(
-                "SELECT 1 FROM message_attachments
-                 WHERE message_id != ?1 AND (local_saved_path = ?2 OR local_blob_path = ?2) LIMIT 1",
-                params![message_id, requested_save_path.to_string_lossy()],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(map_sqlite_error)?
-            .is_some();
-        if anothers {
-            self.mark_attachment_download_completion_failed(message_id, "Файл с этим именем принадлежит другому сообщению", updated_at_unix_ms)?;
+        // A saved copy, a file we sent from, or the target of another download is never replaced
+        // by this one.
+        let profile_id = self.resolve_transition_profile_id()?;
+        // Checked at the request too; here again for a name taken while the file was coming.
+        if self.save_path_is_another_messages_file(message_id, &requested_save_path)? {
+            self.mark_attachment_download_completion_failed(message_id, ANOTHER_MESSAGES_FILE, updated_at_unix_ms)?;
             return Err(OmniError::Storage(format!(
                 "'{}' is another message's file; not replaced",
                 requested_save_path.display()
@@ -2230,6 +2490,7 @@ impl Storage {
                     local_blob_path = NULL,
                     local_serving_enabled = 0,
                     local_saved_path = ?3,
+                    requested_save_path = NULL,
                     temp_download_path = NULL,
                     active_transfer_id = NULL,
                     last_error = NULL,
@@ -2242,7 +2503,7 @@ impl Storage {
                 attachment_state_to_db(AttachmentTransferState::Downloaded),
                 requested_save_path.to_string_lossy(),
                 updated_at_unix_ms,
-                self.resolve_transition_profile_id()?.0,
+                profile_id.0,
             ],
         );
         if let Err(error) = persist_result {
@@ -2275,7 +2536,8 @@ impl Storage {
         // A photo or a voice message is shown only if the file is what its offer said (a JPEG of that
         // size, an Ogg/Opus of that length): a sender's lie makes it a plain file, never decoded by the
         // chat.
-        if let Some(presentation) = runtime.attachment.presentation.as_ref() {
+        let checked = runtime.attachment.presentation.as_ref().filter(|shown| crate::photo::is_checked_when_downloaded(shown.kind));
+        if let Some(presentation) = checked {
             let matches = self
                 .read_media_file(&requested_save_path)
                 .is_ok_and(|bytes| crate::photo::downloaded_file_matches(&bytes, presentation));
@@ -2415,30 +2677,12 @@ impl Storage {
     pub fn delete_attachment_assets_for_dialog(&self, dialog_key: &str) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
         let normalized_dialog_key = normalize_dialog_key(dialog_key);
-        let file_paths =
-            self.attachment_file_paths_for_dialog_profile(&normalized_dialog_key, &profile_id)?;
+        let file_paths = self.files_to_remove_with_rows(&profile_id, "a.dialog_key = ?2", &[&normalized_dialog_key])?;
 
         self.connection
             .execute(
                 "DELETE FROM message_attachments WHERE dialog_key = ?1 AND profile_id = ?2",
                 params![normalized_dialog_key, profile_id.0],
-            )
-            .map_err(map_sqlite_error)?;
-        self.delete_attachment_files(file_paths)?;
-
-        Ok(())
-    }
-
-    pub fn delete_attachment_assets_for_profile(
-        &self,
-        profile_id: &LocalProfileId,
-    ) -> OmniResult<()> {
-        let file_paths = self.attachment_file_paths_for_profile(profile_id)?;
-
-        self.connection
-            .execute(
-                "DELETE FROM message_attachments WHERE profile_id = ?1",
-                params![profile_id.0.as_str()],
             )
             .map_err(map_sqlite_error)?;
         self.delete_attachment_files(file_paths)?;
@@ -2521,7 +2765,7 @@ impl Storage {
     }
 
     /// Count the inbound downloads of a dialog that hold a temp file: asked for and not yet done
-    /// (Requested, Downloading, WaitingForReconnect). Bounds what a contact's photos may ask for on
+    /// (Requested, Downloading, WaitingForReconnect, Paused). Bounds what a contact's photos may ask for on
     /// their own (TM-005). An offer nobody asked for is not counted: it is a message row, no file —
     /// counted, eight files left undownloaded in a chat refused every file after them.
     pub fn count_inbound_attachments_for_dialog(&self, dialog_key: &str) -> OmniResult<i64> {
@@ -2533,7 +2777,7 @@ impl Storage {
                 FROM message_attachments
                 WHERE profile_id = ?1
                   AND dialog_key = ?2
-                  AND state IN ('requested', 'downloading', 'waiting_for_reconnect')
+                  AND state IN ('requested', 'downloading', 'waiting_for_reconnect', 'paused')
                 ",
                 params![profile_id.0, dialog_key],
                 |row| row.get::<_, i64>(0),
@@ -2549,7 +2793,7 @@ impl Storage {
         last_error: Option<&str>,
         updated_at_unix_ms: i64,
     ) -> OmniResult<AttachmentRuntimeInfo> {
-        self.connection
+        let changed = self.connection
             .execute(
                 "
                 UPDATE message_attachments
@@ -2560,6 +2804,7 @@ impl Storage {
                     updated_at_unix_ms = ?6
                 WHERE message_id = ?1
                   AND profile_id = ?7
+                  AND state IN ('requested', 'downloading', 'waiting_for_reconnect', 'verifying')
                 ",
                 params![
                     message_id,
@@ -2579,97 +2824,16 @@ impl Storage {
                 ],
             )
             .map_err(map_sqlite_error)?;
+        // A download the receiver paused or cancelled is not moved on by a stream that was
+        // still writing when it stopped; the writer sees this and ends.
+        if changed == 0 {
+            return Err(OmniError::InvalidInput(ATTACHMENT_DOWNLOAD_NOT_ACTIVE.to_string()));
+        }
 
         self.get_attachment_runtime_info(message_id)?
             .ok_or_else(|| {
                 OmniError::Storage(format!("attachment '{}' was not updated", message_id))
             })
-    }
-
-    fn attachment_file_paths_for_dialog_profile(
-        &self,
-        dialog_key: &str,
-        profile_id: &LocalProfileId,
-    ) -> OmniResult<Vec<PathBuf>> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "
-                SELECT local_blob_path, local_blob_managed, temp_download_path
-                FROM message_attachments
-                WHERE dialog_key = ?1
-                  AND profile_id = ?2
-                ",
-            )
-            .map_err(map_sqlite_error)?;
-        let rows = statement
-            .query_map(params![dialog_key, profile_id.0.as_str()], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(map_sqlite_error)?;
-
-        let mut file_paths = Vec::new();
-        for row in rows {
-            let (local_blob_path, local_blob_managed, temp_download_path) =
-                row.map_err(map_sqlite_error)?;
-            for path in [
-                local_blob_managed.then_some(local_blob_path).flatten(),
-                temp_download_path,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                file_paths.push(PathBuf::from(path));
-            }
-        }
-
-        Ok(file_paths)
-    }
-
-    fn attachment_file_paths_for_profile(
-        &self,
-        profile_id: &LocalProfileId,
-    ) -> OmniResult<Vec<PathBuf>> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "
-                SELECT local_blob_path, local_blob_managed, temp_download_path
-                FROM message_attachments
-                WHERE profile_id = ?1
-                ",
-            )
-            .map_err(map_sqlite_error)?;
-        let rows = statement
-            .query_map(params![profile_id.0.as_str()], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)? != 0,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })
-            .map_err(map_sqlite_error)?;
-
-        let mut file_paths = Vec::new();
-        for row in rows {
-            let (local_blob_path, local_blob_managed, temp_download_path) =
-                row.map_err(map_sqlite_error)?;
-            for path in [
-                local_blob_managed.then_some(local_blob_path).flatten(),
-                temp_download_path,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                file_paths.push(PathBuf::from(path));
-            }
-        }
-
-        Ok(file_paths)
     }
 
     /// After a restore: the rows name the store's files by their full paths, as they were where the
@@ -2680,21 +2844,20 @@ impl Storage {
     pub fn rehome_attachment_files(&self) -> OmniResult<usize> {
         let root = self.attachments_root_dir()?;
         let rehomed = |old: &str| -> Option<String> {
+            // What lies under the last `attachments` of the path: `blobs/<file>`, or
+            // `photos/<profile>/<file>` for a received photo.
             let old = Path::new(old);
-            let folder = old.parent()?;
-            if folder.parent()?.file_name()? != "attachments" {
-                return None;
-            }
-            let new = root.join(folder.file_name()?).join(old.file_name()?);
+            let folder = old.ancestors().skip(1).find(|folder| folder.file_name().is_some_and(|name| name == "attachments"))?;
+            let new = root.join(old.strip_prefix(folder).ok()?);
             (new != old && new.is_file()).then(|| new.to_string_lossy().into_owned())
         };
-        let rows: Vec<(i64, Option<String>, Option<String>)> = {
+        let rows: Vec<(i64, [Option<String>; 3])> = {
             let mut statement = self
                 .connection
-                .prepare("SELECT rowid, local_blob_path, temp_download_path FROM message_attachments")
+                .prepare("SELECT rowid, local_blob_path, temp_download_path, local_saved_path FROM message_attachments")
                 .map_err(map_sqlite_error)?;
             let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .query_map([], |row| Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?])))
                 .map_err(map_sqlite_error)?
                 .collect::<Result<_, _>>()
                 .map_err(map_sqlite_error)?;
@@ -2702,8 +2865,8 @@ impl Storage {
         };
         let mut moved = 0;
         self.with_immediate_transaction("rehome_attachment_files", |storage| {
-            for (rowid, blob, temp) in &rows {
-                for (column, old) in [("local_blob_path", blob), ("temp_download_path", temp)] {
+            for (rowid, paths) in &rows {
+                for (column, old) in ["local_blob_path", "temp_download_path", "local_saved_path"].into_iter().zip(paths) {
                     let Some(new) = old.as_deref().and_then(rehomed) else {
                         continue;
                     };
@@ -2735,11 +2898,24 @@ impl Storage {
         Ok(())
     }
 
+    /// Whether some message has `path` as its file.
+    fn is_a_messages_copy(&self, path: &Path) -> OmniResult<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE local_blob_path = ?1)",
+                params![path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)
+    }
+
     fn remove_unnamed_attachment_file(&self, candidate: &Path) -> OmniResult<()> {
         let still_named = self
             .connection
             .query_row(
-                "SELECT 1 FROM message_attachments WHERE local_blob_path = ?1 OR temp_download_path = ?1 LIMIT 1",
+                "SELECT 1 FROM message_attachments
+                 WHERE local_blob_path = ?1 OR local_saved_path = ?1 OR temp_download_path = ?1
+                    OR (local_source_path = ?1 AND state = 'preparing') LIMIT 1",
                 params![candidate.to_string_lossy()],
                 |_| Ok(()),
             )
@@ -2768,6 +2944,7 @@ fn attachment_state_to_db(state: AttachmentTransferState) -> &'static str {
         AttachmentTransferState::Requested => "requested",
         AttachmentTransferState::Downloading => "downloading",
         AttachmentTransferState::WaitingForReconnect => "waiting_for_reconnect",
+        AttachmentTransferState::Paused => "paused",
         AttachmentTransferState::Verifying => "verifying",
         AttachmentTransferState::Downloaded => "downloaded",
         AttachmentTransferState::Revoked => "revoked",
@@ -2784,6 +2961,7 @@ fn parse_attachment_state(value: &str) -> Result<AttachmentTransferState, OmniEr
         "requested" => Ok(AttachmentTransferState::Requested),
         "downloading" => Ok(AttachmentTransferState::Downloading),
         "waiting_for_reconnect" => Ok(AttachmentTransferState::WaitingForReconnect),
+        "paused" => Ok(AttachmentTransferState::Paused),
         "verifying" => Ok(AttachmentTransferState::Verifying),
         "downloaded" => Ok(AttachmentTransferState::Downloaded),
         "revoked" => Ok(AttachmentTransferState::Revoked),
@@ -2804,11 +2982,22 @@ fn attachment_download_required_space_bytes(file_size_bytes: i64, resume_offset_
 /// Free bytes the user may still write on the disk that holds `path`; `None` where this platform does
 /// not tell.
 pub fn available_space_bytes(path: &Path) -> OmniResult<Option<u64>> {
-    attachment_available_space_bytes(path)
+    Ok(disk_space(path)?.map(|space| space.free_bytes))
 }
 
+/// A disk's room: what the user may still write, and how large it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// What a download leaves free on the disk: the database is written to all the time.
+const DOWNLOAD_KEEPS_FREE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The room on the disk that holds `path`; `None` where this platform does not tell.
 #[cfg(windows)]
-fn attachment_available_space_bytes(path: &Path) -> OmniResult<Option<u64>> {
+pub fn disk_space(path: &Path) -> OmniResult<Option<DiskSpace>> {
     use std::os::windows::ffi::OsStrExt as _;
 
     #[link(name = "kernel32")]
@@ -2844,14 +3033,59 @@ fn attachment_available_space_bytes(path: &Path) -> OmniResult<Option<u64>> {
             std::io::Error::last_os_error()
         )));
     }
-    Ok(Some(available_bytes))
+    Ok(Some(DiskSpace { free_bytes: available_bytes, total_bytes }))
 }
 
-#[cfg(not(windows))]
-fn attachment_available_space_bytes(_path: &Path) -> OmniResult<Option<u64>> {
+#[cfg(target_os = "android")]
+pub fn disk_space(path: &Path) -> OmniResult<Option<DiskSpace>> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // Bionic's `struct statvfs` on the 64-bit ABIs we ship (arm64-v8a, x86_64).
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: u64,
+        f_flag: u64,
+        f_namemax: u64,
+        reserved: [u32; 6],
+    }
+    const _: () = assert!(std::mem::size_of::<usize>() == 8, "statvfs layout is for 64-bit Android");
+    unsafe extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut StatVfs) -> i32;
+    }
+
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| OmniError::Storage("free space: the path holds a NUL byte".to_string()))?;
+    let mut stats = std::mem::MaybeUninit::<StatVfs>::zeroed();
+    if unsafe { statvfs(c_path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(OmniError::Storage(format!(
+            "free space of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok(Some(DiskSpace {
+        free_bytes: stats.f_bavail.saturating_mul(stats.f_frsize),
+        total_bytes: stats.f_blocks.saturating_mul(stats.f_frsize),
+    }))
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+pub fn disk_space(_path: &Path) -> OmniResult<Option<DiskSpace>> {
     Ok(None)
 }
 
+/// Room on the disk for a download's temp file, made ready to be written in any order: a player that
+/// jumps ahead writes the end of the file first, and unless the file is sparse Windows then fills
+/// everything before it with zeros (12 s for 6 GB, measured).
 #[cfg(windows)]
 fn reserve_attachment_file_allocation(path: &Path, allocation_size_bytes: u64) -> OmniResult<()> {
     use std::ffi::c_void;
@@ -2870,9 +3104,20 @@ fn reserve_attachment_file_allocation(path: &Path, allocation_size_bytes: u64) -
             lpFileInformation: *const c_void,
             dwBufferSize: u32,
         ) -> i32;
+        fn DeviceIoControl(
+            hDevice: *mut c_void,
+            dwIoControlCode: u32,
+            lpInBuffer: *const c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
     }
 
     const FILE_ALLOCATION_INFO_CLASS: i32 = 5;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -2893,8 +3138,13 @@ fn reserve_attachment_file_allocation(path: &Path, allocation_size_bytes: u64) -
                 path.display()
             ))
         })?;
+    // An allocation below the file's length cuts it, and a partial file encrypted at rest is longer
+    // than its plaintext once its last block is here.
+    let len = file.metadata().map(|metadata| metadata.len()).map_err(|error| {
+        OmniError::Storage(format!("failed to inspect attachment temp file '{}': {error}", path.display()))
+    })?;
     let allocation = FileAllocationInfo {
-        allocation_size: allocation_size_bytes.min(i64::MAX as u64) as i64,
+        allocation_size: allocation_size_bytes.max(len).min(i64::MAX as u64) as i64,
     };
     let result = unsafe {
         SetFileInformationByHandle(
@@ -2911,6 +3161,21 @@ fn reserve_attachment_file_allocation(path: &Path, allocation_size_bytes: u64) -
             std::io::Error::last_os_error()
         )));
     }
+    // After the allocation: a file sparse before it gets no room at all. A file system without sparse
+    // files (FAT) refuses, and the write is only slower.
+    let mut returned = 0_u32;
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle().cast::<c_void>(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        );
+    }
     Ok(())
 }
 
@@ -2924,6 +3189,12 @@ fn reserve_attachment_file_allocation(_path: &Path, _allocation_size_bytes: u64)
 /// `g-media` and `g-media ` were one photo path, so a contact who knew another chat's photo id wrote
 /// over that photo (security review 2026-11-09, F3). An id the cleaning leaves as it is keeps its
 /// name (the paths already stored stay right); any other gets a hash of the whole id after it.
+/// A profile's folder among the received photos: profile ids in imported databases are opaque strings,
+/// never path components.
+fn attachment_folder_of_profile(profile_id: &LocalProfileId) -> String {
+    hex::encode(profile_id.0.as_bytes())
+}
+
 fn message_file_stem(message_id: &str) -> String {
     use sha2::Digest as _;
     let cleaned = sanitize_attachment_file_name(message_id);

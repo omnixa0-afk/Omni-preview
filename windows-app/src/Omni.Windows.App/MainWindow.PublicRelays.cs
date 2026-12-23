@@ -56,6 +56,8 @@ public sealed partial class MainWindow
             // Whether the relay holds changes on its own: re-read while the settings are on screen.
             pinnedRelayTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             pinnedRelayTimer.Tick += (_, _) => LoadPinnedRelayAsync();
+            // The entry goes out on the core's sweep, a minute or two after the switch: the line follows.
+            pinnedRelayTimer.Tick += (_, _) => RefreshPublicRelayStatus();
             publicRelaysWired = true;
         }
 
@@ -125,7 +127,7 @@ public sealed partial class MainWindow
         pinnedRelayLoading = true;
         SettingsPinnedRelayHiddenCheckBox.IsChecked = relay.KeepAddressHidden;
         pinnedRelayLoading = false;
-        bar.Title = $"Через релей «{RelayDisplayName(relay.Name, relay.NodeId)}»" + (relay.Always ? "" : " — до закрытия программы");
+        bar.Title = Loc.F("Через релей «{0}»", RelayDisplayName(relay.Name, relay.NodeId)) + (relay.Always ? "" : Loc.T(" — до закрытия программы"));
         (bar.Severity, bar.Message) = Presentation.MainWindowPresentation.DescribePinnedRelay(state.Linked, state.LostSecs, relay.KeepAddressHidden, relay.Always);
         bar.IsOpen = true;
     }
@@ -145,7 +147,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsFindRelaysStatusTextBlock.Text = $"Не удалось: {ex.Message}";
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("Не удалось: {0}", ex.Message);
         }
 
         LoadPinnedRelay();
@@ -159,7 +161,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsFindRelaysStatusTextBlock.Text = $"Не удалось: {ex.Message}";
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("Не удалось: {0}", ex.Message);
         }
 
         LoadPinnedRelay();
@@ -178,7 +180,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SettingsFindRelaysStatusTextBlock.Text = $"Не удалось: {ex.Message}";
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("Не удалось: {0}", ex.Message);
         }
 
         LoadPinnedRelay();
@@ -193,7 +195,7 @@ public sealed partial class MainWindow
             SettingsPublicRelayToggle.IsOn = role.On;
             SettingsPublicRelayNameTextBox.Text = role.Name;
             publicRelayRoleLoading = false;
-            SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(role.On);
+            SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(role);
         }
         catch (Exception)
         {
@@ -213,60 +215,71 @@ public sealed partial class MainWindow
         try
         {
             rustBridge.SetPublicRelayRole(on, (SettingsPublicRelayNameTextBox.Text ?? string.Empty).Trim());
-            SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(on);
+            SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(rustBridge.GetPublicRelayRole());
         }
         catch (Exception ex)
         {
-            SettingsPublicRelayStatusTextBlock.Text = $"Не удалось: {ex.Message}";
+            SettingsPublicRelayStatusTextBlock.Text = Loc.F("Не удалось: {0}", ex.Message);
         }
     }
 
-    // The entry goes out only from a node reachable from outside (core: public endpoints only) — say so
-    // instead of letting the switch look like it works.
-    private string DescribePublicRelayRole(bool on)
+    private void RefreshPublicRelayStatus()
     {
-        if (!on)
+        if (!SettingsPublicRelayToggle.IsOn)
+        {
+            return;
+        }
+
+        try
+        {
+            SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(rustBridge.GetPublicRelayRole());
+        }
+        catch (Exception)
+        {
+            // Signed out under the open page: the section re-reads when shown again.
+        }
+    }
+
+    // What the core did with the entry, by the very test that decides it (public endpoints only). The
+    // node's «reachable» state is a different, stricter check (an outside dial-back): judged by it, the
+    // switch said «not in the list» while the entry was going out (stand, 2026-12-11).
+    private static string DescribePublicRelayRole(Core.PublicRelayRole role)
+    {
+        if (!role.On)
         {
             return string.Empty;
         }
 
-        bool reachable;
-        try
+        return role.Listing switch
         {
-            reachable = MeshStateForScreen().Node.Kind == "online_reachable";
-        }
-        catch (Exception)
-        {
-            reachable = false;
-        }
-
-        return reachable
-            ? "Включено: запись появится в списке в течение пары минут и обновляется каждые 15 минут."
-            : "Включено, но ваш адрес сейчас недоступен снаружи — пока так, в список вы не попадёте.";
+            "listed" => Loc.T("Вы в списке. Запись обновляется каждые 15 минут."),
+            "unreachable" => Loc.T("Включено, но ваш адрес сейчас недоступен снаружи — пока так, в список вы не попадёте."),
+            _ => Loc.T("Включено: запись появится в списке в течение пары минут, если адрес доступен снаружи."),
+        };
     }
 
     private async Task FindPublicRelaysAsync()
     {
         SettingsFindRelaysButton.IsEnabled = false;
-        SettingsFindRelaysStatusTextBlock.Text = "Ищу в почтовых ящиках…";
+        SettingsFindRelaysStatusTextBlock.Text = Loc.T("Ищу в почтовых ящиках…");
         try
         {
             Core.RelaySearchResult result = await Task.Run(() => rustBridge.SearchPublicRelays());
             foundPublicRelays = result.Relays;
             string answered = result.Answered.Count == 0
                 ? string.Empty
-                : " Ответили: " + string.Join(", ", result.Answered.Select(CourierKindName)) + ".";
+                : Loc.T(" Ответили: ") + string.Join(", ", result.Answered.Select(CourierKindName)) + ".";
             SettingsFindRelaysStatusTextBlock.Text = result.Status switch
             {
-                "found" => $"Найдено: {result.Relays.Count}.{answered}",
-                "nobody" => $"Публичных релеев сейчас нет.{answered}",
-                _ => "Ни один почтовый ящик не ответил — проверьте связь и попробуйте ещё раз.",
+                "found" => Loc.F("Найдено: {0}.{1}", result.Relays.Count, answered),
+                "nobody" => Loc.F("Публичных релеев сейчас нет.{0}", answered),
+                _ => Loc.T("Ни один почтовый ящик не ответил — проверьте связь и попробуйте ещё раз."),
             };
         }
         catch (Exception ex)
         {
             foundPublicRelays = Array.Empty<Core.PublicRelay>();
-            SettingsFindRelaysStatusTextBlock.Text = $"Не удалось найти: {ex.Message}";
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("Не удалось найти: {0}", ex.Message);
         }
         finally
         {
@@ -303,7 +316,7 @@ public sealed partial class MainWindow
         {
             list.Children.Add(new TextBlock
             {
-                Text = "Под фильтр ничего не подходит.",
+                Text = Loc.T("Под фильтр ничего не подходит."),
                 Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
             });
         }
@@ -317,11 +330,11 @@ public sealed partial class MainWindow
 
         var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         // The name is the operator's own words; the id beside it is what cannot be faked (owner, 2026-10-14).
-        string name = relay.Name.Length == 0 ? "Без названия" : relay.Name;
+        string name = relay.Name.Length == 0 ? Loc.T("Без названия") : relay.Name;
         info.Children.Add(new TextBlock { Text = $"{name}   {ShortNodeId(relay.NodeId)}", TextWrapping = TextWrapping.WrapWholeWords });
         info.Children.Add(new TextBlock
         {
-            Text = $"Стаж {FormatSeniority(relay.SenioritySecs)} · {LoadWords(relay.Load)} · найден: " +
+            Text = Loc.F("Стаж {0} · {1} · найден: ", FormatSeniority(relay.SenioritySecs), LoadWords(relay.Load)) +
                    string.Join(", ", relay.FoundOn.Select(CourierKindName)),
             Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
             TextWrapping = TextWrapping.WrapWholeWords,
@@ -330,14 +343,14 @@ public sealed partial class MainWindow
         Grid.SetColumn(info, 0);
         grid.Children.Add(info);
 
-        // A pinned node needs its UDP address (the TCP door rides along); a TCP-only relay cannot be one yet.
+        // A pinned node needs its UDP address (the TCP listener rides along); a TCP-only relay cannot be one yet.
         var spare = new Button
         {
-            Content = "В запасные",
+            Content = Loc.T("В запасные"),
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = relay.Udp.Count > 0,
         };
-        ToolTipService.SetToolTip(spare, "Добавить в «Узлы сети и релеи»: через него пойдёт связь, когда напрямую не выйдет.");
+        ToolTipService.SetToolTip(spare, Loc.T("Добавить в «Узлы сети и релеи»: через него пойдёт связь, когда напрямую не выйдет."));
         spare.Click += (_, _) => AddPublicRelayAsSpare(relay);
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -358,24 +371,24 @@ public sealed partial class MainWindow
     {
         if (string.Equals(pinnedRelayState?.Relay?.NodeId, relay.NodeId, StringComparison.OrdinalIgnoreCase))
         {
-            return new Button { Content = "Сижу через него", IsEnabled = false, VerticalAlignment = VerticalAlignment.Center };
+            return new Button { Content = Loc.T("Сижу через него"), IsEnabled = false, VerticalAlignment = VerticalAlignment.Center };
         }
 
         var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-        var untilClose = new MenuFlyoutItem { Text = "До закрытия программы" };
+        var untilClose = new MenuFlyoutItem { Text = Loc.T("До закрытия программы") };
         untilClose.Click += (_, _) => PinRelay(relay, always: false);
-        var always = new MenuFlyoutItem { Text = "Всегда" };
+        var always = new MenuFlyoutItem { Text = Loc.T("Всегда") };
         always.Click += (_, _) => PinRelay(relay, always: true);
         menu.Items.Add(untilClose);
         menu.Items.Add(always);
         var pin = new DropDownButton
         {
-            Content = "Сидеть через него",
+            Content = Loc.T("Сидеть через него"),
             Flyout = menu,
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = relay.Udp.Count > 0,
         };
-        ToolTipService.SetToolTip(pin, "Вся связь пойдёт только через этот релей, напрямую — нет: собеседники не увидят ваш адрес.");
+        ToolTipService.SetToolTip(pin, Loc.T("Вся связь пойдёт только через этот релей, напрямую — нет: собеседники не увидят ваш адрес."));
         AutomationProperties.SetAutomationId(pin, "PinRelay_" + relay.NodeId);
         return pin;
     }
@@ -393,12 +406,12 @@ public sealed partial class MainWindow
 
         try
         {
-            rustBridge.AddNetworkNode(token, relay.Name.Length == 0 ? $"Публичный релей {ShortNodeId(relay.NodeId)}" : relay.Name);
-            SettingsFindRelaysStatusTextBlock.Text = $"«{(relay.Name.Length == 0 ? ShortNodeId(relay.NodeId) : relay.Name)}» добавлен в запасные.";
+            rustBridge.AddNetworkNode(token, relay.Name.Length == 0 ? Loc.F("Публичный релей {0}", ShortNodeId(relay.NodeId)) : relay.Name);
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("«{0}» добавлен в запасные.", (relay.Name.Length == 0 ? ShortNodeId(relay.NodeId) : relay.Name));
         }
         catch (Exception ex)
         {
-            SettingsFindRelaysStatusTextBlock.Text = $"Не удалось добавить: {ex.Message}";
+            SettingsFindRelaysStatusTextBlock.Text = Loc.F("Не удалось добавить: {0}", ex.Message);
         }
 
         RefreshNetworkNodes();
@@ -409,16 +422,16 @@ public sealed partial class MainWindow
 
     private static string FormatSeniority(long secs) => secs switch
     {
-        < 3600 => "меньше часа",
-        < 86_400 => $"{secs / 3600} ч",
-        _ => $"{secs / 86_400} дн",
+        < 3600 => Loc.T("меньше часа"),
+        < 86_400 => Loc.F("{0} ч", secs / 3600),
+        _ => Loc.F("{0} дн", secs / 86_400),
     };
 
     private static string LoadWords(string load) => load switch
     {
-        "busy" => "занят",
-        "full" => "почти полон",
-        _ => "свободен",
+        "busy" => Loc.T("занят"),
+        "full" => Loc.T("почти полон"),
+        _ => Loc.T("свободен"),
     };
 
     private static string CourierKindName(string kind) => kind switch

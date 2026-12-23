@@ -116,28 +116,9 @@ public sealed partial class ImageViewer : UserControl
 
     private async void OnCopyClicked(object sender, RoutedEventArgs e)
     {
-        if (shownPath is null)
+        if (shownPath is { } path)
         {
-            return;
-        }
-
-        try
-        {
-            string path = shownPath;
-            byte[]? bytes = await Task.Run(() => Core.MediaFiles.ReadAllBytes(path));
-            if (bytes is null)
-            {
-                return;
-            }
-
-            var stream = await Core.MediaFiles.ToStreamAsync(bytes);
-            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-            package.SetBitmap(global::Windows.Storage.Streams.RandomAccessStreamReference.CreateFromStream(stream));
-            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
-        {
-            // Nothing to copy from: the file went away while the viewer was open.
+            await Core.MediaFiles.CopyPictureAsync(path);
         }
     }
 

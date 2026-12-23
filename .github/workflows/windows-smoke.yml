@@ -62,3 +62,8 @@ jobs:
         shell: pwsh
         run: cargo test --workspace -- --test-threads=1
         working-directory: .\core-rust
+
+      - name: Vendored quinn-proto tests
+        shell: pwsh
+        run: cargo test --manifest-path vendor/quinn-proto/Cargo.toml --lib
+        working-directory: .\core-rust

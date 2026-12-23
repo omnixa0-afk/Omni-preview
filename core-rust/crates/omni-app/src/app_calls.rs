@@ -325,22 +325,36 @@ pub(crate) fn seal_direct_call_datagram(db_path: &str, dialog_key: &str, payload
     omni_crypto::seal_group_call_media(&keys.send, DIRECT_CALL_MEDIA_TAG, seq, payload)
 }
 
-/// Open one datagram of the current 1:1 call that arrived on `dialog_key`. `None` — dropped — for a
-/// datagram that does not open with the peer's key (forged, altered, or from another call) or was
-/// opened before (a replay).
-pub(crate) fn open_direct_call_datagram(db_path: &str, dialog_key: &str, sealed: &[u8]) -> Option<Vec<u8>> {
-    let mut registry = lock_call_runtime_registry().ok()?;
+/// Why a datagram of the current 1:1 call was dropped before the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallDatagramDropped {
+    /// Does not open with the peer's key: forged, altered, from another call, or no call keys.
+    NotOpened,
+    /// Opened before. The peer sends remote input twice on purpose (two paths), so a repeat is
+    /// expected traffic, not a sign of tampering, and is not counted with the unopened ones.
+    Repeat,
+}
+
+/// Open one datagram of the current 1:1 call that arrived on `dialog_key`.
+pub(crate) fn open_direct_call_datagram(
+    db_path: &str,
+    dialog_key: &str,
+    sealed: &[u8],
+) -> Result<Vec<u8>, CallDatagramDropped> {
+    use CallDatagramDropped::{NotOpened, Repeat};
+    let mut registry = lock_call_runtime_registry().map_err(|_| NotOpened)?;
     let runtime = registry
         .get_mut(db_path)
         .and_then(|state| state.current_call.as_mut())
-        .filter(|runtime| normalize_dialog_key(&runtime.summary.dialog_key) == normalize_dialog_key(dialog_key))?;
-    let keys = runtime.media.keys.as_mut()?;
-    let (tag, seq) = omni_crypto::peek_group_call_media_header(sealed)?;
+        .filter(|runtime| normalize_dialog_key(&runtime.summary.dialog_key) == normalize_dialog_key(dialog_key))
+        .ok_or(NotOpened)?;
+    let keys = runtime.media.keys.as_mut().ok_or(NotOpened)?;
+    let (tag, seq) = omni_crypto::peek_group_call_media_header(sealed).ok_or(NotOpened)?;
     if tag != DIRECT_CALL_MEDIA_TAG {
-        return None;
+        return Err(NotOpened);
     }
-    let opened = omni_crypto::open_group_call_media(&keys.receive, sealed).ok()?;
-    keys.replay.accept(seq).then_some(opened)
+    let opened = omni_crypto::open_group_call_media(&keys.receive, sealed).map_err(|_| NotOpened)?;
+    if keys.replay.accept(seq) { Ok(opened) } else { Err(Repeat) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -398,11 +412,16 @@ static CALL_CHANGES: (Mutex<u64>, std::sync::Condvar) = (Mutex::new(0), std::syn
 
 fn upsert_call_and_wake_shell(storage: &Storage, summary: &CallSummary) -> OmniResult<()> {
     storage.upsert_call_session(summary)?;
+    wake_shell_for_call_change();
+    Ok(())
+}
+
+/// "Look now" for the shell's call watcher, for a change that is not a call record (a clipboard).
+pub(crate) fn wake_shell_for_call_change() {
     if let Ok(mut revision) = CALL_CHANGES.0.lock() {
         *revision = revision.wrapping_add(1);
         CALL_CHANGES.1.notify_all();
     }
-    Ok(())
 }
 
 /// Block until a call changed after revision `since`, or `timeout` passes. Returns the current
@@ -654,6 +673,7 @@ impl OmniApp {
                 role: omni_types::RemoteControlRole::Controller,
                 phase: omni_types::RemoteControlPhase::AwaitingOwner,
                 answer_deadline_unix_ms: None,
+                level: omni_types::RemoteAccessLevel::Limited,
             });
             runtime.invite_expires_at_unix_ms = now_unix_ms + REMOTE_CONTROL_INVITE_TTL_MS;
         }
@@ -692,7 +712,8 @@ impl OmniApp {
             )?,
             None => Vec::new(),
         };
-        let targets: Vec<CallDevice> = if devices.len() > 1 {
+        // A call rings every device; control is asked of the one computer that was chosen.
+        let targets: Vec<CallDevice> = if devices.len() > 1 && !remote_control {
             runtime.invited_devices = devices.clone();
             devices
         } else {
@@ -704,7 +725,7 @@ impl OmniApp {
         let summary = runtime.summary.clone();
         let remote_account_id = runtime.remote_account_id.clone();
         set_current_call_runtime(&db_path, Some(runtime))?;
-        // Every device rings; the call is placed if the invite reached any of them.
+        // The call is placed if the invite reached any of them.
         let mut delivery = None;
         for target in &targets {
             let sent = send_call_event_for_session_address(
@@ -745,6 +766,10 @@ impl OmniApp {
             // 84 секунды, приглашение так и не уехало, а человек всё это время видел «звоню».
             // Разбор: docs/bugs/a-call-nobody-could-hear-was-reported-as-placed.md.
             end_call_that_was_not_placed(&self.storage, &db_path);
+            // The invite is in the durable queue all the same: a link that comes up within its minute
+            // rings the other side. Its «ringing» is answered with a cancel (`answer_for_ended_call`),
+            // which leaves a missed call there. A cancel queued behind the invite would not do: the
+            // queue keeps no order.
             // Причина названа, а не свёрнута в одну фразу: «пути нет вовсе» и «труба есть, но
             // пир перестал отвечать» человек чинит по-разному, а до этого оба показывались
             // одинаково — и, пока различия не было, второй случай вообще проходил как успех.
@@ -911,6 +936,7 @@ fn set_current_call_runtime(
     let mut registry = lock_call_runtime_registry()?;
     match runtime {
         Some(runtime) => {
+            crate::maintenance::interactive();
             registry
                 .entry(db_path.to_string())
                 .or_insert_with(CallRuntimeState::default)
@@ -1014,23 +1040,35 @@ fn should_end_call_after_peer_presence(
     peer.active_call_id.as_deref() != Some(call.call_id.as_str())
 }
 
-/// Состояние СВОЕГО звонка с этим диалогом — то, что уезжает в presence-пинге.
+/// Состояние СВОЕГО звонка с этим диалогом — то, что уезжает в presence-пинге и в ответе на него.
 fn presence_call_state_for_dialog(
     db_path: &str,
     dialog_key: &str,
 ) -> Option<omni_types::PresenceCallStateV1> {
-    let active_call_id = current_call_runtime(db_path)
-        .ok()
-        .flatten()
-        .filter(|runtime| {
-            normalize_dialog_key(&runtime.summary.dialog_key) == normalize_dialog_key(dialog_key)
-                && runtime.summary.state == CallState::Active
-        })
-        .map(|runtime| runtime.summary.call_id);
-    Some(omni_types::PresenceCallStateV1 { active_call_id })
+    // Не прочитали реестр — «не сказали», а не «звонка нет».
+    let runtime = current_call_runtime(db_path).ok()?;
+    Some(call_state_to_tell(runtime.as_ref().map(|runtime| &runtime.summary), dialog_key))
 }
 
-/// Свести своё состояние звонка с тем, что сказал собеседник в пинге. Завершает СВОЙ звонок, если
+/// Звонок, который соединяется или переподключается, для нас ЕСТЬ: сказать о нём «нет» — значит
+/// заставить собеседника завершить живой звонок ровно тогда, когда связь возвращается.
+fn call_state_to_tell(
+    my_call: Option<&CallSummary>,
+    dialog_key: &str,
+) -> omni_types::PresenceCallStateV1 {
+    let active_call_id = my_call
+        .filter(|call| {
+            normalize_dialog_key(&call.dialog_key) == normalize_dialog_key(dialog_key)
+                && matches!(
+                    call.state,
+                    CallState::Active | CallState::Connecting | CallState::Reconnecting
+                )
+        })
+        .map(|call| call.call_id.clone());
+    omni_types::PresenceCallStateV1 { active_call_id }
+}
+
+/// Свести своё состояние звонка с тем, что сказал собеседник в пинге или в ответе на наш. Завершает СВОЙ звонок, если
 /// собеседник о нём не знает — см. [`should_end_call_after_peer_presence`].
 fn reconcile_call_with_peer_presence(
     storage: &Storage,
@@ -1108,10 +1146,7 @@ fn build_call_runtime_for_dialog(
             .session_address
             .remote_device_id,
     };
-    let display_name = {
-        let trimmed = card.contact.petname.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
+    let display_name = card.contact.shown_name().map(str::to_string);
     let participants = vec![omni_types::CallParticipantSummary {
         participant_id: remote_account_id.0.clone(),
         account_id: remote_account_id.0.clone(),
@@ -1270,6 +1305,8 @@ fn call_id_of_logical_event(event: &omni_types::LogicalEventEnvelopeV1) -> &str 
         omni_types::LogicalEventPayloadV1::CallTimeout(timeout) => &timeout.call_id,
         omni_types::LogicalEventPayloadV1::CallReconnect(reconnect) => &reconnect.call_id,
         omni_types::LogicalEventPayloadV1::CallScreenControl(control) => &control.call_id,
+        omni_types::LogicalEventPayloadV1::CallClipboard(clipboard) => &clipboard.call_id,
+        omni_types::LogicalEventPayloadV1::CallCursorShape(shape) => &shape.call_id,
         _ => "",
     }
 }
@@ -1510,8 +1547,9 @@ fn handle_incoming_call_invite(
     // A remote-control request is decided HERE, by the owner's core, against the owner's own grant —
     // whatever the caller believed. No grant (never given, revoked, stale on the caller's side) is a
     // refusal, not a question.
+    let access = storage.get_contact_remote_access(&contact_card.contact.contact_id)?;
     let remote_control_mode = if invite.remote_control {
-        match storage.get_contact_remote_access(&contact_card.contact.contact_id)?.granted_mode {
+        match access.granted_mode {
             Some(mode) => Some(mode),
             None => {
                 trace_call_in(
@@ -1539,7 +1577,15 @@ fn handle_incoming_call_invite(
         None
     };
     if remote_control_mode == Some(omni_types::RemoteAccessMode::Unattended) {
-        return start_unattended_remote_control(storage, transport, receive_context, invite, session, now_unix_ms);
+        return start_unattended_remote_control(
+            storage,
+            transport,
+            receive_context,
+            invite,
+            session,
+            access.granted_level,
+            now_unix_ms,
+        );
     }
 
     // Approved + free: create an incoming ringing call and ring back, so the caller
@@ -1559,6 +1605,7 @@ fn handle_incoming_call_invite(
             role: omni_types::RemoteControlRole::Owner,
             phase: omni_types::RemoteControlPhase::AwaitingOwner,
             answer_deadline_unix_ms: Some(deadline),
+            level: access.granted_level,
         });
         runtime.invite_expires_at_unix_ms = deadline;
     }
@@ -1583,6 +1630,33 @@ fn handle_incoming_call_invite(
         SecurityPayloadKind::CallRinging,
     )
     .map(|_delivery| ())
+}
+
+/// The other side rings or answers a call that is over here: it was refused for want of a path and
+/// its invite arrived later, or our hangup was lost, or this app was restarted. Without a word from us
+/// it rings for nobody, or sits in a call alone until its media times out.
+pub(crate) fn answer_for_ended_call(
+    storage: &Storage,
+    transport: &TransportManager,
+    receive_context: &ReceivedChatContext,
+    session: &omni_crypto::SessionRecord,
+    call_id: &str,
+) -> OmniResult<bool> {
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    if current_call_runtime(&db_path)?.is_some_and(|runtime| runtime.summary.call_id == call_id) {
+        return Ok(false);
+    }
+    trace_call_in("ringing or accept", call_id, "the call is over here: saying so");
+    let cancel = omni_types::LogicalEventEnvelopeV1::call_cancel(call_id.to_string(), current_unix_ms());
+    send_call_event_for_session_address(
+        storage,
+        transport,
+        &receive_context.dialog_key,
+        &session.session_address,
+        &cancel,
+        SecurityPayloadKind::CallCancel,
+    )?;
+    Ok(true)
 }
 
 fn handle_incoming_call_ringing(
@@ -1876,6 +1950,7 @@ fn start_unattended_remote_control(
     receive_context: &ReceivedChatContext,
     invite: &omni_types::CallInviteV1,
     session: &omni_crypto::SessionRecord,
+    level: omni_types::RemoteAccessLevel,
     now_unix_ms: i64,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
@@ -1891,6 +1966,7 @@ fn start_unattended_remote_control(
         role: omni_types::RemoteControlRole::Owner,
         phase: omni_types::RemoteControlPhase::AwaitingOwner,
         answer_deadline_unix_ms: None,
+        level,
     });
     install_call_media_keys(&mut runtime, &invite.media_key_share, false)?;
     let accept = omni_types::LogicalEventEnvelopeV1::call_accept(

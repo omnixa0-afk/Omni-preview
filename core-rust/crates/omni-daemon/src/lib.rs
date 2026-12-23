@@ -685,38 +685,42 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
             Ok(()) => "OK".to_string(),
             Err(error) => format!("ERR {error}"),
         },
-        // Mesh start WITH autoconnect. A loopback (same-host) UDP bind can only reach a
-        // base relay when the carrier is the TCP relay (`OMNI_RELAY_TCP` replaces the UDP
-        // socket with a TCP tunnel — see quic_interface.rs). A *pure-UDP* node bound to
-        // 127.0.0.1 cannot dial a non-loopback relay at all: the dial fails with the
-        // misleading "no reachable address … (no verified announce?)" — it is really a
-        // non-routable local socket, NOT a missing announce. So: TCP-relay client → keep
-        // the proven same-host path; otherwise bind the routable LAN like mesh-start-lan.
-        "mesh-start-auto" => {
-            let started = if std::env::var_os("OMNI_RELAY_TCP").is_some() {
-                app.start_mesh()
-            } else {
-                app.start_mesh_networked()
-            };
-            match started {
-                Ok(()) => "OK".to_string(),
-                Err(error) => format!("ERR {error}"),
-            }
-        }
+        // Mesh start WITH autoconnect, bound to the routable LAN so a loopback (same-host) UDP
+        // socket cannot fail to reach a non-loopback relay with a misleading "no reachable address".
+        "mesh-start-auto" => match app.start_mesh_networked() {
+            Ok(()) => "OK".to_string(),
+            Err(error) => format!("ERR {error}"),
+        },
         // Mesh start bound to the detected LAN address (real cross-host) + autoconnect.
         "mesh-start-lan" => match app.start_mesh_networked() {
             Ok(()) => "OK".to_string(),
             Err(error) => format!("ERR {error}"),
         },
-        // R1a carrier policy (axis A). `carrier-policy` reads it; `carrier-policy <mode>` sets it
-        // (tcp | auto | quic); applies to a running mesh at once (`OmniApp::set_carrier_policy`).
+        // R1a transport policy (axis A). `transport-policy` reads it; `transport-policy <mode>` sets it
+        // (tcp | auto | quic); applies to a running mesh at once (`OmniApp::set_transport_policy`).
         // dev/validation verb; the GUI has the same picker (Settings → «Для опытных»).
-        "carrier-policy" => {
+        "transport-policy" => {
             if rest.trim().is_empty() {
-                format!("OK {}", app.carrier_policy().as_db_value())
+                format!("OK {}", app.transport_policy().as_db_value())
             } else {
-                match omni_types::CarrierPolicy::from_db_value(rest.trim()) {
-                    Ok(policy) => match app.set_carrier_policy(policy) {
+                match omni_types::TransportPolicy::from_db_value(rest.trim()) {
+                    Ok(policy) => match app.set_transport_policy(policy) {
+                        Ok(()) => "OK".to_string(),
+                        Err(error) => format!("ERR {error}"),
+                    },
+                    Err(error) => format!("ERR {error}"),
+                }
+            }
+        }
+        // TLS server name. `server-name` reads it; `server-name <standard|random|custom:<host>>`
+        // sets it; applies on the next mesh-start (new dials). Safe unilaterally (far end ignores
+        // the name).
+        "server-name" => {
+            if rest.trim().is_empty() {
+                format!("OK {}", app.tls_server_name().to_db_value())
+            } else {
+                match omni_types::TlsServerName::from_db_value(rest.trim()) {
+                    Ok(name) => match app.set_tls_server_name(name) {
                         Ok(()) => "OK".to_string(),
                         Err(error) => format!("ERR {error}"),
                     },
@@ -737,9 +741,9 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
             Some(addr) => format!("OK {addr}"),
             None => "OK none".to_string(),
         },
-        // Task 3 — our UPnP-mapped direct-TCP front door (advertised in beacon `tcp_direct`), if any.
+        // Task 3 — our UPnP-mapped direct-TCP listener (advertised in beacon `tcp_direct`), if any.
         // Headless hook to verify the producer maps + exposes the TCP fallback endpoint on a live node.
-        "tcp-endpoint" => match app.mesh_direct_tcp_endpoint() {
+        "tcp-endpoint" => match app.mesh_tcp_listen_endpoint() {
             Some(addr) => format!("OK {addr}"),
             None => "OK none".to_string(),
         },
@@ -982,7 +986,7 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
                 Err(error) => format!("ERR {error}"),
             }
         }
-        // Dial a node over its direct-TCP door at an explicit endpoint: `dial-tcp <node_hex>
+        // Dial a node over its direct-TCP listener at an explicit endpoint: `dial-tcp <node_hex>
         // <host:port>`. The TCP analogue of `dial-at` — isolates the QUIC-over-TCP-wrapper path for
         // the headless reachability harness (relay-less UDP-hostile fallback). See mesh_dial_tcp_direct.
         "dial-tcp" => {
@@ -995,20 +999,20 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
             }
         }
         // Force UDP demotion for a peer (`demote-udp <node_hex>`) — deterministically flips the link
-        // to the direct-TCP door (the phantom-drop fail-back signal, on demand). Dev/validation twin
-        // used to isolate laptop→PC delivery over the door without waiting on the carrier to throttle.
+        // to the direct-TCP listener (the phantom-drop fail-back signal, on demand). Dev/validation twin
+        // used to isolate laptop→PC delivery over the TCP listener without waiting on the carrier to throttle.
         "demote-udp" => match app.mesh_demote_udp(rest.trim()) {
             Ok(flagged) => format!("OK {flagged}"),
             Err(error) => format!("ERR {error}"),
         },
-        // Meta-B: migrate a peer's ONE connection onto its direct-TCP door (`route-door <node_hex>
-        // <door host:port>`) or back onto UDP (`route-udp <node_hex>`). The switch is a QUIC path
-        // migration on the mux — same connection, no separate carrier. Dev/validation.
-        "route-door" => {
+        // Meta-B: migrate a peer's ONE connection onto its direct-TCP listener (`route-tcp
+        // <node_hex> <listener host:port>`) or back onto UDP (`route-udp <node_hex>`). The switch is
+        // a QUIC path migration on the mux — same connection, no separate transport. Dev/validation.
+        "route-tcp" => {
             let mut a = rest.splitn(2, ' ');
             let node = a.next().unwrap_or("");
-            let door = a.next().unwrap_or("");
-            match app.mesh_route_door(node, door) {
+            let tcp_listener = a.next().unwrap_or("");
+            match app.mesh_route_tcp(node, tcp_listener) {
                 Ok(routed) => format!("OK {routed}"),
                 Err(error) => format!("ERR {error}"),
             }
@@ -1017,9 +1021,10 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
             Ok(routed) => format!("OK {routed}"),
             Err(error) => format!("ERR {error}"),
         },
-        // The raw UPnP-mapped direct-TCP door a peer would dial (`door` → `OK <host:port>` or `OK
-        // none`). Lets the harness learn our door without rendezvous, and watch UPnP mapping come up.
-        "door" => match app.mesh_mapped_tcp_door() {
+        // The raw UPnP-mapped direct-TCP listener a peer would dial (`tcp-listener` →
+        // `OK <host:port>` or `OK none`). Lets the harness learn our TCP listener without
+        // rendezvous, and watch UPnP mapping come up.
+        "tcp-listener" => match app.mesh_mapped_tcp_listener() {
             Some(endpoint) => format!("OK {endpoint}"),
             None => "OK none".to_string(),
         },
@@ -1353,6 +1358,26 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
             Ok(()) => "OK accepted".to_string(),
             Err(error) => format!("ERR {error}"),
         },
+        // `group-send <group_id> <text>` — a line into the group.
+        "group-send" => {
+            let (group_id, text) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            match app.send_group_text(group_id, text) {
+                Ok(()) => "OK sent".to_string(),
+                Err(error) => format!("ERR {error}"),
+            }
+        }
+        // `group-messages <group_id>` → `OK <count> | <sender>: <body> | …` on one line (the reply is a line).
+        "group-messages" => match app.list_group_messages(rest.trim()) {
+            Ok(lines) => {
+                let mut reply = format!("OK {}", lines.len());
+                for line in &lines {
+                    let who = if line.is_mine { "me" } else { line.sender_name.as_str() };
+                    reply.push_str(&format!(" | {who}: {}", line.body.replace(['\n', '\r'], " ")));
+                }
+                reply
+            }
+            Err(error) => format!("ERR {error}"),
+        },
         // `groups` → `OK <group_id>:<status>:<members> …`.
         "groups" => match app.list_group_summaries() {
             Ok(groups) => format!(
@@ -1453,6 +1478,34 @@ fn handle(app: &OmniApp, cmd: &str, rest: &str) -> String {
                 Err(error) => format!("ERR {error}"),
             }
         }
+        // `devices` → `OK <device_id>:<label>:<state> …` of our account, state this|online|offline|revoked
+        // (+`new`). `revoke-device <device_id>` takes one back (a profile without a password).
+        "devices" => match app.list_own_devices() {
+            Ok(devices) => format!(
+                "OK {}",
+                devices
+                    .iter()
+                    .map(|d| {
+                        let state = if d.revoked {
+                            "revoked"
+                        } else if d.is_this_device {
+                            "this"
+                        } else if d.online {
+                            "online"
+                        } else {
+                            "offline"
+                        };
+                        format!("{}:{}:{state}{}", d.device_id, d.device_label.replace(' ', "_"), if d.is_new { "+new" } else { "" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+            Err(error) => format!("ERR {error}"),
+        },
+        "revoke-device" => match app.revoke_own_device(rest.trim(), None) {
+            Ok(()) => "OK revoked".to_string(),
+            Err(error) => format!("ERR {error}"),
+        },
         // `backup-export <path>` — save a backup of this node's database (the plain bundle), as the
         // shell's "save a backup" does. `<path>` must not exist yet.
         "backup-export" => match app.export_current_database_backup_bundle(Path::new(rest.trim())) {

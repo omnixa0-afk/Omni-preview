@@ -1,0 +1,172 @@
+{
+  "comment": "Fallback list for scripts/generate-third-party-notices.ps1 when upstream tools_webrtc/libs/generate_licenses.py cannot run (no gn/depot_tools state). Components, file paths and linkNames come from that tool's LIB_TO_LICENSES_DICT (third_party/*/README.chromium + LICENSE) and from what the native media DLL actually links: obj/webrtc.lib's link inputs in out/omni-win-x64-noh264/obj/webrtc.ninja (a complete static library), plus the libc++, opus and compiler-rt objects/libfiles named in native/omni-webrtc-media/CMakeLists.txt. linkNames is what the link-input check compares against; update this file when the libwebrtc build args change.",
+  "components": [
+    {
+      "name": "WebRTC",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["LICENSE"],
+      "linkNames": []
+    },
+    {
+      "name": "Abseil",
+      "license": "Apache-2.0",
+      "licenseFiles": ["third_party/abseil-cpp/LICENSE"],
+      "linkNames": ["abseil-cpp"]
+    },
+    {
+      "name": "BoringSSL",
+      "license": "ISC",
+      "licenseFiles": ["third_party/boringssl/src/LICENSE"],
+      "linkNames": ["boringssl"]
+    },
+    {
+      "name": "Fiat (BoringSSL)",
+      "license": "ISC",
+      "licenseFiles": ["third_party/boringssl/src/third_party/fiat/LICENSE"],
+      "linkNames": ["fiat"]
+    },
+    {
+      "name": "dav1d",
+      "license": "BSD-2-Clause",
+      "licenseFiles": ["third_party/dav1d/LICENSE"],
+      "linkNames": ["dav1d"]
+    },
+    {
+      "name": "FFT (modules/third_party/fft)",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["modules/third_party/fft/LICENSE"],
+      "linkNames": ["fft"]
+    },
+    {
+      "name": "G.711",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["modules/third_party/g711/LICENSE"],
+      "linkNames": ["g711"]
+    },
+    {
+      "name": "G.722",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["modules/third_party/g722/LICENSE"],
+      "linkNames": ["g722"]
+    },
+    {
+      "name": "libaom",
+      "license": "BSD-2-Clause",
+      "licenseFiles": ["third_party/libaom/source/libaom/LICENSE"],
+      "linkNames": ["libaom"]
+    },
+    {
+      "name": "libjpeg-turbo",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/libjpeg_turbo/LICENSE.md"],
+      "linkNames": ["libjpeg_turbo"]
+    },
+    {
+      "name": "libsrtp",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/libsrtp/LICENSE"],
+      "linkNames": ["libsrtp"]
+    },
+    {
+      "name": "libvpx",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/libvpx/source/libvpx/LICENSE"],
+      "linkNames": ["libvpx"]
+    },
+    {
+      "name": "libyuv",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/libyuv/LICENSE"],
+      "linkNames": ["libyuv"]
+    },
+    {
+      "name": "Opus",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/opus/src/COPYING"],
+      "linkNames": ["opus"]
+    },
+    {
+      "name": "Ooura FFT",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["common_audio/third_party/ooura/LICENSE"],
+      "linkNames": ["ooura"]
+    },
+    {
+      "name": "Perfetto",
+      "license": "Apache-2.0",
+      "licenseFiles": ["third_party/perfetto/LICENSE"],
+      "linkNames": ["perfetto"]
+    },
+    {
+      "name": "PFFFT",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/pffft/LICENSE"],
+      "linkNames": ["pffft"]
+    },
+    {
+      "name": "Protobuf",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/protobuf/LICENSE"],
+      "linkNames": ["protobuf"]
+    },
+    {
+      "name": "RNNoise",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["third_party/rnnoise/COPYING"],
+      "linkNames": ["rnnoise"]
+    },
+    {
+      "name": "spl_sqrt_floor",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["common_audio/third_party/spl_sqrt_floor/LICENSE"],
+      "linkNames": ["spl_sqrt_floor"]
+    },
+    {
+      "name": "libc++",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "licenseFiles": ["third_party/libc++/src/LICENSE.TXT"],
+      "linkNames": ["libc++"]
+    },
+    {
+      "name": "compiler-rt builtins",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "licenseFiles": ["third_party/compiler-rt/src/LICENSE.TXT"],
+      "linkNames": ["compiler-rt", "llvm-build"]
+    },
+    {
+      "name": "libc++abi and libunwind (LLVM)",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "licenseFiles": ["third_party/libc++/src/LICENSE.TXT"],
+      "linkNames": ["libc++abi", "libunwind"],
+      "platform": "android"
+    }
+  ],
+  "repoComponentsComment": "Third-party code kept in this repository (not in libwebrtc) and compiled into the native media DLL. licenseFiles are relative to the repository root. Listed whichever way the components above are gathered.",
+  "repoComponents": [
+    {
+      "name": "NVIDIA Video Codec SDK encode API (nvEncodeAPI.h)",
+      "license": "MIT",
+      "licenseFiles": ["native/omni-webrtc-media/third_party/nvenc/LICENSE"],
+      "platform": "windows"
+    },
+    {
+      "name": "Chromium LowLatencyVideoRendererAlgorithm (omni_low_latency_renderer.h)",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["native/omni-webrtc-media/third_party/chromium/LICENSE"]
+    },
+    {
+      "name": "jni_zero (Chromium)",
+      "license": "BSD-3-Clause",
+      "licenseFiles": ["native/omni-webrtc-media/third_party/chromium/LICENSE"],
+      "linkNames": ["jni_zero"],
+      "platform": "android"
+    },
+    {
+      "name": "cpu_features (Google)",
+      "license": "Apache-2.0",
+      "licenseFiles": ["scripts/notices/licenses/Apache-2.0.txt"],
+      "linkNames": ["cpu_features"],
+      "platform": "android"
+    }
+  ]
+}

@@ -25,13 +25,27 @@ option(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC "Link the external libwebrtc codec pro
 set(OMNI_WEBRTC_MEDIA_WEBRTC_SRC "" CACHE PATH "Path to the WebRTC src checkout")
 set(OMNI_WEBRTC_MEDIA_WEBRTC_OUT "" CACHE PATH "Path to the WebRTC GN output directory")
 
+# A phone links another build of libwebrtc, with another set of flags: its own file.
+if(ANDROID)
+    include(cmake/android.cmake)
+    return()
+endif()
+
 add_library(omni_webrtc_media SHARED
     src/omni_webrtc_media.cpp
+    src/omni_screen_capture.cpp
 )
 
 target_include_directories(omni_webrtc_media
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+# NVENC API header (NVIDIA, MIT; from FFmpeg's nv-codec-headers): NVIDIA's encoder is driven through
+# nvEncodeAPI64.dll, loaded at run time (docs/decisions/nvenc-direct.md).
+target_include_directories(omni_webrtc_media
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc
 )
 
 target_compile_definitions(omni_webrtc_media
@@ -53,6 +67,7 @@ if(WIN32)
 endif()
 
 if(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
+    target_sources(omni_webrtc_media PRIVATE src/omni_webrtc_media_googcc_diagnostics.cpp)
     if(NOT OMNI_WEBRTC_MEDIA_WEBRTC_SRC OR NOT EXISTS "${OMNI_WEBRTC_MEDIA_WEBRTC_SRC}/BUILD.gn")
         message(FATAL_ERROR "OMNI_WEBRTC_MEDIA_WEBRTC_SRC must point to a WebRTC src checkout")
     endif()
@@ -335,6 +350,12 @@ if(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
             d3d11.lib
             dmoguids.lib
             dxgi.lib
+            # The desktop capturer (omni_screen_capture.cpp): DWM window attributes, monitor scaling.
+            dwmapi.lib
+            # MMCSS class of the WASAPI device threads.
+            avrt.lib
+            mmdevapi.lib
+            shcore.lib
             gdi32.lib
             iphlpapi.lib
             mf.lib
@@ -351,11 +372,6 @@ if(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
             uuid.lib
             winmm.lib
             ws2_32.lib
-    )
-
-    target_sources(omni_webrtc_media
-        PRIVATE
-            "${OMNI_WEBRTC_MEDIA_WEBRTC_SRC}/api/video/rtp_video_frame_assembler.cc"
     )
 endif()
 
@@ -410,7 +426,9 @@ if(WIN32)
     # dbghelp — печать стека при падении набора (#48). Отладчика на машине нет (cdb не
     # установлен), поэтому раскрутку и символизацию берём у самой ОС, а не пишем свою.
     # Диагностическая обвязка ТОЛЬКО тестового бинарника: в omni_webrtc_media её нет.
-    target_link_libraries(omni_webrtc_media_smoke PRIVATE dbghelp)
+    target_link_libraries(omni_webrtc_media_smoke PRIVATE dbghelp winmm ole32)
+    # pdh/psapi — замер памяти процесса и GPU после звонка (OMNI_SMOKE_CALL_MEMORY).
+    target_link_libraries(omni_webrtc_media_smoke PRIVATE pdh psapi)
 endif()
 
 if(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
@@ -439,3 +457,50 @@ endif()
 
 enable_testing()
 add_test(NAME omni_webrtc_media_smoke COMMAND omni_webrtc_media_smoke)
+# A full run takes about four minutes here; a hang must fail the run, not hold it (2026-12-17: one
+# run sat four hours in its own crash handler).
+set_tests_properties(omni_webrtc_media_smoke PROPERTIES TIMEOUT 1800)
+
+if(WIN32 AND OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
+    add_executable(omni_webrtc_media_loss_bwe_smoke
+        tests/omni_webrtc_media_loss_bwe_smoke.cpp
+        src/omni_webrtc_media_googcc_diagnostics.cpp
+    )
+    foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
+            LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
+        get_target_property(value omni_webrtc_media ${property})
+        set_target_properties(omni_webrtc_media_loss_bwe_smoke PROPERTIES ${property} "${value}")
+    endforeach()
+    add_test(NAME omni_webrtc_media_loss_bwe_smoke COMMAND omni_webrtc_media_loss_bwe_smoke)
+
+    # Build the offline screen sweep with the production encoder factory and WebRTC
+    # linkage. Its fixed-rate driver is private to this executable.
+    add_executable(omni_webrtc_media_screen_sweep
+        tests/omni_webrtc_media_screen_sweep.cpp
+        src/omni_webrtc_media_googcc_diagnostics.cpp
+    )
+    foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
+            LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
+        get_target_property(value omni_webrtc_media ${property})
+        set_target_properties(omni_webrtc_media_screen_sweep PROPERTIES ${property} "${value}")
+    endforeach()
+    target_compile_definitions(omni_webrtc_media_screen_sweep PRIVATE OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
+    add_test(NAME omni_webrtc_media_session_overhead_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-session-overhead)
+    add_test(NAME omni_webrtc_media_screen_overshoot_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-screen-overshoot)
+    add_test(NAME omni_webrtc_media_camera_overshoot_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-camera-overshoot)
+    add_test(NAME omni_webrtc_media_h264_collapse_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-h264-collapse)
+    add_test(NAME omni_webrtc_media_h264_shared_recovery_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-h264-shared-recovery)
+    add_test(NAME omni_webrtc_media_overshoot_slow_ticks_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-overshoot-slow-ticks)
+    add_test(NAME omni_webrtc_media_screen_delta_overshoot_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-screen-delta-overshoot)
+    add_test(NAME omni_webrtc_media_overshoot_external_step_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-overshoot-external-step)
+    add_test(NAME omni_webrtc_media_h264_early_overshoot_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-h264-early-overshoot)
+endif()

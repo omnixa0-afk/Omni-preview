@@ -388,58 +388,6 @@ internal sealed partial class CallVideoService
 
     private readonly record struct Nv12FrameBuffer(int Width, int Height, byte[] Buffer, int Length);
 
-    // Приводит кадр к разрешению, которое выбрал ABR, если оно меньше исходного.
-    //
-    // Нужно ТОЛЬКО пути демонстрации экрана: у камеры решение ABR исполняется перезапуском захвата
-    // под ограничением профиля (`MaybeScheduleCaptureReconfigure`), то есть кадры уже
-    // приходят нужного размера и здесь `TrySelectScaledSize` вернёт false. У экрана перезапускать
-    // нечего, и без этого шага решение ABR о разрешении просто терялось.
-    //
-    // Пропорции сохраняются (`TrySelectScaledSize` вписывает в рамку, а не растягивает), стороны
-    // остаются чётными. При любом сбое возвращается исходный кадр: ухудшить картинку допустимо,
-    // уронить демонстрацию — нет.
-    private CapturedVideoFrame DownscaleToAdaptiveTarget(CapturedVideoFrame frame)
-    {
-        if (frame.EncodePixelFormat != CallVideoPixelFormat.Bgra)
-        {
-            return frame;
-        }
-
-        int targetWidth = Volatile.Read(ref targetCaptureWidth);
-        int targetHeight = Volatile.Read(ref targetCaptureHeight);
-        if (!CallVideoFrameScaler.TrySelectScaledSize(
-                frame.Width,
-                frame.Height,
-                targetWidth,
-                targetHeight,
-                out int scaledWidth,
-                out int scaledHeight))
-        {
-            return frame;
-        }
-
-        try
-        {
-            using CallVideoFrameScaler.BgraBuffer scaled = CallVideoFrameScaler.ScaleBgra(
-                frame.EncodeBuffer,
-                frame.EncodeLength,
-                frame.Width,
-                frame.Height,
-                scaledWidth,
-                scaledHeight);
-            CapturedVideoFrame downscaled = CapturedVideoFrame.FromBgra(
-                new BgraFrame(scaledWidth, scaledHeight, scaled.DetachBuffer(), scaled.Length),
-                includePreview: false);
-            frame.Dispose();
-            return downscaled;
-        }
-        catch (Exception ex)
-        {
-            RecordError(FormatExceptionForDiagnostics(ex));
-            return frame;
-        }
-    }
-
     private sealed class CapturedVideoFrame : IDisposable
     {
         private BgraFrame? previewFrame;
@@ -471,8 +419,6 @@ internal sealed partial class CallVideoService
         internal int EncodeLength { get; }
 
         internal CallVideoPixelFormat EncodePixelFormat { get; }
-
-        internal BgraFrame? PreviewFrame => previewFrame;
 
         internal LocalPreviewFrame? DetachForLocalPreview()
         {

@@ -2,7 +2,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,23 +94,25 @@ const MAX_RETRY_ATTEMPTS: i64 = 3;
 /// paths land. Fired exactly ONCE per message (== this, not ≥) so the bounded durable store isn't
 /// re-filled on every retry. See docs/decisions/delivery-reliability-model.md (Increment 3).
 const DURABLE_BACKSTOP_AFTER_ATTEMPTS: i64 = MAX_RETRY_ATTEMPTS;
-/// Phantom-link escalation (2026-07-20). If a message is STILL unconfirmed this many attempts after
-/// the durable backstop already fired, the mesh Link is almost certainly a PHANTOM — `has_link`
-/// reports it up but the peer receives nothing (a mobile carrier killed the UDP flow). While that
-/// dead-but-registered entry persists, BOTH the live send and the durable reconcile pour into the
-/// void and the auto-connect/rendezvous re-dial skips (it thinks we're linked). At this threshold we
-/// drop the Link once, forcing a fresh dial over which the durable frame finally reconciles. Set
-/// comfortably past the durable backstop so a merely-slow (not phantom) link isn't dropped
-/// needlessly; a genuinely-live link just coalesces back on the next dial. Fired ONCE (== this).
-const DROP_PHANTOM_LINK_AFTER_ATTEMPTS: i64 = DURABLE_BACKSTOP_AFTER_ATTEMPTS + 4;
 #[cfg(not(test))]
 const MAX_RETRY_BACKOFF_MS: i64 = 60_000;
 #[cfg(test)]
 const MAX_RETRY_BACKOFF_MS: i64 = 2_000;
+/// The queue's tick. A message goes out the moment it is sent (`send_text`), the tick only tries again
+/// and keeps the slow things: retries from 1 s up, keepalives and presence probes at 10 s, downloads
+/// stalled for 20 s, a reconcile pass every 15 s. 250 ms bought nothing for them and cost an idle app
+/// ~3 % of a core per profile in database reads (`queue/tick-cost`, 2026-12-15).
 #[cfg(not(test))]
-const QUEUE_WORKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+const QUEUE_WORKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
 #[cfg(test)]
 const QUEUE_WORKER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+mod maintenance;
+mod app_disk_pressure;
+mod app_housekeeping;
+mod app_retention;
+pub use maintenance::set_background;
+
 /// Name a failed transport receive-dispatch instead of dropping it on the floor.
 ///
 /// Every branch of the receive callback used to swallow its handler's `Err` with `let _ = …`, so a
@@ -147,6 +149,9 @@ pub struct ChatThreadProjection {
     /// Incoming lines this device has not read (omni-storage `storage_read_marks.rs`).
     #[serde(default)]
     pub unread_count: u32,
+    /// Its notifications are muted now (docs/decisions/notifications.md).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +212,7 @@ pub struct OmniApp {
     realtime_media_inbound: Arc<RealtimeMediaInboundSinks>,
     /// The shell's injector for remote screen control (docs/decisions/remote-screen-control.md).
     screen_control_sink: Arc<app_screen_control::ScreenControlSinkSlot>,
+    screen_cursor_sink: Arc<app_screen_control::ScreenCursorSinkSlot>,
     /// Mesh overlay transport (omni-network via the sync facade). Started on
     /// demand; carries realtime media over a verified per-peer QUIC Link
     /// instead of the legacy signaling-driven session. См.
@@ -241,10 +247,7 @@ pub struct OmniApp {
     /// Stop signal for the mesh auto-connect worker (spawned by `start_mesh`,
     /// torn down by `stop_mesh`). Dropping the `Sender` makes the worker's
     /// `recv_timeout` return `Disconnected`, so it exits promptly.
-    mesh_autoconnect_stop: Mutex<Option<Sender<()>>>,
-    /// How the running mesh was started — `(autoconnect, prefer_lan)` of `start_mesh_internal` — so
-    /// a carrier change that the running mesh cannot take restarts it the same way.
-    mesh_start_mode: Mutex<Option<(bool, bool)>>,
+    mesh_autoconnect_stop: Mutex<Option<maintenance::Control>>,
     queue_runtime: QueueRuntime,
     session_lock: Arc<Mutex<()>>,
     /// Wave 2c concurrency fix (2026-05-16): serialise all FFI entry points
@@ -259,7 +262,7 @@ pub struct OmniApp {
 }
 
 struct QueueRuntime {
-    stop_tx: Sender<()>,
+    stop_tx: Option<maintenance::Control>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -417,6 +420,7 @@ impl OmniApp {
                             &session_lock_for_callback,
                             frame,
                             &receive_context,
+                            None,
                         ),
                     );
                 }
@@ -429,6 +433,7 @@ impl OmniApp {
                             &session_lock_for_callback,
                             stream,
                             receive_context,
+                            None,
                         ),
                     );
                 }
@@ -450,7 +455,7 @@ impl OmniApp {
             .map_err(|_| OmniError::Internal("transport handle lock is poisoned".to_string()))? =
             Some(transport.clone());
 
-        let (queue_stop_tx, queue_stop_rx) = mpsc::channel();
+        let (queue_stop_tx, queue_stop_rx) = maintenance::channel();
         let queue_db_path = db_path.to_string();
         let queue_transport = transport.clone();
         let queue_session_lock = Arc::clone(&session_lock);
@@ -473,6 +478,7 @@ impl OmniApp {
             runtime_event_storage,
             realtime_media_inbound,
             screen_control_sink: Arc::default(),
+            screen_cursor_sink: Arc::default(),
             mesh: Arc::new(Mutex::new(None)),
             mesh_dialogs: Arc::new(Mutex::new(MeshDialogMap::default())),
             mesh_node_ctx: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -480,9 +486,8 @@ impl OmniApp {
             mesh_pairing_targets: Arc::new(Mutex::new(std::collections::HashSet::new())),
             mesh_bootstrap_invites: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mesh_autoconnect_stop: Mutex::new(None),
-            mesh_start_mode: Mutex::new(None),
             queue_runtime: QueueRuntime {
-                stop_tx: queue_stop_tx,
+                stop_tx: Some(queue_stop_tx),
                 join_handle: Some(queue_handle),
             },
             session_lock,
@@ -525,6 +530,7 @@ impl OmniApp {
         destination_path: impl AsRef<str>,
     ) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("export_current_database_backup")?;
+        self.refuse_while_controlled_with_limited_access("saving a backup")?;
         export_plain_profile_copy(&self.storage, Path::new(destination_path.as_ref())).map(|_| ())
     }
 
@@ -533,6 +539,7 @@ impl OmniApp {
         destination_path: impl AsRef<Path>,
     ) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("export_current_database_backup_bundle")?;
+        self.refuse_while_controlled_with_limited_access("saving a backup")?;
         let destination_path = destination_path.as_ref();
         ensure_distinct_paths(
             self.storage.db_path(),
@@ -685,7 +692,7 @@ impl OmniApp {
 
 impl QueueRuntime {
     fn shutdown(&mut self) {
-        let _ = self.stop_tx.send(());
+        self.stop_tx.take();
         if let Some(join_handle) = self.join_handle.take() {
             let _ = join_handle.join();
         }
@@ -712,7 +719,10 @@ include!("app_connection_trace.rs");
 
 mod tick_cost;
 mod app_serve_right;
+mod app_mesh_invite;
 include!("app_mesh.rs");
+pub use omni_mesh_runtime::TcpListenerStatus;
+pub use omni_mesh_runtime::{AdapterChoice, AdapterStatus, NetworkAdapter};
 
 include!("app_rendezvous.rs");
 
@@ -730,6 +740,9 @@ include!("app_media_files.rs");
 
 mod app_profile_folder_lock;
 mod app_attachment_preparation;
+mod app_attachment_send_order;
+mod app_media_stream;
+mod app_attachment_albums;
 mod app_upload_slots;
 mod app_download_scheduler;
 pub use app_profile_folder_lock::PROFILE_ALREADY_OPEN;
@@ -739,6 +752,21 @@ mod app_message_reactions;
 mod app_groups;
 mod app_group_attachments;
 mod app_git_bridge;
+mod app_exit_proxy;
+mod app_exit_udp;
+mod app_notifications;
+pub use app_notifications::{wait_for_notification_change, ChatNotificationView, NotificationView, MUTE_FOREVER};
+pub use omni_storage::{NotificationPreview, NotificationSettings};
+mod app_proxy_rules;
+pub use app_proxy_rules::{
+    default_proxy_rules, geo_lists_named, validate_proxy_rules, GeoKind, ProxyDestinationCheck, ProxyNetwork, ProxyRule, ProxyRuleAction,
+    ProxyRuleError, ProxyRules,
+};
+mod app_proxy_process;
+mod app_proxy_lists;
+pub use app_proxy_lists::GeoListView;
+pub use app_exit_proxy::RecentDestination;
+mod app_exit_sessions;
 mod app_workspace;
 pub use app_workspace::{
     WorkspaceFilesCommand, WorkspaceFilesDetails, WorkspaceLeaveNotice,
@@ -754,24 +782,30 @@ mod app_name_discovery;
 mod app_relay_directory;
 mod app_pinned_relay;
 pub use app_pinned_relay::{PinnedRelayStateV1, PinnedRelayV1};
+pub use app_exit_sessions::{ExitAskView, ExitClientState, ExitClientView, ExitDevice, ExitServedView, ExitSnapshot};
 mod app_publish_plans;
 pub use app_publish_plans::{Publication, PublishBlockV1, PublishPlanV1, PublishPlanViewV1, PublishPlansV1};
-pub use app_relay_directory::{PublicRelayRoleV1, PublicRelayV1, RelaySearchResultV1};
+pub use app_relay_directory::{PublicRelayRoleV1, PublicRelayV1, RelaySearch, RelaySearchResultV1};
 mod app_group_member_profiles;
-pub use app_name_discovery::{FoundByNameV1, NameSearchResultV1};
+pub use app_name_discovery::{FoundByNameV1, NameSearch, NameSearchResultV1};
 pub use app_groups::{GroupInviteView, GroupMemberView, GroupMessageView, GroupSummary};
 
 mod app_group_calls;
 pub use app_group_calls::{GroupCallNotice, GroupCallSnapshot};
 
 mod app_screen_control;
-pub use app_screen_control::{CallScreenControlState, ScreenControlDelivery, ScreenControlSink};
+mod app_session_clipboard;
+pub use app_media_stream::{close_media_stream, read_media_stream, MediaRead, MediaStreamInfo};
+pub use app_session_clipboard::{close_session_file, read_session_file, CallClipboardIncoming, CopiedFiles, CallClipboardSending, CallClipboardState, SessionFiles};
+pub use app_screen_control::{
+    CallScreenControlState, ScreenControlDelivery, ScreenControlSink, ScreenCursorDelivery, ScreenCursorShape,
+    ScreenCursorSink,
+};
 
 mod app_remote_access;
 
 mod app_helper_job;
 mod app_nat_class;
-mod app_peer_door;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TransportModeSidecar {
@@ -837,6 +871,7 @@ fn comparable_path_for_equality(path: &Path) -> OmniResult<String> {
             .join(path)
     };
     let normalized = fs::canonicalize(&absolute).unwrap_or(absolute);
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut comparable = normalized.to_string_lossy().to_string();
     #[cfg(windows)]
     comparable.make_ascii_lowercase();

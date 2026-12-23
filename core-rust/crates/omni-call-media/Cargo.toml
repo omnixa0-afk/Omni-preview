@@ -1,0 +1,17 @@
+[package]
+name = "omni-call-media"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+# The call's media, led by the core (docs/decisions/call-media-in-core.md): bindings to the native
+# module `omni_webrtc_media` (loaded at run time, so the core builds and runs without it) and the
+# conductor of one call. The shells only push camera frames and draw what is decoded.
+
+[dependencies]
+libloading = "0.8"
+omni-types = { path = "../omni-types" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

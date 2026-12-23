@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Text.Json;
 using System.Collections.Generic;
 using System.IO;
@@ -104,25 +104,26 @@ public sealed partial class MainWindow : Window
     private string? currentPasswordProtectionErrorText;
     private readonly MenuFlyout chatHeaderMenuFlyout = new();
     private readonly MenuFlyoutItem endChatSessionMenuItem = new();
+    // Shown only while the proxy is turned on (MainWindow.Proxy.cs).
+    private MenuFlyoutItem useContactProxyMenuItem = new();
     private readonly MenuFlyout contactActionsFlyout = new();
     private readonly MenuFlyout attachmentActionsFlyout = new();
     private readonly IReadOnlyList<CallVideoCodecPreferenceOption> callVideoCodecPreferenceOptions =
     [
-        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.Auto, "Авто — лучший для каждого собеседника"),
-        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.UpToH265, "Не выше HEVC"),
-        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.H264, "Только H.264"),
+        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.Auto, Loc.N("Авто")),
+        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.UpToH265, Loc.N("Не новее HEVC")),
+        new CallVideoCodecPreferenceOption(CallVideoCodecPreference.H264, Loc.N("Только H.264")),
     ];
     private readonly IReadOnlyList<CallVideoBitratePreferenceOption> callVideoBitratePreferenceOptions =
     [
-        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Economy, "Экономно — вдвое меньше"),
-        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Auto, "Авто"),
-        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Max, "Максимум — в полтора раза больше"),
+        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Economy, Loc.N("Экономно — вдвое меньше")),
+        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Auto, Loc.N("Обычный")),
+        new CallVideoBitratePreferenceOption(CallVideoBitratePreference.Max, Loc.N("Больше — до полутора раз")),
     ];
     private readonly IReadOnlyList<CallVideoFrameRatePreferenceOption> callVideoFrameRatePreferenceOptions =
     [
-        new CallVideoFrameRatePreferenceOption(CallVideoFrameRatePreference.Auto, "Авто"),
-        new CallVideoFrameRatePreferenceOption(CallVideoFrameRatePreference.Fps30, "30 fps"),
-        new CallVideoFrameRatePreferenceOption(CallVideoFrameRatePreference.Fps60, "60 fps"),
+        new CallVideoFrameRatePreferenceOption(CallVideoFrameRatePreference.Fps30, "30"),
+        new CallVideoFrameRatePreferenceOption(CallVideoFrameRatePreference.Fps60, "60"),
     ];
     private string lastRenderedPeerSignature = string.Empty;
     private string lastRenderedDiscoveryNetworkSettingsSignature = string.Empty;
@@ -137,11 +138,8 @@ public sealed partial class MainWindow : Window
     // Window focus state — drives coarse background polling when the user isn't looking.
     private bool isWindowActive = true;
     private string lastRenderedChatHeaderSignature = string.Empty;
-    private string? pendingAttachmentSourcePath;
-    private string? pendingAttachmentFileName;
-    private long pendingAttachmentFileSize;
-    // The draft goes as a photo (re-encoded, shown in the chat) rather than as the file itself.
-    private bool pendingAttachmentAsPhoto;
+    // The files about to go from the 1:1 composer (docs/decisions/multi-file-messages.md).
+    private readonly Features.Shared.DraftFiles chatDraft = new();
     private string? pendingPublicAvatarSourcePath;
     private string? pendingPublicAvatarDisplayName;
     private bool pendingPublicAvatarClearRequested;
@@ -171,6 +169,7 @@ public sealed partial class MainWindow : Window
         rustBridge = new RustBridge(this.appDirectory);
         MediaFiles.Attach(rustBridge);
         CleanupUiTempDirectory();
+        OwnerDisplayMode.RestoreAfterCrash(this.appDirectory);
         Features.Shared.EmojiFonts.Initialize(this.appDirectory);
         InitializeComponent();
         AuthenticatedNavigationView.SelectionChanged += OnAuthenticatedNavigationSelectionChanged;
@@ -187,6 +186,7 @@ public sealed partial class MainWindow : Window
         StartUiTestChannelIfEnabled();
 #endif
         WireSectionEvents();
+        WireKeyboardNavigation();
         refreshCoordinator = new RefreshCoordinator(
             DispatcherQueue,
             FetchBackgroundRefreshAsync,
@@ -199,21 +199,36 @@ public sealed partial class MainWindow : Window
         Closed += (_, _) => ReleaseWindowIcons();
         MenuFlyoutItem openContactProfileMenuItem = new()
         {
-            Text = "Профиль",
             Icon = new FontIcon { Glyph = "\uE77B" },
         };
+        Loc.Put(openContactProfileMenuItem, "Text", "Профиль");
         openContactProfileMenuItem.Click += (_, _) => OpenCurrentChatContactProfile();
         chatHeaderMenuFlyout.Items.Add(openContactProfileMenuItem);
-        endChatSessionMenuItem.Text = "Завершить сессию";
+        Loc.Put(endChatSessionMenuItem, "Text", "Завершить сессию");
         AutomationProperties.SetAutomationId(endChatSessionMenuItem, "EndChatSessionMenuItem");
         endChatSessionMenuItem.IsEnabled = false;
         endChatSessionMenuItem.Click += OnEndCurrentChatSessionClicked;
         chatHeaderMenuFlyout.Items.Add(endChatSessionMenuItem);
-        chatHeaderMenuFlyout.Items.Add(new MenuFlyoutSeparator());
-        MenuFlyoutItem deleteChatContactMenuItem = new()
+        // The proxy through this contact's device (friend-exit-proxy.md): «Подключение» on it.
+        useContactProxyMenuItem = new()
         {
-            Text = "Забыть контакт",
+            Visibility = Visibility.Collapsed,
+            Icon = new FontIcon { Glyph = "\uE774" },
         };
+        Loc.Put(useContactProxyMenuItem, "Text", "Использовать прокси контакта");
+        AutomationProperties.SetAutomationId(useContactProxyMenuItem, "UseContactProxyMenuItem");
+        useContactProxyMenuItem.Click += (_, _) =>
+        {
+            if (currentChatHeaderSummary?.ContactCard?.Contact.ContactId is string contactId)
+            {
+                OpenProxySection(contactId);
+            }
+        };
+        chatHeaderMenuFlyout.Items.Add(useContactProxyMenuItem);
+        chatHeaderMenuFlyout.Items.Add(new MenuFlyoutSeparator());
+        AddChatCleanupMenuItems();
+        MenuFlyoutItem deleteChatContactMenuItem = new();
+        Loc.Put(deleteChatContactMenuItem, "Text", "Забыть контакт");
         deleteChatContactMenuItem.Click += OnDeleteCurrentChatContactClicked;
         chatHeaderMenuFlyout.Items.Add(deleteChatContactMenuItem);
 
@@ -234,32 +249,34 @@ public sealed partial class MainWindow : Window
         Closed += OnClosed;
 
         SetShellMode(AppShellMode.Booting);
-        QueueSummaryTextBlock.Text = "Очередь сообщений недоступна.";
-        QueueDiagnosticsTextBlock.Text = "Очередь сообщений недоступна.";
+        Loc.Put(QueueSummaryTextBlock, "Text", "Очередь сообщений недоступна.");
+        Loc.Put(QueueDiagnosticsTextBlock, "Text", "Очередь сообщений недоступна.");
         SetActionStatus(string.Empty);
         ContactsStatusTextBlock.Text = string.Empty;
         ContactManagementStatusTextBlock.Text = string.Empty;
-        ChatIdentityTitleTextBlock.Text = "Диалог";
-        ChatIdentitySubtitleTextBlock.Text = "Выберите контакт слева или отправьте запрос.";
-        ChatConnectionStatusTextBlock.Text = "Статус: диалог не выбран";
+        Loc.Put(ChatIdentityTitleTextBlock, "Text", "Диалог");
+        Loc.Put(ChatIdentitySubtitleTextBlock, "Text", "Выберите контакт слева или отправьте запрос.");
+        Loc.Put(ChatConnectionStatusTextBlock, "Text", "Статус: диалог не выбран");
         ChatTrustWarningTextBlock.Text = string.Empty;
         ChatTrustWarningTextBlock.Visibility = Visibility.Collapsed;
-        LocalPrekeyBundleTextBox.Text = "Сведения о ключах скрыты из обычного чата.";
+        Loc.Put(LocalPrekeyBundleTextBox, "Text", "Сведения о ключах скрыты из обычного чата.");
         RemotePrekeyBundleTextBox.Text = string.Empty;
-        PrekeyBundleStatusTextBlock.Text = "Статус: диалог не выбран";
-        ChatSecuritySummaryTextBlock.Text = "Сведения о шифровании появятся после выбора или запуска диалога.";
-        SecurityDiagnosticsTextBlock.Text = "Сводка безопасности для текущего диалога недоступна.";
-        SettingsProfileSummaryTextBlock.Text = "Локальный профиль ещё не выбран.";
-        SettingsProfileEditorStatusTextBlock.Text = "Публичное имя и аватар можно обновить после входа в профиль.";
-        SettingsPasswordSummaryTextBlock.Text = "Пароль не задан.";
-        DiagnosticsPingStatusTextBlock.Text = "Проверка ядра пока не запускалась.";
+        Loc.Put(PrekeyBundleStatusTextBlock, "Text", "Статус: диалог не выбран");
+        Loc.Put(ChatSecuritySummaryTextBlock, "Text", "Сведения о шифровании появятся после выбора или запуска диалога.");
+        Loc.Put(SecurityDiagnosticsTextBlock, "Text", "Сводка безопасности для текущего диалога недоступна.");
+        Loc.Put(SettingsProfileSummaryTextBlock, "Text", "Локальный профиль ещё не выбран.");
+        Loc.Put(SettingsProfileEditorStatusTextBlock, "Text", "Публичное имя и аватар можно обновить после входа в профиль.");
+        Loc.Put(SettingsPasswordSummaryTextBlock, "Text", "Пароль не задан.");
+        Loc.Put(DiagnosticsPingStatusTextBlock, "Text", "Проверка ядра пока не запускалась.");
         SettingsExportStatusTextBlock.Text = string.Empty;
-        ImportAccountFileNameTextBlock.Text = "Файл не выбран.";
+        Loc.Put(ImportAccountFileNameTextBlock, "Text", "Файл не выбран.");
         ImportAccountFileSummaryTextBlock.Text = string.Empty;
-        ImportAccountStatusTextBlock.Text = "Выберите файл копии и введите фразу восстановления.";
+        Loc.Put(ImportAccountStatusTextBlock, "Text", "Выберите файл копии и введите фразу восстановления.");
         InitializeConnectionPrivacyPicker();
-        InitializeCarrierPolicyPicker();
-        InitializeDirectTcpPortField();
+        InitializeTransportPolicyPicker();
+        InitializeNetworkAdapterPicker();
+        InitializeTlsServerNamePicker();
+        InitializeTcpListenPortField();
         InitializeNetworkNodes();
         InitializePublicRelays();
         InitializePublishPlans();
@@ -286,7 +303,14 @@ public sealed partial class MainWindow : Window
     {
         bool active = args.WindowActivationState != WindowActivationState.Deactivated;
         bool becameActive = active && !isWindowActive;
+        bool changed = active != isWindowActive;
         isWindowActive = active;
+        if (changed && windowState.Onboarding.ShellMode == AppShellMode.Authenticated)
+        {
+            UpdateCallSurfaces(); // the call window stands in for the window while it is not in front
+        }
+
+        GiveFocusOnActivation(becameActive);
 
         // Regained focus: we polled coarsely while unfocused, so catch the UI up immediately.
         if (becameActive && windowState.Onboarding.ShellMode == AppShellMode.Authenticated)
@@ -324,7 +348,7 @@ public sealed partial class MainWindow : Window
     {
         StopAuthenticatedRefreshLoop();
         SetShellMode(AppShellMode.Booting);
-        BootStatusTextBlock.Text = "Инициализируем локальное ядро и проверяем профиль...";
+        BootStatusTextBlock.Text = Loc.T("Инициализируем локальное ядро и проверяем профиль...");
 
         try
         {
@@ -362,12 +386,12 @@ public sealed partial class MainWindow : Window
                         ShowOnboardingStep(
                             OnboardingStep.Welcome,
                             string.IsNullOrWhiteSpace(bootstrapSummary.UnsupportedReason)
-                                ? "Старая локальная база данных не поддерживается."
+                                ? Loc.T("Старая локальная база данных не поддерживается.")
                                 : bootstrapSummary.UnsupportedReason);
                         return;
                     }
 
-                    BootStatusTextBlock.Text = "Найдены устаревшие локальные данные. Удаляем их и запускаем приложение заново...";
+                    BootStatusTextBlock.Text = Loc.T("Найдены устаревшие локальные данные. Удаляем их и запускаем приложение заново...");
                     await Task.Run(() => rustBridge.ResetLocalData());
                     legacyDataPurged = true;
                     continue;
@@ -397,7 +421,7 @@ public sealed partial class MainWindow : Window
                 {
                     ShowOnboardingStep(
                         OnboardingStep.ProfileChooser,
-                        "Выберите сохранённый профиль, чтобы сделать его активным.");
+                        Loc.T("Выберите сохранённый профиль, чтобы сделать его активным."));
                     return;
                 }
 
@@ -412,13 +436,13 @@ public sealed partial class MainWindow : Window
             {
                 ShowOnboardingStep(
                     OnboardingStep.BootRecovery,
-                    $"Не удалось подготовить приложение: {userMessage}");
+                    Loc.F("Не удалось подготовить приложение: {0}", userMessage));
                 return;
             }
 
             ShowOnboardingStep(
                 OnboardingStep.Welcome,
-                $"Не удалось подготовить приложение: {userMessage}");
+                Loc.F("Не удалось подготовить приложение: {0}", userMessage));
         }
     }
 
@@ -598,6 +622,8 @@ public sealed partial class MainWindow : Window
             CancelTranscriptLoads();
             SaveUiState();
             DisposeTrayIcon();
+            StopNotifications();
+            StopOwnerCapture();
             DisposeRemoteControlBar();
             refreshCoordinator.Dispose();
 
@@ -607,6 +633,9 @@ public sealed partial class MainWindow : Window
                 AppTrace.Write("app/shutdown", $"media stop did not finish in {ShutdownGraceMs}ms; closing anyway");
             }
 
+            // The session is about to end: the system proxy must not keep pointing at a dead port.
+            exitProxyTimer.Stop();
+            await Task.Run(RestoreSystemProxyAtExit);
             rustBridge.Dispose();
         }
         catch (Exception ex)
@@ -653,6 +682,14 @@ public sealed partial class MainWindow : Window
         }
 
         AppTrace.Write("app/shutdown", "closed without a closing pass; best-effort teardown");
+        try
+        {
+            RestoreSystemProxyAtExit();
+        }
+        catch (Exception ex)
+        {
+            AppTrace.WriteFailure("app/shutdown", "restore system proxy", ex);
+        }
         DisposeTrayIcon();
         DisposeRemoteControlBar();
         StopAuthenticatedRefreshLoop();

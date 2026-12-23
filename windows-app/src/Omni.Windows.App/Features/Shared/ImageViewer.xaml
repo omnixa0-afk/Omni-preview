@@ -1,6 +1,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Shared.ImageViewer"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   Visibility="Collapsed">
   <!-- A picture on the whole window, as in Telegram: a photo from the chat, an avatar. Ctrl+wheel
@@ -27,12 +28,12 @@
           <!-- The picture's menu, as in Telegram; more actions join it here. -->
           <Image.ContextFlyout>
             <MenuFlyout>
-              <MenuFlyoutItem Click="OnCopyClicked" Text="Копировать">
+              <MenuFlyoutItem Click="OnCopyClicked" Text="{l:Tr Text='Копировать'}">
                 <MenuFlyoutItem.Icon>
                   <FontIcon Glyph="&#xE8C8;" />
                 </MenuFlyoutItem.Icon>
               </MenuFlyoutItem>
-              <MenuFlyoutItem Click="OnSaveClicked" Text="Сохранить как…">
+              <MenuFlyoutItem Click="OnSaveClicked" Text="{l:Tr Text='Сохранить как…'}">
                 <MenuFlyoutItem.Icon>
                   <FontIcon Glyph="&#xE896;" />
                 </MenuFlyoutItem.Icon>
@@ -53,19 +54,20 @@
     <Button
       x:Name="CloseButtonPart"
       Width="36"
+      MinWidth="0"
       Height="36"
       Margin="0,10,10,0"
       Padding="0"
       HorizontalAlignment="Right"
       VerticalAlignment="Top"
       AutomationProperties.AutomationId="ImageViewerCloseButton"
-      AutomationProperties.Name="Закрыть"
+      AutomationProperties.Name="{l:Tr Text='Закрыть'}"
       Background="Transparent"
       BorderThickness="0"
       Click="OnCloseClicked"
       CornerRadius="18"
       Foreground="White"
-      ToolTipService.ToolTip="Закрыть (Esc)">
+      ToolTipService.ToolTip="{l:Tr Text='Закрыть (Esc)'}">
       <FontIcon FontSize="14" Glyph="&#xE711;" />
     </Button>
   </Grid>

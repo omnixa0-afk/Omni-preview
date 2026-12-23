@@ -363,6 +363,7 @@ pub(crate) fn dht_nodes_cache_sidecar_path(db_path: &str) -> std::path::PathBuf 
     crate::profile_sidecar_path(db_path, "dht-nodes-cache.json")
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))] // no Mainline DHT on a phone
 pub(crate) fn load_dht_nodes_cache(db_path: &str) -> Vec<String> {
     match std::fs::read_to_string(dht_nodes_cache_sidecar_path(db_path)) {
         Ok(raw) => serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default(),
@@ -403,6 +404,7 @@ pub(crate) fn save_dht_nodes_cache(db_path: &str, harvested: &[String]) -> usize
 ///
 /// Кэш попадает сюда лишь в сегментном случае, потому что там он собран из узлов сегмента и им же и
 /// является. В обычном случае (курируемых нет) кэш идёт ОТДЕЛЬНО — см. `dht_startup_extra_nodes`.
+#[cfg_attr(target_os = "android", allow(dead_code))] // no Mainline DHT on a phone
 pub(crate) fn dht_startup_bootstrap_set(db_path: &str) -> Vec<String> {
     let mut set = load_dht_bootstrap_nodes(db_path);
     if set.is_empty() {
@@ -425,6 +427,7 @@ pub(crate) fn dht_startup_bootstrap_set(db_path: &str) -> Vec<String> {
 /// путь. Механизм выживания сегмента не должен превращаться в механизм отрезания — тем более что до
 /// 2026-08-13 кэш вообще не писался, и эта ветка ни у кого не исполнялась
 /// (docs/bugs/dht-segment-housekeeping-never-ran.md).
+#[cfg_attr(target_os = "android", allow(dead_code))] // no Mainline DHT on a phone
 pub(crate) fn dht_startup_extra_nodes(db_path: &str) -> Vec<String> {
     if !load_dht_bootstrap_nodes(db_path).is_empty() {
         return Vec::new();

@@ -11,13 +11,13 @@ internal static class RecoveryText
     internal static string ForPreview(string? conflict, bool canRestore) => conflict switch
     {
         "existing_profile_already_present" =>
-            "Этот профиль уже есть на компьютере — откройте его из списка профилей.",
+            Loc.T("Этот профиль уже есть на компьютере — откройте его из списка профилей."),
         "profile_locked" =>
-            "Этот профиль уже есть на компьютере и заперт — войдите в него паролем или фразой.",
-        "profile_deleting" => "Этот профиль сейчас удаляется — попробуйте позже.",
-        "profile_deleted" => "Этот профиль был удалён с компьютера.",
+            Loc.T("Этот профиль уже есть на компьютере и заперт — войдите в него паролем или фразой."),
+        "profile_deleting" => Loc.T("Этот профиль сейчас удаляется — попробуйте позже."),
+        "profile_deleted" => Loc.T("Этот профиль был удалён с компьютера."),
         "invalid_mnemonic" => InvalidPhrase,
-        _ => canRestore ? "Фраза подходит — профиль будет восстановлен." : "Восстановить по этой фразе сейчас нельзя.",
+        _ => canRestore ? Loc.T("Фраза подходит — профиль будет восстановлен.") : Loc.T("Восстановить по этой фразе сейчас нельзя."),
     };
 
     /// <summary>A core reason about the phrase itself, or null when it is about something else.</summary>
@@ -30,7 +30,7 @@ internal static class RecoveryText
 
         if (message.Contains("must contain exactly", StringComparison.OrdinalIgnoreCase))
         {
-            return "Во фразе должно быть 24 английских слова через пробел.";
+            return Loc.T("Во фразе должно быть 24 английских слова через пробел.");
         }
 
         if (message.Contains("invalid recovery phrase", StringComparison.OrdinalIgnoreCase) ||
@@ -42,5 +42,5 @@ internal static class RecoveryText
         return null;
     }
 
-    private const string InvalidPhrase = "Фраза не подходит — проверьте слова и их порядок.";
+    private static string InvalidPhrase => Loc.T("Фраза не подходит — проверьте слова и их порядок.");
 }

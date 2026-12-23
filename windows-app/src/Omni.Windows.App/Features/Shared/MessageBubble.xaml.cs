@@ -1,3 +1,4 @@
+using Omni.Windows.App.Core;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel.DataTransfer;
@@ -28,7 +29,79 @@ public sealed partial class MessageBubble : UserControl
         InitializeComponent();
         // Every part that would open a menu of its own opens the message's.
         BodyPart.ContextFlyout = BubblePart.ContextFlyout;
-        Unloaded += (_, _) => VideoNotePlayer.StopIf(Row);
+        Loaded += (_, _) => AttachContainer();
+        Unloaded += (_, _) =>
+        {
+            VideoNotePlayer.StopIf(Row);
+            DetachContainer();
+        };
+    }
+
+    // The list's row that holds this message takes the keyboard focus. Its focus is drawn here, along
+    // the bubble or the line of the conversation, not by the row (the row's frame went the whole width
+    // and round the day label too, owner 2026-12-15); the context-menu key (or Shift+F10) on it opens
+    // the message's menu, as a right click does.
+    private ListViewItem? container;
+
+    private void AttachContainer()
+    {
+        DetachContainer();
+        for (DependencyObject? up = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(this); up is not null; up = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(up))
+        {
+            if (up is ListViewItem item)
+            {
+                container = item;
+                break;
+            }
+        }
+
+        if (container is null)
+        {
+            return;
+        }
+
+        container.GotFocus += OnContainerFocusChanged;
+        container.LostFocus += OnContainerFocusChanged;
+        container.ContextRequested += OnContainerContextRequested;
+        ShowKeyboardFocus();
+    }
+
+    private void DetachContainer()
+    {
+        if (container is null)
+        {
+            return;
+        }
+
+        container.GotFocus -= OnContainerFocusChanged;
+        container.LostFocus -= OnContainerFocusChanged;
+        container.ContextRequested -= OnContainerContextRequested;
+        container = null;
+        ShowKeyboardFocus();
+    }
+
+    private void OnContainerFocusChanged(object sender, RoutedEventArgs e) => ShowKeyboardFocus();
+
+    private void ShowKeyboardFocus()
+    {
+        bool keyboard = container is { FocusState: FocusState.Keyboard };
+        bool bubble = Row?.BubbleVisibility == Visibility.Visible;
+        BubbleFocusPart.Visibility = keyboard && bubble ? Visibility.Visible : Visibility.Collapsed;
+        if (SystemFocusPart is not null)
+        {
+            SystemFocusPart.Visibility = keyboard && !bubble ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private void OnContainerContextRequested(UIElement sender, Microsoft.UI.Xaml.Input.ContextRequestedEventArgs e)
+    {
+        if (!ReferenceEquals(e.OriginalSource, container) || Row?.BubbleVisibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        MenuPart.ShowAt(BubblePart);
     }
 
     // A row holds only what it shows: 125 elements on each, whatever the message, made opening a chat
@@ -65,7 +138,7 @@ public sealed partial class MessageBubble : UserControl
 
         Button more = EmojiButton("⋯");
         more.Click -= OnEmojiClicked;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, "Другие реакции");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, Loc.T("Другие реакции"));
         more.Click += (_, _) =>
         {
             if (AllEmojiPart.Children.Count == 0)
@@ -93,6 +166,7 @@ public sealed partial class MessageBubble : UserControl
 
         OpenPhotoItem.Click += (_, _) => MenuPart.Hide();
         SavePhotoItem.Click += (_, _) => MenuPart.Hide();
+        CancelDownloadItem.Click += (_, _) => MenuPart.Hide();
     }
 
     public MessageRow? Row
@@ -126,6 +200,11 @@ public sealed partial class MessageBubble : UserControl
 
     public event RoutedEventHandler? PhotoSaveClicked;
 
+    /// A video's download started, paused or gone on with by the button on it, the video not opened.
+    public event EventHandler<MessageRow>? DownloadToggled;
+
+    public event EventHandler<MessageRow>? DownloadCancelled;
+
     public event RoutedEventHandler? FileClicked;
 
     private Button EmojiButton(string emoji)
@@ -142,7 +221,7 @@ public sealed partial class MessageBubble : UserControl
             BorderThickness = new Thickness(0),
             Tag = emoji,
         };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, "Реакция " + emoji);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, Loc.T("Реакция ") + emoji);
         button.Click += OnEmojiClicked;
         return button;
     }
@@ -191,6 +270,7 @@ public sealed partial class MessageBubble : UserControl
             "Копировать текст" => CopyItem,
             "Открыть" => OpenPhotoItem,
             "Сохранить как…" => SavePhotoItem,
+            "Отменить загрузку" => CancelDownloadItem,
             "Копировать изображение" => CopyImageItem,
             "Закрепить" or "Открепить" => PinItem,
             "Переслать" => ForwardItem,
@@ -229,12 +309,13 @@ public sealed partial class MessageBubble : UserControl
         ReplyItem.Visibility = ReplyRequested is null || !isMessage ? Visibility.Collapsed : Visibility.Visible;
         ReactionsMenuPart.Visibility = ReactionChosen is null || !isMessage ? Visibility.Collapsed : Visibility.Visible;
         CopyItem.Visibility = Row?.BodyVisibility == Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
-        CopyItemText.Text = BodyPart.SelectedText.Length > 0 ? "Копировать выделенное" : "Копировать текст";
+        CopyItemText.Text = BodyPart.SelectedText.Length > 0 ? Loc.T("Копировать выделенное") : Loc.T("Копировать текст");
         OpenPhotoItem.Visibility = hasPhoto ? Visibility.Visible : Visibility.Collapsed;
-        SavePhotoItem.Visibility = hasPhoto ? Visibility.Visible : Visibility.Collapsed;
-        CopyImageItem.Visibility = hasPhoto && Row?.PhotoLocalPath is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+        SavePhotoItem.Visibility = hasPhoto && Row?.CanCancelDownload != true ? Visibility.Visible : Visibility.Collapsed;
+        CancelDownloadItem.Visibility = hasPhoto && Row?.CanCancelDownload == true ? Visibility.Visible : Visibility.Collapsed;
+        CopyImageItem.Visibility = hasPhoto && Row?.IsVideo != true && Row?.PhotoLocalPath is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         PinItem.Visibility = PinRequested is null || !isMessage ? Visibility.Collapsed : Visibility.Visible;
-        PinItemText.Text = Row?.IsPinned == true ? "Открепить" : "Закрепить";
+        PinItemText.Text = Row?.IsPinned == true ? Loc.T("Открепить") : Loc.T("Закрепить");
         PinItemIcon.Glyph = Row?.IsPinned == true ? "\uE77A" : "\uE718";
         ForwardItem.Visibility = ForwardRequested is null || !isMessage ? Visibility.Collapsed : Visibility.Visible;
         SelectItem.Visibility = SelectRequested is null || !isMessage ? Visibility.Collapsed : Visibility.Visible;
@@ -252,7 +333,34 @@ public sealed partial class MessageBubble : UserControl
 
     private void OnDeleteClicked(object sender, RoutedEventArgs e) => Raise(DeleteRequested);
 
-    private void OnPickTapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e) => Raise(SelectionToggled);
+    /// In selection: a tap on one file of an album picks that file; anywhere else on the album picks
+    /// the whole album (or lets all of it go when all of it was picked).
+    private void OnPickTapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
+    {
+        if (Row is not { AlbumRole: AlbumRole.Head } head || AlbumPart is null)
+        {
+            Raise(SelectionToggled);
+            return;
+        }
+
+        global::Windows.Foundation.Point point = e.GetPosition(null);
+        string? tapped = Microsoft.UI.Xaml.Media.VisualTreeHelper
+            .FindElementsInHostCoordinates(point, AlbumPart, includeAllElements: true)
+            .OfType<Button>()
+            .Select(button => button.Tag as string)
+            .FirstOrDefault(id => id is not null);
+        if (head.AlbumRows.FirstOrDefault(row => row.MessageId == tapped) is { } file)
+        {
+            SelectionToggled?.Invoke(this, file);
+            return;
+        }
+
+        bool allPicked = head.AlbumRows.All(row => row.IsPicked);
+        foreach (MessageRow row in head.AlbumRows.Where(row => allPicked || !row.IsPicked).ToList())
+        {
+            SelectionToggled?.Invoke(this, row);
+        }
+    }
 
     private void Raise(EventHandler<MessageRow>? handler)
     {
@@ -264,22 +372,9 @@ public sealed partial class MessageBubble : UserControl
 
     private async void OnCopyImageClicked(object sender, RoutedEventArgs e)
     {
-        if (Row?.PhotoLocalPath is not { Length: > 0 } path)
+        if (Row?.PhotoLocalPath is { Length: > 0 } path)
         {
-            return;
-        }
-
-        try
-        {
-            global::Windows.Storage.StorageFile file = await global::Windows.Storage.StorageFile.GetFileFromPathAsync(path);
-            DataPackage package = new();
-            package.SetBitmap(global::Windows.Storage.Streams.RandomAccessStreamReference.CreateFromFile(file));
-            Clipboard.SetContent(package);
-            Clipboard.Flush();
-        }
-        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
-        {
-            // The picture went from the disk: nothing to copy, and nothing else to do from a menu.
+            await MediaFiles.CopyPictureAsync(path);
         }
     }
 
@@ -318,7 +413,29 @@ public sealed partial class MessageBubble : UserControl
 
     private void OnPhotoSaveItemClicked(object sender, RoutedEventArgs e) => PhotoSaveClicked?.Invoke(PhotoPart, e);
 
+    private void OnCancelDownloadClicked(object sender, RoutedEventArgs e) => Raise(DownloadCancelled);
+
+    // On a video alone or on one of an album: the Tag is its message id.
+    private void OnDownloadToggleClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string id } && Row is { } shown &&
+            MessageRow.WithAlbum(shown).FirstOrDefault(r => r.MessageId == id) is { } row)
+        {
+            DownloadToggled?.Invoke(this, row);
+        }
+    }
+
     private void OnFileClicked(object sender, RoutedEventArgs e) => FileClicked?.Invoke(sender, e);
+
+    /// «Скачать все» on an album: every file of it into one folder.
+    public event EventHandler<MessageRow>? AlbumDownloadRequested;
+
+    // A picture or a file of an album: its own row's tap (the Tag is its message id).
+    private void OnAlbumPhotoClicked(object sender, RoutedEventArgs e) => PhotoClicked?.Invoke(sender, e);
+
+    private void OnAlbumFileClicked(object sender, RoutedEventArgs e) => FileClicked?.Invoke(sender, e);
+
+    private void OnAlbumDownloadClicked(object sender, RoutedEventArgs e) => Raise(AlbumDownloadRequested);
 
     // Not here yet (past the bound on files asking for themselves): the same step as a file's.
     private void OnVoicePlayClicked(object sender, RoutedEventArgs e)

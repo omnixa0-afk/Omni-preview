@@ -92,6 +92,7 @@ public sealed partial class MainWindow
             return;
         }
 
+        Features.Notifications.NotificationToasts.RemoveChat(onScreen);
         ChatThreadListItem? open = chatThreadItems.FirstOrDefault(
             thread => string.Equals(thread.DialogKey, onScreen, StringComparison.Ordinal));
         if (open is not null)

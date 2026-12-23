@@ -16,12 +16,18 @@ public sealed partial class SelectionBar : UserControl
 
     public event EventHandler? CancelRequested;
 
-    /// None picked hides it.
-    internal void ShowCount(int count, bool selecting)
+    /// «Скачать»: the picked files into a folder.
+    public event EventHandler? DownloadRequested;
+
+    /// None picked hides it; «Скачать» shows when a picked message has a file to save.
+    internal void ShowCount(int count, bool selecting, bool canDownload = false)
     {
         Visibility = selecting ? Visibility.Visible : Visibility.Collapsed;
-        CountPart.Text = $"Выбрано: {count}";
+        CountPart.Text = Loc.F("Выбрано: {0}", count);
+        DownloadPart.Visibility = canDownload ? Visibility.Visible : Visibility.Collapsed;
     }
+
+    private void OnDownloadClicked(object sender, RoutedEventArgs e) => DownloadRequested?.Invoke(this, EventArgs.Empty);
 
     private void OnCopyClicked(object sender, RoutedEventArgs e) => CopyRequested?.Invoke(this, EventArgs.Empty);
 
@@ -68,6 +74,9 @@ internal sealed class MessageSelection(Func<IEnumerable<MessageRow>> rows, Selec
         Apply();
     }
 
+    /// The rows whose files «Скачать» saves.
+    internal List<MessageRow> PickedFiles => Picked.Where(row => row.Attachment is not null).ToList();
+
     /// Puts the state on the rows; also after a refresh made new ones.
     internal void Apply()
     {
@@ -76,6 +85,7 @@ internal sealed class MessageSelection(Func<IEnumerable<MessageRow>> rows, Selec
             row.SetSelection(selecting, picked.Contains(row.MessageId));
         }
 
-        bar.ShowCount(picked.Count, selecting);
+        bar.ShowCount(picked.Count, selecting, Picked.Any(row => row.Attachment is { } file &&
+            Presentation.MainWindowPresentation.CanDownloadAttachment(file)));
     }
 }

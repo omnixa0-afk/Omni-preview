@@ -644,18 +644,22 @@ pub(crate) fn clear_profile_registries(storage: &omni_storage::Storage) {
     crate::clear_own_device_not_here_for_db(&db_path);
     crate::app_attachment_preparation::stop_attachment_preparations_for_profile(&db_path);
     crate::app_screen_control::clear_screen_control_for_profile(&db_path);
+    crate::app_session_clipboard::clear_call_clipboard_for_profile(&db_path);
+    crate::app_media_stream::close_media_streams_for_profile(&db_path);
     crate::app_nat_class::clear_nat_class_for_profile(&db_path);
-    crate::app_peer_door::clear_peer_doors_for_profile(&db_path);
     clear_realtime_media_negotiation_for_profile(&db_path);
     clear_verification_challenges_for_profile(&db_path);
     clear_public_profile_syncs_for_profile(&db_path);
     clear_attachment_buffers_for_profile(&db_path);
     clear_pending_contact_rate_limits_for_profile(&db_path);
     clear_core_events_for_profile(&db_path);
+    crate::app_notifications::clear_notifications_for_profile(&db_path);
     clear_rendezvous_runtime_for_profile(&db_path);
+    crate::app_exit_sessions::clear_exit_sessions_for_profile(&db_path);
     crate::app_name_discovery::clear_name_discovery_for_profile(&db_path);
     crate::app_relay_directory::clear_relay_directory_for_profile(&db_path);
     crate::app_pinned_relay::clear_pinned_relay_for_profile(&db_path);
+    crate::clear_tcp_listener_hints_for_profile(&db_path);
     clear_account_mailbox_for_profile(&db_path);
     clear_account_passport_state_for_profile(&db_path);
     // Its plain copies for outside programs go with it (blind audit 2026-11-11, I8).

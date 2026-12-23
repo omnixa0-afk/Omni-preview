@@ -28,11 +28,58 @@ internal sealed record MessageReactionView(
     [property: JsonPropertyName("mine")] bool Mine,
     [property: JsonPropertyName("who")] List<string>? Who = null);
 
+/// One chat on the storage screen.
+internal sealed record ChatStorageView(
+    [property: JsonPropertyName("dialog_key")] string DialogKey,
+    [property: JsonPropertyName("lines")] long Lines,
+    [property: JsonPropertyName("text_bytes")] long TextBytes,
+    [property: JsonPropertyName("attachments")] long Attachments,
+    [property: JsonPropertyName("media_bytes")] long MediaBytes,
+    [property: JsonPropertyName("voice_bytes")] long VoiceBytes,
+    [property: JsonPropertyName("file_bytes")] long FileBytes,
+    // How long the chat keeps its messages, in days (0: always); null: as every chat does.
+    [property: JsonPropertyName("history_days")] int? HistoryDays = null)
+{
+    public long TotalBytes => TextBytes + MediaBytes + VoiceBytes + FileBytes;
+}
+
+/// What the storage screen shows (`omni_storage_overview`).
+internal sealed record StorageOverviewView(
+    [property: JsonPropertyName("database_bytes")] long DatabaseBytes,
+    [property: JsonPropertyName("attachments_folder_bytes")] ulong AttachmentsFolderBytes,
+    [property: JsonPropertyName("disk_free_bytes")] ulong? DiskFreeBytes,
+    [property: JsonPropertyName("chats")] List<ChatStorageView> Chats,
+    [property: JsonPropertyName("history_days")] int HistoryDays = 0,
+    [property: JsonPropertyName("files_days")] int FilesDays = 0,
+    [property: JsonPropertyName("disk_low")] bool DiskLow = false);
+
+/// A change of how long things are kept, in days (0: always): `history`, `files`, or one `chat`'s
+/// messages (null days: as every chat does).
+internal sealed record RetentionChange(
+    [property: JsonPropertyName("what")] string What,
+    [property: JsonPropertyName("days")] int? Days,
+    [property: JsonPropertyName("dialog_key")] string? DialogKey = null);
+
+/// What a change of the terms takes right away.
+internal sealed record RetentionPreviewView(
+    [property: JsonPropertyName("lines")] long Lines,
+    [property: JsonPropertyName("files")] ChatFilesView Files);
+
 /// A conversation's pins and recent deletions; `Mark` grows with every one of them.
 internal sealed record MessageActionsView(
     [property: JsonPropertyName("mark")] long Mark,
     [property: JsonPropertyName("pinned")] List<MessageReplyPreview> Pinned,
-    [property: JsonPropertyName("deleted")] List<string> Deleted);
+    [property: JsonPropertyName("deleted")] List<string> Deleted,
+    [property: JsonPropertyName("cleared_up_to_unix_ms")] long ClearedUpToUnixMs = 0);
+
+/// What deleting a chat's files takes: how many come from others and can be asked for again, and how
+/// many cannot be had again.
+internal sealed record ChatFilesView(
+    [property: JsonPropertyName("files")] long Files,
+    [property: JsonPropertyName("bytes")] long Bytes,
+    [property: JsonPropertyName("again_files")] long AgainFiles,
+    [property: JsonPropertyName("lost_files")] long LostFiles,
+    [property: JsonPropertyName("lost_bytes")] long LostBytes);
 
 internal sealed record MessageReplyPreview(
     [property: JsonPropertyName("message_id")] string MessageId,
@@ -60,7 +107,23 @@ internal sealed record AttachmentRecord(
     // stage 3); 0 — not counted (a 1:1 download has its one sender).
     [property: JsonPropertyName("source_count")] int SourceCount = 0,
     // Opening it starts a program or a script — the core judges by the name; we ask first (V-18).
-    [property: JsonPropertyName("opens_as_program")] bool OpensAsProgram = false);
+    [property: JsonPropertyName("opens_as_program")] bool OpensAsProgram = false,
+    // The album this file was sent in (docs/decisions/multi-file-messages.md): its files are one message.
+    [property: JsonPropertyName("album")] AttachmentAlbum? Album = null);
+
+/// Files sent together: the same id, the file's place, how many (2..12).
+internal sealed record AttachmentAlbum(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("index")] int Index,
+    [property: JsonPropertyName("count")] int Count);
+
+/// One file of a send of several.
+internal sealed record OutgoingFile(
+    [property: JsonPropertyName("source_file_path")] string SourceFilePath,
+    [property: JsonPropertyName("display_file_name")] string? DisplayFileName,
+    [property: JsonPropertyName("as_photo")] bool AsPhoto,
+    // A video the chat shows by a frame and plays; null = a photo or a file.
+    [property: JsonPropertyName("video")] AttachmentPresentation? Video = null);
 
 /// How the chat shows a file — only what the core checked and accepted (media-messages.md §1).
 internal sealed record AttachmentPresentation(
@@ -74,6 +137,11 @@ internal sealed record AttachmentPresentation(
     public bool IsPhoto => string.Equals(Kind, "photo", StringComparison.Ordinal);
 
     public bool IsVoice => string.Equals(Kind, "voice", StringComparison.Ordinal);
+
+    public bool IsVideo => string.Equals(Kind, "video", StringComparison.Ordinal);
+
+    /// Drawn in the chat as a picture: a photo, or a video by its frame.
+    public bool IsPicture => IsPhoto || IsVideo;
 
     public bool IsVideoNote => string.Equals(Kind, "video_note", StringComparison.Ordinal);
 }
@@ -205,6 +273,16 @@ internal sealed record ContactChatTarget(
 
 internal sealed partial class RustBridge
 {
+    internal sealed record ChatClearRequest(
+        [property: JsonPropertyName("dialog_key")] string DialogKey,
+        [property: JsonPropertyName("for_both")] bool ForBoth,
+        [property: JsonPropertyName("up_to_unix_ms")] long? UpToUnixMs);
+
+    internal sealed record ChatFilesRequest(
+        [property: JsonPropertyName("dialog_key")] string DialogKey,
+        [property: JsonPropertyName("up_to_unix_ms")] long? UpToUnixMs,
+        [property: JsonPropertyName("at_least_bytes")] long? AtLeastBytes);
+
     internal sealed record MessageDeleteRequest(
         [property: JsonPropertyName("message_id")] string MessageId,
         [property: JsonPropertyName("for_everyone")] bool ForEveryone);
@@ -235,6 +313,13 @@ internal sealed partial class RustBridge
         [property: JsonPropertyName("reply_to")] string? ReplyTo = null,
         [property: JsonPropertyName("as_voice")] bool AsVoice = false,
         [property: JsonPropertyName("as_video_note")] bool AsVideoNote = false);
+
+    internal sealed record SendAttachmentsRequest(
+        [property: JsonPropertyName("peer_addr")] string PeerAddr,
+        [property: JsonPropertyName("body")] string Body,
+        [property: JsonPropertyName("files")] List<OutgoingFile> Files,
+        [property: JsonPropertyName("media_protection_mode")] string MediaProtectionMode,
+        [property: JsonPropertyName("reply_to")] string? ReplyTo = null);
 
     internal sealed record AttachmentDownloadRequest(
         [property: JsonPropertyName("message_id")] string MessageId,
@@ -271,5 +356,6 @@ internal sealed partial class RustBridge
     internal sealed record ChatThreadProjection(
         [property: JsonPropertyName("contact")] ContactSnapshot Contact,
         [property: JsonPropertyName("last_message")] ChatMessageRecord? LastMessage,
-        [property: JsonPropertyName("unread_count")] int UnreadCount = 0);
+        [property: JsonPropertyName("unread_count")] int UnreadCount = 0,
+        [property: JsonPropertyName("muted")] bool Muted = false);
 }

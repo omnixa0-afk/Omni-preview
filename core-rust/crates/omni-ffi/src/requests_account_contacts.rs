@@ -18,6 +18,14 @@ pub(crate) struct ContactIdRequest {
     pub(crate) contact_id: ContactId,
 }
 
+/// `device_id`: which of the contact's computers; may be left out while only one allows control.
+#[derive(Debug, Deserialize)]
+pub(crate) struct RequestRemoteControlRequest {
+    pub(crate) contact_id: ContactId,
+    #[serde(default)]
+    pub(crate) device_id: Option<omni_identity::DeviceId>,
+}
+
 /// Friend-proxy (Axis 2): per-contact "carry this friend's traffic through me" consent toggle.
 /// See docs/decisions/friend-proxy-by-consent.md (Phase C).
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +41,13 @@ pub(crate) struct SetContactRemoteAccessGrantedRequest {
     pub(crate) contact_id: ContactId,
     #[serde(default)]
     pub(crate) mode: Option<omni_types::RemoteAccessMode>,
+}
+
+/// What a granted contact may do here (remote-control-v2.md §1): `limited` or `full`.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SetContactRemoteAccessLevelRequest {
+    pub(crate) contact_id: ContactId,
+    pub(crate) level: omni_types::RemoteAccessLevel,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -164,7 +164,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось прочитать workspaces: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось прочитать workspaces: {0}", ex.Message), StatusKind.Failed);
             readFailed = true;
         }
     }
@@ -185,7 +185,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось прочитать workspaces: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось прочитать workspaces: {0}", ex.Message), StatusKind.Failed);
             readFailed = true;
         }
         finally
@@ -294,7 +294,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
             catch (Exception ex)
             {
                 AppTrace.Write("workspace/view", $"draw failed: {ex}");
-                SetStatus($"Не удалось загрузить проекты workspace: {ex.Message}", StatusKind.Failed);
+                SetStatus(Loc.F("Не удалось загрузить проекты workspace: {0}", ex.Message), StatusKind.Failed);
                 readFailed = true;
             }
         }
@@ -305,7 +305,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
     {
         // What our agents wait for from us, on the switcher whatever place is open: «Обзор» is where it
         // is answered. «main обновился» is its project's: on its row and on its page.
-        WorkspaceOverviewTab.Text = view.AgentAsks > 0 ? $"Обзор · {view.AgentAsks}" : "Обзор";
+        WorkspaceOverviewTab.Text = view.AgentAsks > 0 ? Loc.F("Обзор · {0}", view.AgentAsks) : Loc.T("Обзор");
 
         string fresh = Signature(view);
         if (fresh == signature)
@@ -324,13 +324,13 @@ public sealed partial class WorkspacesSectionControl : UserControl
 
         // The projects, to choose what to work on; what waits and what happened are on «Обзор». The tasks
         // project is the board behind «Задачи», not a row.
-        if (!ProjectOpen) SetPlaceBar(PlainButton("Добавить папку", accent: false, () => _ = BindFolderAsync()));
+        if (!ProjectOpen) SetPlaceBar(PlainButton(Loc.T("Добавить папку"), accent: false, () => _ = BindFolderAsync()));
         List<WorkspaceRepoState> projects = view.Repos.Where(r => !r.IsTasks).ToList();
         StackPanel main = new() { Spacing = 12 };
         if (projects.Count == 0)
         {
-            main.Children.Add(Body("В группе ещё нет проекта. Привяжите папку: с кодом (git) — участники увидят её main и ветки; с файлами — моделями, чертежами, документами — у всех будет её последняя версия."));
-            main.Children.Add(PlainButton("Привязать папку…", accent: true, () => _ = BindFolderAsync()));
+            main.Children.Add(Body(Loc.T("В группе ещё нет проекта. Привяжите папку: с кодом (git) — участники увидят её main и ветки; с файлами — моделями, чертежами, документами — у всех будет её последняя версия.")));
+            main.Children.Add(PlainButton(Loc.T("Привязать папку…"), accent: true, () => _ = BindFolderAsync()));
         }
         else
         {
@@ -352,20 +352,20 @@ public sealed partial class WorkspacesSectionControl : UserControl
         StackPanel actions = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
         if (repo.WorkPath is { } folder)
         {
-            actions.Children.Add(IconButton("", "Открыть папку", () => OpenFolder(folder)));
+            actions.Children.Add(IconButton("", Loc.T("Открыть папку"), () => OpenFolder(folder)));
             List<WorkspaceLocalBranch> unpublished = repo.LocalBranches.Where(b => !b.Published).ToList();
-            Button publish = IconButton("", "Опубликовать ветку", null);
+            Button publish = IconButton("", Loc.T("Опубликовать ветку"), null);
             // Nothing to publish: no button (a grey one only says «not now»).
             publish.Visibility = unpublished.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            ToolTipService.SetToolTip(publish, "Отправить ветку из вашей папки участникам");
+            ToolTipService.SetToolTip(publish, Loc.T("Отправить ветку из вашей папки участникам"));
             MenuFlyout menu = new() { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom };
             foreach (WorkspaceLocalBranch branch in unpublished)
             {
                 MenuFlyoutItem item = new() { Text = $"{branch.Branch} · {Shorten(branch.Subject, 40)}" };
                 item.Click += (_, _) => _ = RunAsync(
                     core => core.PublishWorkspaceBranch(groupId!, repo.Repo, branch.Branch),
-                    $"Ветка {branch.Branch} опубликована.",
-                    "опубликовать ветку");
+                    Loc.F("Ветка {0} опубликована.", branch.Branch),
+                    Loc.T("опубликовать ветку"));
                 menu.Items.Add(item);
             }
             publish.Flyout = menu;
@@ -375,17 +375,17 @@ public sealed partial class WorkspacesSectionControl : UserControl
             if (view.IHaveOtherDevices)
             {
                 List<WorkspaceLocalBranch> toSend = repo.LocalBranches.Where(b => !b.Published && !b.OnMyDevices).ToList();
-                Button send = IconButton("", "На мои устройства", null);
+                Button send = IconButton("", Loc.T("На мои устройства"), null);
                 send.Visibility = toSend.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                ToolTipService.SetToolTip(send, "Отправить ветку только на свои устройства — команда её не увидит");
+                ToolTipService.SetToolTip(send, Loc.T("Отправить ветку только на свои устройства — команда её не увидит"));
                 MenuFlyout sendMenu = new() { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom };
                 foreach (WorkspaceLocalBranch branch in toSend)
                 {
                     MenuFlyoutItem item = new() { Text = $"{branch.Branch} · {Shorten(branch.Subject, 40)}" };
                     item.Click += (_, _) => _ = RunAsync(
                         core => core.SendWorkspaceBranchToMyDevices(groupId!, repo.Repo, branch.Branch),
-                        $"Ветка {branch.Branch} — на ваших устройствах. Команда её не видит, пока не опубликуете.",
-                        "отправить на свои устройства");
+                        Loc.F("Ветка {0} — на ваших устройствах. Команда её не видит, пока не опубликуете.", branch.Branch),
+                        Loc.T("отправить на свои устройства"));
                     sendMenu.Items.Add(item);
                 }
                 send.Flyout = sendMenu;
@@ -396,10 +396,10 @@ public sealed partial class WorkspacesSectionControl : UserControl
             // missing commits are at the top of «История main» beside.
             if (repo.MainBehind > 0)
             {
-                Button pull = PlainButton($"Забрать {repo.MainBehind} {CommitsWord(repo.MainBehind)}", true, () => _ = PullAsync(repo.Repo));
+                Button pull = PlainButton(Loc.F("Забрать {0} {1}", repo.MainBehind, CommitsWord(repo.MainBehind)), true, () => _ = PullAsync(repo.Repo));
                 ToolTipService.SetToolTip(pull, repo.Main is { } newest && !string.IsNullOrEmpty(newest.Author)
-                    ? $"main обновился: в вашей папке их не хватает, последний — от {newest.Author}."
-                    : "main обновился: в вашей папке их не хватает.");
+                    ? Loc.F("main обновился: в вашей папке их не хватает, последний — от {0}.", newest.Author)
+                    : Loc.T("main обновился: в вашей папке их не хватает."));
                 actions.Children.Add(pull);
             }
         }
@@ -412,33 +412,33 @@ public sealed partial class WorkspacesSectionControl : UserControl
     private FrameworkElement CodeBody(WorkspaceScreen view, WorkspaceRepoState repo)
     {
         StackPanel card = new() { Spacing = 8 };
-        if (repo.WorkPath is null) card.Children.Add(Caption("Своей папки у репозитория здесь нет — код лежит только в Omni."));
+        if (repo.WorkPath is null) card.Children.Add(Caption(Loc.T("Своей папки у репозитория здесь нет — код лежит только в Omni.")));
 
         foreach (WorkspaceTip wait in repo.Waiting)
         {
             string what = wait.Commit is { } c ? $"«{c.Subject}»" : Short(wait.Oid);
             card.Children.Add(wait.IsMe
-                ? Caption($"Ваш main {what} ждёт одобрения другого участника.")
+                ? Caption(Loc.F("Ваш main {0} ждёт одобрения другого участника.", what))
                 : ActionRow(
-                    $"{wait.Name} двигает main на {what} — ждёт одобрения.",
-                    "Одобрить",
+                    Loc.F("{0} двигает main на {1} — ждёт одобрения.", wait.Name, what),
+                    Loc.T("Одобрить"),
                     () => _ = RunAsync(
                         core => core.ApproveWorkspaceCommit(groupId!, repo.Repo, wait.Oid),
-                        "Одобрено — main сдвинется у всех.",
-                        "одобрить")));
+                        Loc.T("Одобрено — main сдвинется у всех."),
+                        Loc.T("одобрить"))));
         }
         if (repo.Forks.Count > 0)
         {
-            string who = string.Join(" и ", repo.Forks.Select(f => f.IsMe ? "вы" : f.Name).Distinct());
+            string who = string.Join(Loc.T(" и "), repo.Forks.Select(f => f.IsMe ? Loc.T("вы") : f.Name).Distinct());
             card.Children.Add(new InfoBar
             {
                 IsOpen = true,
                 IsClosable = false,
                 Severity = InfoBarSeverity.Warning,
-                Title = "main спорный",
+                Title = Loc.T("main спорный"),
                 Message = view.IAmMaintainer
-                    ? $"{who} двинули его по-разному. Сведите ветки в IDE и опубликуйте main."
-                    : $"{who} двинули его по-разному — решают сопровождающие.",
+                    ? Loc.F("{0} двинули его по-разному. Сведите ветки в IDE и опубликуйте main.", who)
+                    : Loc.F("{0} двинули его по-разному — решают сопровождающие.", who),
             });
         }
 
@@ -453,44 +453,44 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     IsOpen = true,
                     IsClosable = false,
                     Severity = InfoBarSeverity.Warning,
-                    Title = $"{theirs.Branch} разошлась",
-                    Message = $"На устройстве «{theirs.Device}» и здесь разные коммиты. Сведите в IDE: omni-devices/{theirs.Node}/heads/{theirs.Branch}.",
+                    Title = Loc.F("{0} разошлась", theirs.Branch),
+                    Message = Loc.F("На устройстве «{0}» и здесь разные коммиты. Сведите в IDE: omni-devices/{1}/heads/{2}.", theirs.Device, theirs.Node, theirs.Branch),
                 });
                 continue;
             }
             string sentence = theirs.State switch
             {
-                "new" => $"С «{theirs.Device}»: {theirs.Branch}{what} — здесь такой ветки нет.",
-                "newer" => $"С «{theirs.Device}»: {theirs.Branch}{what} — новее, чем здесь.",
-                _ => $"С «{theirs.Device}»: {theirs.Branch}{what}.",
+                "new" => Loc.F("С «{0}»: {1}{2} — здесь такой ветки нет.", theirs.Device, theirs.Branch, what),
+                "newer" => Loc.F("С «{0}»: {1}{2} — новее, чем здесь.", theirs.Device, theirs.Branch, what),
+                _ => Loc.F("С «{0}»: {1}{2}.", theirs.Device, theirs.Branch, what),
             };
-            card.Children.Add(ActionRow(sentence, "Забрать", () => _ = TakeFromDeviceAsync(repo.Repo, theirs)));
+            card.Children.Add(ActionRow(sentence, Loc.T("Забрать"), () => _ = TakeFromDeviceAsync(repo.Repo, theirs)));
         }
 
-        card.Children.Add(SectionTitle("Общий main", first: card.Children.Count == 0));
+        card.Children.Add(SectionTitle(Loc.T("Общий main"), first: card.Children.Count == 0));
         card.Children.Add(repo.Main is { } main
             ? Bounded(Line($"«{main.Subject}» · {main.Author} · {MainWindowPresentation.FormatMessageTime(main.AtUnixMs)}", Short(main.Oid)), CommitLineMax)
-            : Caption(repo.Waiting.Count > 0 ? "Ещё нет: первый main ждёт одобрения." : "Ещё нет: ни один сопровождающий не опубликовал main."));
+            : Caption(repo.Waiting.Count > 0 ? Loc.T("Ещё нет: первый main ждёт одобрения.") : Loc.T("Ещё нет: ни один сопровождающий не опубликовал main.")));
 
         // Members' branches, by person.
         if (repo.Branches.Count > 0)
         {
-            card.Children.Add(SectionTitle("Ветки участников"));
+            card.Children.Add(SectionTitle(Loc.T("Ветки участников")));
             foreach (WorkspaceTip tip in repo.Branches.OrderBy(b => b.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(b => b.Branch, StringComparer.Ordinal))
             {
                 string state = tip.Commit is { } c
                     ? $"«{Shorten(c.Subject, 60)}» · {MainWindowPresentation.FormatMessageTime(c.AtUnixMs)}"
-                    : "забираю…";
+                    : Loc.T("забираю…");
                 card.Children.Add(Bounded(Line($"{tip.Name}: {tip.Branch} · {state}", Short(tip.Oid)), CommitLineMax));
             }
         }
 
         // The rule is the project's own: an admin switches it here, the others read it.
-        card.Children.Add(SectionTitle("Правило main"));
+        card.Children.Add(SectionTitle(Loc.T("Правило main")));
         if (view.IAmAdmin)
         {
             ToggleSwitch rule = new() { IsOn = repo.NeedsApproval, OnContent = string.Empty, OffContent = string.Empty, MinWidth = 0 };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(rule, $"Правило main проекта {repo.Repo}");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(rule, Loc.F("Правило main проекта {0}", repo.Repo));
             rule.Toggled += (_, _) =>
             {
                 if (rule.IsOn != repo.NeedsApproval)
@@ -499,25 +499,25 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     _ = RunAsync(
                         core => core.SetWorkspaceMainRule(groupId!, repo.Repo, needsApproval),
                         needsApproval
-                            ? $"{repo.Repo}: теперь main двигается только после одобрения ещё одного участника."
-                            : $"{repo.Repo}: теперь main двигает любой сопровождающий.",
-                        "сменить правило");
+                            ? Loc.F("{0}: теперь main двигается только после одобрения ещё одного участника.", repo.Repo)
+                            : Loc.F("{0}: теперь main двигает любой сопровождающий.", repo.Repo),
+                        Loc.T("сменить правило"));
                 }
             };
             card.Children.Add(new Shared.SettingRow
             {
-                Header = "Одобрение ещё одного участника",
+                Header = Loc.T("Одобрение ещё одного участника"),
                 Description = repo.NeedsApproval
-                    ? "Включено: main двигается только после одобрения."
-                    : "Выключено: main двигает любой сопровождающий, только вперёд.",
+                    ? Loc.T("Включено: main двигается только после одобрения.")
+                    : Loc.T("Выключено: main двигает любой сопровождающий, только вперёд."),
                 Control = rule,
             });
         }
         else
         {
             card.Children.Add(Caption(repo.NeedsApproval
-                ? "main двигает сопровождающий, и только после одобрения ещё одного участника."
-                : "main двигает любой сопровождающий (админ группы), только вперёд."));
+                ? Loc.T("main двигает сопровождающий, и только после одобрения ещё одного участника.")
+                : Loc.T("main двигает любой сопровождающий (админ группы), только вперёд.")));
         }
         return card;
     }
@@ -527,11 +527,11 @@ public sealed partial class WorkspacesSectionControl : UserControl
     private FrameworkElement CodeHistory(WorkspaceRepoState repo)
     {
         StackPanel area = new() { Spacing = 10 };
-        area.Children.Add(SectionTitle("История main", first: true));
+        area.Children.Add(SectionTitle(Loc.T("История main"), first: true));
         List<WorkspaceCommit> commits = repo.Recent ?? [];
         if (commits.Count == 0)
         {
-            area.Children.Add(Caption("Коммиты общего main появятся здесь."));
+            area.Children.Add(Caption(Loc.T("Коммиты общего main появятся здесь.")));
             return area;
         }
         foreach (WorkspaceCommit commit in commits)
@@ -561,37 +561,37 @@ public sealed partial class WorkspacesSectionControl : UserControl
 
         if (screen?.CustodyAsked?.Contains(repo.Repo) == true)
             card.Children.Add(new InfoBar { IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Informational,
-                Title = "Вам предлагают хранить проект", Message = "Ответ — во вкладке «Настройки»: там размер истории, выбор папки и согласие." });
+                Title = Loc.T("Вам предлагают хранить проект"), Message = Loc.T("Ответ — во вкладке «Настройки»: там размер истории, выбор папки и согласие.") });
 
         // Where the person's work is (docs/decisions/workspace-files-storage.md): changed and not saved,
         // saved and not accepted, accepted, here on this computer — one line each, a chip to scan for.
         WorkspaceFilesSync sync = repo.Sync ?? new WorkspaceFilesSync(new(), new(), 0, 0, null);
         if (!string.IsNullOrEmpty(sync.Problem))
-            card.Children.Add(StateLine("Не обновляется", "Critical", $"Папка не обновляется: {sync.Problem}"));
+            card.Children.Add(StateLine(Loc.T("Не обновляется"), "Critical", Loc.F("Папка не обновляется: {0}", Loc.Core(sync.Problem))));
         if (repo.Own is { } own)
         {
-            string which = $"Ваша версия «{Shorten(own.Commit.Subject, 60)}» · {MainWindowPresentation.FormatMessageTime(own.Commit.AtUnixMs)}"
-                + (own.Count > 1 ? $" (и ещё {own.Count - 1} до неё)" : string.Empty);
+            string which = Loc.F("Ваша версия «{0}» · {1}", Shorten(own.Commit.Subject, 60), MainWindowPresentation.FormatMessageTime(own.Commit.AtUnixMs))
+                + (own.Count > 1 ? Loc.F(" (и ещё {0} до неё)", own.Count - 1) : string.Empty);
             card.Children.Add(own.State switch
             {
-                "rejected" => StateLine("Не принята", "Critical",
-                    $"{which} не принята. В папке остаётся она, у участников — общая версия {repo.Version}. Поправьте файлы и сохраните снова — новую версию посмотрят ещё раз — или верни папку к общей."),
-                "joining" => StateLine("Принимается", "Accent", $"{which} становится общей."),
-                _ => StateLine("Ждёт принятия", "Accent",
-                    $"{which} — в папке она. Участники получат её, когда админ или хранитель примет."),
+                "rejected" => StateLine(Loc.T("Не принята"), "Critical",
+                    Loc.F("{0} не принята. В папке остаётся она, у участников — общая версия {1}. Поправьте файлы и сохраните снова — новую версию посмотрят ещё раз — или верни папку к общей.", which, repo.Version)),
+                "joining" => StateLine(Loc.T("Принимается"), "Accent", Loc.F("{0} становится общей.", which)),
+                _ => StateLine(Loc.T("Ждёт принятия"), "Accent",
+                    Loc.F("{0} — в папке она. Участники получат её, когда админ или хранитель примет.", which)),
             });
             // Not accepted yet or turned down: one button takes it back, instead of editing and saving again.
             if (own.State is "rejected" or "waiting")
             {
-                Button back = PlainButton("Вернуть к общей…", accent: false, () => _ = BackToSharedAsync(repo));
+                Button back = PlainButton(Loc.T("Вернуть к общей…"), accent: false, () => _ = BackToSharedAsync(repo));
                 back.HorizontalAlignment = HorizontalAlignment.Left;
                 card.Children.Add(back);
             }
         }
         if (sync.ContentMissingBytes > 0)
         {
-            card.Children.Add(StateLine("Не всё здесь", "Caution",
-                $"Не хватает {Megabytes(sync.ContentMissingBytes)} из {Megabytes(sync.ContentTotalBytes)}. Заберу, когда участники с ними будут в сети."));
+            card.Children.Add(StateLine(Loc.T("Не всё здесь"), "Caution",
+                Loc.F("Не хватает {0} из {1}. Заберу, когда участники с ними будут в сети.", Megabytes(sync.ContentMissingBytes), Megabytes(sync.ContentTotalBytes))));
         }
         if (sync.WaitingOpen.Count > 0)
         {
@@ -600,8 +600,8 @@ public sealed partial class WorkspacesSectionControl : UserControl
                 IsOpen = true,
                 IsClosable = false,
                 Severity = InfoBarSeverity.Informational,
-                Title = "Новая версия ждёт",
-                Message = $"Закройте {Names(sync.WaitingOpen)} — папка обновится целиком.",
+                Title = Loc.T("Новая версия ждёт"),
+                Message = Loc.F("Закройте {0} — папка обновится целиком.", Names(sync.WaitingOpen)),
             });
         }
         if (sync.WaitingChanged.Count > 0)
@@ -611,8 +611,8 @@ public sealed partial class WorkspacesSectionControl : UserControl
                 IsOpen = true,
                 IsClosable = false,
                 Severity = InfoBarSeverity.Warning,
-                Title = "Новая версия меняет то же, что и вы",
-                Message = $"У вас изменены {Names(sync.WaitingChanged)}. Сохраните свою версию: если вы меняли одно и то же, останутся обе — ваша рядом.",
+                Title = Loc.T("Новая версия меняет то же, что и вы"),
+                Message = Loc.F("У вас изменены {0}. Сохраните свою версию: если вы меняли одно и то же, останутся обе — ваша рядом.", Names(sync.WaitingChanged)),
             });
         }
         // What someone else took first (mine are marked on the files' rows).
@@ -622,9 +622,9 @@ public sealed partial class WorkspacesSectionControl : UserControl
                 IsOpen = true,
                 IsClosable = false,
                 Severity = InfoBarSeverity.Warning,
-                Title = "Файл взяли раньше",
-                Message = string.Join("; ", held.Select(h => $"{h.Path} — в работе у {h.Name}"))
-                    + ". Ваша правка разойдётся с его: отложите её рядом — у файла.",
+                Title = Loc.T("Файл взяли раньше"),
+                Message = string.Join("; ", held.Select(h => Loc.F("{0} — в работе у {1}", h.Path, h.Name)))
+                    + Loc.T(". Ваша правка разойдётся с его: отложите её рядом — у файла."),
             });
 
         if (repo.WorkPath is not null)
@@ -632,20 +632,20 @@ public sealed partial class WorkspacesSectionControl : UserControl
             if (repo.ChangedCount > 0)
             {
                 List<string> changed = repo.Changed ?? new();
-                card.Children.Add(StateWithAction($"Есть изменения · {repo.ChangedCount}", "Caution",
-                    string.Join(", ", changed.Take(3).Select(Path.GetFileName)) + (repo.ChangedCount > 3 ? $" и ещё {repo.ChangedCount - 3}" : string.Empty),
-                    "Показать", showChanged));
+                card.Children.Add(StateWithAction(Loc.F("Есть изменения · {0}", repo.ChangedCount), "Caution",
+                    string.Join(", ", changed.Take(3).Select(Path.GetFileName)) + (repo.ChangedCount > 3 ? Loc.F(" и ещё {0}", repo.ChangedCount - 3) : string.Empty),
+                    Loc.T("Показать"), showChanged));
                 Grid save = new() { ColumnSpacing = 12 };
                 save.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 save.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                TextBox comment = new() { PlaceholderText = "Что изменилось", Text = draft.Text };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(comment, $"Что изменилось в {repo.Repo}");
+                TextBox comment = new() { PlaceholderText = Loc.T("Что изменилось"), Text = draft.Text };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(comment, Loc.F("Что изменилось в {0}", repo.Repo));
                 comment.TextChanged += (_, _) => draft.Text = comment.Text;
                 save.Children.Add(comment);
                 // Saving keeps the files taken (set 2026-11-01): give them back here at once.
                 // Not a command of its own: what the save does after it, and to which files.
                 List<string> mineTaken = repo.Taken ?? new();
-                CheckBox give = new() { Content = $"После сохранения отдать {Names(mineTaken)}", IsChecked = draft.Give, Visibility = mineTaken.Count > 0 ? Visibility.Visible : Visibility.Collapsed };
+                CheckBox give = new() { Content = Loc.F("После сохранения отдать {0}", Names(mineTaken)), IsChecked = draft.Give, Visibility = mineTaken.Count > 0 ? Visibility.Visible : Visibility.Collapsed };
                 give.Click += (_, _) => draft.Give = give.IsChecked == true;
                 Button? go = null;
                 async Task SaveAndClear()
@@ -654,7 +654,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     draft.Text = string.Empty;
                     draft.Give = false;
                 }
-                go = PlainButton("Сохранить версию", accent: true, () => _ = SaveAndClear());
+                go = PlainButton(Loc.T("Сохранить версию"), accent: true, () => _ = SaveAndClear());
                 Grid.SetColumn(go, 1);
                 save.Children.Add(go);
                 card.Children.Add(save);
@@ -690,16 +690,9 @@ public sealed partial class WorkspacesSectionControl : UserControl
         // updating, a version turned down, an edit about to cross — then what waits for a choice, then
         // a decision on someone's version, then a question. Within one kind — in the projects' order.
         List<(int Rank, int Order, Action Draw)> found = [];
-        int Urgency(string chip) => chip switch
-        {
-            "Не обновляется" => 0,
-            "Не принята" => 1,
-            "Пересечение" => 2,
-            "Ждёт файла" => 3,
-            "Расхождение" => 4,
-            "Ждёт решения" => 5,
-            _ => 6,
-        };
+        // The chips are in the interface language: the order compares them as shown.
+        string[] byUrgency = [Loc.T("Не обновляется"), Loc.T("Не принята"), Loc.T("Пересечение"), Loc.T("Ждёт файла"), Loc.T("Расхождение"), Loc.T("Ждёт решения")];
+        int Urgency(string chip) => Array.IndexOf(byUrgency, chip) is int rank and >= 0 ? rank : byUrgency.Length;
         void Add(string chip, string tone, string text, string action, Action go) =>
             found.Add((Urgency(chip), found.Count, () => Line(chip, tone, text, action, go)));
         void Line(string chip, string tone, string text, string action, Action go)
@@ -725,27 +718,27 @@ public sealed partial class WorkspacesSectionControl : UserControl
             void ToCard() => _ = ShowFilesAsync(name);
             WorkspaceFilesSync? sync = repo.Here ? repo.Sync : null;
             if (!string.IsNullOrEmpty(sync?.Problem))
-                Add("Не обновляется", "Critical", $"Папка «{name}»: {sync.Problem}", "К проекту", ToCard);
+                Add(Loc.T("Не обновляется"), "Critical", Loc.F("Папка «{0}»: {1}", name, Loc.Core(sync.Problem)), Loc.T("К проекту"), ToCard);
             if (sync?.WaitingChanged.Count > 0)
-                Add("Пересечение", "Caution", $"Новая версия «{name}» меняет то же, что и вы: {Names(sync.WaitingChanged)}. Сохраните свою — останутся обе.", "К проекту", ToCard);
+                Add(Loc.T("Пересечение"), "Caution", Loc.F("Новая версия «{0}» меняет то же, что и вы: {1}. Сохраните свою — останутся обе.", name, Names(sync.WaitingChanged)), Loc.T("К проекту"), ToCard);
             if (repo.Own is { State: "rejected" } own)
-                Add("Не принята", "Critical", $"Вашу версию «{Shorten(own.Commit.Subject, 50)}» в «{name}» не приняли.", "К проекту", ToCard);
+                Add(Loc.T("Не принята"), "Critical", Loc.F("Вашу версию «{0}» в «{1}» не приняли.", Shorten(own.Commit.Subject, 50), name), Loc.T("К проекту"), ToCard);
             bool reviewer = view.IAmAdmin || view.CustodianOf?.Contains(name) == true;
             if (reviewer && repo.Waiting.Count > 0)
             {
                 WorkspaceTip first = repo.Waiting[0];
-                string version = first.Commit is { } c ? $"версию «{Shorten(c.Subject, 50)}»" : "версию";
-                string more = repo.Waiting.Count > 1 ? $" Ещё ждут: {repo.Waiting.Count - 1}." : string.Empty;
-                Add("Ждёт решения", "Accent", $"{first.Name} предлагает {version} в «{name}».{more}", "Проверить предложение", () => _ = ShowFilesAsync(name, proposal: first.Oid));
+                string version = first.Commit is { } c ? Loc.F("версию «{0}»", Shorten(c.Subject, 50)) : Loc.T("версию");
+                string more = repo.Waiting.Count > 1 ? Loc.F(" Ещё ждут: {0}.", repo.Waiting.Count - 1) : string.Empty;
+                Add(Loc.T("Ждёт решения"), "Accent", Loc.F("{0} предлагает {1} в «{2}».{3}", first.Name, version, name, more), Loc.T("Проверить предложение"), () => _ = ShowFilesAsync(name, proposal: first.Oid));
             }
             if (view.CustodyAsked?.Contains(name) == true)
-                Add("Вопрос", "Accent", $"Вам предлагают хранить «{name}»: историю проекта на этом компьютере.", "Ответить…", () => _ = ShowCustodyAsync(name));
+                Add(Loc.T("Вопрос"), "Accent", Loc.F("Вам предлагают хранить «{0}»: историю проекта на этом компьютере.", name), Loc.T("Ответить…"), () => _ = ShowCustodyAsync(name));
             if (sync?.WaitingOpen.Count > 0)
-                Add("Ждёт файла", "Caution", $"Новая версия «{name}» ждёт: закройте {Names(sync.WaitingOpen)}.", "К проекту", ToCard);
+                Add(Loc.T("Ждёт файла"), "Caution", Loc.F("Новая версия «{0}» ждёт: закройте {1}.", name, Names(sync.WaitingOpen)), Loc.T("К проекту"), ToCard);
             if (reviewer && repo.RevisionsOnCheck is { Count: > 0 } onCheck)
-                Add("Нормоконтроль", "Caution", $"В «{name}» на нормоконтроле: ревизия {string.Join(", ", onCheck)}.", "Проверить ревизию", () => _ = ShowHistoryAsync(name, pending: true));
+                Add(Loc.T("Нормоконтроль"), "Caution", Loc.F("В «{0}» на нормоконтроле: ревизия {1}.", name, string.Join(", ", onCheck)), Loc.T("Проверить ревизию"), () => _ = ShowHistoryAsync(name, pending: true));
             if (repo.Conflicts is { Count: > 0 } conflicts)
-                Add("Расхождение", "Caution", $"В «{name}» разошлись правки {Names(conflicts)}: выберите итоговую.", "Выбрать…", () => _ = ShowFilesAsync(name, conflict: conflicts[0]));
+                Add(Loc.T("Расхождение"), "Caution", Loc.F("В «{0}» разошлись правки {1}: выберите итоговую.", name, Names(conflicts)), Loc.T("Выбрать…"), () => _ = ShowFilesAsync(name, conflict: conflicts[0]));
         }
         foreach ((int _, int _, Action draw) in found.OrderBy(f => f.Rank).ThenBy(f => f.Order))
             draw();
@@ -754,7 +747,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
             return null;
         }
         StackPanel card = new() { Spacing = 12 };
-        card.Children.Add(new TextBlock { Text = "Требует внимания", Style = CardTitle });
+        card.Children.Add(new TextBlock { Text = Loc.T("Требует внимания"), Style = CardTitle });
         card.Children.Add(items);
         return Card(card);
     }
@@ -782,24 +775,24 @@ public sealed partial class WorkspacesSectionControl : UserControl
         int mod10 = n % 10;
         if (mod100 is >= 11 and <= 14)
         {
-            return "файлов";
+            return Loc.T("файлов");
         }
         return mod10 switch
         {
-            1 => "файл",
-            >= 2 and <= 4 => "файла",
-            _ => "файлов",
+            1 => Loc.T("файл"),
+            >= 2 and <= 4 => Loc.T("файла"),
+            _ => Loc.T("файлов"),
         };
     }
 
     private static string Names(List<string> paths) =>
-        string.Join(", ", paths.Take(3).Select(Path.GetFileName)) + (paths.Count > 3 ? $" и ещё {paths.Count - 3}" : string.Empty);
+        string.Join(", ", paths.Take(3).Select(Path.GetFileName)) + (paths.Count > 3 ? Loc.F(" и ещё {0}", paths.Count - 3) : string.Empty);
 
     private static string Megabytes(long bytes) => bytes switch
     {
-        <= 0 => "0 КБ",
-        >= 1 << 20 => $"{bytes / (double)(1 << 20):0.#} МБ",
-        _ => $"{Math.Max(1, bytes / 1024)} КБ",
+        <= 0 => Loc.T("0 КБ"),
+        >= 1 << 20 => Loc.F("{0:0.#} МБ", bytes / (double)(1 << 20)),
+        _ => Loc.F("{0} КБ", Math.Max(1, bytes / 1024)),
     };
 
 
@@ -824,12 +817,12 @@ public sealed partial class WorkspacesSectionControl : UserControl
             if (chosen is { Count: > 0 })
             {
                 bridge.InviteToGroup(group.GroupId, chosen.ToList());
-                SetStatus("Приглашения отправлены. Код придёт к ним, когда они войдут.");
+                SetStatus(Loc.T("Приглашения отправлены. Код придёт к ним, когда они войдут."));
             }
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось пригласить: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось пригласить: {0}", ex.Message), StatusKind.Failed);
         }
     }
 
@@ -848,7 +841,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         if (canAccept)
         {
             bool onPage = ReferenceEquals(sender, WorkspacePage) && groupId is not null;
-            e.DragUIOverride.Caption = onPage ? "Добавить репозиторий в workspace" : "Сделать workspace из папки";
+            e.DragUIOverride.Caption = onPage ? Loc.T("Добавить репозиторий в workspace") : Loc.T("Сделать workspace из папки");
             WorkspaceDropOverlay.Visibility = onPage ? Visibility.Visible : Visibility.Collapsed;
         }
     }
@@ -886,7 +879,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         {
             return folder.Path;
         }
-        SetStatus("Перетащите папку проекта, а не файл.", StatusKind.Warning);
+        SetStatus(Loc.T("Перетащите папку проекта, а не файл."), StatusKind.Warning);
         return null;
     }
 
@@ -909,7 +902,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось создать workspace: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось создать workspace: {0}", ex.Message), StatusKind.Failed);
         }
     }
 
@@ -936,15 +929,15 @@ public sealed partial class WorkspacesSectionControl : UserControl
         if (asFiles)
         {
             // Every file is hashed and stored once for the members: a big folder takes minutes.
-            SetStatus($"Сохраняю первую версию {repo}: большие файлы — это может занять несколько минут.", StatusKind.Working);
+            SetStatus(Loc.F("Сохраняю первую версию {0}: большие файлы — это может занять несколько минут.", repo), StatusKind.Working);
             await RunAsync(
                 core =>
                 {
                     core.AddWorkspaceRepo(id, repo, folder, files: true);
-                    core.SaveWorkspaceVersion(id, repo, "Первая версия");
+                    core.SaveWorkspaceVersion(id, repo, Loc.T("Первая версия"));
                 },
-                $"Папка {repo} в workspace: у участников будет её последняя версия. Изменили файлы — «Сохранить версию».",
-                "привязать папку");
+                Loc.F("Папка {0} в workspace: у участников будет её последняя версия. Изменили файлы — «Сохранить версию».", repo),
+                Loc.T("привязать папку"));
             WorkspacesChanged?.Invoke();
             Refresh();
             return;
@@ -959,8 +952,8 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     core.PublishWorkspaceBranch(id, repo, "main");
                 }
             },
-            $"Репозиторий {repo} в workspace: участники видят его main. Остальные ветки — «Опубликовать ветку» или git push omni.",
-            "привязать папку");
+            Loc.F("Репозиторий {0} в workspace: участники видят его main. Остальные ветки — «Опубликовать ветку» или git push omni.", repo),
+            Loc.T("привязать папку"));
         WorkspacesChanged?.Invoke();
         Refresh();
     }
@@ -996,11 +989,11 @@ public sealed partial class WorkspacesSectionControl : UserControl
                 core.TakeWorkspaceRepo(id, repo, folder);
                 return core.GetWorkspaceScreen(id).Repos.Any(r => r.Repo == repo && r.Files);
             });
-            SetStatus(files ? $"Забираю {repo} в {folder}: файлы появятся сами." : $"Забираю {repo} в {folder}. Когда код дойдёт, нажмите «Забрать».");
+            SetStatus(files ? Loc.F("Забираю {0} в {1}: файлы появятся сами.", repo, folder) : Loc.F("Забираю {0} в {1}. Когда код дойдёт, нажмите «Забрать».", repo, folder));
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось забрать: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось забрать: {0}", ex.Message), StatusKind.Failed);
         }
         signature = string.Empty;
         await LoadAsync();
@@ -1018,11 +1011,11 @@ public sealed partial class WorkspacesSectionControl : UserControl
         {
             XamlRoot = XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
-            Title = "Что в папке?",
-            Content = "В папке git-репозиторий. Это код — или файлы проекта: модели, чертежи, документы?",
-            PrimaryButtonText = "Код",
-            SecondaryButtonText = "Файлы",
-            CloseButtonText = "Отмена",
+            Title = Loc.T("Что в папке?"),
+            Content = Loc.T("В папке git-репозиторий. Это код — или файлы проекта: модели, чертежи, документы?"),
+            PrimaryButtonText = Loc.T("Код"),
+            SecondaryButtonText = Loc.T("Файлы"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
         };
         return await ask.ShowAsync() switch
@@ -1047,18 +1040,18 @@ public sealed partial class WorkspacesSectionControl : UserControl
         if (pressed is not null)
         {
             pressed.IsEnabled = false;
-            pressed.Content = "Сохраняю…";
+            pressed.Content = Loc.T("Сохраняю…");
         }
 
         try
         {
             string? saved = await Task.Run(() => core.SaveWorkspaceVersion(id, repo, message));
-            if (saved is null) SetStatus("Сохранять нечего: в папке ничего не изменилось.");
+            if (saved is null) SetStatus(Loc.T("Сохранять нечего: в папке ничего не изменилось."));
             else
             {
                 WorkspaceFilesDetails details = await Task.Run(() => core.WorkspaceFiles(new("details", id, repo)));
                 bool waiting = details.Proposals.Any(p => p.Oid == saved && !p.Accepted);
-                string outcome = waiting ? "Версия сохранена и ждёт принятия админом или хранителем." : "Версия принята. Участники получат её по настройкам загрузки.";
+                string outcome = waiting ? Loc.T("Версия сохранена и ждёт принятия админом или хранителем.") : Loc.T("Версия принята. Участники получат её по настройкам загрузки.");
                 // The version is saved either way: giving the files back is told apart.
                 string? notGiven = null;
                 if (give is { Count: > 0 })
@@ -1066,13 +1059,13 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     try { await Task.Run(() => core.WorkspaceFiles(new("give", id, repo, Paths: give))); }
                     catch (Exception ex) { notGiven = ex.Message; }
                 }
-                if (notGiven is not null) SetStatus($"{outcome} Взятые файлы отдать не удалось: {notGiven}", StatusKind.Warning);
-                else SetStatus(outcome + (give is { Count: > 0 } ? $" Отданы: {Names(give)}." : ""));
+                if (notGiven is not null) SetStatus(Loc.F("{0} Взятые файлы отдать не удалось: {1}", outcome, notGiven), StatusKind.Warning);
+                else SetStatus(outcome + (give is { Count: > 0 } ? Loc.F(" Отданы: {0}.", Names(give)) : ""));
             }
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось сохранить версию: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось сохранить версию: {0}", ex.Message), StatusKind.Failed);
         }
         signature = string.Empty;
         await LoadAsync();
@@ -1092,16 +1085,16 @@ public sealed partial class WorkspacesSectionControl : UserControl
             string outcome = await Task.Run(() => core.TakeWorkspaceBranchFromDevice(id, repo, theirs.Node, theirs.Branch));
             SetStatus(outcome switch
             {
-                "updated" => $"Ветка {theirs.Branch} с «{theirs.Device}» — в папке.",
-                "up_to_date" => $"В папке {theirs.Branch} уже не старше, чем на «{theirs.Device}».",
-                "dirty" => $"В {theirs.Branch} есть несохранённые изменения — сохраните их и нажмите ещё раз.",
-                "diverged" => $"{theirs.Branch} разошлась с «{theirs.Device}» — сведите в IDE.",
-                _ => $"Не удалось забрать {theirs.Branch} с «{theirs.Device}».",
+                "updated" => Loc.F("Ветка {0} с «{1}» — в папке.", theirs.Branch, theirs.Device),
+                "up_to_date" => Loc.F("В папке {0} уже не старше, чем на «{1}».", theirs.Branch, theirs.Device),
+                "dirty" => Loc.F("В {0} есть несохранённые изменения — сохраните их и нажмите ещё раз.", theirs.Branch),
+                "diverged" => Loc.F("{0} разошлась с «{1}» — сведите в IDE.", theirs.Branch, theirs.Device),
+                _ => Loc.F("Не удалось забрать {0} с «{1}».", theirs.Branch, theirs.Device),
             }, outcome is "updated" or "up_to_date" ? StatusKind.Done : outcome is "dirty" or "diverged" ? StatusKind.Warning : StatusKind.Failed);
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось забрать с устройства: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось забрать с устройства: {0}", ex.Message), StatusKind.Failed);
         }
         signature = string.Empty;
         await LoadAsync();
@@ -1121,17 +1114,17 @@ public sealed partial class WorkspacesSectionControl : UserControl
             string outcome = await Task.Run(() => core.PullWorkspaceRepo(id, repo));
             SetStatus(outcome switch
             {
-                "updated" => $"main в папке {repo} обновлён.",
-                "up_to_date" => $"В папке {repo} уже последний main.",
-                "dirty" => "В папке есть несохранённые изменения в main — заберите в IDE (git pull omni).",
-                "not_on_main" => "В папке открыта другая ветка — новый main забран как omni-shared/main, перейди на main в IDE.",
-                "diverged" => "Ваш main ушёл в другую сторону — сведите с omni-shared/main в IDE.",
-                _ => "Общего main ещё нет.",
+                "updated" => Loc.F("main в папке {0} обновлён.", repo),
+                "up_to_date" => Loc.F("В папке {0} уже последний main.", repo),
+                "dirty" => Loc.T("В папке есть несохранённые изменения в main — заберите в IDE (git pull omni)."),
+                "not_on_main" => Loc.T("В папке открыта другая ветка — новый main забран как omni-shared/main, перейди на main в IDE."),
+                "diverged" => Loc.T("Ваш main ушёл в другую сторону — сведите с omni-shared/main в IDE."),
+                _ => Loc.T("Общего main ещё нет."),
             }, outcome is "updated" or "up_to_date" ? StatusKind.Done : StatusKind.Warning);
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось забрать: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось забрать: {0}", ex.Message), StatusKind.Failed);
         }
         signature = string.Empty;
         await LoadAsync();
@@ -1152,7 +1145,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось {what}: {ex.Message}", StatusKind.Failed);
+            SetStatus(Loc.F("Не удалось {0}: {1}", what, ex.Message), StatusKind.Failed);
         }
         signature = string.Empty;
         await LoadAsync();
@@ -1183,7 +1176,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
             if (kind != StatusKind.Done)
             {
                 Button close = new() { Content = new FontIcon { Glyph = "\uE711", FontSize = 10 }, Padding = new Thickness(4), MinWidth = 0, MinHeight = 0, Background = null, BorderThickness = new Thickness(0), VerticalAlignment = VerticalAlignment.Center };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(close, "Закрыть");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(close, Loc.T("Закрыть"));
                 close.Click += (_, _) => SetStatus(null);
                 line.Children.Add(close);
             }
@@ -1241,13 +1234,13 @@ public sealed partial class WorkspacesSectionControl : UserControl
         int mod10 = n % 10;
         if (mod100 is >= 11 and <= 14)
         {
-            return "коммитов";
+            return Loc.T("коммитов");
         }
         return mod10 switch
         {
-            1 => "коммит",
-            >= 2 and <= 4 => "коммита",
-            _ => "коммитов",
+            1 => Loc.T("коммит"),
+            >= 2 and <= 4 => Loc.T("коммита"),
+            _ => Loc.T("коммитов"),
         };
     }
 
@@ -1428,7 +1421,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
                     break;
                 case Button b:
                     string label = b.Content as string ?? string.Join(" ", Texts(b.Content));
-                    text.AppendLine($"[{label}{(b.IsEnabled ? string.Empty : " (неактивна)")}]");
+                    text.AppendLine($"[{label}{(b.IsEnabled ? string.Empty : Loc.T(" (неактивна)"))}]");
                     break;
                 case Panel panel:
                     foreach (UIElement child in panel.Children)

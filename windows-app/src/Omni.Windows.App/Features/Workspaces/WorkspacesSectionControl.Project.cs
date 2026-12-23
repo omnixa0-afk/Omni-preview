@@ -143,20 +143,20 @@ public sealed partial class WorkspacesSectionControl
         // The project's doors, on the places' strip — the folder on this computer, the
         // rarer ones under «Ещё». The page follows the workspace's read by itself — no «Обновить».
         StackPanel doors = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
-        Button openFolder = IconButton("", "Открыть папку", () => { if (view?.WorkPath is { } folder) OpenFolder(folder); });
+        Button openFolder = IconButton("", Loc.T("Открыть папку"), () => { if (view?.WorkPath is { } folder) OpenFolder(folder); });
         openFolder.Visibility = Visibility.Collapsed;
         doors.Children.Add(openFolder);
-        Button more = IconButton("", "Ещё", null);
+        Button more = IconButton("", Loc.T("Ещё"), null);
         MenuFlyout moreMenu = new() { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom };
         more.Flyout = moreMenu;
         doors.Children.Add(more);
         // «На этом устройстве»: which of the project's folders come into the working folder here.
-        MenuFlyoutItem device = new() { Text = "На этом устройстве…" };
+        MenuFlyoutItem device = new() { Text = Loc.T("На этом устройстве…") };
         void DrawMore()
         {
             moreMenu.Items.Clear();
             if (inspected is null && view?.WorkPath is not null && view.Folders is { Count: > 0 }) moreMenu.Items.Add(device);
-            MenuFlyoutItem place = view?.WorkPath is null ? new() { Text = "Забрать проект в папку…" } : new() { Text = "Убрать папку с этого компьютера…" };
+            MenuFlyoutItem place = view?.WorkPath is null ? new() { Text = Loc.T("Забрать проект в папку…") } : new() { Text = Loc.T("Убрать папку с этого компьютера…") };
             place.Click += (_, _) =>
             {
                 if (screen?.Repos.FirstOrDefault(r => r.Repo == repo) is not { } state) return;
@@ -185,7 +185,7 @@ public sealed partial class WorkspacesSectionControl
         // The project's own tabs: segments, not the section's places — two levels that do not look alike.
         Action<string> chooseTab = _ => { };
         (FrameworkElement tabs, Action<string> markTab, Action<string, string> renameTab) = Segments(
-            [(TabFiles, "Файлы"), (TabProposals, "Предложения"), (TabHistory, "История"), (TabSettings, "Настройки")],
+            [(TabFiles, Loc.T("Файлы")), (TabProposals, Loc.T("Предложения")), (TabHistory, Loc.T("История")), (TabSettings, Loc.T("Настройки"))],
             tag => chooseTab(tag));
 
         // Under the tabs: the files (also a proposal's files), a proposal's decision above them, the
@@ -250,10 +250,10 @@ public sealed partial class WorkspacesSectionControl
         Grid.SetRow(onlyChangedBox, 1);
         left.Children.Add(onlyChangedBox);
         ListView tree = new() { SelectionMode = ListViewSelectionMode.Single };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(tree, $"Файлы проекта {repo}");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(tree, Loc.F("Файлы проекта {0}", repo));
         Grid.SetRow(tree, 2);
         left.Children.Add(tree);
-        ToolTipService.SetToolTip(tree, "Файл можно перетащить в Проводник — там окажется его копия");
+        ToolTipService.SetToolTip(tree, Loc.T("Файл можно перетащить в Проводник — там окажется его копия"));
 
         StackPanel details = new() { Spacing = 12, Padding = new Thickness(0, 0, 12, 0) };
         ScrollViewer right = new() { Content = details, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
@@ -313,7 +313,7 @@ public sealed partial class WorkspacesSectionControl
             if (!Live() || ask != reloadTicket || forVersion != inspected) return;
             view = fresh;
             int waiting = view.Proposals.Count(p => !p.Accepted && !p.Rejected);
-            renameTab(TabProposals, waiting > 0 ? $"Предложения · {waiting}" : "Предложения");
+            renameTab(TabProposals, waiting > 0 ? Loc.F("Предложения · {0}", waiting) : Loc.T("Предложения"));
             if (pickFirst && selectedPath is null && selectedConflict is null)
             {
                 List<string> changedHere = inspected is not null && view.Proposals.FirstOrDefault(p => p.Oid == inspected) is { } looked
@@ -355,7 +355,7 @@ public sealed partial class WorkspacesSectionControl
             finally { busy = false; }
             if (leaveProposal) SwitchVersion(null);
             try { await Reload(); }
-            catch (Exception ex) { Say($"Сделано, но страницу не удалось обновить: {ex.Message}", StatusKind.Warning); }
+            catch (Exception ex) { Say(Loc.F("Сделано, но страницу не удалось обновить: {0}", ex.Message), StatusKind.Warning); }
             return true;
         }
         // «Файлы в.N» from the history: that version's files on «Файлы».
@@ -396,8 +396,8 @@ public sealed partial class WorkspacesSectionControl
                 Grid line = new() { ColumnSpacing = 10 };
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                line.Children.Add(new TextBlock { Text = inspectedLabel ?? "Файлы этой версии", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
-                Button back = PlainButton("К истории", false, () => { SwitchVersion(null); shownTab = TabHistory; ShowTab(); _ = FillHistoryAsync(repo, historyHost, false, Live, ShowVersion, historyChosen); });
+                line.Children.Add(new TextBlock { Text = inspectedLabel ?? Loc.T("Файлы этой версии"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap });
+                Button back = PlainButton(Loc.T("К истории"), false, () => { SwitchVersion(null); shownTab = TabHistory; ShowTab(); _ = FillHistoryAsync(repo, historyHost, false, Live, ShowVersion, historyChosen); });
                 Grid.SetColumn(back, 1);
                 line.Children.Add(back);
                 proposals.Children.Add(Card(line));
@@ -408,52 +408,52 @@ public sealed partial class WorkspacesSectionControl
                 StackPanel card = new() { Spacing = 8 };
                 card.Children.Add(new TextBlock { Text = $"{shown.Name} · «{shown.Subject}»", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
                 List<string> changed = shown.Changed;
-                card.Children.Add(Caption((shown.Rejected ? "Отклонено · " : shown.Accepted ? "Принято · " : "")
-                    + $"изменено файлов: {changed.Count}" + (shown.Stale ? " · основано на старой версии: разошедшиеся правки останутся обе, итоговую выберете потом" : "")));
+                card.Children.Add(Caption((shown.Rejected ? Loc.T("Отклонено · ") : shown.Accepted ? Loc.T("Принято · ") : "")
+                    + Loc.F("изменено файлов: {0}", changed.Count) + (shown.Stale ? Loc.T(" · основано на старой версии: разошедшиеся правки останутся обе, итоговую выберете потом") : "")));
                 StackPanel buttons = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
                 if (view.CanReview && !shown.Accepted)
                 {
-                    buttons.Children.Add(PlainButton("Принять версию целиком", true, async () =>
+                    buttons.Children.Add(PlainButton(Loc.T("Принять версию целиком"), true, async () =>
                     {
                         if (await Act(new("review", id, repo, Accepted: true, Oid: shown.Oid), leaveProposal: true))
-                            Say($"Версия {shown.Name} принята — папки участников обновятся.");
+                            Say(Loc.F("Версия {0} принята — папки участников обновятся.", shown.Name));
                     }));
-                    buttons.Children.Add(PlainButton("Отклонить", false, async () =>
+                    buttons.Children.Add(PlainButton(Loc.T("Отклонить"), false, async () =>
                     {
                         if (await Act(new("review", id, repo, Accepted: false, Oid: shown.Oid), leaveProposal: true))
-                            Say($"Версия {shown.Name} отклонена. Автор увидит это у себя.");
+                            Say(Loc.F("Версия {0} отклонена. Автор увидит это у себя.", shown.Name));
                     }));
                 }
-                buttons.Children.Add(PlainButton("К списку предложений", false, () => { SwitchVersion(null); _ = ReloadSafe(); }));
+                buttons.Children.Add(PlainButton(Loc.T("К списку предложений"), false, () => { SwitchVersion(null); _ = ReloadSafe(); }));
                 card.Children.Add(buttons);
                 proposals.Children.Add(Card(card));
                 return;
             }
             // Waiting ones only: a turned-down version is its author's to fix, not a decision here.
             List<WorkspaceProposal> open = view.Proposals.Where(p => !p.Accepted && !p.Rejected).ToList();
-            if (open.Count == 0) proposals.Children.Add(Caption("Предложений нет: все версии участников приняты или отклонены."));
+            if (open.Count == 0) proposals.Children.Add(Caption(Loc.T("Предложений нет: все версии участников приняты или отклонены.")));
             foreach (WorkspaceProposal p in allProposals ? open : open.Take(3))
             {
                 Grid line = new() { ColumnSpacing = 10 };
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                Border chip = Chip("Ждёт решения", "Accent");
+                Border chip = Chip(Loc.T("Ждёт решения"), "Accent");
                 chip.VerticalAlignment = VerticalAlignment.Center;
                 line.Children.Add(chip);
-                TextBlock what = new() { Text = $"{p.Name} · «{p.Subject}» · изменено: {p.Changed.Count} — " + string.Join(", ", p.Changed.Take(3).Select(Path.GetFileName)) + (p.Changed.Count > 3 ? $" и ещё {p.Changed.Count - 3}" : ""), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+                TextBlock what = new() { Text = Loc.F("{0} · «{1}» · изменено: {2} — ", p.Name, p.Subject, p.Changed.Count) + string.Join(", ", p.Changed.Take(3).Select(Path.GetFileName)) + (p.Changed.Count > 3 ? Loc.F(" и ещё {0}", p.Changed.Count - 3) : ""), TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
                 Grid.SetColumn(what, 1);
                 line.Children.Add(what);
                 if (view.CanReview)
                 {
-                    Button look = PlainButton("Проверить", false, () => { SwitchVersion(p.Oid); pickFirst = true; _ = ReloadSafe(); });
+                    Button look = PlainButton(Loc.T("Проверить"), false, () => { SwitchVersion(p.Oid); pickFirst = true; _ = ReloadSafe(); });
                     Grid.SetColumn(look, 2);
                     line.Children.Add(look);
                 }
                 proposals.Children.Add(line);
             }
             if (open.Count > 3 && !allProposals)
-                proposals.Children.Add(PlainButton($"Ещё предложения ({open.Count - 3})", false, () => { allProposals = true; DrawProposals(); }));
+                proposals.Children.Add(PlainButton(Loc.F("Ещё предложения ({0})", open.Count - 3), false, () => { allProposals = true; DrawProposals(); }));
         }
 
         // Two edits of one file: a line each above the list; the choice itself is on the right.
@@ -467,20 +467,20 @@ public sealed partial class WorkspacesSectionControl
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                Border chip = Chip("Расхождение", "Caution");
+                Border chip = Chip(Loc.T("Расхождение"), "Caution");
                 chip.VerticalAlignment = VerticalAlignment.Center;
                 line.Children.Add(chip);
                 TextBlock name = new() { Text = c.Path, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
                 ToolTipService.SetToolTip(name, c.Path);
                 Grid.SetColumn(name, 1);
                 line.Children.Add(name);
-                Button choose = PlainButton("Выбрать…", false, () =>
+                Button choose = PlainButton(Loc.T("Выбрать…"), false, () =>
                 {
                     selectedConflict = c.Path; selectedPath = null; chosenVariant = null; askingUnlock = null;
                     tree.SelectedItem = null;
                     DrawDetails(); ShowDetails();
                 });
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(choose, $"Выбрать итоговую правку {c.Path}");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(choose, Loc.F("Выбрать итоговую правку {0}", c.Path));
                 Grid.SetColumn(choose, 2);
                 line.Children.Add(choose);
                 conflictsPanel.Children.Add(line);
@@ -493,7 +493,7 @@ public sealed partial class WorkspacesSectionControl
             if (view is null) return;
             int changedCount = view.Files.Count(IsMine);
             List<string>? proposalChanged = inspected is not null ? view.Proposals.FirstOrDefault(p => p.Oid == inspected)?.Changed : null;
-            onlyChangedBox.Content = proposalChanged is not null ? $"Все файлы версии ({view.Files.Count})" : $"Только мои изменения ({changedCount})";
+            onlyChangedBox.Content = proposalChanged is not null ? Loc.F("Все файлы версии ({0})", view.Files.Count) : Loc.F("Только мои изменения ({0})", changedCount);
             onlyChangedBox.IsChecked = proposalChanged is not null ? allProposalFiles : onlyChanged;
             onlyChangedBox.Visibility = proposalChanged is not null || changedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
             if (changedCount == 0) onlyChanged = false;
@@ -522,7 +522,7 @@ public sealed partial class WorkspacesSectionControl
                             else
                             {
                                 e.Cancel = true;
-                                Say($"Содержимого {file.Path} здесь ещё нет — забираю у участников. Перетащите ещё раз через минуту.", StatusKind.Warning);
+                                Say(Loc.F("Содержимого {0} здесь ещё нет — забираю у участников. Перетащите ещё раз через минуту.", file.Path), StatusKind.Warning);
                             }
                         }
                         catch (Exception ex) { e.Cancel = true; Say(ex.Message, StatusKind.Failed); }
@@ -536,7 +536,7 @@ public sealed partial class WorkspacesSectionControl
             // The chosen file is gone (removed by the new version, filtered out): say so on the right.
             if (selectedPath is not null && tree.SelectedItem is null && !view.Files.Any(f => f.Path == selectedPath))
             {
-                Say($"{selectedPath} больше нет в этой версии.", StatusKind.Warning);
+                Say(Loc.F("{0} больше нет в этой версии.", selectedPath), StatusKind.Warning);
                 selectedPath = null;
             }
         }
@@ -559,7 +559,7 @@ public sealed partial class WorkspacesSectionControl
             details.Children.Clear();
             previewTicket++;
             if (view is null) return;
-            if (narrow) details.Children.Add(IconButton("", "К списку", () => { narrowShowsDetails = false; Arrange(); }));
+            if (narrow) details.Children.Add(IconButton("", Loc.T("К списку"), () => { narrowShowsDetails = false; Arrange(); }));
             if (selectedConflict is not null && view.Conflicts?.FirstOrDefault(c => c.Path == selectedConflict) is { } conflict)
             {
                 DrawConflict(conflict);
@@ -568,15 +568,15 @@ public sealed partial class WorkspacesSectionControl
             if (view.Files.FirstOrDefault(f => f.Path == selectedPath) is not { } file)
             {
                 if (view.Files.Count == 0)
-                    details.Children.Add(Body(inspected is not null ? "В этой версии нет файлов."
+                    details.Children.Add(Body(inspected is not null ? Loc.T("В этой версии нет файлов.")
                         : screen?.Repos.FirstOrDefault(r => r.Repo == repo) is { ChangedCount: > 0 }
-                            ? "В общей версии пока нет файлов. Сохраните версию выше — файлы из вашей папки станут ею."
-                            : "В проекте пока нет файлов: положите их в папку проекта и сохраните версию."));
+                            ? Loc.T("В общей версии пока нет файлов. Сохраните версию выше — файлы из вашей папки станут ею.")
+                            : Loc.T("В проекте пока нет файлов: положите их в папку проекта и сохраните версию.")));
                 if (!string.IsNullOrEmpty(view.DownloadStatus))
                 {
-                    details.Children.Add(Body(view.DownloadStatus));
-                    if (view.DownloadStatus.StartsWith("Ожидает", StringComparison.Ordinal))
-                        details.Children.Add(PlainButton("Отменить загрузку", false, () => _ = Act(new("cancel_download", id, repo))));
+                    details.Children.Add(Body(Loc.Core(view.DownloadStatus)));
+                    if (Loc.CoreTemplate(view.DownloadStatus).StartsWith("Ожидает загрузки", StringComparison.Ordinal))
+                        details.Children.Add(PlainButton(Loc.T("Отменить загрузку"), false, () => _ = Act(new("cancel_download", id, repo))));
                 }
                 if (inspected is null && view.WorkPath is not null && view.Folders is { Count: > 0 } folders)
                     DrawLeftOut(folders);
@@ -585,11 +585,11 @@ public sealed partial class WorkspacesSectionControl
             details.Children.Add(new TextBlock { Text = file.Path, Style = (Style)Application.Current.Resources["CardTitleTextStyle"], TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
             bool looking = inspected is not null && view.Proposals.Any(p => p.Oid == inspected);
             List<string> facts = [Megabytes(file.Bytes)];
-            if (file.LeftOut) facts.Add("не забирается на это устройство");
-            else if (!file.AvailableHere) facts.Add("содержимое у участников");
-            if (!file.InVersion) facts.Add("только у вас: в общей версии его нет");
-            else if (file.State == "changed" && inspected is null) facts.Add("есть изменения — уйдут с «Сохранить версию»");
-            else if (file.State == "saved" && inspected is null) facts.Add(OwnRejected() ? "ваша версия не принята" : "ваша версия ждёт принятия");
+            if (file.LeftOut) facts.Add(Loc.T("не забирается на это устройство"));
+            else if (!file.AvailableHere) facts.Add(Loc.T("содержимое у участников"));
+            if (!file.InVersion) facts.Add(Loc.T("только у вас: в общей версии его нет"));
+            else if (file.State == "changed" && inspected is null) facts.Add(Loc.T("есть изменения — уйдут с «Сохранить версию»"));
+            else if (file.State == "saved" && inspected is null) facts.Add(OwnRejected() ? Loc.T("ваша версия не принята") : Loc.T("ваша версия ждёт принятия"));
             details.Children.Add(Caption(string.Join(" · ", facts)));
             // The work on the file first («Беру в работу» — the main button until it is taken), then
             // opening it (the main one once it is mine), the picture, its versions.
@@ -601,9 +601,9 @@ public sealed partial class WorkspacesSectionControl
             StackPanel actions = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
             if (file.InVersion)
             {
-                actions.Children.Add(PlainButton(inspected is null ? "Открыть" : looking ? "Открыть из предложения" : "Открыть эту версию", file.Lock is { Mine: true }, () => _ = OpenFile(file.Path, inspected, inspected is null ? "" : "предложенную версию ")));
-                if (inspected is not null) actions.Children.Add(PlainButton("Открыть общую", false, () => _ = OpenFile(file.Path, null, "")));
-                actions.Children.Add(PlainButton(file.AvailableHere || inspected is not null ? "Сохранить копию…" : "Скачать…", false, () => _ = Download(file)));
+                actions.Children.Add(PlainButton(inspected is null ? Loc.T("Открыть") : looking ? Loc.T("Открыть из предложения") : Loc.T("Открыть эту версию"), file.Lock is { Mine: true }, () => _ = OpenFile(file.Path, inspected, inspected is null ? "" : Loc.T("предложенную версию "))));
+                if (inspected is not null) actions.Children.Add(PlainButton(Loc.T("Открыть общую"), false, () => _ = OpenFile(file.Path, null, "")));
+                actions.Children.Add(PlainButton(file.AvailableHere || inspected is not null ? Loc.T("Сохранить копию…") : Loc.T("Скачать…"), false, () => _ = Download(file)));
             }
             StackPanel buttonsRow = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
             buttonsRow.Children.Add(workButtons);
@@ -632,7 +632,7 @@ public sealed partial class WorkspacesSectionControl
             if (ticket != previewTicket || !Live()) return;
             if (history.Count > 0)
             {
-                versions.Children.Add(SectionLabel("Версии файла"));
+                versions.Children.Add(SectionLabel(Loc.T("Версии файла")));
                 int shown = allVersions ? history.Count : Math.Min(5, history.Count);
                 for (int i = 0; i < shown; i++)
                 {
@@ -641,9 +641,9 @@ public sealed partial class WorkspacesSectionControl
                     line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     StackPanel text = new() { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-                    text.Children.Add(new TextBlock { Text = $"в.{entry.Number} · «{entry.Subject}»" + (i == 0 && inspected is null ? " — сейчас" : ""), TextTrimming = TextTrimming.CharacterEllipsis });
+                    text.Children.Add(new TextBlock { Text = Loc.F("в.{0} · «{1}»", entry.Number, entry.Subject) + (i == 0 && inspected is null ? Loc.T(" — сейчас") : ""), TextTrimming = TextTrimming.CharacterEllipsis });
                     text.Children.Add(Caption($"{entry.Author} · {MainWindowPresentation.FormatMessageTime(entry.AtUnixMs)} · "
-                        + (entry.Bytes is { } bytes ? Megabytes(bytes) : "файл удалён в этой версии") + (entry.Revision is { } label ? $" · ревизия {label}" + (entry.RevisionPending ? " (на нормоконтроле)" : "") : "")));
+                        + (entry.Bytes is { } bytes ? Megabytes(bytes) : Loc.T("файл удалён в этой версии")) + (entry.Revision is { } label ? Loc.F(" · ревизия {0}", label) + (entry.RevisionPending ? Loc.T(" (на нормоконтроле)") : "") : "")));
                     line.Children.Add(text);
                     // The newest is the file itself («Открыть» above). An older one: beside it in the
                     // picture when Omni can draw the file, else a read-only copy in its program.
@@ -652,22 +652,22 @@ public sealed partial class WorkspacesSectionControl
                         bool drawn = inspected is null && Previewable(file.Path);
                         int number = entry.Number;
                         Button opener = drawn
-                            ? PlainButton(compareWith == number ? "Сравнивается" : "Сравнить", false, () => { compareWith = number; DrawDetails(); })
-                            : PlainButton("Открыть", false, () => _ = OpenFile(file.Path, entry.Oid, $"в.{number} "));
+                            ? PlainButton(compareWith == number ? Loc.T("Сравнивается") : Loc.T("Сравнить"), false, () => { compareWith = number; DrawDetails(); })
+                            : PlainButton(Loc.T("Открыть"), false, () => _ = OpenFile(file.Path, entry.Oid, Loc.F("в.{0} ", number)));
                         opener.IsEnabled = !(drawn && compareWith == number);
-                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(opener, drawn ? $"Сравнить в.{number} файла {file.Path}" : $"Открыть в.{number} файла {file.Path}");
-                        if (!drawn) ToolTipService.SetToolTip(opener, "Копия только для чтения");
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(opener, drawn ? Loc.F("Сравнить в.{0} файла {1}", number, file.Path) : Loc.F("Открыть в.{0} файла {1}", number, file.Path));
+                        if (!drawn) ToolTipService.SetToolTip(opener, Loc.T("Копия только для чтения"));
                         Grid.SetColumn(opener, 1);
                         line.Children.Add(opener);
                     }
                     versions.Children.Add(line);
                 }
                 if (history.Count > shown)
-                    versions.Children.Add(PlainButton($"Все версии ({history.Count})", false, () => { allVersions = true; DrawDetails(); }));
+                    versions.Children.Add(PlainButton(Loc.F("Все версии ({0})", history.Count), false, () => { allVersions = true; DrawDetails(); }));
             }
             if (file.Path.EndsWith(".stl", StringComparison.OrdinalIgnoreCase))
             {
-                preview.Children.Add(SectionLabel("3D-просмотр"));
+                preview.Children.Add(SectionLabel(Loc.T("3D-просмотр")));
                 Border model = new();
                 preview.Children.Add(model);
                 await ShowModel(model, () => ticket == previewTicket, file.Path, inspected);
@@ -684,11 +684,11 @@ public sealed partial class WorkspacesSectionControl
             if (older is not null)
             {
                 StackPanel comparing = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
-                comparing.Children.Add(PlainButton("Завершить сравнение", false, () => { compareWith = 0; DrawDetails(); }));
-                comparing.Children.Add(PlainButton($"Открыть в.{older.Number}", false, () => _ = OpenFile(file.Path, older.Oid, $"в.{older.Number} ")));
+                comparing.Children.Add(PlainButton(Loc.T("Завершить сравнение"), false, () => { compareWith = 0; DrawDetails(); }));
+                comparing.Children.Add(PlainButton(Loc.F("Открыть в.{0}", older.Number), false, () => _ = OpenFile(file.Path, older.Oid, Loc.F("в.{0} ", older.Number))));
                 preview.Children.Add(comparing);
             }
-            string nowLabel = inspected is not null ? $"Предложение · {view?.Proposals.FirstOrDefault(p => p.Oid == inspected)?.Name}" : history.Count > 0 ? $"Общая · в.{history[0].Number}" : "Общая версия";
+            string nowLabel = inspected is not null ? Loc.F("Предложение · {0}", view?.Proposals.FirstOrDefault(p => p.Oid == inspected)?.Name) : history.Count > 0 ? Loc.F("Общая · в.{0}", history[0].Number) : Loc.T("Общая версия");
             // A proposal's file beside the shared one it changes; a new file has no shared side.
             if (inspected is not null && view?.Proposals.FirstOrDefault(p => p.Oid == inspected)?.Changed.Contains(file.Path) == true)
             {
@@ -699,8 +699,8 @@ public sealed partial class WorkspacesSectionControl
                 Grid.SetColumn(proposed, 1);
                 sides.Children.Add(shared); sides.Children.Add(proposed);
                 preview.Children.Add(sides);
-                if (history.Count > 0) _ = ShowPane(shared, () => ticket == previewTicket, file.Path, null, $"Общая · в.{history[0].Number}", 300);
-                else shared.Child = Caption("В общей версии этого файла нет — он новый.");
+                if (history.Count > 0) _ = ShowPane(shared, () => ticket == previewTicket, file.Path, null, Loc.F("Общая · в.{0}", history[0].Number), 300);
+                else shared.Child = Caption(Loc.T("В общей версии этого файла нет — он новый."));
                 await ShowPane(proposed, () => ticket == previewTicket, file.Path, inspected, nowLabel, 300);
                 return;
             }
@@ -718,7 +718,7 @@ public sealed partial class WorkspacesSectionControl
             Grid.SetColumn(now, 1);
             pair.Children.Add(was); pair.Children.Add(now);
             preview.Children.Add(pair);
-            _ = ShowPane(was, () => ticket == previewTicket, file.Path, older.Oid, $"в.{older.Number} · {older.Author} · {MainWindowPresentation.FormatMessageTime(older.AtUnixMs)}", 300);
+            _ = ShowPane(was, () => ticket == previewTicket, file.Path, older.Oid, Loc.F("в.{0} · {1} · {2}", older.Number, older.Author, MainWindowPresentation.FormatMessageTime(older.AtUnixMs)), 300);
             await ShowPane(now, () => ticket == previewTicket, file.Path, inspected, nowLabel, 300);
         }
 
@@ -728,7 +728,7 @@ public sealed partial class WorkspacesSectionControl
         {
             float yaw = 35, pitch = 25;
             Image picture = new() { Stretch = Microsoft.UI.Xaml.Media.Stretch.None, HorizontalAlignment = HorizontalAlignment.Left };
-            TextBlock note = Caption("Загружаю модель…");
+            TextBlock note = Caption(Loc.T("Загружаю модель…"));
             StackPanel pane = new() { Spacing = 8 };
             Border frame = new()
             {
@@ -761,19 +761,19 @@ public sealed partial class WorkspacesSectionControl
                             Microsoft.UI.Xaml.Media.Imaging.BitmapImage bitmap = new();
                             await bitmap.SetSourceAsync(stream);
                             picture.Source = bitmap;
-                            note.Text = $"Граней: {shown.Triangles:N0}. Поверните кнопками или протащите по модели.";
+                            note.Text = Loc.F("Граней: {0:N0}. Поверните кнопками или протащите по модели.", shown.Triangles);
                             if (!again) return;
                             again = false;
                             attempt = -1;
                             continue;
                         }
                         if (shown?.Pending != true) break;
-                        note.Text = "Забираю модель у участников…";
+                        note.Text = Loc.T("Забираю модель у участников…");
                         await Task.Delay(2000);
                     }
-                    if (wanted() && Live()) note.Text = "Модель не пришла: участники с ней не в сети.";
+                    if (wanted() && Live()) note.Text = Loc.T("Модель не пришла: участники с ней не в сети.");
                 }
-                catch (Exception ex) { if (wanted()) note.Text = $"Не удалось показать модель: {WorkspaceErrorText.ForCoreMessage(ex.Message)}"; }
+                catch (Exception ex) { if (wanted()) note.Text = Loc.F("Не удалось показать модель: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)); }
                 finally { drawing = false; }
             }
             void Turn(float dy, float dp, bool absolute = false)
@@ -783,9 +783,9 @@ public sealed partial class WorkspacesSectionControl
             }
             turns.Children.Add(PlainButton("⟲ 45°", false, () => Turn(-45, 0)));
             turns.Children.Add(PlainButton("⟳ 45°", false, () => Turn(45, 0)));
-            turns.Children.Add(PlainButton("Изометрия", false, () => Turn(35, 25, true)));
-            turns.Children.Add(PlainButton("Спереди", false, () => Turn(0, 0, true)));
-            turns.Children.Add(PlainButton("Сверху", false, () => Turn(0, 89, true)));
+            turns.Children.Add(PlainButton(Loc.T("Изометрия"), false, () => Turn(35, 25, true)));
+            turns.Children.Add(PlainButton(Loc.T("Спереди"), false, () => Turn(0, 0, true)));
+            turns.Children.Add(PlainButton(Loc.T("Сверху"), false, () => Turn(0, 89, true)));
             global::Windows.Foundation.Point? from = null;
             frame.PointerPressed += (_, e) => { from = e.GetCurrentPoint(frame).Position; frame.CapturePointer(e.Pointer); };
             frame.PointerReleased += (_, e) =>
@@ -812,7 +812,7 @@ public sealed partial class WorkspacesSectionControl
                 if (thumbnail is null || thumbnail.Type != global::Windows.Storage.FileProperties.ThumbnailType.Image || !wanted() || !Live()) return;
                 Microsoft.UI.Xaml.Media.Imaging.BitmapImage bitmap = new();
                 await bitmap.SetSourceAsync(thumbnail);
-                into.Children.Add(SectionLabel("Эскиз"));
+                into.Children.Add(SectionLabel(Loc.T("Эскиз")));
                 into.Children.Add(new Border
                 {
                     BorderThickness = new Thickness(1),
@@ -820,7 +820,7 @@ public sealed partial class WorkspacesSectionControl
                     HorizontalAlignment = HorizontalAlignment.Left,
                     Child = new Image { Source = bitmap, Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform, MaxHeight = 320 },
                 });
-                into.Children.Add(Caption("Эскиз, который Windows получает от программы этого файла."));
+                into.Children.Add(Caption(Loc.T("Эскиз, который Windows получает от программы этого файла.")));
             }
             catch (Exception) { /* No thumbnail handler or the file is busy: the page simply has no picture. */ }
         }
@@ -830,7 +830,7 @@ public sealed partial class WorkspacesSectionControl
         // whether this picture is still the one asked for (another file, variant or page drops it).
         async Task ShowPane(Border cell, Func<bool> wanted, string path, string? oid, string label, double height)
         {
-            cell.Child = Caption($"{label}: загружаю…");
+            cell.Child = Caption(Loc.F("{0}: загружаю…", label));
             try
             {
                 bool waited = false;
@@ -855,8 +855,8 @@ public sealed partial class WorkspacesSectionControl
                 if (wanted() && Live())
                 {
                     StackPanel failed = new() { Spacing = 8 };
-                    failed.Children.Add(Body(waited ? $"{label}: содержимое не пришло за минуту." : $"{label}: содержимое не удалось получить."));
-                    failed.Children.Add(PlainButton("Повторить", false, () => _ = ShowPane(cell, wanted, path, oid, label, height)));
+                    failed.Children.Add(Body(waited ? Loc.F("{0}: содержимое не пришло за минуту.", label) : Loc.F("{0}: содержимое не удалось получить.", label)));
+                    failed.Children.Add(PlainButton(Loc.T("Повторить"), false, () => _ = ShowPane(cell, wanted, path, oid, label, height)));
                     cell.Child = failed;
                 }
             }
@@ -873,33 +873,33 @@ public sealed partial class WorkspacesSectionControl
             if (view is null || inspected is not null || !file.InVersion) return;
             if (file.Lock is { Mine: true } mine)
             {
-                work.Children.Add(StateLine("В работе у вас", "Accent", $"до {MainWindowPresentation.FormatMessageTime(mine.UntilUnixMs)}"));
-                buttons.Children.Add(PlainButton("Продлить на сутки", false, () => _ = Act(new("take", id, repo, Paths: [file.Path]))));
-                buttons.Children.Add(PlainButton("Отдать", false, () => _ = Act(new("give", id, repo, Paths: [file.Path]))));
+                work.Children.Add(StateLine(Loc.T("В работе у вас"), "Accent", Loc.F("до {0}", MainWindowPresentation.FormatMessageTime(mine.UntilUnixMs))));
+                buttons.Children.Add(PlainButton(Loc.T("Продлить на сутки"), false, () => _ = Act(new("take", id, repo, Paths: [file.Path]))));
+                buttons.Children.Add(PlainButton(Loc.T("Отдать"), false, () => _ = Act(new("give", id, repo, Paths: [file.Path]))));
             }
             else if (file.Lock is { } theirs)
             {
-                work.Children.Add(StateLine($"В работе: {theirs.Name}", "Caution", $"В работе у {theirs.Name} до {MainWindowPresentation.FormatMessageTime(theirs.UntilUnixMs)} — у вас только для чтения."
-                    + (file.TakenAfter ? $" Вы тоже брали его, но {theirs.Name} — раньше." : "")));
+                work.Children.Add(StateLine(Loc.F("В работе: {0}", theirs.Name), "Caution", Loc.F("В работе у {0} до {1} — у вас только для чтения.", theirs.Name, MainWindowPresentation.FormatMessageTime(theirs.UntilUnixMs))
+                    + (file.TakenAfter ? Loc.F(" Вы тоже брали его, но {0} — раньше.", theirs.Name) : "")));
                 if (file.State == "changed")
                 {
-                    work.Children.Add(Body($"Ваша правка с ним разойдётся. Отложите её рядом — «{file.Path}» вернётся к версии папки, а ваша копия сохранится с вашим именем при следующем «Сохранить версию»."));
-                    buttons.Children.Add(PlainButton("Отложить мою правку рядом", true, async () =>
+                    work.Children.Add(Body(Loc.F("Ваша правка с ним разойдётся. Отложите её рядом — «{0}» вернётся к версии папки, а ваша копия сохранится с вашим именем при следующем «Сохранить версию».", file.Path)));
+                    buttons.Children.Add(PlainButton(Loc.T("Отложить мою правку рядом"), true, async () =>
                     {
                         if (await Act(new("aside", id, repo, Path: file.Path)))
-                            Say($"Правка отложена рядом. «{file.Path}» вернётся к версии папки в течение нескольких секунд.");
+                            Say(Loc.F("Правка отложена рядом. «{0}» вернётся к версии папки в течение нескольких секунд.", file.Path));
                     }));
                 }
                 if (view.IAmAdmin)
                 {
                     if (askingUnlock == file.Path) { AskUnlock(work, buttons, file, theirs); return; }
-                    buttons.Children.Add(PlainButton("Снять замок…", false, () => { askingUnlock = file.Path; AskUnlock(work, buttons, file, theirs); }));
+                    buttons.Children.Add(PlainButton(Loc.T("Снять замок…"), false, () => { askingUnlock = file.Path; AskUnlock(work, buttons, file, theirs); }));
                 }
             }
             else if (view.WorkPath is not null)
             {
-                if (view.Policy.EditOnlyTaken) work.Children.Add(Caption("Править — только взяв в работу."));
-                buttons.Children.Add(PlainButton("Беру в работу", true, () => _ = Act(new("take", id, repo, Paths: [file.Path]))));
+                if (view.Policy.EditOnlyTaken) work.Children.Add(Caption(Loc.T("Править — только взяв в работу.")));
+                buttons.Children.Add(PlainButton(Loc.T("Беру в работу"), true, () => _ = Act(new("take", id, repo, Paths: [file.Path]))));
             }
         }
         // Asked in place: the page holds the question, no dialog over it.
@@ -907,15 +907,15 @@ public sealed partial class WorkspacesSectionControl
         {
             work.Children.Clear();
             buttons.Children.Clear();
-            work.Children.Add(Body($"Снять замок {theirs.Name} с «{file.Path}»? Если {theirs.Name} не сохранил изменения, они останутся у него в папке. Файл станет свободен для всех."));
+            work.Children.Add(Body(Loc.F("Снять замок {0} с «{1}»? Если {2} не сохранил изменения, они останутся у него в папке. Файл станет свободен для всех.", theirs.Name, file.Path, theirs.Name)));
             StackPanel answer = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
-            answer.Children.Add(PlainButton("Снять замок", true, async () =>
+            answer.Children.Add(PlainButton(Loc.T("Снять замок"), true, async () =>
             {
                 askingUnlock = null;
                 if (await Act(new("unlock", id, repo, Path: file.Path, AccountId: theirs.AccountId)))
-                    Say($"Замок {theirs.Name} снят: «{file.Path}» свободен.");
+                    Say(Loc.F("Замок {0} снят: «{1}» свободен.", theirs.Name, file.Path));
             }));
-            answer.Children.Add(PlainButton("Отмена", false, () => { askingUnlock = null; DrawWork(work, buttons, file); }));
+            answer.Children.Add(PlainButton(Loc.T("Отмена"), false, () => { askingUnlock = null; DrawWork(work, buttons, file); }));
             work.Children.Add(answer);
         }
 
@@ -924,12 +924,12 @@ public sealed partial class WorkspacesSectionControl
         void DrawConflict(WorkspaceConflict conflict)
         {
             details.Children.Add(new TextBlock { Text = conflict.Path, Style = (Style)Application.Current.Resources["CardTitleTextStyle"], TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
-            details.Children.Add(StateLine("Расхождение", "Caution", $"Вариантов: {conflict.Copies.Count + 1}. Выбранный останется под именем файла, остальные уйдут у всех; вернуть прежнее можно из «Истории»."));
-            List<(string Path, string Label)> options = [(conflict.Path, "Файл как сейчас")];
-            options.AddRange(conflict.Copies.Select(c => (c.Path, $"Правка {c.Label}")));
+            details.Children.Add(StateLine(Loc.T("Расхождение"), "Caution", Loc.F("Вариантов: {0}. Выбранный останется под именем файла, остальные уйдут у всех; вернуть прежнее можно из «Истории».", conflict.Copies.Count + 1)));
+            List<(string Path, string Label)> options = [(conflict.Path, Loc.T("Файл как сейчас"))];
+            options.AddRange(conflict.Copies.Select(c => (c.Path, Loc.F("Правка {0}", c.Label))));
             // Nothing is chosen before the variants are looked at: «Сделать итоговой» waits for a pick.
             string? chosen = options.Any(o => o.Path == chosenVariant) ? chosenVariant : null;
-            Button make = PlainButton("Сделать итоговой", true, null);
+            Button make = PlainButton(Loc.T("Сделать итоговой"), true, null);
             make.IsEnabled = chosen is not null;
             Border picture = new();
             int ticket = previewTicket;
@@ -954,8 +954,8 @@ public sealed partial class WorkspacesSectionControl
                     if (Previewable(conflict.Path)) Picture(path, label);
                 };
                 line.Children.Add(pick);
-                Button open = PlainButton("Открыть", false, () => _ = OpenFile(path, null, ""));
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(open, $"Открыть: {label}");
+                Button open = PlainButton(Loc.T("Открыть"), false, () => _ = OpenFile(path, null, ""));
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(open, Loc.F("Открыть: {0}", label));
                 Grid.SetColumn(open, 1);
                 line.Children.Add(open);
                 list.Children.Add(line);
@@ -964,7 +964,7 @@ public sealed partial class WorkspacesSectionControl
             make.Click += (_, _) =>
             {
                 if (chosen is not { } keep) return;
-                _ = Choose(conflict.Path, keep, keep == conflict.Path ? "Итоговая — файл как есть." : $"Итоговая — {options.First(o => o.Path == keep).Label.ToLowerInvariant()}.");
+                _ = Choose(conflict.Path, keep, keep == conflict.Path ? Loc.T("Итоговая — файл как есть.") : Loc.F("Итоговая — {0}.", options.First(o => o.Path == keep).Label.ToLowerInvariant()));
             };
             details.Children.Add(make);
             if (Previewable(conflict.Path))
@@ -982,8 +982,8 @@ public sealed partial class WorkspacesSectionControl
             chosenVariant = null;
             if (!waiting) selectedConflict = null;
             Say(waiting
-                ? done + " Это новая версия: она ждёт принятия админом или хранителем, до тех пор копии остаются."
-                : done + " Версия принята — папки участников обновятся в течение нескольких секунд.",
+                ? done + Loc.T(" Это новая версия: она ждёт принятия админом или хранителем, до тех пор копии остаются.")
+                : done + Loc.T(" Версия принята — папки участников обновятся в течение нескольких секунд."),
                 waiting ? StatusKind.Warning : StatusKind.Done);
             DrawDetails();
         }
@@ -992,8 +992,8 @@ public sealed partial class WorkspacesSectionControl
         // working folder here (and leaves the disk unless something in it is changed).
         void DrawLeftOut(List<WorkspaceFolder> folders)
         {
-            details.Children.Add(SectionLabel("На этом устройстве"));
-            details.Children.Add(Caption("Снятая папка не забирается в рабочую папку и уходит с диска, если в ней нет несохранённых правок. У проекта и у других участников она остаётся."));
+            details.Children.Add(SectionLabel(Loc.T("На этом устройстве")));
+            details.Children.Add(Caption(Loc.T("Снятая папка не забирается в рабочую папку и уходит с диска, если в ней нет несохранённых правок. У проекта и у других участников она остаётся.")));
             List<(CheckBox Box, string Path)> boxes = [];
             StackPanel list = new() { Spacing = 0 };
             foreach (WorkspaceFolder folder in folders)
@@ -1003,11 +1003,11 @@ public sealed partial class WorkspacesSectionControl
                 list.Children.Add(box);
             }
             details.Children.Add(list);
-            details.Children.Add(PlainButton("Применить", false, async () =>
+            details.Children.Add(PlainButton(Loc.T("Применить"), false, async () =>
             {
                 List<string> leftOut = boxes.Where(b => b.Box.IsChecked != true).Select(b => b.Path).ToList();
                 if (await Act(new("leave_out", id, repo, Folders: leftOut)))
-                    Say(leftOut.Count == 0 ? "Все папки проекта забираются сюда." : $"Не забирается сюда: {string.Join(", ", leftOut)}. Папка обновится в течение нескольких секунд.");
+                    Say(leftOut.Count == 0 ? Loc.T("Все папки проекта забираются сюда.") : Loc.F("Не забирается сюда: {0}. Папка обновится в течение нескольких секунд.", string.Join(", ", leftOut)));
             }));
         }
 
@@ -1026,15 +1026,15 @@ public sealed partial class WorkspacesSectionControl
                     if (ready?.File is { } file)
                     {
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = file, UseShellExecute = true });
-                        Say(oid is null ? $"Открыт {path}." : $"Открыта {which}{path} — копия только для чтения.");
+                        Say(oid is null ? Loc.F("Открыт {0}.", path) : Loc.F("Открыта {0}{1} — копия только для чтения.", which, path));
                         return;
                     }
                     if (ready?.Pending != true) break;
-                    Say($"Забираю {which}{path} у участников…", StatusKind.Working);
+                    Say(Loc.F("Забираю {0}{1} у участников…", which, path), StatusKind.Working);
                     waited = true;
                     await Task.Delay(2000);
                 }
-                Say(waited ? $"Содержимое {which}{path} не пришло за минуту. Попробуйте ещё раз позже." : $"Содержимое {which}{path} не удалось получить.", StatusKind.Warning);
+                Say(waited ? Loc.F("Содержимое {0}{1} не пришло за минуту. Попробуйте ещё раз позже.", which, path) : Loc.F("Содержимое {0}{1} не удалось получить.", which, path), StatusKind.Warning);
             }
             catch (Exception ex) { Say(ex.Message, StatusKind.Failed); }
         }
@@ -1045,7 +1045,7 @@ public sealed partial class WorkspacesSectionControl
             string? target = PickSaveFile(Path.GetFileName(file.Path));
             if (target is null) return;
             if (await Act(new("download", id, repo, Path: file.Path, Target: target, Oid: inspected)))
-                Say("Загрузка запрошена. Она продолжится, когда источник будет в сети; «Обновить» покажет результат.", StatusKind.Working);
+                Say(Loc.T("Загрузка запрошена. Она продолжится, когда источник будет в сети; «Обновить» покажет результат."), StatusKind.Working);
         }
 
         chooseTab = chosen =>
@@ -1069,7 +1069,7 @@ public sealed partial class WorkspacesSectionControl
         }
         catch (Exception ex)
         {
-            Say($"Не удалось открыть файлы проекта: {ex.Message}", StatusKind.Failed);
+            Say(Loc.F("Не удалось открыть файлы проекта: {0}", ex.Message), StatusKind.Failed);
         }
     }
 
@@ -1088,15 +1088,15 @@ public sealed partial class WorkspacesSectionControl
         List<string> facts = [];
         if (folder.Length > 0) facts.Add(folder);
         facts.Add(Megabytes(file.Bytes));
-        if (file.LeftOut) facts.Add("не забирается сюда");
-        else if (!file.AvailableHere) facts.Add("у участников");
+        if (file.LeftOut) facts.Add(Loc.T("не забирается сюда"));
+        else if (!file.AvailableHere) facts.Add(Loc.T("у участников"));
         text.Children.Add(Caption(string.Join(" · ", facts)));
         row.Children.Add(text);
         StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         if (file.Lock is { } held)
-            chips.Children.Add(Chip(held.Mine ? "В работе у вас" : $"В работе: {held.Name}", held.Mine ? "Accent" : "Caution"));
-        if (changedInProposal) chips.Children.Add(Chip("Изменён", "Caution"));
-        else if (file.State switch { "changed" => Chip("Есть изменения", "Caution"), "saved" => ownRejected ? Chip("Не принята", "Critical") : Chip("Ждёт принятия", "Accent"), _ => null } is { } chip)
+            chips.Children.Add(Chip(held.Mine ? Loc.T("В работе у вас") : Loc.F("В работе: {0}", held.Name), held.Mine ? "Accent" : "Caution"));
+        if (changedInProposal) chips.Children.Add(Chip(Loc.T("Изменён"), "Caution"));
+        else if (file.State switch { "changed" => Chip(Loc.T("Есть изменения"), "Caution"), "saved" => ownRejected ? Chip(Loc.T("Не принята"), "Critical") : Chip(Loc.T("Ждёт принятия"), "Accent"), _ => null } is { } chip)
             chips.Children.Add(chip);
         Grid.SetColumn(chips, 1);
         row.Children.Add(chips);
@@ -1107,10 +1107,10 @@ public sealed partial class WorkspacesSectionControl
     private static string FileRowName(WorkspaceFile file)
     {
         List<string> parts = [file.Path];
-        if (file.Lock is { } held) parts.Add(held.Mine ? "в работе у вас" : $"в работе у {held.Name}");
-        if (file.State == "changed") parts.Add("есть изменения");
-        else if (file.State == "saved") parts.Add("ждёт принятия");
-        parts.Add(file.LeftOut ? "не забирается сюда" : file.AvailableHere ? "на этом устройстве" : "у участников");
+        if (file.Lock is { } held) parts.Add(held.Mine ? Loc.T("в работе у вас") : Loc.F("в работе у {0}", held.Name));
+        if (file.State == "changed") parts.Add(Loc.T("есть изменения"));
+        else if (file.State == "saved") parts.Add(Loc.T("ждёт принятия"));
+        parts.Add(file.LeftOut ? Loc.T("не забирается сюда") : file.AvailableHere ? Loc.T("на этом устройстве") : Loc.T("у участников"));
         return string.Join(", ", parts);
     }
 }

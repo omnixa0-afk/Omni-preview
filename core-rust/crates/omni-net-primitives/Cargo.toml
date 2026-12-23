@@ -13,6 +13,10 @@ publish = false
 # Чего здесь НЕТ: app-specific handshake (instance_id hello живёт в
 # omni-transport, NodeAddress challenge живёт в omni-network).
 
+[features]
+# Test-stand helpers for other crates' tests (the impaired UDP forwarder). Never part of the product build.
+test-hooks = []
+
 [dependencies]
 quinn = { version = "0.11.9", default-features = true }
 # Direct, because the congestion-controller trait's `on_ack` names `RttEstimator` and quinn's

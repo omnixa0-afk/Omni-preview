@@ -1,3 +1,8 @@
+/// Profile value: a 1:1 chat's clear the other side is still to be asked for.
+const CHAT_CLEAR_ASK_PREFIX: &str = "chat_clear_ask:";
+/// Profile meta: up to when a chat was cleared here ([`Storage::chat_cleared_up_to`]).
+const CHAT_CLEARED_PREFIX: &str = "chat_cleared:";
+
 // Deleted and pinned messages. A deletion leaves a tombstone: history sync, a newcomer's history and a
 // late copy must not bring the line back. Pins are one row per message, the latest by its author's
 // clock standing, so a late event cannot undo a newer one.
@@ -20,24 +25,7 @@ impl Storage {
     /// The line and all that hangs on it, here. Its dedup row stays: a resent copy stays unwanted.
     pub fn delete_message_here(&self, message_id: &str) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
-        let mut file_paths: Vec<std::path::PathBuf> = Vec::new();
-        {
-            let mut statement = self
-                .connection
-                .prepare("SELECT local_blob_path, local_blob_managed, temp_download_path FROM message_attachments WHERE message_id = ?1 AND profile_id = ?2")
-                .map_err(map_sqlite_error)?;
-            let rows = statement
-                .query_map(params![message_id, profile_id.0], |row| {
-                    Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)? != 0, row.get::<_, Option<String>>(2)?))
-                })
-                .map_err(map_sqlite_error)?;
-            for row in rows {
-                let (blob, managed, temp) = row.map_err(map_sqlite_error)?;
-                // A file of the person's own folder is theirs: only our managed copies go.
-                file_paths.extend(blob.filter(|_| managed).map(std::path::PathBuf::from));
-                file_paths.extend(temp.map(std::path::PathBuf::from));
-            }
-        }
+        let file_paths = self.files_to_remove_with_rows(&profile_id, "a.message_id = ?2", &[&message_id])?;
         for sql in [
             "DELETE FROM message_attachments WHERE message_id = ?1 AND profile_id = ?2",
             "DELETE FROM outbound_queue WHERE message_id = ?1 AND profile_id = ?2",
@@ -55,7 +43,74 @@ impl Storage {
         Ok(())
     }
 
-    /// `unsent`: for everyone, and no link has taken it yet. The changed mark lets an open conversation
+    /// Clear a chat here: every line dated at or before `up_to_unix_ms`, with its files (our managed
+    /// copies only) and what hangs on it, and the calls of that time; tombstones there have nothing
+    /// left to keep: no copy brings those lines back past the time kept here for a group and an open view
+    /// ([`Self::chat_cleared_up_to`]) and, in a 1:1 chat, past the history horizon the caller raises in
+    /// the same transaction. Returns how many lines went.
+    pub fn clear_chat_history_here(&self, dialog_key: &str, up_to_unix_ms: i64) -> OmniResult<usize> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        self.with_immediate_transaction("clear_chat_history_here", |storage| {
+            let ids: Vec<String> = {
+                let mut statement = storage
+                    .connection
+                    .prepare("SELECT id FROM messages WHERE profile_id = ?1 AND dialog_key = ?2 AND created_at_unix_ms <= ?3")
+                    .map_err(map_sqlite_error)?;
+                let rows = statement
+                    .query_map(params![profile_id.0, dialog_key, up_to_unix_ms], |row| row.get::<_, String>(0))
+                    .map_err(map_sqlite_error)?;
+                rows.collect::<Result<_, _>>().map_err(map_sqlite_error)?
+            };
+            for id in &ids {
+                storage.delete_message_here(id)?;
+            }
+            for sql in [
+                "DELETE FROM call_sessions WHERE profile_id = ?1 AND dialog_key = ?2 AND started_at_unix_ms <= ?3",
+                "DELETE FROM message_deletions WHERE profile_id = ?1 AND dialog_key = ?2 AND at_unix_ms <= ?3 AND unsent = 0",
+            ] {
+                storage.connection.execute(sql, params![profile_id.0, dialog_key, up_to_unix_ms]).map_err(map_sqlite_error)?;
+            }
+            let cleared_up_to = storage.chat_cleared_up_to(dialog_key)?.max(up_to_unix_ms);
+            storage.upsert_profile_meta(&format!("{CHAT_CLEARED_PREFIX}{dialog_key}"), &cleared_up_to.to_string())?;
+            storage.bump_message_actions_mark()?;
+            Ok(ids.len())
+        })
+    }
+
+    /// Up to when the chat was cleared here (0: never). A group has no other horizon: the history a
+    /// newcomer is handed reaches every member, and brought the cleared lines back.
+    pub fn chat_cleared_up_to(&self, dialog_key: &str) -> OmniResult<i64> {
+        Ok(self
+            .get_profile_meta(&format!("{CHAT_CLEARED_PREFIX}{dialog_key}"))?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// The other side of a 1:1 chat is to be asked to clear its copy up to `up_to_unix_ms`: kept until
+    /// it says it did ([`Self::unsent_chat_clear`], [`Self::mark_chat_clear_taken`]).
+    pub fn ask_chat_clear(&self, dialog_key: &str, up_to_unix_ms: i64) -> OmniResult<()> {
+        let key = format!("{CHAT_CLEAR_ASK_PREFIX}{dialog_key}");
+        let up_to = self.get_profile_meta(&key)?.and_then(|value| value.parse::<i64>().ok()).unwrap_or(0).max(up_to_unix_ms);
+        self.upsert_profile_meta(&key, &up_to.to_string())
+    }
+
+    pub fn unsent_chat_clear(&self, dialog_key: &str) -> OmniResult<Option<omni_types::ChatClearV1>> {
+        Ok(self
+            .get_profile_meta(&format!("{CHAT_CLEAR_ASK_PREFIX}{dialog_key}"))?
+            .and_then(|value| value.parse::<i64>().ok())
+            .map(|up_to_unix_ms| omni_types::ChatClearV1 { up_to_unix_ms }))
+    }
+
+    /// Taken by the other side: kept no longer, unless a later clear asked for more meanwhile.
+    pub fn mark_chat_clear_taken(&self, dialog_key: &str, up_to_unix_ms: i64) -> OmniResult<()> {
+        let key = format!("{CHAT_CLEAR_ASK_PREFIX}{dialog_key}");
+        if self.get_profile_meta(&key)?.and_then(|value| value.parse::<i64>().ok()) == Some(up_to_unix_ms) {
+            self.remove_profile_meta(&key)?;
+        }
+        Ok(())
+    }
+
+    /// `unsent`: for everyone, and the other side has not said it took it. The changed mark lets an open conversation
     /// see a line go, whatever the author's clock says.
     pub fn record_message_deletion(&self, message_id: &str, dialog_key: &str, at_unix_ms: i64, unsent: bool) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
@@ -148,7 +203,7 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
 
-    pub fn mark_message_deletion_sent(&self, message_id: &str) -> OmniResult<()> {
+    pub fn mark_message_deletion_taken(&self, message_id: &str) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
         self.connection
             .execute("UPDATE message_deletions SET unsent = 0 WHERE message_id = ?1 AND profile_id = ?2", params![message_id, profile_id.0])
@@ -279,6 +334,7 @@ impl Storage {
                                     WHEN 'voice' THEN 'Голосовое сообщение'
                                     WHEN 'video_note' THEN 'Видеосообщение'
                                     WHEN 'photo' THEN 'Фото'
+                                    WHEN 'video' THEN 'Видео'
                                     ELSE a.file_name END
                          FROM message_attachments a WHERE a.message_id = target.id AND a.profile_id = target.profile_id),
                         (SELECT g.sender_name FROM group_message_meta g WHERE g.message_id = target.id AND g.profile_id = target.profile_id)
@@ -326,10 +382,75 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
 
-    pub fn mark_message_pin_sent(&self, message_id: &str) -> OmniResult<()> {
+    /// The other side took the pin made at `at_unix_ms`; a later one of ours still waits.
+    pub fn mark_message_pin_taken(&self, message_id: &str, at_unix_ms: i64) -> OmniResult<()> {
         self.connection
-            .execute("UPDATE message_pins SET unsent = 0 WHERE message_id = ?1 AND profile_id = ?2", params![message_id, self.resolve_transition_profile_id()?.0])
+            .execute("UPDATE message_pins SET unsent = 0 WHERE message_id = ?1 AND profile_id = ?2 AND at_unix_ms = ?3", params![message_id, self.resolve_transition_profile_id()?.0, at_unix_ms])
             .map_err(map_sqlite_error)?;
+        Ok(())
+    }
+
+    /// The 1:1 dialogs with something the other side has not taken yet — a deletion, a clear, a pin, a
+    /// reaction — each with the time of its newest one.
+    pub fn dialogs_with_unsent_chat_actions(&self) -> OmniResult<Vec<(String, i64)>> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        let mut dialogs: std::collections::BTreeMap<String, i64> = Default::default();
+        let mut add = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> OmniResult<()> {
+            let mut statement = self.connection.prepare_cached(sql).map_err(map_sqlite_error)?;
+            let rows = statement.query_map(params, |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))).map_err(map_sqlite_error)?;
+            for row in rows {
+                let (dialog_key, at) = row.map_err(map_sqlite_error)?;
+                let newest = dialogs.entry(dialog_key).or_insert(at);
+                *newest = at.max(*newest);
+            }
+            Ok(())
+        };
+        for sql in [
+            "SELECT dialog_key, MAX(at_unix_ms) FROM message_deletions WHERE unsent = 1 AND profile_id = ?1 GROUP BY dialog_key",
+            "SELECT dialog_key, MAX(at_unix_ms) FROM message_pins WHERE unsent = 1 AND profile_id = ?1 GROUP BY dialog_key",
+            "SELECT m.dialog_key, MAX(r.at_unix_ms) FROM message_reactions r
+             JOIN messages m ON m.id = r.message_id AND m.profile_id = r.profile_id
+             WHERE r.unsent = 1 AND r.profile_id = ?1 GROUP BY m.dialog_key",
+        ] {
+            add(sql, &[&profile_id.0])?;
+        }
+        add(
+            "SELECT substr(key, length(?1) + 1), CAST(value AS INTEGER) FROM app_meta WHERE key >= ?1 AND substr(key, 1, length(?1)) = ?1",
+            &[&crate::profile_meta_key(&profile_id, CHAT_CLEAR_ASK_PREFIX)],
+        )?;
+        dialogs.retain(|dialog_key, _| !dialog_key.starts_with("group:"));
+        Ok(dialogs.into_iter().collect())
+    }
+
+    /// The chat's lines moved to another key: its deletions, pins and clears go with them. Left behind,
+    /// a deletion for both sides was never sent, and a tombstone no longer showed in the open chat.
+    pub fn rebind_chat_actions(&self, from: &str, to: &str) -> OmniResult<()> {
+        if from == to {
+            return Ok(());
+        }
+        let profile_id = self.resolve_transition_profile_id()?;
+        let mut moved = 0;
+        for table in ["message_deletions", "message_pins", "message_delete_requests"] {
+            moved += self
+                .connection
+                .execute(&format!("UPDATE {table} SET dialog_key = ?2 WHERE dialog_key = ?1 AND profile_id = ?3"), params![from, to, profile_id.0])
+                .map_err(map_sqlite_error)?;
+        }
+        for prefix in [CHAT_CLEAR_ASK_PREFIX, CHAT_CLEARED_PREFIX] {
+            let old = format!("{prefix}{from}");
+            let Some(up_to) = self.get_profile_meta(&old)?.and_then(|value| value.parse::<i64>().ok()) else {
+                continue;
+            };
+            let new = format!("{prefix}{to}");
+            let there = self.get_profile_meta(&new)?.and_then(|value| value.parse::<i64>().ok()).unwrap_or(0);
+            self.upsert_profile_meta(&new, &up_to.max(there).to_string())?;
+            self.remove_profile_meta(&old)?;
+            moved += 1;
+        }
+        self.rebind_chat_retention(from, to)?;
+        if moved > 0 {
+            self.bump_message_actions_mark()?;
+        }
         Ok(())
     }
 

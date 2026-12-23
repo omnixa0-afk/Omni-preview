@@ -7,7 +7,7 @@
 // the knock key the device's identity beacon carries, and starts its window. The device, while it is
 // findable, holds a subscription on that topic and starts its window on a knock.
 //
-// A NAT may give the door a new port once it has been idle a while, so the address in the device's
+// A NAT may give the TCP listener a new port once it has been idle a while, so the address in the device's
 // beacon can be stale by the time someone knocks. The device asks its own address again when its
 // window opens and republishes its beacon with it; the finder follows the device's identity topic
 // through its window and re-aims at the new address. The finder knocks again when its own address

@@ -86,44 +86,12 @@ pub extern "C" fn omni_calls_get_inbox_snapshot(handle: *mut OmniAppHandle) -> *
 }
 
 #[no_mangle]
-pub extern "C" fn omni_calls_publish_realtime_media_capabilities(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        calls_publish_realtime_media_capabilities_impl(handle, request_json)
-    })) {
-        Ok(payload) => payload,
-        Err(_) => to_c_string_payload(&ErrorEnvelope {
-            ok: false,
-            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
-        }),
-    }
-}
-
-#[no_mangle]
 pub extern "C" fn omni_calls_get_realtime_media_negotiation(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
         calls_get_realtime_media_negotiation_impl(handle, request_json)
-    })) {
-        Ok(payload) => payload,
-        Err(_) => to_c_string_payload(&ErrorEnvelope {
-            ok: false,
-            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
-        }),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn omni_calls_clear_realtime_media_negotiation(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        calls_clear_realtime_media_negotiation_impl(handle, request_json)
     })) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {

@@ -9,11 +9,15 @@ publish = false
 dev-tools = []
 
 [dependencies]
+# geoip/geosite lists of the proxy rules (app_proxy_lists.rs); the friend-exit tests also use its CONNECT.
+ureq = "2"
 # MLS state at rest: deterministic AEAD (the OpenMLS SQLite provider looks rows up by encoded key).
 aes-gcm-siv = "0.11"
 base64.workspace = true
 # The group-attachment pull preamble on a mesh bulk stream (app_group_attachments.rs).
-tokio = { version = "1", features = ["io-util", "rt", "net", "macros", "time"] }
+tokio = { version = "1", features = ["io-util", "rt", "net", "macros", "time", "sync"] }
+# SO_EXCLUSIVEADDRUSE on the local proxy's listener (already in the tree via omni-network).
+socket2 = "0.5"
 ed25519-dalek.workspace = true
 # The account passport is packed before it is sealed (runtime_account_passport.rs).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
@@ -21,6 +25,9 @@ omni-group-mls = { path = "../omni-group-mls" }
 rusqlite.workspace = true
 parking_lot.workspace = true
 hex.workspace = true
+# The local proxy's rules (app_proxy_rules.rs): CIDR lines, and international names to their ASCII form.
+ipnet = "2"
+idna = "1"
 omni-crypto = { path = "../omni-crypto" }
 omni-identity = { path = "../omni-identity" }
 omni-mesh-runtime = { path = "../omni-mesh-runtime" }
@@ -40,9 +47,16 @@ cap-std = "4"
 cap-fs-ext = "4"
 
 [dev-dependencies]
+# Budget overrides are a test hook, not product API: enable them only for this crate's tests.
+omni-mesh-runtime = { path = "../omni-mesh-runtime", features = ["test-hooks"] }
+# The impaired UDP forwarder of the lossy call stand (tests_lossy_call_stand.rs).
+omni-net-primitives = { path = "../omni-net-primitives", features = ["test-hooks"] }
 image.workspace = true
 # Tests stand in for an inviter's reply key (invite beacons sealed to it).
 x25519-dalek.workspace = true
+# Friend-exit tests drive the entry with the couriers' own clients: `EgressProxy` (Nostr), so a
+# request shape our entry does not take fails here, not live (ureq is a normal dependency now).
+omni-rendezvous-providers = { path = "../omni-rendezvous-providers" }
 
 [lints]
 workspace = true

@@ -12,10 +12,21 @@ internal static partial class NativeMethods
     private static OmniChatSendTextDelegate? omniChatSendText;
     private static OmniChatSendTextDelegate? omniMessageReact;
     private static OmniChatSendTextDelegate? omniMessageDelete;
+    private static OmniChatSendTextDelegate? omniChatClear;
+    private static OmniChatSendTextDelegate? omniChatFilesSummary;
+    private static OmniChatSendTextDelegate? omniChatFilesDelete;
+    private static OmniAppPingDelegate? omniStorageOverview;
+    private static OmniChatSendTextDelegate? omniStorageRetentionPreview;
+    private static OmniChatSendTextDelegate? omniStorageRetentionSet;
     private static OmniChatSendTextDelegate? omniMessagePin;
     private static OmniChatSendTextDelegate? omniMessageActions;
     private static OmniChatSendAttachmentDelegate? omniChatSendAttachment;
+    private static OmniChatSendAttachmentDelegate? omniChatSendAttachments;
     private static OmniChatRequestAttachmentDownloadDelegate? omniChatRequestAttachmentDownload;
+    private static OmniChatMessageIdDelegate? omniChatPauseAttachmentDownload;
+    private static OmniChatMessageIdDelegate? omniChatFetchShownAttachment;
+    private static OmniChatMessageIdDelegate? omniChatResumeAttachmentDownload;
+    private static OmniChatMessageIdDelegate? omniChatCancelAttachmentDownload;
     private static OmniChatRevokeAttachmentAccessDelegate? omniChatRevokeAttachmentAccess;
     private static OmniChatListMessagesDelegate? omniChatListMessages;
     private static OmniChatListMessagesPageDelegate? omniChatListMessagesPage;
@@ -57,7 +68,6 @@ internal static partial class NativeMethods
     private static OmniIdentityPrepareDeleteCurrentProfileDelegate? omniIdentityPrepareDeleteCurrentProfile;
     private static OmniIdentityConfirmDeleteLocalProfileDelegate? omniIdentityConfirmDeleteLocalProfile;
     private static OmniIdentityConfirmDeleteCurrentProfileDelegate? omniIdentityConfirmDeleteCurrentProfile;
-    private static OmniIdentityPreviewRevokeCurrentDeviceAndWipeDelegate? omniIdentityPreviewRevokeCurrentDeviceAndWipe;
     private static OmniIdentityDeleteLocalProfileDelegate? omniIdentityDeleteLocalProfile;
     private static OmniContactsListDelegate? omniContactsList;
     private static OmniContactsGetRefreshSummaryDelegate? omniContactsGetRefreshSummary;
@@ -70,6 +80,7 @@ internal static partial class NativeMethods
     private static OmniContactsSetFriendRelayConsentDelegate? omniContactsSetFriendRelayConsent;
     private static OmniContactsSetFriendRelayConsentDelegate? omniContactsGetRemoteAccess;
     private static OmniContactsSetFriendRelayConsentDelegate? omniContactsSetRemoteAccessGranted;
+    private static OmniContactsSetFriendRelayConsentDelegate? omniContactsSetRemoteAccessLevel;
     private static OmniContactsListDelegate? omniContactsListRemoteAccess;
     private static OmniContactsListDelegate? omniAccountDevicesList;
     private static OmniContactsListDelegate? omniAccountDevicesAcknowledge;
@@ -132,15 +143,53 @@ internal static partial class NativeMethods
             LoadAccountContactExports();
             LoadChatDeviceExports();
             LoadCallExports();
-            LoadRealtimeMediaExports();
             LoadMeshExports();
             LoadGroupExports();
             LoadWorkspaceExports();
             LoadDiscoverabilityExports();
+            LoadExitExports();
+            LoadNotificationExports();
             LoadScreenControlExports();
+            LoadCallMediaExports();
             LoadMediaFileExports();
             LoadExport(ref omniStringFree, nameof(omni_string_free));
         }
+    }
+
+    internal static IntPtr omni_chat_clear(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatClear!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_files_summary(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatFilesSummary!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_files_delete(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatFilesDelete!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_storage_overview(IntPtr handle)
+    {
+        EnsureLoaded();
+        return omniStorageOverview!(handle);
+    }
+
+    internal static IntPtr omni_storage_retention_preview(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniStorageRetentionPreview!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_storage_retention_set(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniStorageRetentionSet!(handle, requestJson);
     }
 
     internal static IntPtr omni_message_delete(IntPtr handle, string requestJson)
@@ -173,6 +222,12 @@ internal static partial class NativeMethods
         return omniChatSendText!(handle, requestJson);
     }
 
+    internal static IntPtr omni_chat_send_attachments(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatSendAttachments!(handle, requestJson);
+    }
+
     internal static IntPtr omni_chat_send_attachment(IntPtr handle, string requestJson)
     {
         EnsureLoaded();
@@ -183,6 +238,30 @@ internal static partial class NativeMethods
     {
         EnsureLoaded();
         return omniChatRequestAttachmentDownload!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_pause_attachment_download(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatPauseAttachmentDownload!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_fetch_shown_attachment(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatFetchShownAttachment!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_resume_attachment_download(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatResumeAttachmentDownload!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_chat_cancel_attachment_download(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniChatCancelAttachmentDownload!(handle, requestJson);
     }
 
     internal static IntPtr omni_chat_revoke_attachment_access(IntPtr handle, string requestJson)
@@ -451,12 +530,6 @@ internal static partial class NativeMethods
         return omniIdentityConfirmDeleteCurrentProfile!(handle, requestJson);
     }
 
-    internal static IntPtr omni_identity_preview_revoke_current_device_and_wipe(IntPtr handle, string requestJson)
-    {
-        EnsureLoaded();
-        return omniIdentityPreviewRevokeCurrentDeviceAndWipe!(handle, requestJson);
-    }
-
     internal static IntPtr omni_identity_delete_local_profile(IntPtr handle, string requestJson)
     {
         EnsureLoaded();
@@ -533,6 +606,12 @@ internal static partial class NativeMethods
     {
         EnsureLoaded();
         return omniContactsSetRemoteAccessGranted!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_contacts_set_remote_access_level(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniContactsSetRemoteAccessLevel!(handle, requestJson);
     }
 
     internal static IntPtr omni_account_devices_list(IntPtr handle)
@@ -719,7 +798,7 @@ internal static partial class NativeMethods
         catch (Exception ex)
         {
             throw new NativeLibraryLoadException(
-                "Ядро Omni другой версии — переустановите приложение.",
+                Loc.T("Ядро Omni другой версии — переустановите приложение."),
                 AppendLine(LastLoadDiagnostic, $"Missing export: {exportName}. {ex.GetType().Name}: {ex.Message}"),
                 ex);
         }
@@ -754,7 +833,7 @@ internal static partial class NativeMethods
             {
                 LastLoadDiagnostic = AppendLine(diagnostic.ToString(), $"BadImageFormatException: {ex.Message}");
                 throw new NativeLibraryLoadException(
-                    "Эта сборка Omni не подходит к компьютеру: нужна версия для другой архитектуры.",
+                    Loc.T("Эта сборка Omni не подходит к компьютеру: нужна версия для другой архитектуры."),
                     LastLoadDiagnostic,
                     ex);
             }
@@ -762,7 +841,7 @@ internal static partial class NativeMethods
             {
                 LastLoadDiagnostic = AppendLine(diagnostic.ToString(), $"DllNotFoundException: {ex.Message}");
                 throw new NativeLibraryLoadException(
-                    "Файл omni_ffi.dll найден, но не загружается из-за отсутствующей зависимости.",
+                    Loc.T("Файл omni_ffi.dll найден, но не загружается из-за отсутствующей зависимости."),
                     LastLoadDiagnostic,
                     ex);
             }
@@ -770,7 +849,7 @@ internal static partial class NativeMethods
             {
                 LastLoadDiagnostic = AppendLine(diagnostic.ToString(), $"{ex.GetType().Name}: {ex.Message}");
                 throw new NativeLibraryLoadException(
-                    "Не удалось загрузить ядро Omni — файлы приложения повреждены или неполны.",
+                    Loc.T("Не удалось загрузить ядро Omni — файлы приложения повреждены или неполны."),
                     LastLoadDiagnostic,
                     ex);
             }
@@ -778,7 +857,7 @@ internal static partial class NativeMethods
 
         LastLoadDiagnostic = AppendLine(diagnostic.ToString(), "Library file was not found in any candidate location.");
         throw new NativeLibraryLoadException(
-            "Файл omni_ffi.dll не найден в выходной папке приложения.",
+            Loc.T("Файл omni_ffi.dll не найден в выходной папке приложения."),
             LastLoadDiagnostic,
             new DllNotFoundException(LibraryFileName));
     }
@@ -819,6 +898,10 @@ internal static partial class NativeMethods
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniChatRequestAttachmentDownloadDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
+
+    /// Pause, resume, cancel of a download: `{ "message_id": … }` in, the message record out.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniChatMessageIdDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniChatRevokeAttachmentAccessDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
@@ -936,9 +1019,6 @@ internal static partial class NativeMethods
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniIdentityConfirmDeleteCurrentProfileDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniIdentityPreviewRevokeCurrentDeviceAndWipeDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniIdentityDeleteLocalProfileDelegate(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);

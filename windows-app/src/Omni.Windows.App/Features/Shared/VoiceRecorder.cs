@@ -55,7 +55,7 @@ internal sealed unsafe class VoiceRecorder : IDisposable
         why = null;
         if (CallIsOn?.Invoke() == true)
         {
-            why = "Во время звонка голосовое не записать.";
+            why = Loc.T("Во время звонка голосовое не записать.");
             return false;
         }
 
@@ -63,7 +63,7 @@ internal sealed unsafe class VoiceRecorder : IDisposable
             capture is null)
         {
             Core.AppTrace.Write("voice", $"capture failed: {diagnostics}");
-            why = "Микрофон недоступен: проверьте, что он подключён и разрешён в Windows.";
+            why = Loc.T("Микрофон недоступен: проверьте, что он подключён и разрешён в Windows.");
             return false;
         }
 
@@ -88,12 +88,12 @@ internal sealed unsafe class VoiceRecorder : IDisposable
 
     internal void SampleLevel() => levels.Add(capture.ReadLevel());
 
-    /// The latest levels, as bars for the strip over the field.
-    internal byte[] RecentBars()
-    {
-        int shown = Math.Min(levels.Count, WaveformBars);
-        return levels.Skip(levels.Count - shown).Select(level => (byte)Math.Clamp((int)(255 * Math.Sqrt(level) * 1.6), 0, 255)).ToArray();
-    }
+    /// The loudness just now, 0..1, as the ear takes it.
+    internal double Loudness => levels.Count == 0 ? 0 : Math.Clamp(Math.Sqrt(levels[^1]) * 1.6, 0, 1);
+
+    /// The latest levels, as bars for the strip in place of the field.
+    internal byte[] RecentBars(int bars)
+        => levels.Skip(levels.Count - bars).Select(level => (byte)Math.Clamp((int)(255 * Math.Sqrt(level) * 1.6), 0, 255)).ToArray();
 
     /// The recording as it stands, the microphone closed. `null`: too short to be a message.
     internal VoiceRecording? Finish()

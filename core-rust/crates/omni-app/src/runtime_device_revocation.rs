@@ -208,10 +208,22 @@ fn sender_is_revoked_device(storage: &Storage, session: &omni_crypto::SessionRec
     )
 }
 
+/// What was told to `dialog_key` on its live link starts with the returned prefix; what was told on
+/// an earlier link is forgotten. `None` — no live link.
+fn told_on_this_link(
+    transport: &TransportManager,
+    told: &mut std::collections::HashSet<String>,
+    dialog_key: &str,
+) -> Option<String> {
+    let dialog = format!("{dialog_key}|");
+    let link = transport.connection_snapshot_for_dialog(dialog_key).map(|connection| format!("{dialog}{}|", connection.link));
+    told.retain(|key| !key.starts_with(&dialog) || link.as_ref().is_some_and(|link| key.starts_with(link)));
+    link
+}
+
 /// Contacts that were away when a device of ours was revoked hear it when their link is next live:
 /// every revocation of our own account goes to every device of every approved contact once per link
-/// (`told` remembers what was sent; a dialog without a live link forgets it, so a new link tells
-/// again). Hearing it twice is harmless — the contact applies it once and does not pass it on.
+/// (`told` remembers what was sent on which link, so a new link tells again). Hearing it twice is harmless — the contact applies it once and does not pass it on.
 fn tell_contacts_about_revocations(
     storage: &Storage,
     transport: &TransportManager,
@@ -239,14 +251,9 @@ fn tell_contacts_about_revocations(
             .list_contact_device_dialogs(&contact.contact_id)
             .unwrap_or_default()
         {
-            let prefix = format!("{}|", device_dialog.dialog_key);
-            if transport
-                .connection_snapshot_for_dialog(&device_dialog.dialog_key)
-                .is_none()
-            {
-                told.retain(|key| !key.starts_with(&prefix));
+            let Some(prefix) = told_on_this_link(transport, told, &device_dialog.dialog_key) else {
                 continue;
-            }
+            };
             for revocation in &revocations {
                 let key = format!("{prefix}{}", revocation.device_id.0);
                 if told.contains(&key) {

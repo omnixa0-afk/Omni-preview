@@ -54,14 +54,14 @@ public sealed partial class WorkspacesSectionControl
             List<WorkspaceAgentAsk> asks = place?.Asks.Where(a => a.CanAnswer).ToList() ?? [];
             if (asks.Count > 0)
             {
-                main.Children.Add(SectionTitle($"Ждёт вашего решения · {asks.Count}", first: main.Children.Count == 0));
+                main.Children.Add(SectionTitle(Loc.F("Ждёт вашего решения · {0}", asks.Count), first: main.Children.Count == 0));
                 foreach (WorkspaceAgentAsk ask in asks) main.Children.Add(Card(WithTalkLink(AskCard(cards, ask), ask.Thread)));
             }
 
             List<WorkspaceReviewAsk> checks = (place?.ReviewAsks ?? []).Where(r => r.CanReview).ToList();
             if (checks.Count > 0)
             {
-                main.Children.Add(SectionTitle($"Ждёт проверки · {checks.Count}", first: main.Children.Count == 0));
+                main.Children.Add(SectionTitle(Loc.F("Ждёт проверки · {0}", checks.Count), first: main.Children.Count == 0));
                 foreach (WorkspaceReviewAsk ask in checks) main.Children.Add(Card(WithTalkLink(ReviewCard(cards, ask), ask.Thread)));
             }
 
@@ -73,18 +73,18 @@ public sealed partial class WorkspacesSectionControl
                 : [];
             if (mine.Count > 0)
             {
-                main.Children.Add(SectionTitle($"Мои задачи · {mine.Count}", first: main.Children.Count == 0));
+                main.Children.Add(SectionTitle(Loc.F("Мои задачи · {0}", mine.Count), first: main.Children.Count == 0));
                 foreach (WorkspaceTask task in mine) main.Children.Add(MyTaskRow(task));
             }
 
             if (main.Children.Count == 0 && place is not null && screen is not null)
             {
                 bool noProjects = !screen.Repos.Any(r => !r.IsTasks);
-                main.Children.Add(new TextBlock { Text = "Сейчас от вас ничего не ждут", Style = CardTitle });
+                main.Children.Add(new TextBlock { Text = Loc.T("Сейчас от вас ничего не ждут"), Style = CardTitle });
                 main.Children.Add(Caption(noProjects
-                    ? "В группе ещё нет проекта. Добавьте папку, и участники увидят её здесь."
-                    : "Здесь появятся вопросы агентов, изменения на проверку и ваши задачи."));
-                if (noProjects) main.Children.Add(PlainButton("Добавить папку", true, () => _ = BindFolderAsync()));
+                    ? Loc.T("В группе ещё нет проекта. Добавьте папку, и участники увидят её здесь.")
+                    : Loc.T("Здесь появятся вопросы агентов, изменения на проверку и ваши задачи.")));
+                if (noProjects) main.Children.Add(PlainButton(Loc.T("Добавить папку"), true, () => _ = BindFolderAsync()));
             }
 
             if (screen is not null) side.Children.Add(NewsArea(screen));

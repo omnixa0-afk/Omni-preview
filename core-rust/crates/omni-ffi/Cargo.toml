@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 omni-app = { path = "../omni-app" }
+# The 1:1 call's conductor (docs/decisions/call-media-in-core.md), kept beside the core's handle.
+omni-call-media = { path = "../omni-call-media" }
 omni-daemon = { path = "../omni-daemon" }
 parking_lot.workspace = true
 omni-crypto = { path = "../omni-crypto" }

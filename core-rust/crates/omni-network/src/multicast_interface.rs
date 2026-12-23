@@ -105,6 +105,16 @@ impl MulticastInterface {
         }))
     }
 
+    /// Follow the node's LAN address (see [`MulticastSocket::move_to`]).
+    pub fn move_to(&self, iface: Ipv4Addr) -> io::Result<()> {
+        self.socket.move_to(iface)
+    }
+
+    /// Stop (or resume) all traffic: the manual network adapter is gone.
+    pub fn set_blocked(&self, blocked: bool) {
+        self.socket.set_blocked(blocked);
+    }
+
     /// Удобный конструктор с default config'ом.
     pub fn bind_default() -> io::Result<Arc<Self>> {
         Self::bind(MulticastConfig::default())

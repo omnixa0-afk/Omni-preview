@@ -30,8 +30,8 @@
 //! reuse the same engine. A compromise of this process is contained to "a malicious DHT engine" =
 //! DoS / a bad slot read; it can't reach the core's keys and can't forge a beacon (AEAD-sealed).
 //!
-//! Sync client, `node` feature, `#![allow(deprecated)]`: identical rationale to `btdht.rs` — no
-//! async/tokio in an untrusted helper; sync `put/get_mutable` stay throughout `mainline` 7.x.
+//! The `node` feature keeps the helper on Mainline's synchronous API without an async runtime.
+//! Mainline 8.x still exposes those methods, with deprecation warnings.
 #![allow(deprecated)]
 
 use std::io::{BufReader, Write};

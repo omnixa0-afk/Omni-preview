@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Omni.Windows.App.Core;
@@ -15,46 +15,53 @@ public sealed partial class MainWindow
         string body = MessageInputTextBox.Text.Trim();
         string? peerSelector = GetApprovedCurrentDialogKey();
         bool hasAttachment = HasPendingAttachmentDraft();
-        string? attachmentSourcePath = pendingAttachmentSourcePath;
-        string? attachmentFileName = pendingAttachmentFileName;
-        bool attachmentAsPhoto = pendingAttachmentAsPhoto;
         string? answering = chatReplyTo?.MessageId;
 
         if (string.IsNullOrWhiteSpace(peerSelector))
         {
-            SetActionStatus("Чтобы отправить сообщение, откройте проверенный контакт.");
+            SetActionStatus(Loc.T("Чтобы отправить сообщение, откройте проверенный контакт."));
             return;
         }
 
         if (string.IsNullOrWhiteSpace(body) && !hasAttachment)
         {
-            SetActionStatus("Введите сообщение или прикрепите файл.");
+            SetActionStatus(Loc.T("Введите сообщение или прикрепите файл."));
             return;
         }
 
+        // Looking into a video takes a moment: a second press meanwhile would send everything twice.
+        if (sendingDraft)
+        {
+            return;
+        }
+
+        sendingDraft = true;
         try
         {
             pendingChatAutoScrollToLatest = true;
             if (hasAttachment)
             {
-                SetActionStatus("Подготовка файла к отправке...");
+                SetActionStatus(chatDraft.Files.Count > 1 ? Loc.T("Подготовка файлов к отправке...") : Loc.T("Подготовка файла к отправке..."));
                 UpdateControlStates();
             }
 
-            ChatMessageRecord message = hasAttachment
-                ? await Task.Run(() => rustBridge.SendAttachment(
-                    peerSelector,
-                    body,
-                    attachmentSourcePath!,
-                    attachmentFileName,
-                    attachmentAsPhoto,
-                    answering))
-                : rustBridge.SendText(peerSelector, body, answering);
+            // Several files go as albums of up to 12, photos and videos apart from files; the text is the
+            // caption of the first (docs/decisions/multi-file-messages.md).
+            List<OutgoingFile> files = [];
+            if (hasAttachment)
+            {
+                files = await chatDraft.ToOutgoingAsync();
+                await Task.Run(() => rustBridge.SendAttachments(peerSelector, body, files, answering));
+            }
+            else
+            {
+                rustBridge.SendText(peerSelector, body, answering);
+            }
             MessageInputTextBox.Text = string.Empty;
             SetChatReply(null);
             if (hasAttachment)
             {
-                ClearPendingAttachmentDraftIfCurrent(attachmentSourcePath!, preserveStatusText: true);
+                RemoveSentFromAttachmentDraft(files.Select(file => file.SourceFilePath).ToList());
             }
             // The bubble shows where the message is (sending, delivered…); a line under the input
             // saying "queued" stayed up after it was delivered.
@@ -65,15 +72,21 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Ошибка отправки: {ex.Message}");
+            SetActionStatus(Loc.F("Ошибка отправки: {0}", ex.Message));
             RefreshMessages();
             RefreshQueueDiagnostics();
             WakeChatRefresh();
+        }
+        finally
+        {
+            sendingDraft = false;
         }
 
         RefreshTransportStatus();
         UpdateControlStates();
     }
+
+    private bool sendingDraft;
 
     /// A voice message from the composer: it answers what the text would have answered.
     private async void OnChatVoiceRecorded(object? sender, Features.Shared.VoiceRecording recording)
@@ -81,7 +94,7 @@ public sealed partial class MainWindow
         string? peerSelector = GetApprovedCurrentDialogKey();
         if (string.IsNullOrWhiteSpace(peerSelector))
         {
-            SetActionStatus("Чтобы отправить голосовое, откройте проверенный контакт.");
+            SetActionStatus(Loc.T("Чтобы отправить голосовое, откройте проверенный контакт."));
             return;
         }
 
@@ -99,7 +112,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Голосовое не отправилось: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Голосовое не отправилось: {0}", NormalizeUserError(ex)));
         }
 
         RefreshMessages();
@@ -113,7 +126,7 @@ public sealed partial class MainWindow
         string? peerSelector = GetApprovedCurrentDialogKey();
         if (string.IsNullOrWhiteSpace(peerSelector))
         {
-            SetActionStatus("Чтобы отправить видеосообщение, откройте проверенный контакт.");
+            SetActionStatus(Loc.T("Чтобы отправить видеосообщение, откройте проверенный контакт."));
             return;
         }
 
@@ -131,7 +144,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Видеосообщение не отправилось: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Видеосообщение не отправилось: {0}", NormalizeUserError(ex)));
         }
 
         RefreshMessages();
@@ -158,7 +171,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось поставить реакцию: {ex.Message}");
+            SetActionStatus(Loc.F("Не удалось поставить реакцию: {0}", ex.Message));
         }
     }
 
@@ -172,7 +185,7 @@ public sealed partial class MainWindow
         }
 
         string text = row.Body.Length > 0 ? row.Body : row.AttachmentLabel;
-        ChatComposerBorder.ShowReply(row.IsOutgoing ? "Вы" : ChatIdentityTitleTextBlock.Text, text.Length > 0 ? text : "Сообщение");
+        ChatComposerBorder.ShowReply(row.IsOutgoing ? Loc.T("Вы") : ChatIdentityTitleTextBlock.Text, text.Length > 0 ? text : Loc.T("Сообщение"));
     }
 
     /// A quote goes to its message when the open part of the transcript holds it.
@@ -184,7 +197,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            SetActionStatus("Это сообщение выше в истории: прокрутите к нему.");
+            SetActionStatus(Loc.T("Это сообщение выше в истории: прокрутите к нему."));
         }
     }
 
@@ -192,7 +205,7 @@ public sealed partial class MainWindow
         => UpdateControlStates();
 
     private bool HasPendingAttachmentDraft()
-        => !string.IsNullOrWhiteSpace(pendingAttachmentSourcePath);
+        => !chatDraft.IsEmpty;
 
     private static string BuildStagedAttachmentFileName(string originalFileName)
     {
@@ -214,7 +227,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось прикрепить файл: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось прикрепить файл: {0}", NormalizeUserError(ex)));
             UpdateControlStates();
         }
     }
@@ -244,7 +257,7 @@ public sealed partial class MainWindow
         }
 
         e.AcceptedOperation = DataPackageOperation.Copy;
-        e.DragUIOverride.Caption = "Отпустите, чтобы прикрепить файл";
+        e.DragUIOverride.Caption = Loc.T("Отпустите, чтобы прикрепить файл");
         ChatDropOverlayBorder.Visibility = Visibility.Visible;
     }
 
@@ -264,31 +277,49 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось обработать перетаскивание: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось обработать перетаскивание: {0}", NormalizeUserError(ex)));
             WakeChatRefresh();
         }
     }
 
-    /// Files dropped on the open 1:1 chat (its thread, its composer, its row in the list): the first
-    /// becomes the draft, as «Прикрепить» makes it.
+    /// Ctrl+V of files or a picture in the 1:1 composer: attached as a drop on the chat is.
+    private async void OnChatFilesPasted(object? sender, DataPackageView view)
+    {
+        if (string.IsNullOrWhiteSpace(GetAttachableCurrentDialogKey()))
+        {
+            return;
+        }
+
+        try
+        {
+            await AttachDroppedToCurrentChatAsync(await Features.Shared.DroppedFiles.ReadAsync(view));
+        }
+        catch (Exception ex)
+        {
+            SetActionStatus(Loc.F("Не удалось вставить файл: {0}", NormalizeUserError(ex)));
+            WakeChatRefresh();
+        }
+    }
+
+    /// Files dropped on (or pasted into) the open 1:1 chat — its thread, its composer, its row in
+    /// the list: all of them join the draft, as «Прикрепить» adds them.
     private async Task AttachDroppedToCurrentChatAsync(IReadOnlyList<StorageFile> files)
     {
         if (files.Count == 0)
         {
-            SetActionStatus("Можно перетащить файл или картинку, а не папку.");
+            SetActionStatus(Loc.T("Прикрепить можно файл или картинку, а не папку."));
             return;
         }
 
-        StorageFile file = files[0];
-        string stagedPath = await StageAttachmentSourceAsync(file);
-        SetPendingAttachmentDraft(stagedPath, file.Name);
+        List<(string Path, string? Name)> staged = new();
+        foreach (StorageFile file in files)
+        {
+            staged.Add((await StageAttachmentSourceAsync(file), file.Name));
+        }
+        AddToAttachmentDraft(staged);
         if (GetApprovedCurrentDialogKey() is null)
         {
-            SetActionStatus($"Файл {file.Name} подготовлен как черновик. Отправка станет доступна после открытия проверенного чата.");
-        }
-        else if (Features.Shared.DroppedFiles.MoreThanOneNote(files) is { } note)
-        {
-            SetActionStatus(note);
+            SetActionStatus(Loc.T("Файлы подготовлены как черновик. Отправка станет доступна после открытия проверенного чата."));
         }
         WakeChatRefresh();
     }
@@ -301,19 +332,53 @@ public sealed partial class MainWindow
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(attachment.LocalCopyPath))
+        string author = message.Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase)
+            ? Loc.T("Вы")
+            : ChatIdentityTitleTextBlock.Text;
+        string caption = $"{author} · {MainWindowPresentation.FormatBubbleTime(message.CreatedAtUnixMs)}";
+        if (attachment.Presentation is { IsVideo: true })
         {
-            SetActionStatus("Фото ещё загружается.");
+            OpenVideoViewer(messageId, attachment, caption, () => TryGetCurrentChatMessage(messageId)?.Attachment);
             return;
         }
 
-        string author = message.Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase)
-            ? "Вы"
-            : ChatIdentityTitleTextBlock.Text;
-        OpenImageViewer(
-            attachment.LocalCopyPath,
-            $"{author} · {MainWindowPresentation.FormatBubbleTime(message.CreatedAtUnixMs)}",
-            attachment.FileName);
+        if (TryFetchShownFile(message.Id, attachment))
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(attachment.LocalCopyPath))
+        {
+            SetActionStatus(Loc.T("Фото ещё загружается."));
+            return;
+        }
+
+        OpenImageViewer(attachment.LocalCopyPath, caption, attachment.FileName);
+    }
+
+    /// A tap on a photo, voice or video message that is not here fetches it to its place in the chat.
+    private bool TryFetchShownFile(string messageId, AttachmentRecord attachment)
+    {
+        if (!MainWindowPresentation.ShownFileAwaitsTap(attachment))
+        {
+            return false;
+        }
+
+        _ = FetchAsync();
+        return true;
+
+        async Task FetchAsync()
+        {
+            try
+            {
+                await Task.Run(() => rustBridge.FetchShownAttachment(messageId));
+            }
+            catch (Exception ex)
+            {
+                SetActionStatus(Loc.F("Не удалось скачать: {0}", NormalizeUserError(ex)));
+            }
+            ShowFilesMoved();
+        }
     }
 
     private async void OnAttachmentCardClicked(object sender, RoutedEventArgs e)
@@ -327,7 +392,7 @@ public sealed partial class MainWindow
         ChatMessageRecord? message = TryGetCurrentChatMessage(messageId);
         if (message?.Attachment is null)
         {
-            SetActionStatus("Сведения о файле недоступны.");
+            SetActionStatus(Loc.T("Сведения о файле недоступны."));
             return;
         }
 
@@ -337,24 +402,54 @@ public sealed partial class MainWindow
     /// The menu of a file in a bubble — the 1:1 chat's and a group's alike.
     private void ShowAttachmentActions(FrameworkElement element, string messageId, AttachmentRecord attachment)
     {
+        if (TryFetchShownFile(messageId, attachment))
+        {
+            return;
+        }
+
         attachmentActionsFlyout.Items.Clear();
 
-        if (attachment.LocalSavedPath is { Length: > 0 } savedPath && File.Exists(savedPath))
+        // The copy here: saved by the user, kept by Omni, or the file we sent from.
+        if (attachment.LocalCopyPath is { Length: > 0 } copyPath && File.Exists(copyPath))
         {
-            MenuFlyoutItem openItem = new() { Text = "Открыть" };
-            openItem.Click += async (_, _) => await OpenLocalFileAsync(savedPath, attachment.FileName, attachment.OpensAsProgram);
+            MenuFlyoutItem openItem = new() { Text = Loc.T("Открыть") };
+            openItem.Click += async (_, _) => await OpenLocalFileAsync(copyPath, attachment.FileName, attachment.OpensAsProgram);
             attachmentActionsFlyout.Items.Add(openItem);
         }
 
-        bool hasSavedLocalCopy = !string.IsNullOrWhiteSpace(attachment.LocalSavedPath);
+        bool hasSavedLocalCopy = !string.IsNullOrWhiteSpace(attachment.LocalCopyPath) || attachment.LocalBlobAvailable;
         if (MainWindowPresentation.CanDownloadAttachment(attachment))
         {
             MenuFlyoutItem downloadItem = new()
             {
-                Text = hasSavedLocalCopy ? "Сохранить ещё раз" : "Скачать",
+                Text = hasSavedLocalCopy ? Loc.T("Сохранить копию") : Loc.T("Скачать"),
             };
             downloadItem.Click += async (_, _) => await RequestAttachmentDownloadAsync(messageId, attachment);
             attachmentActionsFlyout.Items.Add(downloadItem);
+        }
+
+        if (MainWindowPresentation.IsAttachmentDownloadRunning(attachment))
+        {
+            MenuFlyoutItem pauseItem = new() { Text = Loc.T("Приостановить") };
+            pauseItem.Click += async (_, _) => await ChangeAttachmentDownloadAsync(
+                messageId, rustBridge.PauseAttachmentDownload, Loc.T("Загрузка приостановлена."));
+            attachmentActionsFlyout.Items.Add(pauseItem);
+        }
+
+        if (MainWindowPresentation.IsAttachmentDownloadPaused(attachment))
+        {
+            MenuFlyoutItem resumeItem = new() { Text = Loc.T("Продолжить") };
+            resumeItem.Click += async (_, _) => await ChangeAttachmentDownloadAsync(
+                messageId, rustBridge.ResumeAttachmentDownload, Loc.T("Загрузка продолжается."));
+            attachmentActionsFlyout.Items.Add(resumeItem);
+        }
+
+        if (MainWindowPresentation.CanCancelAttachmentDownload(attachment))
+        {
+            MenuFlyoutItem cancelDownloadItem = new() { Text = Loc.T("Отменить загрузку") };
+            cancelDownloadItem.Click += async (_, _) => await ChangeAttachmentDownloadAsync(
+                messageId, rustBridge.CancelAttachmentDownload, Loc.T("Загрузка отменена."));
+            attachmentActionsFlyout.Items.Add(cancelDownloadItem);
         }
 
         if (MainWindowPresentation.IsAttachmentPreparing(attachment))
@@ -362,7 +457,7 @@ public sealed partial class MainWindow
             // Nothing was offered yet: the core stops reading the file and the message fails.
             MenuFlyoutItem cancelItem = new()
             {
-                Text = "Отменить подготовку",
+                Text = Loc.T("Отменить подготовку"),
             };
             cancelItem.Click += async (_, _) => await RevokeAttachmentAccessAsync(messageId);
             attachmentActionsFlyout.Items.Add(cancelItem);
@@ -376,7 +471,7 @@ public sealed partial class MainWindow
             }
             MenuFlyoutItem revokeItem = new()
             {
-                Text = "Отозвать доступ",
+                Text = Loc.T("Отозвать доступ"),
             };
             revokeItem.Click += async (_, _) => await RevokeAttachmentAccessAsync(messageId);
             attachmentActionsFlyout.Items.Add(revokeItem);
@@ -386,14 +481,14 @@ public sealed partial class MainWindow
         {
             MenuFlyoutItem unavailableItem = new()
             {
-                Text = attachment.LastError ?? "Файл недоступен",
+                Text = attachment.LastError is null or "source_changed" ? Loc.T("Файл недоступен") : attachment.LastError,
                 IsEnabled = false,
             };
             attachmentActionsFlyout.Items.Add(unavailableItem);
         }
 
         attachmentActionsFlyout.Items.Add(new MenuFlyoutSeparator());
-        attachmentActionsFlyout.Items.Add(new MenuFlyoutItem { Text = "Отмена" });
+        attachmentActionsFlyout.Items.Add(new MenuFlyoutItem { Text = Loc.T("Отмена") });
         attachmentActionsFlyout.ShowAt(element);
     }
 
@@ -414,7 +509,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось открыть файл: {ex.Message}");
+            SetActionStatus(Loc.F("Не удалось открыть файл: {0}", ex.Message));
         }
     }
 
@@ -426,15 +521,15 @@ public sealed partial class MainWindow
     {
         ContentDialog dialog = new()
         {
-            Title = "Это программа",
+            Title = Loc.T("Это программа"),
             Content = new TextBlock
             {
-                Text = $"«{fileName}» запустится как программа или сценарий и получит те же права, что и вы. "
-                    + "Открывайте, только если ждали именно эту программу от этого человека.",
+                Text = Loc.F("«{0}» запустится как программа или сценарий и получит те же права, что и вы. ", fileName)
+                    + Loc.T("Открывайте, только если ждали именно эту программу от этого человека."),
                 TextWrapping = TextWrapping.WrapWholeWords,
             },
-            PrimaryButtonText = "Запустить",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Запустить"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -470,7 +565,7 @@ public sealed partial class MainWindow
         string? dialogKey = GetResolvedCurrentDialogKey();
         if (string.IsNullOrWhiteSpace(dialogKey) || !CanEndCurrentChatSession())
         {
-            SetActionStatus("Сначала откройте одобренный чат с активной или возобновляемой сессией.");
+            SetActionStatus(Loc.T("Сначала откройте одобренный чат с активной или возобновляемой сессией."));
             return;
         }
 
@@ -478,7 +573,7 @@ public sealed partial class MainWindow
         {
             currentChatSessionSummary = rustBridge.EndChatSession(dialogKey);
             RenderChatSessionSummary(currentChatSessionSummary);
-            SetActionStatus("Сессия завершена. Новое подключение поднимется при следующем явном действии.");
+            SetActionStatus(Loc.T("Сессия завершена. Новое подключение поднимется при следующем явном действии."));
             RefreshChatHeaderSummary();
             RefreshQueueDiagnostics();
             WakeChatRefresh();
@@ -495,11 +590,11 @@ public sealed partial class MainWindow
     {
         if (currentChatHeaderSummary?.ContactCard is null)
         {
-            SetActionStatus("Сначала откройте чат, привязанный к контакту.");
+            SetActionStatus(Loc.T("Сначала откройте чат, привязанный к контакту."));
             return;
         }
 
-        if (!await ConfirmForgetContactAsync(currentChatHeaderSummary.ContactCard.Contact.Petname))
+        if (!await ConfirmForgetContactAsync(MainWindowPresentation.ContactTitle(currentChatHeaderSummary.ContactCard.Contact)))
         {
             return;
         }
@@ -511,8 +606,8 @@ public sealed partial class MainWindow
             CloseCurrentChatSelection();
             windowState.SelectedContactId = null;
             selectedContactCard = null;
-            ContactsStatusTextBlock.Text = $"Контакт {removed.Petname} удалён из памяти.";
-            SetActionStatus($"Контакт {removed.Petname} удалён из памяти.");
+            ContactsStatusTextBlock.Text = Loc.F("Контакт {0} удалён из памяти.", MainWindowPresentation.ContactTitle(removed));
+            SetActionStatus(Loc.F("Контакт {0} удалён из памяти.", MainWindowPresentation.ContactTitle(removed)));
             RefreshContactsList(true);
             RefreshSelectedContactCard();
             RefreshChatHeaderSummary();

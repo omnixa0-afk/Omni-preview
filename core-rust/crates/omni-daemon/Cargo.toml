@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 omni-app = { path = "../omni-app" }
 omni-identity = { path = "../omni-identity" }
-# CarrierPolicy parsing for the `carrier-policy` verb (R1a). Pure-leaf crate, no cycle.
+# TransportPolicy parsing for the `transport-policy` verb (R1a). Pure-leaf crate, no cycle.
 omni-types = { path = "../omni-types" }
 serde = { workspace = true }
 serde_json = { workspace = true }

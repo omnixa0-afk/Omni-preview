@@ -5,7 +5,7 @@ using Omni.Windows.App.Core;
 
 namespace Omni.Windows.App;
 
-// Mesh pairing UI handlers (om3mesh: invite generate/import). This is the mesh
+// Mesh pairing UI handlers (om4: invite generate/import). This is the mesh
 // replacement for the legacy om3: invite path — see
 // docs/decisions/pairing-over-mesh-adoption.md and CONTRIBUTING.md §Development stage.
 // The legacy invite UI + its handlers in the frozen MainWindow.Signaling.cs are
@@ -35,12 +35,12 @@ public sealed partial class MainWindow
             }
 
             MeshPairingStatusTextBlock.Text = reachability.Length > 0
-                ? $"Приглашение готово — отправьте его другу.\n{reachability}"
-                : "Приглашение готово — отправьте его другу.";
+                ? Loc.F("Приглашение готово — отправьте его другу.\n{0}", reachability)
+                : Loc.T("Приглашение готово — отправьте его другу.");
         }
         catch (Exception ex)
         {
-            MeshPairingStatusTextBlock.Text = $"Не удалось создать приглашение: {ex.Message}";
+            MeshPairingStatusTextBlock.Text = Loc.F("Не удалось создать приглашение: {0}", ex.Message);
         }
     }
 
@@ -50,11 +50,11 @@ public sealed partial class MainWindow
         => node.Kind switch
         {
             "online_reachable" => node.Endpoints is { Count: > 0 }
-                ? $"Вы в сети и достижимы напрямую: {string.Join(", ", node.Endpoints)} — друзья дозвонятся без релея."
-                : "Вы в сети и достижимы напрямую — друзья дозвонятся без релея.",
-            "online_behind_nat" => "Вы в сети. Напрямую к вам не попасть, но друзья найдут вас через других.",
-            "connecting" => "Подключаюсь к сети…",
-            "isolated" => "Похоже, вы изолированы — нет ни локальной сети, ни внешнего адреса.",
+                ? Loc.F("Вы в сети и достижимы напрямую: {0} — друзья дозвонятся без релея.", string.Join(", ", node.Endpoints))
+                : Loc.T("Вы в сети и достижимы напрямую — друзья дозвонятся без релея."),
+            "online_behind_nat" => Loc.T("Вы в сети. Напрямую к вам не попасть, но друзья найдут вас через других."),
+            "connecting" => Loc.T("Подключаюсь к сети…"),
+            "isolated" => Loc.T("Похоже, вы изолированы — нет ни локальной сети, ни внешнего адреса."),
             _ => string.Empty, // not_started / unknown → no extra line
         };
 
@@ -63,7 +63,7 @@ public sealed partial class MainWindow
         string token = ImportMeshInviteTextBox.Text?.Trim() ?? string.Empty;
         if (token.Length == 0)
         {
-            MeshPairingStatusTextBlock.Text = "Вставьте приглашение друга.";
+            MeshPairingStatusTextBlock.Text = Loc.T("Вставьте приглашение друга.");
             return;
         }
 
@@ -71,11 +71,11 @@ public sealed partial class MainWindow
         {
             rustBridge.RegisterMeshPairingInvite(token);
             MeshPairingStatusTextBlock.Text =
-                "Приглашение принято. Связь установится сама — подтвердите контакт, когда он появится.";
+                Loc.T("Приглашение принято. Связь установится сама — подтвердите контакт, когда он появится.");
         }
         catch (Exception ex)
         {
-            MeshPairingStatusTextBlock.Text = $"Не удалось импортировать приглашение: {ex.Message}";
+            MeshPairingStatusTextBlock.Text = Loc.F("Не удалось импортировать приглашение: {0}", ex.Message);
         }
     }
 
@@ -89,11 +89,11 @@ public sealed partial class MainWindow
         {
             GeneratedReachTokenTextBox.Text = rustBridge.GenerateReachToken();
             ReachTokenStatusTextBlock.Text =
-                "Код связи готов — отправьте его другу любым способом, которому доверяете. Действует, пока не сменится сеть.";
+                Loc.T("Код связи готов — отправьте его другу любым способом, которому доверяете. Действует, пока не сменится сеть.");
         }
         catch (Exception ex)
         {
-            ReachTokenStatusTextBlock.Text = $"Не удалось получить код связи: {ex.Message}";
+            ReachTokenStatusTextBlock.Text = Loc.F("Не удалось получить код связи: {0}", ex.Message);
         }
     }
 
@@ -102,33 +102,33 @@ public sealed partial class MainWindow
         string token = ImportReachTokenTextBox.Text?.Trim() ?? string.Empty;
         if (token.Length == 0)
         {
-            ReachTokenStatusTextBlock.Text = "Вставьте om3reach:-код друга.";
+            ReachTokenStatusTextBlock.Text = Loc.T("Вставьте om3reach:-код друга.");
             return;
         }
 
         try
         {
             rustBridge.DialReachToken(token);
-            ReachTokenStatusTextBlock.Text = "Подключаюсь по коду связи…";
+            ReachTokenStatusTextBlock.Text = Loc.T("Подключаюсь по коду связи…");
         }
         catch (Exception ex)
         {
-            ReachTokenStatusTextBlock.Text = $"Не удалось подключиться по коду: {ex.Message}";
+            ReachTokenStatusTextBlock.Text = Loc.F("Не удалось подключиться по коду: {0}", ex.Message);
         }
     }
 
     private void OnCopyMeshInviteClicked(object sender, RoutedEventArgs e)
-        => CopyTokenToClipboard(GeneratedMeshInviteTextBox.Text, MeshPairingStatusTextBlock, "Приглашение скопировано в буфер обмена.");
+        => CopyTokenToClipboard(GeneratedMeshInviteTextBox.Text, MeshPairingStatusTextBlock, Loc.T("Приглашение скопировано в буфер обмена."));
 
     private void OnCopyReachTokenClicked(object sender, RoutedEventArgs e)
-        => CopyTokenToClipboard(GeneratedReachTokenTextBox.Text, ReachTokenStatusTextBlock, "Код связи скопирован в буфер обмена.");
+        => CopyTokenToClipboard(GeneratedReachTokenTextBox.Text, ReachTokenStatusTextBlock, Loc.T("Код связи скопирован в буфер обмена."));
 
     // Copy a generated token to the clipboard one-tap (so the user doesn't hand-select the box).
     private static void CopyTokenToClipboard(string text, TextBlock status, string okMessage)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
-            status.Text = "Сначала сгенерируйте значение.";
+            status.Text = Loc.T("Сначала сгенерируйте значение.");
             return;
         }
 

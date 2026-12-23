@@ -5,7 +5,7 @@ use crate::{
     AttachmentDownloadedV1, AttachmentOfferV1,
     AttachmentTransferFailedV1, CallAcceptV1, CallBusyV1, CallCancelV1, CallDeclineReason,
     CallDeclineV1, CallHangupV1, CallInviteV1, CallParticipantDescriptorV1, CallReconnectV1,
-    CallRingingV1, CallScreenControlV1, CallTimeoutV1, RemoteAccessGrantV1, RemoteAccessMode, MessageDeleteV1, MessagePinV1, ReactionV1, SentTranscriptV1, DeviceRevocationSyncV1, AccountKeyMoveSyncV1, ContactSyncV1, ContactSyncAckV1, CourierSetV1, AccountPassportMessageV1, HistorySyncMessageV1, ChatTextV1, DeliveryReceiptV1, RealtimeMediaCapabilitiesV1, RealtimeMediaControlV1,
+    CallRingingV1, CallScreenControlV1, CallTimeoutV1, RemoteAccessGrantV1, RemoteAccessMode, MessageDeleteV1, ChatActionTakenV1, ChatClearV1, MessagePinV1, ReactionV1, SentTranscriptV1, DeviceRevocationSyncV1, AccountKeyMoveSyncV1, ContactSyncV1, ContactSyncAckV1, CourierSetV1, AccountPassportMessageV1, HistorySyncMessageV1, ChatTextV1, DeliveryReceiptV1, RealtimeMediaCapabilitiesV1, RealtimeMediaControlV1,
     RealtimeMediaSelectionV1, SignalingRouteCandidateV1, TransportMode,
     OMNI_LOGICAL_EVENT_VERSION_V1, OMNI_PROTOCOL_VERSION_V1,
 };
@@ -48,6 +48,11 @@ pub struct ContactPresencePingV1 {
 pub struct ContactPresencePongV1 {
     pub ping_id: String,
     pub responded_at_unix_ms: i64,
+    /// Состояние звонка у ОТВЕЧАЮЩЕГО, с тем же смыслом, что в пинге. Без звонка сторона сама
+    /// пингует редко, и фантом у собеседника жил бы до её пинга; на его собственный пинг ответ
+    /// приходит сразу.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_state: Option<PresenceCallStateV1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +192,12 @@ pub struct SessionHelloV1 {
     pub account_id: Option<String>,
     #[serde(default)]
     pub prekey_bundle_json: Option<String>,
+    /// This hello answers one of the peer's, and is never answered itself. Without the mark the
+    /// replies were told apart only by time (a reply to a reply came inside the reply throttle), and
+    /// on a path whose round trip passed it two nodes answered each other's hellos for good — each
+    /// a "session up" that asked every download again (live 2026-12-21, acks after 7-10 s).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,7 +234,12 @@ pub enum LogicalEventPayloadV1 {
     CallTimeout(CallTimeoutV1),
     CallReconnect(CallReconnectV1),
     CallScreenControl(CallScreenControlV1),
+    CallClipboard(crate::CallClipboardV1),
+    CallCursorShape(crate::CallCursorShapeV1),
     RemoteAccessGrant(RemoteAccessGrantV1),
+    ExitSessionRequest(crate::ExitSessionRequestV1),
+    ExitSessionAnswer(crate::ExitSessionAnswerV1),
+    ExitGrantNotice(crate::ExitGrantNoticeV1),
     RealtimeMediaCapabilities(RealtimeMediaCapabilitiesV1),
     RealtimeMediaSelection(RealtimeMediaSelectionV1),
     RealtimeMediaControl(RealtimeMediaControlV1),
@@ -239,7 +255,9 @@ pub enum LogicalEventPayloadV1 {
     SentTranscript(SentTranscriptV1),
     Reaction(ReactionV1),
     MessageDelete(MessageDeleteV1),
+    ChatClear(ChatClearV1),
     MessagePin(MessagePinV1),
+    ChatActionTaken(ChatActionTakenV1),
     DeviceRevocation(DeviceRevocationSyncV1),
     AccountKeyMove(AccountKeyMoveSyncV1),
     ContactSync(ContactSyncV1),
@@ -319,6 +337,8 @@ impl LogicalEventEnvelopeV1 {
                     message_id: message_id.into(),
                     resume_offset_bytes,
                     requested_at_unix_ms,
+                    play_from_bytes: None,
+                    have_blocks_hex: None,
                 },
             ),
         }
@@ -535,10 +555,24 @@ impl LogicalEventEnvelopeV1 {
         }
     }
 
+    pub fn chat_clear(event: ChatClearV1) -> Self {
+        Self {
+            logical_version: 1,
+            payload: LogicalEventPayloadV1::ChatClear(event),
+        }
+    }
+
     pub fn message_pin(event: MessagePinV1) -> Self {
         Self {
             logical_version: 1,
             payload: LogicalEventPayloadV1::MessagePin(event),
+        }
+    }
+
+    pub fn chat_action_taken(taken: ChatActionTakenV1) -> Self {
+        Self {
+            logical_version: 1,
+            payload: LogicalEventPayloadV1::ChatActionTaken(taken),
         }
     }
 
@@ -556,10 +590,31 @@ impl LogicalEventEnvelopeV1 {
         }
     }
 
-    pub fn remote_access_grant(mode: Option<RemoteAccessMode>, sent_at_unix_ms: i64) -> Self {
+    pub fn remote_access_grant(mode: Option<RemoteAccessMode>, level: crate::RemoteAccessLevel, sent_at_unix_ms: i64) -> Self {
         Self {
             logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
-            payload: LogicalEventPayloadV1::RemoteAccessGrant(RemoteAccessGrantV1 { mode, sent_at_unix_ms }),
+            payload: LogicalEventPayloadV1::RemoteAccessGrant(RemoteAccessGrantV1 { mode, sent_at_unix_ms, level }),
+        }
+    }
+
+    pub fn exit_session_request(request: crate::ExitSessionRequestV1) -> Self {
+        Self {
+            logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
+            payload: LogicalEventPayloadV1::ExitSessionRequest(request),
+        }
+    }
+
+    pub fn exit_grant_notice(notice: crate::ExitGrantNoticeV1) -> Self {
+        Self {
+            logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
+            payload: LogicalEventPayloadV1::ExitGrantNotice(notice),
+        }
+    }
+
+    pub fn exit_session_answer(answer: crate::ExitSessionAnswerV1) -> Self {
+        Self {
+            logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
+            payload: LogicalEventPayloadV1::ExitSessionAnswer(answer),
         }
     }
 
@@ -572,6 +627,20 @@ impl LogicalEventEnvelopeV1 {
                 sent_at_unix_ms,
                 sharer_state: None,
             }),
+        }
+    }
+
+    pub fn call_cursor_shape(shape: crate::CallCursorShapeV1) -> Self {
+        Self {
+            logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
+            payload: LogicalEventPayloadV1::CallCursorShape(shape),
+        }
+    }
+
+    pub fn call_clipboard(clipboard: crate::CallClipboardV1) -> Self {
+        Self {
+            logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
+            payload: LogicalEventPayloadV1::CallClipboard(clipboard),
         }
     }
 
@@ -651,12 +720,17 @@ impl LogicalEventEnvelopeV1 {
         }
     }
 
-    pub fn contact_presence_pong(ping_id: impl Into<String>, responded_at_unix_ms: i64) -> Self {
+    pub fn contact_presence_pong(
+        ping_id: impl Into<String>,
+        responded_at_unix_ms: i64,
+        call_state: Option<PresenceCallStateV1>,
+    ) -> Self {
         Self {
             logical_version: OMNI_LOGICAL_EVENT_VERSION_V1,
             payload: LogicalEventPayloadV1::ContactPresencePong(ContactPresencePongV1 {
                 ping_id: ping_id.into(),
                 responded_at_unix_ms,
+                call_state,
             }),
         }
     }
@@ -760,6 +834,7 @@ impl WireEnvelopeV1 {
                 device_name: device_name.into(),
                 account_id,
                 prekey_bundle_json,
+                reply: false,
             }),
         }
     }

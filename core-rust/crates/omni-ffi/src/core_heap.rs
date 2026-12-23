@@ -64,22 +64,24 @@ unsafe impl GlobalAlloc for CountingAllocator {
 /// A line in the trace every few seconds, from the first core up in this process on.
 pub(crate) fn start_reporting() {
     REPORTING.call_once(|| {
-        let _ = std::thread::Builder::new().name("omni-core-heap".to_string()).spawn(|| {
-            let mut allocations_before = 0;
-            loop {
-                std::thread::sleep(REPORT_EVERY);
-                let allocations = ALLOCATIONS.load(Relaxed);
-                omni_net_primitives::trace::trace_line(
-                    "core/heap",
-                    &format!(
-                        "live={:.1}MB peak={:.1}MB allocations={}",
-                        LIVE.load(Relaxed) as f64 / MEGABYTE,
-                        PEAK.swap(LIVE.load(Relaxed), Relaxed) as f64 / MEGABYTE,
-                        allocations - allocations_before,
-                    ),
-                );
-                allocations_before = allocations;
-            }
-        });
+        let _ = std::thread::Builder::new()
+            .name("omni-core-heap".to_string())
+            .spawn(|| {
+                let mut allocations_before = 0;
+                loop {
+                    std::thread::sleep(REPORT_EVERY);
+                    let allocations = ALLOCATIONS.load(Relaxed);
+                    omni_net_primitives::trace::trace_line(
+                        "core/heap",
+                        &format!(
+                            "live={:.1}MB peak={:.1}MB allocations={}",
+                            LIVE.load(Relaxed) as f64 / MEGABYTE,
+                            PEAK.swap(LIVE.load(Relaxed), Relaxed) as f64 / MEGABYTE,
+                            allocations - allocations_before,
+                        ),
+                    );
+                    allocations_before = allocations;
+                }
+            });
     });
 }

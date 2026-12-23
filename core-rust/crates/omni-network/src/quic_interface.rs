@@ -15,20 +15,20 @@
 
 use crate::cert::derive_cert_from_signing_key;
 use crate::interface::{BulkStream, Interface, InterfaceId, InterfaceKind, NeighborId};
-use crate::mux_socket::MuxRouter;
 use crate::stun_socket::StunSocket;
-use crate::tcp_transport::{tcp_trace, trace_enabled};
+use crate::tcp_trace::{tcp_trace, trace_enabled};
 use async_trait::async_trait;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use omni_net_primitives::bdp_cap::BdpCapSnapshot;
-use omni_net_primitives::{bind_quic_udp_socket, omni_client_config_for, omni_server_config_for, TransportCarrier};
+use omni_net_primitives::{bind_quic_udp_socket, omni_client_config_for, omni_server_config_for, TransportKind};
 use parking_lot::Mutex as SyncMutex;
 use quinn::{Endpoint, EndpointConfig, Runtime, TokioRuntime};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::RwLock as StdRwLock;
 use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
@@ -45,18 +45,84 @@ const UNI_STREAM_READ_LIMIT: Duration = Duration::from_secs(30);
 /// is rejected rather than mis-read as transfer data.
 const BULK_STREAM_PREFACE: [u8; 4] = *b"OMNB";
 
-/// ALPN for mesh QUIC connections: `h3`, the standard HTTP/3 ALPN, so the QUIC ClientHello (readable on
-/// path — QUIC v1 protects it only with the DCID-derived Initial secret) carries no Omni-specific
-/// identifier. This is **all-or-nothing**: the client offers ONLY this ALPN (offering
-/// both would re-expose the old value in the list), so every node must run the same value or the TLS
-/// handshake fails on no-common-ALPN. Pre-v1 flag-day (CONTRIBUTING.md: flip together, no legacy) — a node
-/// on this binary cannot reach a peer/relay still on the old ALPN until it is rebuilt.
-/// See docs/decisions/tls-server-name.md §ALPN.
+/// ALPN for mesh QUIC connections. Set to `h3` (the HTTP/3 ALPN) so the QUIC ClientHello — which an
+/// on-path observer can read (QUIC v1 protects it only with the DCID-derived Initial secret) — carries
+/// no Omni-specific fingerprint; combined with the chosen server name (`ServerNamePolicy`) the
+/// handshake looks like HTTP/3 to a plausible host. This is **all-or-nothing**: the client offers ONLY
+/// this ALPN (offering both would re-expose the old value in the list), so every node must run the same
+/// value or the TLS handshake fails on no-common-ALPN. Pre-v1 flag-day (CONTRIBUTING.md: flip together,
+/// no legacy) — a node on this binary cannot reach a peer/relay still on the old ALPN until it is
+/// rebuilt. See docs/decisions/tls-server-name.md §ALPN.
 const OMNI_MESH_ALPN: &[u8] = b"h3";
 
-/// The SNI on every outgoing QUIC/TLS dial. Not a real hostname — the far end uses an accept-any TLS
-/// verifier and ignores it; identity is the in-tunnel ed25519 challenge.
-const OMNI_SNI: &str = "localhost";
+/// Placeholder server name sent when the setting is standard. Not a real hostname — the far end
+/// uses an accept-any TLS verifier and ignores it; identity is the in-tunnel ed25519 challenge.
+const DEFAULT_SERVER_NAME: &str = "localhost";
+
+/// How the server name on an outgoing QUIC/TLS dial is chosen (mirrors `omni_types::TlsServerName`,
+/// kept crate-local so omni-network stays decoupled — mesh-runtime maps between them). The
+/// peer/relay ignores the name, so any syntactically valid value is safe and never breaks
+/// connectivity. This does NOT change the ALPN. See docs/decisions/tls-server-name.md.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ServerNamePolicy {
+    /// The built-in placeholder name.
+    #[default]
+    Standard,
+    /// A fixed user-supplied name; falls back to the placeholder if it isn't a valid DNS name.
+    Custom(String),
+    /// A fresh random name per connection.
+    Random,
+}
+
+impl ServerNamePolicy {
+    /// The name string to present for one dial.
+    pub(crate) fn resolve(&self) -> String {
+        match self {
+            ServerNamePolicy::Standard => DEFAULT_SERVER_NAME.to_string(),
+            ServerNamePolicy::Custom(host) if is_valid_dns_server_name(host) => host.clone(),
+            ServerNamePolicy::Custom(_) => DEFAULT_SERVER_NAME.to_string(),
+            ServerNamePolicy::Random => random_plausible_server_name(),
+        }
+    }
+}
+
+/// Syntactic DNS-name check for a custom server name: rejects empty/oversized, IP literals, and
+/// malformed labels — so a typo in the setting falls back to the placeholder rather than breaking
+/// the dial.
+fn is_valid_dns_server_name(host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false; // must be a name, not an IP literal
+    }
+    host.split('.').all(|label| {
+        let b = label.as_bytes();
+        !b.is_empty()
+            && b.len() <= 63
+            && b[0] != b'-'
+            && b[b.len() - 1] != b'-'
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+
+/// A random, syntactically valid, plausible-looking hostname for the `Random` choice. Not
+/// security-sensitive — `OsRng` just gives per-connection variety so the name is neither
+/// `localhost` nor a stable value to correlate on.
+fn random_plausible_server_name() -> String {
+    use rand_core::{OsRng, RngCore};
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const TLDS: [&str; 3] = ["com", "net", "org"];
+    let mut buf = [0u8; 12];
+    OsRng.fill_bytes(&mut buf);
+    let mut label = String::with_capacity(11);
+    label.push(char::from(b'a' + (buf[0] % 26))); // leading letter → always a valid label start
+    for byte in &buf[1..9] {
+        label.push(char::from(ALPHABET[(*byte as usize) % ALPHABET.len()]));
+    }
+    format!("{label}.{}", TLDS[(buf[9] as usize) % TLDS.len()])
+}
 
 // TLS client/server config + cert verifier теперь из omni-net-primitives
 // (omni_client_config / omni_server_config / OmniServerCertVerifier).
@@ -64,14 +130,17 @@ const OMNI_SNI: &str = "localhost";
 // (cert.rs), выполняется after QUIC handshake'а. Pattern proven в
 // iroh / libp2p. См. docs/bugs/mesh-vs-existing-duplication-audit.md.
 
+/// One connection's answer state, as `liveness_loop` last saw it.
+#[derive(Clone, Copy, Debug)]
+struct PathAnswer {
+    silent: bool,
+    last_heard: Option<std::time::Instant>,
+}
+
 /// Point-to-point QUIC interface. Binds UDP socket, accepts incoming
 /// connections, can dial outgoing.
 pub struct QuicOverUdpInterface {
     id: InterfaceId,
-    /// Carrier kind reported by `kind()`: `QuicOverUdp` for the native UDP socket, `QuicOverTcp` when
-    /// the endpoint rides a `TcpQuicSocket` (relay TLS-over-TCP). Drives connection-quality path
-    /// ranking (`path_rank`). See docs/decisions/connection-quality-ladder.md.
-    kind: InterfaceKind,
     endpoint: Endpoint,
     // tokio::Mutex потому что recv_frame await'ит держа guard'а; std/parking_lot
     // mutex'ом не пропустим Send-границу.
@@ -80,6 +149,9 @@ pub struct QuicOverUdpInterface {
     // Ключ — `connection_neighbor_id`: одно СОЕДИНЕНИЕ, а не адрес собеседника. `Arc` — чтобы
     // соединение убирало себя отсюда, когда закроется (см. `adopt_connection`).
     connections: Arc<SyncMutex<HashMap<NeighborId, quinn::Connection>>>,
+    /// Each connection's answer state (see `crate::path_liveness`): kept by `liveness_loop`, read
+    /// by path choice on every send and by the call's «path down / up». Leaves with the connection.
+    liveness: Arc<SyncMutex<HashMap<NeighborId, PathAnswer>>>,
     // Sender для inbound recv loop'ов — даём outbound dial path'у возможность
     // spawn'ить recv loop для своих connection'ов (fix F2).
     inbound_tx: mpsc::Sender<(NeighborId, Vec<u8>)>,
@@ -90,8 +162,8 @@ pub struct QuicOverUdpInterface {
     // Connection-close plane: a neighbour's id is emitted here when its QUIC
     // connection ends (recv_loop's accept_uni errors). The mesh prunes that path
     // proactively. P2 PeerLink cleanup-on-close.
-    closed_rx: AsyncMutex<mpsc::Receiver<NeighborId>>,
-    closed_tx: mpsc::Sender<NeighborId>,
+    closed_rx: AsyncMutex<mpsc::Receiver<(NeighborId, bool)>>,
+    closed_tx: mpsc::Sender<(NeighborId, bool)>,
     // Bulk plane: long-lived ordered byte pipes (attachment transfer), one QUIC bi-stream each,
     // opened on the peer's EXISTING connection. Kept apart from the frame plane so a multi-gigabyte
     // transfer can never head-of-line-block chat/control frames.
@@ -102,34 +174,30 @@ pub struct QuicOverUdpInterface {
     /// so binding v6 to gain native-v6 reach never regresses dialing v4 peers. `false` for
     /// the v4-only (proven) bind, where the mapping is a no-op.
     local_is_ipv6: bool,
-    /// The per-destination carrier router under the UDP endpoint (`Some` for the native-UDP carrier,
-    /// `None` for a pure TCP carrier). Lets a peer's ONE quinn connection ride the UDP base or its
-    /// direct-TCP door, switched by [`route_peer_over_door`](Self::route_peer_over_door) — the switch
-    /// is a QUIC path migration, not a new connection. See [`crate::mux_socket`].
-    mux: Option<Arc<MuxRouter>>,
-    /// STUN on THIS endpoint's socket (Some for the native-UDP carrier): the reflexive address it
+    /// What the socket carries, for the network-adapter pin.
+    socket_family: omni_net_primitives::egress_pin::SocketFamily,
+    /// The server-name policy for outgoing dials (`resolve`d per connection). Standard = the
+    /// built-in placeholder name. Live: [`set_server_name`](Self::set_server_name) changes it for
+    /// the next dial without a restart.
+    server_name: StdRwLock<ServerNamePolicy>,
+    /// STUN on THIS endpoint's socket (Some for the native-UDP transport): the reflexive address it
     /// learns is the mapping a peer's dial actually reaches. See [`crate::stun_socket`].
     stun: Option<Arc<StunSocket>>,
+    /// The socket again (a duplicate handle), for [`apply_egress`](Self::apply_egress).
+    pin_handle: std::net::UdpSocket,
     /// Клиентский конфиг, которым дозваниваемся. Живёт ОТДЕЛЬНО от endpoint'а, потому что
     /// `set_default_client_config` требует `&mut`, а интерфейс живёт в `Arc`. Дозвон идёт через
     /// `connect_with`, так что смену контроллера перегрузки видит следующий же дозвон.
     client_config: SyncMutex<quinn::ClientConfig>,
-    /// The same two for a connection over TCP — a dial the mux routes into a peer's door, an accept
-    /// from our own door's bridge: it runs with the door's queue budget
-    /// (`omni_net_primitives::DOOR_QUEUE_BUDGET`). On a TCP carrier these and the two above are one.
-    door_client_config: SyncMutex<quinn::ClientConfig>,
-    door_server_config: SyncMutex<Arc<quinn::ServerConfig>>,
     /// Пересобрать конфиги из ТЕКУЩЕГО решения о перегрузке. Замыкание, а не пара
     /// cert/key полями: ключи так не лежат в структуре и не переживают её отладочный вывод.
     rebuild_configs: Box<dyn Fn() -> io::Result<CarrierConfigs> + Send + Sync>,
 }
 
-/// The endpoint's configs: for its own carrier, and for a connection that rides TCP under it.
+/// The endpoint's configs.
 struct CarrierConfigs {
     server: quinn::ServerConfig,
     client: quinn::ClientConfig,
-    door_server: quinn::ServerConfig,
-    door_client: quinn::ClientConfig,
 }
 
 impl std::fmt::Debug for QuicOverUdpInterface {
@@ -141,81 +209,82 @@ impl std::fmt::Debug for QuicOverUdpInterface {
     }
 }
 
-/// Which carrier a [`QuicOverUdpInterface`] rides — chosen explicitly by the caller so a node can
-/// stand up one of each for dual-carrier coexistence. See docs/decisions/connection-quality-ladder.md.
-enum CarrierChoice {
-    /// Native UDP socket bound at this address (rungs 1–2: direct + UDP-to-relay).
-    Udp(SocketAddr),
-    /// TLS-over-TCP `TcpQuicSocket` to the relay bridge at this address (rung 0). A peer's OWN direct-
-    /// TCP front door is NOT a separate carrier any more — Meta-B routes a peer's ONE UDP-carrier quinn
-    /// connection over its door via QUIC migration (see [`crate::mux_socket`]), so only the relay uses
-    /// this pure-TCP carrier.
-    TcpRelay(SocketAddr),
-}
-
 impl QuicOverUdpInterface {
-    /// Compat entry: honours the legacy `OMNI_RELAY_TCP` env (set ⇒ TLS-over-TCP relay carrier),
-    /// else binds the native UDP carrier. Prefer `bind_udp` / `bind_tcp_relay` for dual-carrier
-    /// coexistence. `bind_addr` = "0.0.0.0:0" random / "127.0.0.1:8443" fixed.
+    /// Bind the native UDP transport on `bind_addr` ("0.0.0.0:0" random / "127.0.0.1:8443" fixed).
+    /// A TCP hop is a separate interface ([`crate::TcpHopInterface`]), not a transport of this one.
     pub fn bind(bind_addr: SocketAddr, signing_key: &SigningKey) -> io::Result<Arc<Self>> {
-        let choice = match std::env::var("OMNI_RELAY_TCP") {
-            Ok(relay_tcp) if !relay_tcp.is_empty() => CarrierChoice::TcpRelay(
-                relay_tcp.parse().map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("OMNI_RELAY_TCP '{relay_tcp}': {e}"),
-                    )
-                })?,
-            ),
-            _ => CarrierChoice::Udp(bind_addr),
-        };
-        Self::bind_carrier(choice, signing_key)
+        Self::bind_udp(bind_addr, signing_key)
     }
 
-    /// Bind the native UDP carrier (rungs 1–2: direct + UDP-to-relay).
+    /// [`bind`](Self::bind) with an explicit server-name policy (used by the mesh-runtime).
+    pub fn bind_with_server_name(
+        bind_addr: SocketAddr,
+        server_name: ServerNamePolicy,
+        signing_key: &SigningKey,
+    ) -> io::Result<Arc<Self>> {
+        Self::bind_udp_with_server_name(bind_addr, server_name, signing_key)
+    }
+
+    /// Bind the native UDP transport.
     pub fn bind_udp(bind_addr: SocketAddr, signing_key: &SigningKey) -> io::Result<Arc<Self>> {
-        Self::bind_carrier(CarrierChoice::Udp(bind_addr), signing_key)
+        Self::bind_udp_with_server_name(bind_addr, ServerNamePolicy::Standard, signing_key)
     }
 
-    /// Stand up the TLS-over-TCP relay carrier (rung 0) to `relay_addr` (the relay bridge, e.g. :8443).
-    pub fn bind_tcp_relay(relay_addr: SocketAddr, signing_key: &SigningKey) -> io::Result<Arc<Self>> {
-        Self::bind_carrier(CarrierChoice::TcpRelay(relay_addr), signing_key)
+    /// Bind the native UDP transport with an explicit server-name policy.
+    pub fn bind_udp_with_server_name(
+        bind_addr: SocketAddr,
+        server_name: ServerNamePolicy,
+        signing_key: &SigningKey,
+    ) -> io::Result<Arc<Self>> {
+        Self::bind_udp_configured(bind_addr, server_name, signing_key, None)
     }
 
-    /// Core constructor: build the QUIC endpoint over the chosen carrier (see the wrappers above).
-    /// `signing_key` derives the TLS cert.
-    fn bind_carrier(choice: CarrierChoice, signing_key: &SigningKey) -> io::Result<Arc<Self>> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn bind_with_ack_liveness_timeout(
+        bind_addr: SocketAddr,
+        signing_key: &SigningKey,
+        timeout: Duration,
+    ) -> io::Result<Arc<Self>> {
+        Self::bind_udp_configured(bind_addr, ServerNamePolicy::Standard, signing_key, Some(timeout))
+    }
+
+    fn bind_udp_configured(
+        bind_addr: SocketAddr,
+        server_name: ServerNamePolicy,
+        signing_key: &SigningKey,
+        ack_timeout_override: Option<Duration>,
+    ) -> io::Result<Arc<Self>> {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         // Cert deriv'нут из identity. Config builders + cert verifier — из
-        // omni-net-primitives (shared с omni-transport). ALPN `h3` (см. OMNI_MESH_ALPN) — стандартный
-        // ALPN HTTP/3; идентичность — in-tunnel ed25519, не ALPN.
+        // omni-net-primitives (shared с omni-transport). ALPN `h3` (см. OMNI_MESH_ALPN) — чтобы
+        // ClientHello не выдавал Omni (вид HTTP/3); идентичность — in-tunnel ed25519, не ALPN.
         // Конфиги строятся ЗАМЫКАНИЕМ, а не один раз: контроллер перегрузки выбирается внутри
         // `omni_transport_config`, и пересборка — единственный способ применить смену настройки,
         // не перезапуская меш (quinn не умеет менять контроллер на живом соединении).
         let signing_key_for_rebuild = signing_key.clone();
-        // A TCP carrier's every connection rides TCP.
-        let own_carrier = match &choice {
-            CarrierChoice::TcpRelay(_) => TransportCarrier::Tcp,
-            CarrierChoice::Udp(_) => TransportCarrier::Udp,
-        };
         let rebuild_configs = move || -> io::Result<CarrierConfigs> {
             let (cert, key) = derive_cert_from_signing_key(&signing_key_for_rebuild)
                 .map_err(|e| io::Error::other(format!("cert derive: {e}")))?;
-            let server_for = |carrier| {
-                omni_server_config_for(cert.clone(), key.clone_key(), OMNI_MESH_ALPN, carrier)
-                    .map_err(|e| io::Error::other(format!("server config: {e}")))
+            let mut configs = CarrierConfigs {
+                server: omni_server_config_for(
+                    cert.clone(),
+                    key.clone_key(),
+                    OMNI_MESH_ALPN,
+                    TransportKind::Udp,
+                )
+                .map_err(|e| io::Error::other(format!("server config: {e}")))?,
+                client: omni_client_config_for(OMNI_MESH_ALPN, TransportKind::Udp)
+                    .map_err(|e| io::Error::other(format!("client config: {e}")))?,
             };
-            let client_for = |carrier| {
-                omni_client_config_for(OMNI_MESH_ALPN, carrier)
-                    .map_err(|e| io::Error::other(format!("client config: {e}")))
-            };
-            Ok(CarrierConfigs {
-                server: server_for(own_carrier)?,
-                client: client_for(own_carrier)?,
-                door_server: server_for(TransportCarrier::Tcp)?,
-                door_client: client_for(TransportCarrier::Tcp)?,
-            })
+            if let Some(timeout) = ack_timeout_override {
+                let mut transport = omni_net_primitives::omni_transport_config_for(TransportKind::Udp);
+                transport.ack_liveness_timeout(Some(timeout));
+                let transport = Arc::new(transport);
+                configs.server.transport_config(Arc::clone(&transport));
+                configs.client.transport_config(transport);
+            }
+            Ok(configs)
         };
         let configs = rebuild_configs()?;
         let (server_config, client_config) = (configs.server, configs.client);
@@ -223,39 +292,15 @@ impl QuicOverUdpInterface {
         // Bind socket через primitives' helper, build endpoint вручную
         // чтобы set'нуть и server и client config.
         let runtime = Arc::new(TokioRuntime);
-        // Bottom byte-pipe per the chosen carrier (see docs/decisions/connection-quality-ladder.md +
-        // tcp-relay-fallback.md):
-        // - UDP: the native socket (rungs 1–2).
-        // - TCP relay: a `TcpQuicSocket` (rung 0) — genuine TLS-over-TCP carries opacity.
-        let carrier_kind = match &choice {
-            CarrierChoice::TcpRelay(_) => InterfaceKind::QuicOverTcp,
-            CarrierChoice::Udp(_) => InterfaceKind::QuicOverUdp,
-        };
-        // The native-UDP carrier rides a `MuxRouter` so a peer's ONE quinn connection can be switched
-        // between the UDP base and its direct-TCP door by QUIC migration (`mux`); pure-TCP carriers
-        // (relay / legacy direct) do not (they ARE the byte-pipe).
-        let mut mux: Option<Arc<MuxRouter>> = None;
-        let mut stun: Option<Arc<StunSocket>> = None;
-        let abstract_socket: Arc<dyn quinn::AsyncUdpSocket> = match choice {
-            // The relay's TLS-over-TCP byte-pipe (rung 0). A peer's own direct-TCP door is no longer a
-            // separate carrier — it's a mux route on the UDP carrier (Meta-B migration).
-            CarrierChoice::TcpRelay(tcp_addr) => {
-                crate::tcp_transport::TcpQuicSocket::connect(tcp_addr, OMNI_SNI)?
-                    as Arc<dyn quinn::AsyncUdpSocket>
-            }
-            CarrierChoice::Udp(bind_addr) => {
-                let socket = bind_quic_udp_socket(bind_addr)
-                    .map_err(|e| io::Error::other(format!("udp socket: {e}")))?;
-                let raw_socket = runtime.wrap_udp_socket(socket)?;
-                // STUN rides the raw socket, under the mux.
-                let stun_socket = StunSocket::new(raw_socket)?;
-                stun = Some(Arc::clone(&stun_socket));
-                let base: Arc<dyn quinn::AsyncUdpSocket> = stun_socket;
-                let router = MuxRouter::new(base)?;
-                mux = Some(Arc::clone(&router));
-                router as Arc<dyn quinn::AsyncUdpSocket>
-            }
-        };
+        let socket = bind_quic_udp_socket(bind_addr)
+            .map_err(|e| io::Error::other(format!("udp socket: {e}")))?;
+        // A second handle on the same socket, for its outgoing-interface option (the manual
+        // network-adapter pin): quinn keeps the first and exposes no way to reach it.
+        let pin_handle = socket.try_clone()?;
+        let raw_socket = runtime.wrap_udp_socket(socket)?;
+        let stun_socket = StunSocket::new(raw_socket)?;
+        let stun: Option<Arc<StunSocket>> = Some(Arc::clone(&stun_socket));
+        let abstract_socket: Arc<dyn quinn::AsyncUdpSocket> = stun_socket;
         // What the socket can ACTUALLY batch, once per endpoint. Segmentation offload is the whole
         // ballgame on this path — a profile put 98% of the process's CPU in ntdll and the kernel, so
         // throughput tracks syscalls-per-byte, and the one change that ever moved it was letting the
@@ -265,7 +310,7 @@ impl QuicOverUdpInterface {
             "quic/offload",
             &format!(
                 "kind={:?} max_transmit_segments={} max_receive_segments={}",
-                carrier_kind,
+                InterfaceKind::QuicOverUdp,
                 abstract_socket.max_transmit_segments(),
                 abstract_socket.max_receive_segments(),
             ),
@@ -285,11 +330,7 @@ impl QuicOverUdpInterface {
         endpoint.set_default_client_config(client_config.clone());
 
         let local_addr = endpoint.local_addr()?;
-        let carrier_tag = match carrier_kind {
-            InterfaceKind::QuicOverTcp => "tcp",
-            _ => "udp",
-        };
-        let id = InterfaceId(format!("quic-{carrier_tag}-{local_addr}"));
+        let id = InterfaceId(format!("quic-udp-{local_addr}"));
 
         let (inbound_tx, inbound_rx) = mpsc::channel(1024);
         let (datagram_tx, datagram_rx) = mpsc::channel(1024);
@@ -299,10 +340,10 @@ impl QuicOverUdpInterface {
 
         let iface = Arc::new(Self {
             id,
-            kind: carrier_kind,
             endpoint: endpoint.clone(),
             inbound_rx: AsyncMutex::new(inbound_rx),
             connections: Arc::new(SyncMutex::new(HashMap::new())),
+            liveness: Arc::new(SyncMutex::new(HashMap::new())),
             inbound_tx: inbound_tx.clone(),
             datagram_rx: AsyncMutex::new(datagram_rx),
             datagram_tx: datagram_tx.clone(),
@@ -311,11 +352,16 @@ impl QuicOverUdpInterface {
             bulk_rx: AsyncMutex::new(bulk_rx),
             bulk_tx: bulk_tx.clone(),
             local_is_ipv6: local_addr.is_ipv6(),
-            mux,
+            // `[::]` is dual-stack (`bind_quic_udp_socket`); an explicit IPv6 bind is IPv6 only.
+            socket_family: match local_addr {
+                addr if addr.is_ipv4() => omni_net_primitives::egress_pin::SocketFamily::V4,
+                addr if addr.ip().is_unspecified() => omni_net_primitives::egress_pin::SocketFamily::DualStack,
+                _ => omni_net_primitives::egress_pin::SocketFamily::V6Only,
+            },
+            server_name: StdRwLock::new(server_name),
             stun,
+            pin_handle,
             client_config: SyncMutex::new(client_config),
-            door_client_config: SyncMutex::new(configs.door_client),
-            door_server_config: SyncMutex::new(Arc::new(configs.door_server)),
             rebuild_configs: Box::new(rebuild_configs),
         });
 
@@ -327,14 +373,7 @@ impl QuicOverUdpInterface {
                     let from = incoming.remote_address();
                     tcp_trace("quic/incoming", &format!("from={from}"));
                     let iface = Arc::clone(&iface_clone);
-                    // In from our own door's bridge: the connection rides TCP, it gets the door's
-                    // config (queue budget).
-                    let accepted = if crate::tcp_transport::is_door_bridge_source(from) {
-                        let config = Arc::clone(&iface.door_server_config.lock());
-                        incoming.accept_with(config)
-                    } else {
-                        incoming.accept()
-                    };
+                    let accepted = incoming.accept();
                     tokio::spawn(async move {
                         let connected = match accepted {
                             Ok(connecting) => connecting.await,
@@ -380,8 +419,6 @@ impl QuicOverUdpInterface {
         let configs = (self.rebuild_configs)()?;
         self.endpoint.set_server_config(Some(configs.server));
         *self.client_config.lock() = configs.client;
-        *self.door_client_config.lock() = configs.door_client;
-        *self.door_server_config.lock() = Arc::new(configs.door_server);
 
         let closed: Vec<quinn::Connection> = {
             let mut conns = self.connections.lock();
@@ -391,6 +428,21 @@ impl QuicOverUdpInterface {
             conn.close(0u32.into(), b"congestion-control-changed");
         }
         Ok(closed.len())
+    }
+
+    /// The server-name policy applied to the next outgoing dial.
+    pub fn server_name_policy(&self) -> ServerNamePolicy {
+        self.server_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Change the server-name policy for the NEXT outgoing QUIC dial. quinn takes the name per
+    /// connection (`connect_with`), so this takes effect without rebuilding the endpoint or
+    /// restarting the mesh; an in-flight dial keeps the name it got.
+    pub fn set_server_name(&self, server_name: ServerNamePolicy) {
+        *self.server_name.write().unwrap_or_else(|e| e.into_inner()) = server_name;
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -436,13 +488,15 @@ impl QuicOverUdpInterface {
         }
         // `connect_with`, а не `connect`: конфиг берём СВОЙ, чтобы смена контроллера перегрузки
         // подействовала со следующего дозвона, без пересоздания endpoint'а и перезапуска меша.
-        // Routed into the peer's door by the mux: the connection rides TCP, the door's config.
-        let on_door = self.mux.as_ref().is_some_and(|mux| mux.is_on_door(target));
-        let client_config =
-            if on_door { self.door_client_config.lock().clone() } else { self.client_config.lock().clone() };
+        let client_config = self.client_config.lock().clone();
+        let server_name = self
+            .server_name
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve();
         let connecting = self
             .endpoint
-            .connect_with(client_config, target, OMNI_SNI)
+            .connect_with(client_config, target, &server_name)
             .map_err(|e| io::Error::other(format!("connect init: {e}")))?;
         let conn = connecting
             .await
@@ -460,6 +514,11 @@ impl QuicOverUdpInterface {
     /// would pin the connection's state for the life of the node.
     fn adopt_connection(&self, conn: quinn::Connection, neighbor: NeighborId) {
         self.connections.lock().insert(neighbor.clone(), conn.clone());
+        tokio::spawn(Self::liveness_loop(
+            conn.clone(),
+            neighbor.clone(),
+            Arc::clone(&self.liveness),
+        ));
         tokio::spawn(Self::datagram_loop(
             conn.clone(),
             neighbor.clone(),
@@ -479,6 +538,47 @@ impl QuicOverUdpInterface {
         });
     }
 
+    /// Watch whether the connection still answers, for its whole life (see `crate::path_liveness`).
+    /// Ack-eliciting frames sent against packets received: QUIC answers the former within the
+    /// peer's ack delay, so a gap past `silent_after` (a few round trips) is a path that is not delivering.
+    async fn liveness_loop(
+        conn: quinn::Connection,
+        neighbor: NeighborId,
+        answers: Arc<SyncMutex<HashMap<NeighborId, PathAnswer>>>,
+    ) {
+        use crate::path_liveness::{silent_after, PathLiveness, PROBE_EVERY};
+        let mut liveness = PathLiveness::default();
+        let mut last_probe = std::time::Instant::now();
+        while conn.close_reason().is_none() {
+            tokio::time::sleep(liveness.sample_interval()).await;
+            // A silent path is asked every PROBE_EVERY: an empty datagram is ack-eliciting, so the
+            // first one that gets through brings an answer back, even when the call above has
+            // stopped sending because the path is down. The receiver drops it (`datagram_loop`).
+            if liveness.is_silent() && last_probe.elapsed() >= PROBE_EVERY {
+                last_probe = std::time::Instant::now();
+                // A full datagram buffer or a closing connection: the next sample tries again.
+                let _ = conn.send_datagram(Bytes::new());
+            }
+            let stats = conn.stats();
+            let frames = &stats.frame_tx;
+            let eliciting = frames.datagram + frames.stream + frames.ping + frames.crypto;
+            let now = std::time::Instant::now();
+            let changed =
+                liveness.observe(now, stats.udp_rx.datagrams, eliciting, silent_after(conn.rtt()));
+            answers.lock().insert(
+                neighbor.clone(),
+                PathAnswer { silent: liveness.is_silent(), last_heard: liveness.last_heard() },
+            );
+            if let Some(is_silent) = changed {
+                tcp_trace(
+                    "net/path-silent",
+                    &format!("remote={} silent={is_silent}", conn.remote_address()),
+                );
+            }
+        }
+        answers.lock().remove(&neighbor);
+    }
+
     /// Process incoming streams from a single connection until it closes. On
     /// close, emit the neighbour on `closed_tx` so the mesh prunes its path
     /// (P2 cleanup-on-close).
@@ -486,7 +586,7 @@ impl QuicOverUdpInterface {
         conn: quinn::Connection,
         neighbor: NeighborId,
         inbound_tx: mpsc::Sender<(NeighborId, Vec<u8>)>,
-        closed_tx: mpsc::Sender<NeighborId>,
+        closed_tx: mpsc::Sender<(NeighborId, bool)>,
     ) {
         loop {
             match conn.accept_uni().await {
@@ -498,7 +598,7 @@ impl QuicOverUdpInterface {
                         // Bounded in time as in size: a stream dripped a byte at a time held its task
                         // and its share of the connection's streams for good (blind audit
                         // 2026-11-12, pass 16).
-                        let read = tokio::time::timeout(UNI_STREAM_READ_LIMIT, stream.read_to_end(64 * 1024)).await;
+                        let read = tokio::time::timeout(UNI_STREAM_READ_LIMIT, stream.read_to_end(crate::protocol::MAX_WIRE_FRAME)).await;
                         match read {
                             Ok(Ok(bytes)) => {
                                 buf.extend_from_slice(&bytes);
@@ -516,7 +616,10 @@ impl QuicOverUdpInterface {
                 Err(e) => {
                     // Connection closed; tell the mesh to prune this path, then exit.
                     eprintln!("conn closed: {e}");
-                    let _ = closed_tx.try_send(neighbor);
+                    let timed_out = matches!(e, quinn::ConnectionError::TimedOut);
+                    if let Err(error) = closed_tx.send((neighbor, timed_out)).await {
+                        eprintln!("QUIC close receiver dropped: {error}");
+                    }
                     break;
                 }
             }
@@ -572,6 +675,11 @@ impl QuicOverUdpInterface {
     ) {
         // `read_datagram` erroring = connection closed → stop the pump.
         while let Ok(bytes) = conn.read_datagram().await {
+            // An empty datagram is a liveness probe (`liveness_loop`): its job is done once QUIC
+            // acknowledged it.
+            if bytes.is_empty() {
+                continue;
+            }
             if datagram_tx
                 .send((neighbor.clone(), bytes.to_vec()))
                 .await
@@ -588,6 +696,40 @@ impl QuicOverUdpInterface {
 /// path from holding up app shutdown.
 const QUIC_SHUTDOWN_FLUSH: Duration = Duration::from_millis(300);
 
+impl QuicOverUdpInterface {
+    /// Put the manual network-adapter pin on this socket: the outgoing interface (system option)
+    /// and what the reader takes. `Missing` only stops traffic; the system option keeps its last
+    /// value, which nothing uses meanwhile. When the option for an adapter does not take, traffic
+    /// stops (as `Missing`) rather than leave through another adapter; the caller retries.
+    pub fn apply_egress(&self, state: omni_net_primitives::egress_pin::PinState) -> io::Result<()> {
+        use omni_net_primitives::egress_pin::{EgressPin, PinState};
+        let result = if matches!(state, PinState::Missing) {
+            Ok(())
+        } else {
+            let probe = EgressPin::default();
+            probe.set(state.clone());
+            probe.apply(socket2::SockRef::from(&self.pin_handle), self.socket_family)
+        };
+        if let Some(stun) = &self.stun {
+            let effective = match (&result, &state) {
+                (Err(_), PinState::Adapter { .. }) => PinState::Missing,
+                _ => state,
+            };
+            stun.egress().set(effective);
+        }
+        result
+    }
+
+    /// Close every connection: after the pin changes, each is redialed under the new one (a
+    /// connection we accepted keeps answering from the address it was reached at otherwise).
+    pub fn close_all_neighbors(&self) {
+        let connections: Vec<quinn::Connection> = self.connections.lock().values().cloned().collect();
+        for conn in connections {
+            conn.close(0u32.into(), b"adapter");
+        }
+    }
+}
+
 #[async_trait]
 impl Interface for QuicOverUdpInterface {
     fn id(&self) -> InterfaceId {
@@ -595,7 +737,7 @@ impl Interface for QuicOverUdpInterface {
     }
 
     fn kind(&self) -> InterfaceKind {
-        self.kind
+        InterfaceKind::QuicOverUdp
     }
 
     fn mtu(&self) -> usize {
@@ -632,6 +774,8 @@ impl Interface for QuicOverUdpInterface {
     }
 
     async fn send_frame(&self, neighbor: &NeighborId, frame: &[u8]) -> io::Result<()> {
+        // The receiving hop reads a stream up to this and drops the rest: say so here instead.
+        crate::protocol::check_wire_frame_size(frame)?;
         let conn = self
             .connections
             .lock()
@@ -703,15 +847,20 @@ impl Interface for QuicOverUdpInterface {
             .map(|c| c.remote_address())
     }
 
-    fn connection_rx_bytes(&self, neighbor: &NeighborId) -> Option<u64> {
-        self.connections
-            .lock()
-            .get(neighbor)
-            .map(|c| c.stats().udp_rx.bytes)
+    fn owns_liveness(&self) -> bool {
+        true
     }
 
     fn refresh_congestion_control(&self) -> io::Result<usize> {
         QuicOverUdpInterface::refresh_congestion_control(self)
+    }
+
+    fn path_silent(&self, neighbor: &NeighborId) -> bool {
+        self.liveness.lock().get(neighbor).is_some_and(|answer| answer.silent)
+    }
+
+    fn path_last_heard(&self, neighbor: &NeighborId) -> Option<std::time::Instant> {
+        self.liveness.lock().get(neighbor).and_then(|answer| answer.last_heard)
     }
 
     fn connection_rtt(&self, neighbor: &NeighborId) -> Option<std::time::Duration> {
@@ -719,39 +868,6 @@ impl Interface for QuicOverUdpInterface {
             .lock()
             .get(neighbor)
             .map(|c| c.stats().path.rtt)
-    }
-
-    async fn route_peer_over_door(&self, peer_quic: SocketAddr, door_tcp: SocketAddr) -> io::Result<()> {
-        match &self.mux {
-            Some(mux) => mux.route_over_door(peer_quic, door_tcp, OMNI_SNI).await,
-            None => Err(io::Error::other("interface has no mux router (pure-TCP carrier)")),
-        }
-    }
-
-    fn route_peer_over_punched(
-        &self,
-        peer: SocketAddr,
-        stream: tokio::net::TcpStream,
-        door_port: u16,
-    ) -> io::Result<()> {
-        match &self.mux {
-            Some(mux) => mux.route_over_punched(peer, stream, OMNI_SNI, door_port),
-            None => Err(io::Error::other("interface has no mux router (pure-TCP carrier)")),
-        }
-    }
-
-    fn route_peer_over_udp(&self, peer_quic: SocketAddr) {
-        if let Some(mux) = &self.mux {
-            mux.route_over_udp(peer_quic);
-        }
-    }
-
-    fn peer_on_door(&self, peer_quic: SocketAddr) -> bool {
-        self.mux.as_ref().map(|m| m.is_on_door(peer_quic)).unwrap_or(false)
-    }
-
-    fn peer_door_of(&self, peer_quic: SocketAddr) -> Option<SocketAddr> {
-        self.mux.as_ref().and_then(|m| m.door_of(peer_quic))
     }
 
     async fn stun_probe(
@@ -784,7 +900,16 @@ impl Interface for QuicOverUdpInterface {
         }
         let sent = conn
             .send_datagram(Bytes::copy_from_slice(payload))
-            .map_err(|e| io::Error::other(format!("send_datagram: {e}")));
+            .map_err(|error| {
+                let kind = match error {
+                    quinn::SendDatagramError::TooLarge => io::ErrorKind::InvalidInput,
+                    quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
+                        io::ErrorKind::Unsupported
+                    }
+                    quinn::SendDatagramError::ConnectionLost(_) => io::ErrorKind::NotConnected,
+                };
+                io::Error::new(kind, error)
+            });
         let queued = capacity.saturating_sub(conn.datagram_send_buffer_space());
         DATAGRAM_QUEUE_PEAK_BYTES.fetch_max(queued, std::sync::atomic::Ordering::Relaxed);
         sent
@@ -804,7 +929,7 @@ impl Interface for QuicOverUdpInterface {
         let _ = tokio::time::timeout(QUIC_SHUTDOWN_FLUSH, self.endpoint.wait_idle()).await;
     }
 
-    async fn close_neighbor(&self, neighbor: &NeighborId) {
+    fn close_neighbor(&self, neighbor: &NeighborId) {
         let conn = self.connections.lock().get(neighbor).cloned();
         if let Some(conn) = conn {
             conn.close(0u32.into(), b"direct-off");
@@ -812,6 +937,10 @@ impl Interface for QuicOverUdpInterface {
     }
 
     async fn recv_closed(&self) -> io::Result<NeighborId> {
+        self.recv_closed_with_timeout().await.map(|(neighbor, _)| neighbor)
+    }
+
+    async fn recv_closed_with_timeout(&self) -> io::Result<(NeighborId, bool)> {
         let mut rx = self.closed_rx.lock().await;
         rx.recv()
             .await
@@ -835,7 +964,7 @@ impl Interface for QuicOverUdpInterface {
                 )
             })?;
         // A stream on the EXISTING connection: no dial, no handshake, and it inherits whatever
-        // carrier that connection currently rides (incl. a door it migrated onto).
+        // transport that connection currently rides (incl. a TCP listener it migrated onto).
         let (mut send, recv) = conn
             .open_bi()
             .await
@@ -877,9 +1006,9 @@ fn connection_neighbor_id(addr: SocketAddr, conn: &quinn::Connection) -> Neighbo
 /// Per-connection quinn-state monitor for the `OMNI_TRACE_FILE` diagnostic sink (not spawned
 /// when it is off). Emits `quic/conn-open` (dir=in|out), `quic/conn-closed` with quinn's
 /// `close_reason` + age (distinguishes an idle-timeout from a peer close), `quic/path-migrated`
-/// on a remote-address change (carrier switch UDP↔door is a QUIC path migration), and
+/// on a remote-address change (transport switch UDP↔TCP listener is a QUIC path migration), and
 /// `quic/path-frames` when PATH_CHALLENGE/PATH_RESPONSE counters move (did the migration
-/// path-validate?). Needed to see, on the door owner's side, whether a throttled peer's
+/// path-validate?). Needed to see, on the TCP listener owner's side, whether a throttled peer's
 /// connection ever establishes / idle-times-out / migrates — see
 /// docs/bugs/relay-less-mobile-transport-findings.md §«REFINED on the live stand».
 fn spawn_conn_state_trace(conn: quinn::Connection, dir: &'static str) {
@@ -890,6 +1019,15 @@ fn spawn_conn_state_trace(conn: quinn::Connection, dir: &'static str) {
         let started = std::time::Instant::now();
         let mut remote = conn.remote_address();
         tcp_trace("quic/conn-open", &format!("dir={dir} remote={remote}"));
+        // The controller this connection actually runs, wrappers included: the setting only says
+        // what was asked (`preference=auto`), this says what the rule made of it.
+        tcp_trace(
+            "net/congestion",
+            &format!(
+                "dir={dir} remote={remote} cc={}",
+                omni_net_primitives::quic::describe_controller(conn.congestion_state())
+            ),
+        );
         let (mut ch_rx, mut ch_tx, mut re_rx, mut re_tx) = (0u64, 0u64, 0u64, 0u64);
         let mut last_stat_sent = 0u64;
         loop {
@@ -911,7 +1049,7 @@ fn spawn_conn_state_trace(conn: quinn::Connection, dir: &'static str) {
                 );
                 tcp_trace(
                     "quic/stats",
-                    &quic_stats_line(dir, remote, &s, true, bdp_cap_snapshot(&conn), DatagramQueueSnapshot::take()),
+                    &quic_stats_line(dir, remote, conn.stable_id(), &s, true, bdp_cap_snapshot(&conn), DatagramQueueSnapshot::take(), conn.congestion_state().pacing_rate()),
                 );
                 break;
             }
@@ -945,8 +1083,9 @@ fn spawn_conn_state_trace(conn: quinn::Connection, dir: &'static str) {
             if s.path.sent_packets.saturating_sub(last_stat_sent) >= 256 {
                 tcp_trace(
                     "quic/stats",
-                    &quic_stats_line(dir, now, &s, false, bdp_cap_snapshot(&conn), DatagramQueueSnapshot::take()),
+                    &quic_stats_line(dir, now, conn.stable_id(), &s, false, bdp_cap_snapshot(&conn), DatagramQueueSnapshot::take(), conn.congestion_state().pacing_rate()),
                 );
+                tcp_trace("media/order", &crate::media_order::take_line());
                 last_stat_sent = s.path.sent_packets;
             }
         }
@@ -954,7 +1093,7 @@ fn spawn_conn_state_trace(conn: quinn::Connection, dir: &'static str) {
 }
 
 /// One-line loss/congestion snapshot from quinn's `ConnectionStats`. `loss_pct` is the share of
-/// sent packets declared lost (i.e. retransmitted) — the direct read on a policed carrier.
+/// sent packets declared lost (i.e. retransmitted) — the direct read on a policed transport.
 ///
 /// `blocked=<conn>/<stream>` counts DATA_BLOCKED / STREAM_DATA_BLOCKED frames SENT: quinn emits one
 /// only when it has bytes ready and the PEER'S flow-control window forbids sending them. That is the
@@ -986,10 +1125,14 @@ impl DatagramQueueSnapshot {
 fn quic_stats_line(
     dir: &str,
     remote: SocketAddr,
+    // The connection's half of its neighbour id (`<addr>#<id>`): two connections to one peer
+    // share the address, and `media/path` names the one media went on by this.
+    conn_id: usize,
     s: &quinn::ConnectionStats,
     final_: bool,
     bdp_cap: Option<BdpCapSnapshot>,
     datagram_queue: DatagramQueueSnapshot,
+    pacing_rate: Option<u64>,
 ) -> String {
     let p = &s.path;
     let loss = if p.sent_packets > 0 {
@@ -998,12 +1141,15 @@ fn quic_stats_line(
         0.0
     };
     format!(
-        "dir={dir} remote={remote}{} rtt_ms={} cwnd={} sent_pkts={} lost_pkts={} loss_pct={loss:.2} \
+        "dir={dir} remote={remote}{} conn={conn_id} rtt_ms={} cwnd={} pacing_mbit={} sent_pkts={} lost_pkts={} loss_pct={loss:.2} \
          udp_tx={}B udp_rx={}B lost_bytes={} cong={} mtu={} blackholes={} blocked={}/{} \
          dgram_q_peak={}B dgram_overflow={}{}",
         if final_ { " FINAL" } else { "" },
         p.rtt.as_millis(),
         p.cwnd,
+        // The rate the controller paces at (BBR's own estimate × gain); `-` when it paces from the
+        // window (Cubic). Without it a slow run could not tell a low estimate from a full window.
+        pacing_rate.map_or_else(|| "-".to_string(), |bytes_per_sec| (bytes_per_sec * 8 / 1_000_000).to_string()),
         p.sent_packets,
         p.lost_packets,
         s.udp_tx.bytes,
@@ -1107,7 +1253,7 @@ mod tests {
         let remote = loopback(4433);
 
         let without =
-            quic_stats_line("out", remote, &stats, false, None, DatagramQueueSnapshot::default());
+            quic_stats_line("out", remote, 0, &stats, false, None, DatagramQueueSnapshot::default(), None);
         assert!(
             !without.contains("bdp_cap"),
             "a default build has no cap; its trace must not grow a field about one: {without}"
@@ -1115,7 +1261,7 @@ mod tests {
 
         let with = quic_stats_line(
             "out",
-            remote,
+            remote, 0,
             &stats,
             false,
             Some(BdpCapSnapshot {
@@ -1125,6 +1271,7 @@ mod tests {
                 delivery_rate_bytes_per_sec: 2_300_000.0,
             }),
             DatagramQueueSnapshot::default(),
+            None,
         );
         // The pair is the whole diagnostic: what the cap allowed vs what Cubic wanted.
         assert!(with.contains("bdp_cap=245760/2097152"), "{with}");
@@ -1143,24 +1290,35 @@ mod tests {
     fn the_stats_line_carries_the_datagram_queue_peak_and_overflows() {
         let stats = quinn::ConnectionStats::default();
         let quiet =
-            quic_stats_line("out", loopback(4433), &stats, false, None, DatagramQueueSnapshot::default());
+            quic_stats_line("out", loopback(4433), 0, &stats, false, None, DatagramQueueSnapshot::default(), None);
         assert!(quiet.contains("dgram_q_peak=0B dgram_overflow=0"), "{quiet}");
         let busy = quic_stats_line(
             "out",
-            loopback(4433),
+            loopback(4433), 0,
             &stats,
             false,
             None,
             DatagramQueueSnapshot { peak_bytes: 11_441, overflows: 3 },
+            None,
         );
         assert!(busy.contains("dgram_q_peak=11441B dgram_overflow=3"), "{busy}");
+    }
+
+    /// BBR paces at its own rate; Cubic paces from the window and has none to show.
+    #[test]
+    fn the_stats_line_carries_the_pacing_rate_when_the_controller_has_one() {
+        let stats = quinn::ConnectionStats::default();
+        let bbr = quic_stats_line("out", loopback(4433), 0, &stats, false, None, DatagramQueueSnapshot::default(), Some(12_500_000));
+        assert!(bbr.contains("pacing_mbit=100 "), "{bbr}");
+        let cubic = quic_stats_line("out", loopback(4433), 0, &stats, false, None, DatagramQueueSnapshot::default(), None);
+        assert!(cubic.contains("pacing_mbit=- "), "{cubic}");
     }
 
     #[test]
     fn an_unmeasured_path_says_so_instead_of_printing_a_cap_of_zero() {
         let line = quic_stats_line(
             "in",
-            loopback(4433),
+            loopback(4433), 0,
             &quinn::ConnectionStats::default(),
             false,
             Some(BdpCapSnapshot {
@@ -1170,10 +1328,124 @@ mod tests {
                 delivery_rate_bytes_per_sec: 0.0,
             }),
             DatagramQueueSnapshot::default(),
+            None,
         );
 
         assert!(line.contains("bdp_cap=none/12000"), "{line}");
         assert!(line.contains("cap_min_rtt_us=none"), "{line}");
+    }
+
+    #[test]
+    fn server_name_policy_resolves_per_choice_and_never_yields_an_invalid_name() {
+        // Standard → the placeholder.
+        assert_eq!(ServerNamePolicy::Standard.resolve(), DEFAULT_SERVER_NAME);
+        // A valid custom host is presented as-is.
+        assert_eq!(
+            ServerNamePolicy::Custom("www.example.com".into()).resolve(),
+            "www.example.com"
+        );
+        // Invalid customs fall back to the placeholder so a typo never breaks the dial.
+        for bad in ["not a host", "127.0.0.1", "localhost", "-lead.com", "trail-.com", ""] {
+            assert_eq!(
+                ServerNamePolicy::Custom(bad.into()).resolve(),
+                DEFAULT_SERVER_NAME,
+                "invalid custom server name {bad:?} must fall back to the placeholder"
+            );
+        }
+        // Random → a valid, non-placeholder DNS name that varies per call.
+        let a = ServerNamePolicy::Random.resolve();
+        let b = ServerNamePolicy::Random.resolve();
+        assert!(is_valid_dns_server_name(&a), "random server name must be a valid DNS name: {a}");
+        assert_ne!(a, DEFAULT_SERVER_NAME);
+        assert_ne!(a, b, "random server name varies per connection");
+    }
+
+    /// A QUIC server whose cert resolver records the server name from each ClientHello, so a test
+    /// can see exactly what the dialer presented on the wire.
+    struct QuicServerNameCapture {
+        cert: Arc<rustls::sign::CertifiedKey>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl std::fmt::Debug for QuicServerNameCapture {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("QuicServerNameCapture").finish_non_exhaustive()
+        }
+    }
+
+    impl rustls::server::ResolvesServerCert for QuicServerNameCapture {
+        fn resolve(
+            &self,
+            client_hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            if let Some(name) = client_hello.server_name() {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(name.to_string());
+            }
+            Some(Arc::clone(&self.cert))
+        }
+    }
+
+    async fn spawn_quic_server_name_capture_server(
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> SocketAddr {
+        let (cert, key_der) = derive_cert_from_signing_key(&fresh_signing_key()).expect("cert");
+        let signing =
+            rustls::crypto::ring::sign::any_supported_type(&key_der).expect("signing key");
+        let certified = Arc::new(rustls::sign::CertifiedKey::new(vec![cert], signing));
+        let resolver = Arc::new(QuicServerNameCapture { cert: certified, seen });
+        let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+        crypto.alpn_protocols = vec![OMNI_MESH_ALPN.to_vec()];
+        let server_config =
+            quinn::ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("QUIC crypto"),
+            ));
+        let endpoint = Endpoint::server(server_config, loopback(0)).expect("server endpoint");
+        let addr = endpoint.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(connecting) = incoming.accept() {
+                        if let Ok(conn) = connecting.await {
+                            let _ = conn.closed().await;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_server_name_policy_changes_the_next_dial() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first_addr = spawn_quic_server_name_capture_server(Arc::clone(&seen)).await;
+        let second_addr = spawn_quic_server_name_capture_server(Arc::clone(&seen)).await;
+        let client = QuicOverUdpInterface::bind_udp_with_server_name(
+            loopback(0),
+            ServerNamePolicy::Custom("first.example.com".into()),
+            &fresh_signing_key(),
+        )
+        .expect("client");
+        let first = client.dial(first_addr).await.expect("first dial");
+        client.set_server_name(ServerNamePolicy::Custom("second.example.com".into()));
+        let second = client.dial(second_addr).await.expect("second dial");
+        let got = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            got,
+            vec!["first.example.com".to_string(), "second.example.com".to_string()],
+            "a live policy change reaches the next QUIC ClientHello"
+        );
+        client.close_neighbor(&first);
+        client.close_neighbor(&second);
     }
 
     #[tokio::test]
@@ -1199,21 +1471,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicit_constructors_report_their_carrier() {
-        // Dual-carrier coexistence: a node can stand up one of each, and each reports its carrier
-        // so `path_rank` ranks them (UDP rungs 1–2 over the TCP-relay rung 0).
+    async fn bind_udp_reports_the_udp_carrier() {
         let key = fresh_signing_key();
         let udp = QuicOverUdpInterface::bind_udp(loopback(0), &key).unwrap();
         assert_eq!(udp.kind(), InterfaceKind::QuicOverUdp);
         assert!(udp.id().0.starts_with("quic-udp-"));
+    }
 
-        // A bare TCP listener stands in for the relay bridge — `TcpQuicSocket::connect` only needs
-        // the TCP connect to succeed to build the interface (no QUIC handshake required for `kind()`).
-        let listener = tokio::net::TcpListener::bind(loopback(0)).await.unwrap();
-        let relay_addr = listener.local_addr().unwrap();
-        let tcp = QuicOverUdpInterface::bind_tcp_relay(relay_addr, &key).unwrap();
-        assert_eq!(tcp.kind(), InterfaceKind::QuicOverTcp);
-        assert!(tcp.id().0.starts_with("quic-tcp-"));
+    /// A frame of exactly `MAX_WIRE_FRAME` bytes arrives whole; one byte more is refused by the
+    /// sender. Before, the sender wrote it and reported success while the receiving hop's stream
+    /// read stopped at 64 KiB and dropped the frame — lost with nobody told.
+    #[tokio::test]
+    async fn a_frame_over_the_hop_limit_is_refused_by_the_sender_and_one_at_it_arrives() {
+        use crate::protocol::MAX_WIRE_FRAME;
+        let alice = QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).unwrap();
+        let bob = QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).unwrap();
+        let to_bob = alice.dial(bob.local_addr().unwrap()).await.expect("dial");
+
+        let over = vec![9_u8; MAX_WIRE_FRAME + 1];
+        let refused = alice.send_frame(&to_bob, &over).await.expect_err("over the limit");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+        let at = vec![7_u8; MAX_WIRE_FRAME];
+        alice.send_frame(&to_bob, &at).await.expect("at the limit");
+        let (_, got) = tokio::time::timeout(Duration::from_secs(5), bob.recv_frame())
+            .await
+            .expect("the frame at the limit arrives")
+            .expect("recv ok");
+        assert_eq!(got.len(), MAX_WIRE_FRAME);
     }
 
     #[tokio::test]
@@ -1470,4 +1755,6 @@ mod tests {
             .expect("recv_datagram ok");
         assert_eq!(reply, b"pong");
     }
+
+    mod path_flap;
 }

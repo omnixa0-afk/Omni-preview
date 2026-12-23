@@ -15,6 +15,13 @@ Write-Host 'Running Rust workspace tests...'
 cargo test --manifest-path $manifestPath --workspace --no-fail-fast --target $TargetTriple -- --test-threads=1
 $testsExitCode = $LASTEXITCODE
 
+# The vendored quinn-proto (core-rust\vendor\quinn-proto, patched; see core-rust\Cargo.toml) is not a
+# workspace member, so its own suite runs here as a separate step.
+Write-Host 'Running vendored quinn-proto tests...'
+cargo test --manifest-path (Join-Path $repoRoot 'core-rust\vendor\quinn-proto\Cargo.toml') --lib --target $TargetTriple
+if ($testsExitCode -eq 0) {
+    $testsExitCode = $LASTEXITCODE
+}
 
 if ($testsExitCode -ne 0) {
     Write-Host ''

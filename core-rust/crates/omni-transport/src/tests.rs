@@ -137,10 +137,6 @@ mod tests {
             self.holds.lock().unwrap().push(dialog_key.to_string());
             self.durable
         }
-
-        fn drop_phantom_link(&self, _dialog_key: &str) -> bool {
-            false
-        }
     }
 
     fn manager_with(carrier: Arc<FakeCarrier>) -> TransportManager {
@@ -160,6 +156,7 @@ mod tests {
             device_name: "Remote".to_string(),
             account_id: Some("acct-remote".to_string()),
             prekey_bundle_json: None,
+            reply: false,
         }
     }
 
@@ -288,7 +285,31 @@ mod tests {
             remote_account_id: None,
             remote_prekey_bundle: None,
             initiated_locally: false,
+            link: 1,
         }
+    }
+
+    /// A peer that came back before anyone saw it go is on a new link; the reply to our hello is not.
+    #[test]
+    fn a_hello_opens_a_new_link_and_a_reply_does_not() {
+        let transport = TransportManager::new("alice".into(), "Laptop".into(), |_| {});
+        let hello = |reply| SessionHelloV1 {
+            instance_id: "bob".into(),
+            transport_mode: TransportMode::default(),
+            device_name: "Desktop".into(),
+            account_id: None,
+            prekey_bundle_json: None,
+            reply,
+        };
+        let link_after = |reply| {
+            crate::activate_connection_from_session_hello(&transport.shared, "peer-bob", &hello(reply), "alice", false).unwrap();
+            let link = transport.connection_snapshot_for_dialog(&omni_types::dialog_key_from_instance_id("bob")).unwrap().link;
+            assert_eq!(transport.live_links(), vec![link]);
+            link
+        };
+        let first = link_after(false);
+        assert_eq!(link_after(true), first, "the reply is on the same link");
+        assert_ne!(link_after(false), first, "back without having been seen to go");
     }
 
     #[test]

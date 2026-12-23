@@ -34,7 +34,7 @@ public sealed partial class MainWindow
             SettingsNameFindableToggle.IsEnabled = omniIdPublic;
             SettingsNameFindableStatusTextBlock.Text = omniIdPublic
                 ? string.Empty
-                : "Сначала включите «Находить меня по Omni-ID»: имя ведёт к нему.";
+                : Loc.T("Сначала включите «Находить меня по Omni-ID»: имя ведёт к нему.");
         }
         catch
         {
@@ -54,15 +54,15 @@ public sealed partial class MainWindow
         {
             rustBridge.SetNameFindable(on);
             SettingsNameFindableStatusTextBlock.Text = on
-                ? "Включено. Через пару минут вас можно будет найти по имени из профиля."
-                : "Выключено. Через пару минут по имени вас будет не найти.";
+                ? Loc.T("Включено. Через пару минут вас можно будет найти по имени из профиля.")
+                : Loc.T("Выключено. Через пару минут по имени вас будет не найти.");
         }
         catch (Exception ex)
         {
             suppressNameFindableToggle = true;
             SettingsNameFindableToggle.IsOn = !on;
             suppressNameFindableToggle = false;
-            SettingsNameFindableStatusTextBlock.Text = $"Не удалось изменить: {NormalizeUserError(ex)}";
+            SettingsNameFindableStatusTextBlock.Text = Loc.F("Не удалось изменить: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -76,7 +76,7 @@ public sealed partial class MainWindow
     private async Task SearchPeopleByNameAsync(string query)
     {
         ClearFoundPeople();
-        SetAddByOmniIdStatus($"Ищу «{query}»…");
+        SetAddByOmniIdStatus(Loc.F("Ищу «{0}»…", query));
         NameSearchResult result;
         try
         {
@@ -84,18 +84,18 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetAddByOmniIdStatus($"Не удалось найти: {NormalizeUserError(ex)}");
+            SetAddByOmniIdStatus(Loc.F("Не удалось найти: {0}", NormalizeUserError(ex)));
             return;
         }
 
         SetAddByOmniIdStatus(result.Status switch
         {
             "found" => result.People.Count == 1
-                ? "Нашёлся один человек. Убедитесь по фото и началу Omni-ID, что это он."
-                : $"Нашлось: {result.People.Count}. Узнайте нужного по фото и началу Omni-ID — однофамильцы бывают.",
-            "nobody" => "Под этим именем никого нет. Имя ищется точно, как человек записал его у себя (можно только имя или только фамилию), и только у тех, кто включил «Находить меня по имени».",
-            "unreachable" => "Не удалось спросить сеть: ни один курьер не ответил. Попробуйте чуть позже.",
-            "too_short" => "Введите хотя бы две буквы.",
+                ? Loc.T("Нашёлся один человек. Убедитесь по фото и началу Omni-ID, что это он.")
+                : Loc.F("Нашлось: {0}. Узнайте нужного по фото и началу Omni-ID — однофамильцы бывают.", result.People.Count),
+            "nobody" => Loc.T("Под этим именем никого нет. Имя ищется точно, как человек записал его у себя (можно только имя или только фамилию), и только у тех, кто включил «Находить меня по имени»."),
+            "unreachable" => Loc.T("Не удалось спросить сеть: ни один курьер не ответил. Попробуйте чуть позже."),
+            "too_short" => Loc.T("Введите хотя бы две буквы."),
             _ => string.Empty,
         });
         foundPeople = result.People;
@@ -122,7 +122,7 @@ public sealed partial class MainWindow
         foundPeopleShown = Math.Min(foundPeople.Count, foundPeopleShown + FindPeoplePageSize);
         int left = foundPeople.Count - foundPeopleShown;
         FindPeopleMoreButton.Visibility = left > 0 ? Visibility.Visible : Visibility.Collapsed;
-        FindPeopleMoreButton.Content = $"Показать ещё ({left})";
+        FindPeopleMoreButton.Content = Loc.F("Показать ещё ({0})", left);
     }
 
     private FrameworkElement BuildFoundPersonRow(FoundByName person)
@@ -156,16 +156,16 @@ public sealed partial class MainWindow
         FrameworkElement action;
         if (person.IsSelf)
         {
-            action = new TextBlock { Text = "Это вы", VerticalAlignment = VerticalAlignment.Center, Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"] };
+            action = new TextBlock { Text = Loc.T("Это вы"), VerticalAlignment = VerticalAlignment.Center, Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"] };
         }
         else if (person.IsContact)
         {
-            action = new TextBlock { Text = "В контактах", VerticalAlignment = VerticalAlignment.Center, Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"] };
+            action = new TextBlock { Text = Loc.T("В контактах"), VerticalAlignment = VerticalAlignment.Center, Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"] };
         }
         else
         {
-            Button add = new() { Content = "Добавить", VerticalAlignment = VerticalAlignment.Center };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(add, $"Добавить {person.DisplayName}");
+            Button add = new() { Content = Loc.T("Добавить"), VerticalAlignment = VerticalAlignment.Center };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(add, Loc.F("Добавить {0}", person.DisplayName));
             add.Click += async (_, _) => await RequestFoundPersonAsync(person, add);
             action = add;
         }
@@ -216,20 +216,20 @@ public sealed partial class MainWindow
     private async Task RequestFoundPersonAsync(FoundByName person, Button button)
     {
         button.IsEnabled = false;
-        SetAddByOmniIdStatus($"Отправляю заявку «{person.DisplayName}»…");
+        SetAddByOmniIdStatus(Loc.F("Отправляю заявку «{0}»…", person.DisplayName));
         try
         {
             await Task.Run(() => rustBridge.FindContactByOmniId(person.OmniId, person.DisplayName));
             // Created, not yet delivered: it leaves with the first link (the contact list then says
             // "доставлен" or why it waits).
-            button.Content = "Заявка создана";
-            SetAddByOmniIdStatus($"«{person.DisplayName}» получит заявку, как только соединение поднимется, и подтвердит её сам.");
+            button.Content = Loc.T("Заявка создана");
+            SetAddByOmniIdStatus(Loc.F("«{0}» получит заявку, как только соединение поднимется, и подтвердит её сам.", person.DisplayName));
             RefreshContactsList(force: true, selectContactId: null);
         }
         catch (Exception ex)
         {
             button.IsEnabled = true;
-            SetAddByOmniIdStatus($"Не удалось отправить заявку: {NormalizeUserError(ex)}. Возможно, у человека выключено «Находить меня по Omni-ID».");
+            SetAddByOmniIdStatus(Loc.F("Не удалось отправить заявку: {0}. Возможно, у человека выключено «Находить меня по Omni-ID».", NormalizeUserError(ex)));
         }
     }
 }

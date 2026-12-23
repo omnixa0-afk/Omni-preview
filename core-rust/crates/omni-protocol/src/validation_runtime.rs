@@ -214,6 +214,24 @@ pub fn validate_message_delete_v1(event: &MessageDeleteV1) -> OmniResult<()> {
     Ok(())
 }
 
+pub fn validate_chat_clear_v1(event: &omni_types::ChatClearV1) -> OmniResult<()> {
+    if event.up_to_unix_ms <= 0 {
+        return Err(OmniError::InvalidInput("chat clear up_to_unix_ms must be positive".into()));
+    }
+    Ok(())
+}
+
+pub fn validate_chat_action_taken_v1(taken: &omni_types::ChatActionTakenV1) -> OmniResult<()> {
+    use omni_types::ChatActionTakenV1 as Taken;
+    match taken {
+        Taken::Clear { .. } => Ok(()),
+        Taken::Deletion { message_id } | Taken::Pin { message_id, .. } | Taken::Reaction { message_id, .. } => {
+            validate_non_empty_field("taken action message_id", message_id)?;
+            validate_max_utf8_len("taken action message_id", message_id, CHAT_MESSAGE_ID_MAX_BYTES)
+        }
+    }
+}
+
 pub fn validate_message_pin_v1(event: &MessagePinV1) -> OmniResult<()> {
     validate_non_empty_field("pinned message_id", &event.message_id)?;
     validate_max_utf8_len("pinned message_id", &event.message_id, CHAT_MESSAGE_ID_MAX_BYTES)?;
@@ -527,6 +545,12 @@ pub fn validate_logical_event_envelope_v1(event: &LogicalEventEnvelopeV1) -> Omn
         omni_types::LogicalEventPayloadV1::CallScreenControl(control) => {
             validate_call_screen_control_v1(control)
         }
+        omni_types::LogicalEventPayloadV1::CallClipboard(clipboard) => {
+            crate::validation_calls::validate_call_clipboard_v1(clipboard)
+        }
+        omni_types::LogicalEventPayloadV1::CallCursorShape(shape) => {
+            crate::validation_calls::validate_call_cursor_shape_v1(shape)
+        }
         omni_types::LogicalEventPayloadV1::AccountKeyMove(sync) => {
             validate_non_empty_field("account key move", &sync.move_json)?;
             // A working key certificate and a certificate chain per kept device: a few KB. The cap only
@@ -611,10 +635,41 @@ pub fn validate_logical_event_envelope_v1(event: &LogicalEventEnvelopeV1) -> Omn
         }
         omni_types::LogicalEventPayloadV1::Reaction(reaction) => validate_reaction_v1(reaction),
         omni_types::LogicalEventPayloadV1::MessageDelete(event) => validate_message_delete_v1(event),
+        omni_types::LogicalEventPayloadV1::ChatClear(event) => validate_chat_clear_v1(event),
         omni_types::LogicalEventPayloadV1::MessagePin(event) => validate_message_pin_v1(event),
+        omni_types::LogicalEventPayloadV1::ChatActionTaken(taken) => validate_chat_action_taken_v1(taken),
         omni_types::LogicalEventPayloadV1::RemoteAccessGrant(grant) => {
             if grant.sent_at_unix_ms <= 0 {
                 return Err(OmniError::InvalidInput("remote access grant sent_at_unix_ms must be positive".into()));
+            }
+            Ok(())
+        }
+        omni_types::LogicalEventPayloadV1::ExitSessionRequest(request) => {
+            exact_hex("exit session id", &request.session_id_hex, 8)?;
+            exact_hex("exit client fingerprint", &request.client_fingerprint_hex, 32)?;
+            if request.sent_at_unix_ms <= 0 || request.expires_at_unix_ms <= request.sent_at_unix_ms {
+                return Err(OmniError::InvalidInput("exit session request times are invalid".into()));
+            }
+            Ok(())
+        }
+        omni_types::LogicalEventPayloadV1::ExitGrantNotice(notice) => {
+            if notice.sent_at_unix_ms <= 0 {
+                return Err(OmniError::InvalidInput("exit grant notice sent_at_unix_ms must be positive".into()));
+            }
+            Ok(())
+        }
+        omni_types::LogicalEventPayloadV1::ExitSessionAnswer(answer) => {
+            exact_hex("exit session id", &answer.session_id_hex, 8)?;
+            match (&answer.outcome, &answer.server_fingerprint_hex) {
+                (omni_types::ExitSessionOutcome::Accepted, Some(fingerprint)) => exact_hex("exit server fingerprint", fingerprint, 32)?,
+                (omni_types::ExitSessionOutcome::Accepted, None) => {
+                    return Err(OmniError::InvalidInput("an accepted exit session names its certificate".into()))
+                }
+                (_, Some(_)) => return Err(OmniError::InvalidInput("a refused exit session names no certificate".into())),
+                (_, None) => {}
+            }
+            if answer.sent_at_unix_ms <= 0 {
+                return Err(OmniError::InvalidInput("exit session answer sent_at_unix_ms must be positive".into()));
             }
             Ok(())
         }
@@ -752,6 +807,13 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
         validate_non_empty_field(field, value)?;
         validate_max_utf8_len(field, value, 256)
     }
+    // A horizon is a time: a line's author time, so after the epoch.
+    fn horizon(value: Option<i64>) -> OmniResult<()> {
+        if value.is_some_and(|at| at <= 0) {
+            return Err(OmniError::InvalidInput("history horizon must be a positive time".to_string()));
+        }
+        Ok(())
+    }
     match message {
         omni_types::HistorySyncMessageV1::Summary { chats } => {
             if chats.len() > HISTORY_SYNC_MAX_CHATS {
@@ -762,11 +824,13 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
                 if chat.root_hex.len() != 32 || !chat.root_hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                     return Err(OmniError::InvalidInput("history chat fingerprint must be 16 bytes of hex".to_string()));
                 }
+                horizon(chat.horizon_unix_ms)?;
             }
             Ok(())
         }
-        omni_types::HistorySyncMessageV1::Buckets { chat_account_id, buckets_hex, .. } => {
+        omni_types::HistorySyncMessageV1::Buckets { chat_account_id, buckets_hex, horizon_unix_ms, .. } => {
             account("history chat account", chat_account_id)?;
+            horizon(*horizon_unix_ms)?;
             if buckets_hex.len() != HISTORY_SYNC_BUCKETS
                 || buckets_hex.iter().any(|bucket| bucket.len() != 32 || !bucket.bytes().all(|byte| byte.is_ascii_hexdigit()))
             {
@@ -804,4 +868,12 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
             Ok(())
         }
     }
+}
+
+/// `value` is exactly `bytes` bytes of hex.
+fn exact_hex(field: &str, value: &str, bytes: usize) -> OmniResult<()> {
+    if value.len() != 2 * bytes || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(OmniError::InvalidInput(format!("{field} must be {bytes} bytes of hex")));
+    }
+    Ok(())
 }

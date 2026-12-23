@@ -56,13 +56,13 @@ public sealed partial class MainWindow
         // «Новый»: a conversation with someone (they are in Контакты — Chats list conversations only,
         // docs/decisions/omni-app-ux.md R1) or a new group.
         MenuFlyout startMenu = new() { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
-        MenuFlyoutItem toContact = new() { Text = "Написать контакту…", Icon = new FontIcon { Glyph = "\uE8BD" } };
+        MenuFlyoutItem toContact = new() { Text = Loc.T("Написать контакту…"), Icon = new FontIcon { Glyph = "\uE8BD" } };
         toContact.Click += (_, _) =>
         {
             AuthenticatedNavigationView.SelectedItem = ContactsNavigationItem;
             ApplyContactsWorkspaceMode(ContactsWorkspaceMode.Directory);
         };
-        MenuFlyoutItem newGroup = new() { Text = "Новая группа…", Icon = new FontIcon { Glyph = "\uE902" } };
+        MenuFlyoutItem newGroup = new() { Text = Loc.T("Новая группа…"), Icon = new FontIcon { Glyph = "\uE902" } };
         newGroup.Click += OnNewGroupClicked;
         startMenu.Items.Add(toContact);
         startMenu.Items.Add(newGroup);
@@ -78,10 +78,11 @@ public sealed partial class MainWindow
         group.GroupListChanged += () => RefreshChatsList();
         group.WorkspaceRequested += ShowWorkspace;
         WorkspacesSectionHost.Attach(rustBridge);
+        WireProxySection();
         WorkspacesSectionHost.PickPeople = PickPeopleForGroupAsync;
         WorkspacesSectionHost.PickFolder = PickFolderAsync;
-        WorkspacesSectionHost.PickSaveFile = name => ShowDesktopSaveFileDialog("Скачать файл проекта", name,
-            [new DesktopFileDialogFilter("Все файлы", "*.*")]);
+        WorkspacesSectionHost.PickSaveFile = name => ShowDesktopSaveFileDialog(Loc.T("Скачать файл проекта"), name,
+            [new DesktopFileDialogFilter(Loc.T("Все файлы"), "*.*")]);
         SettingsSectionHost.ConfigureWorkspaceFolders(rustBridge, PickFolderAsync);
         WorkspacesSectionHost.WorkspacesChanged += () => RefreshChatsList(force: true);
         WorkspacesSectionHost.OpenChatRequested += groupId => OpenGroupInChats(groupId);
@@ -106,10 +107,10 @@ public sealed partial class MainWindow
         group.PickImageFile = async () =>
         {
             string? picked = ShowDesktopOpenFileDialog(
-                "Аватарка группы",
+                Loc.T("Аватарка группы"),
                 [
-                    new DesktopFileDialogFilter("Изображения (*.jpg;*.jpeg;*.png;*.bmp)", "*.jpg;*.jpeg;*.png;*.bmp"),
-                    new DesktopFileDialogFilter("Все файлы (*.*)", "*.*"),
+                    new DesktopFileDialogFilter(Loc.T("Изображения (*.jpg;*.jpeg;*.png;*.bmp)"), "*.jpg;*.jpeg;*.png;*.bmp"),
+                    new DesktopFileDialogFilter(Loc.T("Все файлы (*.*)"), "*.*"),
                 ],
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures));
             if (string.IsNullOrWhiteSpace(picked))
@@ -119,17 +120,22 @@ public sealed partial class MainWindow
 
             string cropped = GetUiTempFilePath($"omni-group-avatar-{Guid.NewGuid():N}.png");
             return await Features.Shared.PhotoCropDialog.ShowAsync(
-                Content.XamlRoot, Presentation.MainWindowPresentation.ActiveTheme, "Фото группы", picked, cropped)
+                Content.XamlRoot, Presentation.MainWindowPresentation.ActiveTheme, Loc.T("Фото группы"), picked, cropped)
                 ? cropped
                 : null;
         };
-        group.PickAnyFile = () => ShowDesktopOpenFileDialog(
-            "Выберите файл",
-            [new DesktopFileDialogFilter("Все файлы (*.*)", "*.*")],
+        group.PickFiles = () => ShowDesktopOpenFilesDialog(
+            Loc.T("Выберите файлы"),
+            [new DesktopFileDialogFilter(Loc.T("Все файлы (*.*)"), "*.*")],
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
         group.PhotoOpenRequested +=(path, caption, fileName) => OpenImageViewer(path, caption, fileName);
         group.PhotoSaveRequested += (path, fileName) => SaveViewedImageAs(path, fileName);
+        group.VideoOpenRequested += OpenVideoViewer;
+        group.FileSaveRequested += (messageId, attachment) => _ = RequestAttachmentDownloadAsync(messageId, attachment);
+        group.DownloadToggled += ToggleShownDownload;
+        group.DownloadCancelled += CancelShownDownload;
         group.FileActionsRequested += (anchor, messageId, attachment) => ShowAttachmentActions(anchor, messageId, attachment);
+        group.FilesDownloadRequested += async rows => await DownloadFilesAsync(rows);
         group.GroupLeft += _ =>
         {
             CloseGroupConversation(clearSelection: true);
@@ -161,6 +167,7 @@ public sealed partial class MainWindow
             }
         };
         group.StopGroupScreenShare = () => callVideoService.StopScreenShareAsync();
+        WireShareSound(group.ShareSound);
         // Remote screen control (docs/decisions/remote-screen-control.md): the same injector and
         // viewer the 1:1 call uses; a group tile's video Image is the viewer's input surface.
         group.IsGroupScreenMonitorShared = () => callVideoService.SharedMonitor is not null;
@@ -177,7 +184,8 @@ public sealed partial class MainWindow
             WireRemoteScreenControlSurface(image);
             screenControlSurface = image;
         };
-        group.SetGroupMuted = muted => callVideoService.SetLocalAudioMuted(muted);
+        group.SetGroupMuted = muted => callVideoService.SetLocalAudioMutedAsync(muted);
+        group.ShowNotificationMenu = (dialogKey, target) => ShowChatNotificationMenu(dialogKey, target);
         group.IsGroupMuted = () => callVideoService.IsLocalAudioMuted;
     }
 
@@ -191,12 +199,12 @@ public sealed partial class MainWindow
             calls.TryGetValue(group.GroupId, out GroupCallNotice? call);
             string callText = call is null
                 ? string.Empty
-                : call.Joined ? "● В звонке" : $"📞 Звонок · {call.ParticipantCount}";
+                : call.Joined ? Loc.T("● В звонке") : Loc.F("📞 Звонок · {0}", call.ParticipantCount);
             if (call is not null)
             {
                 sortUnixMs = Math.Max(sortUnixMs, call.StartedAtUnixMs);
             }
-            ChatThreadListItem item = new(group.DialogKey, group.GroupId) { IsWorkspace = group.IsWorkspace };
+            ChatThreadListItem item = new(group.DialogKey, group.GroupId) { IsWorkspace = group.IsWorkspace, IsMuted = group.Muted };
             var groupAvatar = MainWindowPresentation.BuildAvatarImage(group.AvatarPath, 96, group.AvatarPath);
             item.ApplyFrom(
                 null,
@@ -206,11 +214,11 @@ public sealed partial class MainWindow
                 groupAvatar is null ? Visibility.Visible : Visibility.Collapsed,
                 Visibility.Collapsed,
                 group.Name,
-                string.IsNullOrEmpty(group.LastMessagePreview) ? "Группа создана" : group.LastMessagePreview,
+                string.IsNullOrEmpty(group.LastMessagePreview) ? Loc.T("Группа создана") : Loc.Core(group.LastMessagePreview),
                 callText,
                 sortUnixMs > 0 ? MainWindowPresentation.FormatMessageTime(sortUnixMs) : string.Empty,
                 sortUnixMs,
-                $"group:{group.GroupId}:{group.Name}:{group.ActiveMemberCount}:{group.LastActivityUnixMs}:{group.LastMessagePreview}:{callText}:{group.AvatarPath}:{group.UnreadCount}:{group.IsWorkspace}",
+                $"group:{group.GroupId}:{group.Name}:{group.ActiveMemberCount}:{group.LastActivityUnixMs}:{group.LastMessagePreview}:{callText}:{group.AvatarPath}:{group.UnreadCount}:{group.IsWorkspace}:{group.Muted}",
                 nextUnreadCount: group.UnreadCount);
             yield return item;
         }
@@ -231,8 +239,8 @@ public sealed partial class MainWindow
                 Visibility.Visible,
                 Visibility.Collapsed,
                 invite.Name,
-                joining ? "Вступаю — ждём ответа участника группы…" : $"Приглашение от {invite.InviterName}",
-                joining ? "Вступаю" : "Новое",
+                joining ? Loc.T("Вступаю — ждём ответа участника группы…") : Loc.F("Приглашение от {0}", invite.InviterName),
+                joining ? Loc.T("Вступаю") : Loc.T("Новое"),
                 MainWindowPresentation.FormatMessageTime(invite.ReceivedAtUnixMs),
                 invite.ReceivedAtUnixMs,
                 $"invite:{invite.GroupId}:{invite.Name}:{invite.InviterName}:{invite.Status}");
@@ -285,9 +293,9 @@ public sealed partial class MainWindow
         }
 
         GroupCallRingBar.Title = string.IsNullOrWhiteSpace(ringing.StartedByName)
-            ? $"Звонок в «{ringing.GroupName}»"
-            : $"{ringing.StartedByName} звонит в «{ringing.GroupName}»";
-        GroupCallRingBar.Message = ringing.ParticipantCount > 1 ? $"в звонке: {ringing.ParticipantCount}" : string.Empty;
+            ? Loc.F("Звонок в «{0}»", ringing.GroupName)
+            : Loc.F("{0} звонит в «{1}»", ringing.StartedByName, ringing.GroupName);
+        GroupCallRingBar.Message = ringing.ParticipantCount > 1 ? Loc.F("в звонке: {0}", ringing.ParticipantCount) : string.Empty;
         GroupCallRingBar.IsOpen = true;
     }
 
@@ -307,7 +315,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            _ = ShowGroupErrorAsync("Не удалось отклонить звонок", ex);
+            _ = ShowGroupErrorAsync(Loc.T("Не удалось отклонить звонок"), ex);
         }
     }
 
@@ -345,7 +353,7 @@ public sealed partial class MainWindow
     {
         GroupPeoplePickerModel model = new(BuildGroupPickCandidates(groupId: null));
         GroupPeoplePicker picker = new(model);
-        TextBox nameBox = new() { Header = "Название группы", PlaceholderText = "Например, «Семья»", MaxLength = 64 };
+        TextBox nameBox = new() { Header = Loc.T("Название группы"), PlaceholderText = Loc.T("Например, «Семья»"), MaxLength = 64 };
         TextBlock whoLine = new() { TextWrapping = TextWrapping.Wrap, Opacity = 0.75 };
         // Same size as the people step, so switching steps doesn't resize the dialog.
         StackPanel nameStep = new() { Width = GroupPeoplePicker.BodyWidth, Height = GroupPeoplePicker.BodyHeight, Spacing = 12 };
@@ -356,10 +364,10 @@ public sealed partial class MainWindow
         {
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
-            Title = "Новая группа",
+            Title = Loc.T("Новая группа"),
             Content = picker,
             PrimaryButtonText = GroupPeoplePickerModel.NextButtonText(0),
-            CloseButtonText = "Отмена",
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
         };
         bool onNameStep = false;
@@ -367,14 +375,14 @@ public sealed partial class MainWindow
         {
             onNameStep = show;
             dialog.Content = show ? nameStep : picker;
-            dialog.SecondaryButtonText = show ? "Назад" : string.Empty;
+            dialog.SecondaryButtonText = show ? Loc.T("Назад") : string.Empty;
             if (show)
             {
-                dialog.PrimaryButtonText = "Создать";
+                dialog.PrimaryButtonText = Loc.T("Создать");
                 dialog.IsPrimaryButtonEnabled = nameBox.Text.Trim().Length > 0;
                 whoLine.Text = model.Selected.Count == 0
-                    ? "Пока в группе будете только вы — пригласить людей можно и потом."
-                    : $"Получат приглашение: {string.Join(", ", model.Selected.Select(c => c.Title))}.";
+                    ? Loc.T("Пока в группе будете только вы — пригласить людей можно и потом.")
+                    : Loc.F("Получат приглашение: {0}.", string.Join(", ", model.Selected.Select(c => c.Title)));
                 nameBox.Focus(FocusState.Programmatic);
             }
             else
@@ -432,7 +440,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            await ShowGroupErrorAsync("Не удалось создать группу", ex);
+            await ShowGroupErrorAsync(Loc.T("Не удалось создать группу"), ex);
         }
     }
 
@@ -444,11 +452,11 @@ public sealed partial class MainWindow
         {
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
-            Title = $"Добавить в «{groupName}»",
+            Title = Loc.F("Добавить в «{0}»", groupName),
             Content = new GroupPeoplePicker(model),
             PrimaryButtonText = GroupPeoplePickerModel.InviteButtonText(0),
             IsPrimaryButtonEnabled = false,
-            CloseButtonText = "Отмена",
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
         };
         model.SelectionChanged += () =>
@@ -514,7 +522,7 @@ public sealed partial class MainWindow
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
             Title = what,
             Content = NormalizeUserError(ex),
-            CloseButtonText = "Закрыть",
+            CloseButtonText = Loc.T("Закрыть"),
         };
         await dialog.ShowAsync();
     }

@@ -26,7 +26,8 @@ mod tests {
         omni_contacts_get_card_revision,
         omni_contacts_attach_dialog_to_contact,
         omni_contacts_confirm_verification, omni_contacts_get_card,
-        omni_contacts_get_verification_state, omni_contacts_list, omni_identity_create_account,
+        omni_contacts_get_verification_state, omni_contacts_list, omni_exit_command, omni_notifications_command,
+        omni_identity_create_account,
         omni_identity_get_active_profile,
         omni_identity_get_current_profile_gate_summary,
         omni_identity_get_current_profile_lifecycle_summary,
@@ -46,9 +47,7 @@ mod tests {
         omni_identity_clear_active_profile,
         omni_identity_reopen_local_profile,
         omni_identity_select_active_profile,
-        omni_realtime_media_packet_sink, omni_realtime_media_set_inbound_sink,
-        omni_realtime_media_packet_target_counters, omni_realtime_media_packet_target_create,
-        omni_realtime_media_packet_target_destroy,
+        omni_realtime_media_packet_sink,
         omni_string_free,
         AddContactFromPayloadRequest,
         ConfirmContactVerificationRequest, ContactIdRequest, CreateAccountRequest,
@@ -128,6 +127,45 @@ mod tests {
 
         omni_string_free(response_ptr);
         omni_app_free(handle);
+    }
+
+    #[test]
+    fn ffi_tcp_listener_status_export_reports_off_without_a_mesh() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-0-ffi-tests")
+            .join(unique_suffix().to_string())
+            .join("omni.db");
+        let config = CString::new(format!(
+            r#"{{"db_path":"{}"}}"#,
+            escape_json_string(&db_path.to_string_lossy())
+        )).unwrap();
+        let handle = omni_app_init(config.as_ptr());
+        assert!(!handle.is_null());
+        let payload = super::omni_mesh_tcp_listener_status_get(handle);
+        omni_app_free(handle);
+        assert_eq!(take_tcp_listener_status_json(payload), serde_json::json!({"state": "off"}));
+    }
+
+    fn take_tcp_listener_status_json(payload: *mut std::os::raw::c_char) -> serde_json::Value {
+        assert!(!payload.is_null());
+        let bytes = unsafe { CStr::from_ptr(payload) }.to_bytes().to_vec();
+        omni_string_free(payload);
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn ffi_tcp_listener_status_payload_reports_each_state() {
+        use omni_app::TcpListenerStatus;
+
+        let address: std::net::SocketAddr = "203.0.113.7:8443".parse().unwrap();
+        for (status, expected) in [
+            (TcpListenerStatus::Off, serde_json::json!({"state": "off"})),
+            (TcpListenerStatus::Checking, serde_json::json!({"state": "checking"})),
+            (TcpListenerStatus::Closed, serde_json::json!({"state": "closed"})),
+            (TcpListenerStatus::Open { address }, serde_json::json!({"state": "open", "address": "203.0.113.7:8443"})),
+        ] {
+            assert_eq!(take_tcp_listener_status_json(super::to_result_payload(Ok(status))), expected);
+        }
     }
 
     #[test]
@@ -359,104 +397,39 @@ mod tests {
         assert!(text.contains(r#""ok":false"#), "no app is an error envelope: {text}");
     }
 
+    /// The engine's packets reach the core by a target's id: an empty one is refused, and an id that
+    /// is unknown or no longer lives is ignored without a crash.
     #[test]
-    fn ffi_realtime_media_binary_pump_rejects_invalid_inputs_and_drains_empty_batch() {
+    fn media_packet_sink_counts_on_its_target_and_ignores_a_dead_one() {
         let db_path = std::env::temp_dir()
             .join("omni-realtime-media-ffi-tests")
             .join(format!("{}", unique_suffix())).join("omni.db");
-
-        let config_json = format!(
-            r#"{{"db_path":"{}"}}"#,
-            escape_json_string(&db_path.to_string_lossy())
-        );
-        let config_cstring =
-            CString::new(config_json).expect("config json should not contain null bytes");
-
-        let handle = omni_app_init(config_cstring.as_ptr());
+        let config = CString::new(format!(r#"{{"db_path":"{}"}}"#, escape_json_string(&db_path.to_string_lossy()))).unwrap();
+        let handle = omni_app_init(config.as_ptr());
         assert!(!handle.is_null());
-
-        let dialog_key = CString::new(dialog_key_from_instance_id("ffi-media-empty")).unwrap();
-        let dialog_key_bytes = dialog_key.as_bytes();
+        let (sender, app_id) = {
+            let guard = crate::require_handle(handle).expect("live");
+            assert!(guard.inner.realtime_media_sender("dm:nobody").is_err(), "no approved contact, no send path");
+            (guard.inner.realtime_media_sender("group:ffi-media").expect("a group resolves"), guard.media_app_id)
+        };
+        let id = crate::insert_packet_target(app_id, sender);
+        let target = crate::packet_target(id).expect("in the table");
         let payload = [1_u8; 8];
-
-        // A 1:1 dialog with no approved contact gets no send target at all.
-        let mut refused_target = u64::MAX;
-        let error_ptr = omni_realtime_media_packet_target_create(
-            handle,
-            dialog_key_bytes.as_ptr(),
-            dialog_key_bytes.len(),
-            &mut refused_target,
-        );
-        assert!(!error_ptr.is_null(), "an unapproved 1:1 dialog must be refused a send target");
-        assert_eq!(refused_target, 0);
-        omni_string_free(error_ptr);
-
-        // A group dialog does (its gate is membership + a live call, per packet). With no call
-        // running the core drops the packet quietly — accepted, not refused.
-        let group_dialog = b"group:ffi-media";
-        let mut target = 0_u64;
-        let error_ptr = omni_realtime_media_packet_target_create(
-            handle,
-            group_dialog.as_ptr(),
-            group_dialog.len(),
-            &mut target,
-        );
-        assert!(error_ptr.is_null(), "a group dialog resolves a send target");
-        assert_ne!(target, 0);
-        let context = target as usize as *mut std::ffi::c_void;
+        let context = id as usize as *mut std::ffi::c_void;
+        // With no call running the core drops a group's packet quietly: accepted, not refused.
         omni_realtime_media_packet_sink(context, payload.as_ptr(), payload.len());
-        // Negative half: an empty packet is refused, an unknown context is ignored without a crash.
         omni_realtime_media_packet_sink(context, payload.as_ptr(), 0);
+        omni_realtime_media_packet_sink(context, std::ptr::null(), 8);
         omni_realtime_media_packet_sink(std::ptr::null_mut(), payload.as_ptr(), payload.len());
-        let (mut accepted, mut refused, mut test_dropped) = (0_u64, 0_u64, 0_u64);
-        omni_realtime_media_packet_target_counters(
-            target,
-            &mut accepted,
-            &mut refused,
-            &mut test_dropped,
-        );
-        assert_eq!((accepted, refused, test_dropped), (1, 1, 0));
-        omni_realtime_media_packet_target_destroy(target);
-        // After destroy the same context is a dead ID: a late packet from an engine object that
-        // outlived its call is ignored, not sent and not a crash.
+        let counts = || {
+            use std::sync::atomic::Ordering::Relaxed;
+            (target.accepted.load(Relaxed), target.refused.load(Relaxed), target.test_dropped.load(Relaxed))
+        };
+        assert_eq!(counts(), (1, 1, 0));
+
+        crate::remove_packet_targets([id]);
         omni_realtime_media_packet_sink(context, payload.as_ptr(), payload.len());
-        let mut after = u64::MAX;
-        omni_realtime_media_packet_target_counters(
-            target,
-            &mut after,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        );
-        assert_eq!(after, u64::MAX, "a destroyed target reports nothing");
-
-        // Inbound: a sink wires and unwires for the dialog; a null dialog key is refused.
-        unsafe extern "C" fn ignore_packet(_: *mut std::ffi::c_void, _: *const u8, _: usize) {}
-        let wired = omni_realtime_media_set_inbound_sink(
-            handle,
-            dialog_key_bytes.as_ptr(),
-            dialog_key_bytes.len(),
-            Some(ignore_packet),
-            std::ptr::null_mut(),
-        );
-        assert!(wired.is_null(), "a sink wires for the dialog");
-        let unwired = omni_realtime_media_set_inbound_sink(
-            handle,
-            dialog_key_bytes.as_ptr(),
-            dialog_key_bytes.len(),
-            None,
-            std::ptr::null_mut(),
-        );
-        assert!(unwired.is_null(), "a null sink unwires");
-        let refused = omni_realtime_media_set_inbound_sink(
-            handle,
-            std::ptr::null(),
-            0,
-            None,
-            std::ptr::null_mut(),
-        );
-        assert!(!refused.is_null(), "a missing dialog key is refused");
-        omni_string_free(refused);
-
+        assert_eq!(counts(), (1, 1, 0), "a late packet by a removed id reaches nothing");
         omni_app_free(handle);
     }
 
@@ -499,7 +472,7 @@ mod tests {
     }
 
     #[test]
-    fn a_media_send_after_the_app_is_freed_reaches_no_app() {
+    fn a_media_send_after_the_app_is_freed_reads_nothing_freed() {
         // Code audit 2026-11-09, OMNI-01: the engine's thread had the target in hand (an Arc taken
         // from the table) when the shell freed the app — its send used to read the freed handle.
         let db_path = std::env::temp_dir()
@@ -508,18 +481,18 @@ mod tests {
         let config = CString::new(format!(r#"{{"db_path":"{}"}}"#, escape_json_string(&db_path.to_string_lossy()))).unwrap();
         let handle = omni_app_init(config.as_ptr());
         assert!(!handle.is_null());
-        let group_dialog = b"group:ffi-media-free";
-        let mut target = 0_u64;
-        let error_ptr = omni_realtime_media_packet_target_create(handle, group_dialog.as_ptr(), group_dialog.len(), &mut target);
-        assert!(error_ptr.is_null());
+        let (sender, app_id) = {
+            let guard = crate::require_handle(handle).expect("live");
+            (guard.inner.realtime_media_sender("group:ffi-media-free").expect("a group resolves"), guard.media_app_id)
+        };
+        let target = crate::insert_packet_target(app_id, sender);
         let in_hand = crate::packet_target(target).expect("the target is in the table");
         in_hand.send(&[1_u8; 8]);
-        assert_eq!(in_hand.accepted.load(std::sync::atomic::Ordering::Relaxed), 1, "while the app lives, a send reaches it");
 
         omni_app_free(handle);
-        in_hand.send(&[1_u8; 8]);
-        assert_eq!(in_hand.refused.load(std::sync::atomic::Ordering::Relaxed), 1, "after the free, a send finds no app");
         assert!(crate::packet_target(target).is_none(), "the app's targets go with it");
+        // The thread that had it in hand sends on: the target needs no app, so nothing freed is read.
+        in_hand.send(&[1_u8; 8]);
         // The engine's late packet by the old context: ignored, no crash.
         omni_realtime_media_packet_sink(target as usize as *mut std::ffi::c_void, [1_u8; 8].as_ptr(), 8);
     }
@@ -1401,10 +1374,8 @@ mod tests {
         );
         assert_eq!(preview_value["action"].as_str(), Some("delete_local_profile"));
         assert!(
-            preview_value["summary"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("this local profile")
+            omni_types::ui_text_russian(preview_value["summary"].as_str().unwrap_or_default())
+                .contains("Профиль удаляется с этого устройства")
         );
         // Bob is not the last profile (Alice remains), so the preview must say the device-level
         // state stays — it is shared, and only the last profile out takes it along. The summary
@@ -1415,10 +1386,11 @@ mod tests {
             .expect("consequences")
             .iter()
             .filter_map(|value| value.as_str())
+            .map(omni_types::ui_text_russian)
             .collect::<Vec<_>>()
             .join(" ");
         assert!(
-            consequences.contains("Other local profiles stay intact"),
+            consequences.contains("Другие профили на устройстве остаются"),
             "non-last-profile delete must promise the shared device state survives: {consequences}"
         );
 
@@ -1946,13 +1918,150 @@ mod tests {
         omni_app_free(handle);
     }
 
+    /// The exit command carries the way out, the speed cap and the local proxy's rules through the
+    /// FFI; a zero cap and a bad rule line are refused (the line's place comes back as data).
+    #[test]
+    fn ffi_exit_commands_carry_the_settings_and_the_rules() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-ffi-tests")
+            .join(format!("exit-{}", unique_suffix())).join("omni.db");
+        let config = CString::new(format!(r#"{{"db_path":"{}"}}"#, escape_json_string(&db_path.to_string_lossy()))).unwrap();
+        let handle = omni_app_init(config.as_ptr());
+        assert!(!handle.is_null());
+        let create = CString::new(
+            serde_json::to_string(&CreateAccountRequest {
+                display_name: "FFI Exit".to_string(),
+                device_label: "FFI Exit Device".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let created = omni_identity_create_account(handle, create.as_ptr());
+        omni_string_free(created);
+
+        let command = |request: serde_json::Value| -> serde_json::Value {
+            let text = CString::new(request.to_string()).unwrap();
+            let ptr = omni_exit_command(handle, text.as_ptr());
+            let response = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            omni_string_free(ptr);
+            serde_json::from_str(&response).expect("the exit command answers JSON")
+        };
+
+        let saved = command(serde_json::json!({
+            "action": "set_settings",
+            "settings": { "way": { "kind": "local_socks5", "port": 1080 }, "paused": false, "limit_mbit": 20 }
+        }));
+        assert_eq!(saved["settings"]["way"]["kind"], "local_socks5", "the snapshot carries the saved way: {saved}");
+        assert_eq!(saved["settings"]["limit_mbit"], 20, "the snapshot carries the cap: {saved}");
+
+        let refused = command(serde_json::json!({
+            "action": "set_settings",
+            "settings": { "way": { "kind": "direct" }, "paused": false, "limit_mbit": 0 }
+        }));
+        assert_eq!(refused["ok"], false, "a zero cap is refused: {refused}");
+
+        // The local proxy's rules: the default list first, a bad line refused with its place, a good
+        // list saved and checked.
+        let rules = command(serde_json::json!({ "action": "get_rules" }));
+        assert_eq!(rules["otherwise"], "via_friend", "{rules}");
+        assert_eq!(rules["rules"][0]["action"], "direct", "the local network goes directly: {rules}");
+        let refused = command(serde_json::json!({
+            "action": "set_rules",
+            "rules": { "rules": [{ "enabled": true, "entries": ["ok.example", "not a host"], "action": "block" }], "otherwise": "direct" }
+        }));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["errors"][0]["rule_index"], 0);
+        assert_eq!(refused["errors"][0]["line_index"], 1);
+        let saved = command(serde_json::json!({
+            "action": "set_rules",
+            "rules": { "rules": [{ "enabled": true, "name": "Работа", "entries": [".work.example"], "action": "via_friend" }], "otherwise": "direct" }
+        }));
+        assert_eq!(saved["otherwise"], "direct", "{saved}");
+        let checked = command(serde_json::json!({ "action": "check_destination", "target": "git.work.example:22" }));
+        assert_eq!(checked["rule_index"], 0, "{checked}");
+        assert_eq!(checked["rule_name"], "Работа");
+        assert_eq!(checked["action"], "via_friend");
+
+        // UDP and the program: a QUIC rule, checked with the network given.
+        let saved = command(serde_json::json!({
+            "action": "set_rules",
+            "rules": { "rules": [{ "enabled": true, "entries": ["network:udp", "port:443"], "action": "block" }], "otherwise": "via_friend" }
+        }));
+        assert_eq!(saved["rules"][0]["action"], "block", "{saved}");
+        let quic = command(serde_json::json!({ "action": "check_destination", "target": "site.example:443", "network": "udp" }));
+        assert_eq!(quic["action"], "block", "{quic}");
+        let tcp = command(serde_json::json!({ "action": "check_destination", "target": "site.example:443" }));
+        assert_eq!(tcp["action"], "via_friend", "TCP is the default: {tcp}");
+
+        // The proxy is off until turned on; off, nothing connects.
+        let snapshot = command(serde_json::json!({ "action": "set_enabled", "on": true }));
+        assert_eq!(snapshot["enabled"], true, "{snapshot}");
+        let snapshot = command(serde_json::json!({ "action": "set_enabled", "on": false }));
+        assert_eq!(snapshot["enabled"], false, "{snapshot}");
+        let lists = command(serde_json::json!({ "action": "get_lists" }));
+        assert_eq!(lists, serde_json::json!([]), "no rule names a geo list: {lists}");
+        let recent = command(serde_json::json!({ "action": "get_recent" }));
+        assert_eq!(recent, serde_json::json!([]), "nothing went through the proxy: {recent}");
+
+        omni_app_free(handle);
+    }
+
+    #[test]
+    fn ffi_notification_commands_carry_the_settings() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-ffi-tests")
+            .join(format!("notify-{}", unique_suffix())).join("omni.db");
+        let config = CString::new(format!(r#"{{"db_path":"{}"}}"#, escape_json_string(&db_path.to_string_lossy()))).unwrap();
+        let handle = omni_app_init(config.as_ptr());
+        assert!(!handle.is_null());
+        let create = CString::new(
+            serde_json::to_string(&CreateAccountRequest {
+                display_name: "FFI Notify".to_string(),
+                device_label: "FFI Notify Device".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        omni_string_free(omni_identity_create_account(handle, create.as_ptr()));
+        let command = |request: serde_json::Value| -> serde_json::Value {
+            let text = CString::new(request.to_string()).unwrap();
+            let ptr = omni_notifications_command(handle, text.as_ptr());
+            let response = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            omni_string_free(ptr);
+            serde_json::from_str(&response).expect("the notifications command answers JSON")
+        };
+
+        let settings = command(serde_json::json!({ "action": "get_settings" }));
+        assert_eq!(settings["message_sound"], "message-barkhat", "{settings}");
+        assert_eq!(settings["group_outgoing_call_sound"], "outgoing-oreol", "{settings}");
+        assert_eq!(settings["preview"], "full");
+        let mut changed = settings.clone();
+        changed["preview"] = "name".into();
+        changed["groups"] = false.into();
+        let saved = command(serde_json::json!({ "action": "set_settings", "settings": changed }));
+        assert_eq!(saved["preview"], "name", "{saved}");
+        assert_eq!(saved["groups"], false);
+        let mut bad = saved.clone();
+        bad["message_sound"] = "../x".into();
+        let refused = command(serde_json::json!({ "action": "set_settings", "settings": bad }));
+        assert_eq!(refused["ok"], false, "{refused}");
+        let taken = command(serde_json::json!({ "action": "take" }));
+        assert_eq!(taken, serde_json::json!([]), "nothing came: {taken}");
+
+        omni_app_free(handle);
+    }
+
     fn unique_suffix() -> u128 {
         // Every test base here is named through this: sweep what earlier runs left in temp first.
         omni_storage::sweep_stale_test_temp();
-        SystemTime::now()
+        // The clock alone repeats between tests started in the same tick: two cores then open
+        // one folder. A process-wide counter makes every suffix distinct.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system time should be after unix epoch")
-            .as_nanos()
+            .as_nanos();
+        nanos.wrapping_mul(1_000) + u128::from(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1_000)
     }
 
     fn wait_for_condition(timeout: Duration, predicate: impl Fn() -> bool) {
@@ -1971,15 +2080,11 @@ mod tests {
         value.replace('\\', "\\\\")
     }
 
-    /// A shell trace field never splits a record or shifts its columns; null pointers are a no-op.
+    /// Null pointers from the shell are a no-op, not a panic across the boundary. (A tab or a line
+    /// break inside a field is the sink's to flatten, for every writer:
+    /// `a_tab_or_line_break_inside_a_field_stays_inside_one_record` in omni-net-primitives.)
     #[test]
-    fn shell_trace_lines_stay_one_record_and_null_is_a_no_op() {
-        let (category, message) =
-            crate::shell_trace_fields("media/x", "boom: IOException\r\n   at Foo()\tline 3");
-        assert_eq!(category, "media/x");
-        assert!(!message.contains(['\r', '\n', '\t']), "{message:?}");
-        assert_eq!(message, "boom: IOException     at Foo() line 3");
-        // Negative half: nothing to write, nothing written — and no panic across the boundary.
+    fn shell_trace_null_pointers_are_a_no_op() {
         crate::omni_trace_write(std::ptr::null(), std::ptr::null());
         let category = CString::new("c").unwrap();
         crate::omni_trace_write(category.as_ptr(), std::ptr::null());

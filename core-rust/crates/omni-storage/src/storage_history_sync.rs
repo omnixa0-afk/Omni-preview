@@ -146,6 +146,24 @@ impl Storage {
         Ok(())
     }
 
+    /// Lines of the chat went on purpose. «Not all came back» says nothing any more: what is missing may
+    /// be what was cleared. «Does not match» stands while a line a contact handed over is still here.
+    pub fn settle_history_check_after_clear(&self, chat_account_id: &AccountId, chat_dialog_key: &str) -> OmniResult<()> {
+        let profile_id = self.require_active_profile_id()?;
+        self.connection
+            .execute(
+                "
+                DELETE FROM chat_history_checks
+                WHERE profile_id = ?1 AND chat_account_id = ?2 AND (state = 'incomplete' OR NOT EXISTS (
+                    SELECT 1 FROM history_imports i JOIN messages m ON m.profile_id = i.profile_id AND m.id = i.message_id
+                    WHERE i.profile_id = ?1 AND m.dialog_key = ?3))
+                ",
+                params![profile_id.0.as_str(), chat_account_id.0.as_str(), chat_dialog_key],
+            )
+            .map_err(map_sqlite_error)?;
+        Ok(())
+    }
+
     pub fn get_chat_history_check(&self, chat_account_id: &AccountId) -> OmniResult<Option<ChatHistoryCheck>> {
         let profile_id = self.require_active_profile_id()?;
         let state: Option<String> = self

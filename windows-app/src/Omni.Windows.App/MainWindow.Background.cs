@@ -85,7 +85,7 @@ public sealed partial class MainWindow
         {
             if (trayIcon is null)
             {
-                trayIcon = new TrayIcon("Omni — работает в фоне");
+                trayIcon = new TrayIcon(Loc.T("Omni — работает в фоне"));
                 trayIcon.OpenRequested += ShowFromBackground;
                 trayIcon.ExitRequested += ExitFromBackground;
             }
@@ -116,15 +116,15 @@ public sealed partial class MainWindow
         backgroundOfferShownThisRun = true;
         ContentDialog dialog = new()
         {
-            Title = "Оставлять Omni работать в фоне?",
+            Title = Loc.T("Оставлять Omni работать в фоне?"),
             Content = new TextBlock
             {
-                Text = $"Чтобы «{contactName}» мог подключиться, когда окно Omni закрыто, оставьте Omni работать в фоне: " +
-                       "крестик спрячет окно к часам, а выйти можно будет из меню значка. После перезагрузки Omni нужно запустить самому.",
+                Text = Loc.F("Чтобы «{0}» мог подключиться, когда окно Omni закрыто, оставьте Omni работать в фоне: ", contactName) +
+                       Loc.T("крестик спрячет окно к часам, а выйти можно будет из меню значка. После перезагрузки Omni нужно запустить самому."),
                 TextWrapping = TextWrapping.WrapWholeWords,
             },
-            PrimaryButtonText = "Включить",
-            CloseButtonText = "Не сейчас",
+            PrimaryButtonText = Loc.T("Включить"),
+            CloseButtonText = Loc.T("Не сейчас"),
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,

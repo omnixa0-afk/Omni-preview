@@ -1,4 +1,4 @@
-﻿using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Omni.Windows.App.Features.Chats;
 using Omni.Windows.App.Features.Contacts;
@@ -51,6 +51,7 @@ public sealed partial class MainWindow
     private void WireChatsSectionEvents()
     {
         ChatsListView.SelectionChanged += OnChatsSelectionChanged;
+        ChatsListView.RightTapped += OnChatRowRightTapped;
         ChatSearchBox.TextChanged += OnChatSearchTextChanged;
         MessagesListView.Loaded += OnMessagesListViewLoaded;
         MessagesHostBorder.SizeChanged += OnMessagesHostBorderSizeChanged;
@@ -81,6 +82,7 @@ public sealed partial class MainWindow
         ToggleCurrentCallCameraButton.Click += OnToggleCurrentCallCameraClicked;
         ToggleCurrentCallCameraButton.ContextRequested += OnCurrentCallCameraQualityRequested;
         ToggleCurrentCallScreenShareButton.Click += OnToggleCurrentCallScreenShareClicked;
+        ToggleCurrentCallScreenShareButton.ContextRequested += OnCurrentCallScreenShareQualityRequested;
         MinimizeCallButton.Click += OnMinimizeCallClicked;
         ActiveCallBarReturnButton.Click += OnReturnToCallClicked;
         ActiveCallBarMuteButton.Click += OnToggleCurrentCallMuteClicked;
@@ -88,38 +90,56 @@ public sealed partial class MainWindow
         ToggleCurrentCallScreenControlButton.Click += OnToggleCurrentCallScreenControlClicked;
         ToggleRemoteScreenControlButton.Click += OnToggleRemoteScreenControlClicked;
         ToggleCallFullScreenButton.Click += OnToggleCallFullScreenClicked;
+        // The compact panel of a remote-control session: the same actions as the bars it replaces.
+        RemoteSessionControlButton.Click += OnToggleRemoteScreenControlClicked;
+        RemoteSessionFullScreenButton.Click += OnToggleCallFullScreenClicked;
+        RemoteSessionMinimizeButton.Click += OnMinimizeCallClicked;
+        RemoteSessionEndButton.Click += OnHangUpCurrentCallClicked;
         WireRemoteScreenControlSurface(RemoteScreenControlSurface);
+        WireRemoteScreenDrop(RemoteScreenControlSurface);
         HangUpCurrentCallButton.Click += OnHangUpCurrentCallClicked;
         MessagesHostBorder.DragOver += OnChatMessagesDragOver;
         MessagesHostBorder.DragLeave += OnChatMessagesDragLeave;
         MessagesHostBorder.Drop += OnChatMessagesDrop;
         WireDragDrop();
         ChatComposerBorder.DraftRemoveRequested += (_, _) => OnRemoveDraftAttachmentClicked(ChatComposerBorder, new RoutedEventArgs());
-        ChatComposerBorder.DraftAsPhotoChanged += (_, asPhoto) => pendingAttachmentAsPhoto = asPhoto;
+        ChatComposerBorder.DraftAsMediaChanged += (_, asMedia) =>
+        {
+            chatDraft.AsMedia = asMedia;
+            UpdateDraftAttachmentUi();
+        };
+        ChatComposerBorder.DraftFileRemoveRequested += (_, index) => RemoveOneFromAttachmentDraft(index);
         ChatComposerBorder.VoiceRecorded += OnChatVoiceRecorded;
         ChatComposerBorder.VideoNoteRecorded += OnChatVideoNoteRecorded;
         Features.Shared.VideoNoteRecorder.CameraId = () => callVideoService.PreferredCameraId;
-        WireRecordKindPreference();
         ChatComposerBorder.VoiceFailed += (_, why) => SetActionStatus(why);
         Features.Shared.VoiceRecorder.CallIsOn = () => currentCallInboxSnapshot?.CurrentCall is { } call && Presentation.CallOverlayPresenter.IsLiveCallState(call);
         Features.Shared.VoiceRecorder.MicrophoneId = () => callVideoService.PreferredMicrophoneId;
         ChatsSectionHost.AttachmentPhotoClicked += OnAttachmentPhotoClicked;
-        ChatsSectionHost.AttachmentPhotoSaveClicked += (sender, _) =>
+        ChatsSectionHost.AttachmentDownloadToggled += (_, row) => ToggleShownDownload(row);
+        ChatsSectionHost.AttachmentDownloadCancelled += (_, row) => CancelShownDownload(row);
+        ChatsSectionHost.AttachmentPhotoSaveClicked += async (sender, _) =>
         {
-            if (sender is FrameworkElement { Tag: string messageId } &&
+            if (sender is FrameworkElement { Tag: string videoId } &&
+                TryGetCurrentChatMessage(videoId)?.Attachment is { Presentation.IsVideo: true } video)
+            {
+                await RequestAttachmentDownloadAsync(videoId, video);
+            }
+            else if (sender is FrameworkElement { Tag: string messageId } &&
                 TryGetCurrentChatMessage(messageId)?.Attachment is { LocalCopyPath: { Length: > 0 } path } attachment)
             {
                 SaveViewedImageAs(path, attachment.FileName);
             }
             else
             {
-                SetActionStatus("Фото ещё загружается.");
+                SetActionStatus(Loc.T("Фото ещё загружается."));
             }
         };
         AttachmentMenuButton.Click += OnAttachFilesButtonClicked;
         MessageInputTextBox.TextChanged += OnMessageInputTextChanged;
         // The button and Enter alike (Features/Shared/MessageComposer).
         ChatComposerBorder.SendRequested += (sender, _) => OnSendClicked(sender!, new RoutedEventArgs());
+        ChatComposerBorder.FilesPasted += OnChatFilesPasted;
         ShowLocalPrekeyBundleButton.Click += OnShowLocalPrekeyBundleClicked;
         RemotePrekeyBundleTextBox.TextChanged += OnRemotePrekeyBundleTextChanged;
         ImportRemotePrekeyBundleButton.Click += OnImportRemotePrekeyBundleClicked;
@@ -192,6 +212,8 @@ public sealed partial class MainWindow
         ContactRemoteAccessToggle.Toggled += OnContactRemoteAccessToggled;
         ContactRemoteAccessAskRadio.Checked += OnContactRemoteAccessModeChanged;
         ContactRemoteAccessUnattendedRadio.Checked += OnContactRemoteAccessModeChanged;
+        ContactRemoteAccessLimitedRadio.Checked += OnContactRemoteAccessLevelChanged;
+        ContactRemoteAccessFullRadio.Checked += OnContactRemoteAccessLevelChanged;
     }
 
     private void WireSettingsSectionEvents()
@@ -218,6 +240,7 @@ public sealed partial class MainWindow
         SettingsSectionHost.HideRevokedDeviceRequested += OnHideRevokedDeviceRequested;
         SettingsRunInBackgroundToggle.Toggled += OnRunInBackgroundToggled;
         SettingsTraceLogToggle.Toggled += OnTraceLogToggled;
+        SettingsProxyFeatureToggle.Toggled += OnProxyFeatureToggled;
         SettingsSetPasswordButton.Click += OnSettingsSetPasswordClicked;
         SettingsChangePasswordButton.Click += OnSettingsChangePasswordClicked;
         SettingsRemovePasswordButton.Click += OnSettingsRemovePasswordClicked;

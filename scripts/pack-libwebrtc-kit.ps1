@@ -82,8 +82,15 @@ foreach ($dir in 'api', 'buildtools\third_party\libc++', 'third_party\libc++\src
     Copy-Tree (Join-Path $src $dir) (Join-Path $kitSrc $dir) @('*.*', '*')
 }
 Copy-Item (Join-Path $src 'BUILD.gn') $kitSrc
+# The license texts scripts/generate-third-party-notices.ps1 puts into the release.
+$notices = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'notices\native-components.json')) | ConvertFrom-Json
+foreach ($file in $notices.components | Where-Object { -not $_.platform -or $_.platform -eq 'windows' } | ForEach-Object { $_.licenseFiles } | Select-Object -Unique) {
+    $target = Join-Path $kitSrc $file
+    New-Item -ItemType Directory -Force (Split-Path $target -Parent) | Out-Null
+    Copy-Item (Join-Path $src $file) $target
+}
 # GN output: the libraries and single objects the module links, and the generated headers.
-Copy-Tree (Join-Path $out 'obj') (Join-Path $kitSrc "out\$OutName\obj") @('*.lib', '*.obj')
+Copy-Tree (Join-Path $out 'obj') (Join-Path $kitSrc "out\$OutName\obj") @('*.lib', '*.obj', 'webrtc.ninja')
 Copy-Tree (Join-Path $out 'gen') (Join-Path $kitSrc "out\$OutName\gen") @('*.*', '*')
 
 [ordered]@{

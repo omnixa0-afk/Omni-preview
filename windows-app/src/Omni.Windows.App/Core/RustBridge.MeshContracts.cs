@@ -22,12 +22,11 @@ internal sealed record ContactConnectionDto(
     [property: JsonPropertyName("account_id")] string AccountId,
     [property: JsonPropertyName("link")] string Link,
     [property: JsonPropertyName("relay_hops")] int? RelayHops,
-    // The transport carrier of the current best link: "quic" / "tcp_door" / "tcp_fallback" / "lan".
-    // Present only while linked — lets the header say "напрямую · QUIC" vs "· TCP-фолбэк" instead of
-    // a bare "online". "tcp_door" is still a DIRECT path (the peer's own TCP door, no middleman), it
-    // just rides TCP instead of UDP — before it existed that case arrived as "quic" and the header
-    // wrote "· QUIC" over a TCP connection.
-    [property: JsonPropertyName("carrier")] string? Carrier,
+    // The transport of the current best link: "quic" / "tcp" / "lan". Present only while
+    // linked — lets the header say "напрямую · QUIC" vs "· TCP" instead of a bare "online". "tcp" is
+    // one transport whether the path is direct or relayed: the link state (online_direct vs
+    // online_via_relay) already tells direct from relay.
+    [property: JsonPropertyName("transport")] string? Transport,
     [property: JsonPropertyName("cannot_reach_reason")] string? CannotReachReason,
     [property: JsonPropertyName("verified")] bool Verified,
     [property: JsonPropertyName("trace")] IReadOnlyList<ConnectionStepDto>? Trace,
@@ -41,7 +40,10 @@ internal sealed record ContactConnectionDto(
     // travels only over one) or "delivered".
     [property: JsonPropertyName("request")] string? Request = null,
     // With no_common_address_family: what each side publishes ("IPv4" / "IPv6" / "IPv4 и IPv6").
-    [property: JsonPropertyName("address_family_gap")] AddressFamilyGapDto? AddressFamilyGap = null);
+    [property: JsonPropertyName("address_family_gap")] AddressFamilyGapDto? AddressFamilyGap = null,
+    // With online_via_relay: the name of the node the link goes through (a contact, an own device, a
+    // relay from the list); null when the core has no name for it.
+    [property: JsonPropertyName("relay_via")] string? RelayVia = null);
 
 internal sealed record AddressFamilyGapDto(
     [property: JsonPropertyName("ours")] string Ours,

@@ -26,6 +26,12 @@ ignore = [
     # update does not close it. Omni opens only files it wrote, and a backup's database decrypted
     # with that backup's key.
     { id = "RUSTSEC-2026-0459", reason = "no SQLCipher build with SQLite 3.54 yet; only files Omni wrote are opened — пересмотреть до 2027-01-31" },
+    # curve25519-dalek's AVX-512 backend could give wrong scalar multiplications. Fixed in 5.1.0 (the
+    # tree's 5.x copy is on it). The 4.1.3 copy stays: openmls 0.9's crypto backend (stable; newer is
+    # rc only) pins ed25519-dalek 2 / x25519-dalek 2 on it, so moving our crates to dalek 3 would add a
+    # copy, not remove this one. 4.0.0–4.1.3 reach that backend only when built on nightly, and the core
+    # builds on the stable toolchain pinned in rust-toolchain.toml.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3 under openmls 0.9; affected only on nightly, the core builds on pinned stable; move to dalek 3 with openmls 0.10 — пересмотреть до 2027-01-31" },
 ]
 
 [licenses]

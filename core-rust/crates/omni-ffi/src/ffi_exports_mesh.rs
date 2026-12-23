@@ -44,7 +44,7 @@ pub extern "C" fn omni_mesh_connect_active_call(handle: *mut OmniAppHandle) -> *
     }
 }
 
-/// Generate a copy-pasteable mesh pairing invite (`om3mesh:` token) for the
+/// Generate a copy-pasteable mesh pairing invite (`om4:` token) for the
 /// active profile. Returns a JSON payload — the token string on success, or an
 /// error envelope on failure (parsed + freed by the C# bridge) — the same
 /// JSON-payload convention the contact/identity exports use.
@@ -110,11 +110,11 @@ pub extern "C" fn omni_mesh_connection_privacy_mode_set(
     }
 }
 
-/// Get the active profile's carrier policy (R1a connection-quality ladder, axis A) — the
+/// Get the active profile's transport policy (R1a connection-quality ladder, axis A) — the
 /// payload is `tcp` | `auto` | `quic`. Returns an OK-envelope C string.
 #[no_mangle]
-pub extern "C" fn omni_mesh_carrier_policy_get(handle: *mut OmniAppHandle) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| mesh_carrier_policy_get_impl(handle))) {
+pub extern "C" fn omni_mesh_transport_policy_get(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_transport_policy_get_impl(handle))) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {
             ok: false,
@@ -123,15 +123,15 @@ pub extern "C" fn omni_mesh_carrier_policy_get(handle: *mut OmniAppHandle) -> *m
     }
 }
 
-/// Set the active profile's carrier policy (`tcp` | `auto` | `quic`). Returns
+/// Set the active profile's transport policy (`tcp` | `auto` | `quic`). Returns
 /// null on success, an error-envelope C string on failure. Takes effect on the next mesh start.
 #[no_mangle]
-pub extern "C" fn omni_mesh_carrier_policy_set(
+pub extern "C" fn omni_mesh_transport_policy_set(
     handle: *mut OmniAppHandle,
     policy: *const c_char,
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
-        mesh_carrier_policy_set_impl(handle, policy)
+        mesh_transport_policy_set_impl(handle, policy)
     })) {
         Ok(Ok(())) => std::ptr::null_mut(),
         Ok(Err(error)) => to_error_envelope_c_string(error),
@@ -141,12 +141,11 @@ pub extern "C" fn omni_mesh_carrier_policy_set(
     }
 }
 
-/// Get the active profile's fixed direct-TCP front-door port as a decimal string (`"0"` = ephemeral /
-/// UPnP). When non-zero, the user is expected to port-forward this TCP port to their machine for a
-/// reliable relay-less inbound path (a mobile peer dials OUT to it, surviving UDP drops).
+/// Get the active profile's TLS server name. OK-envelope payload is `standard` | `random` |
+/// `custom:<host>`.
 #[no_mangle]
-pub extern "C" fn omni_mesh_direct_tcp_port_get(handle: *mut OmniAppHandle) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| mesh_direct_tcp_port_get_impl(handle))) {
+pub extern "C" fn omni_mesh_tls_server_name_get(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_tls_server_name_get_impl(handle))) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {
             ok: false,
@@ -155,15 +154,58 @@ pub extern "C" fn omni_mesh_direct_tcp_port_get(handle: *mut OmniAppHandle) -> *
     }
 }
 
-/// Set the active profile's fixed direct-TCP front-door port (`"0"`/blank clears it back to
+/// Set the active profile's TLS server name (`standard` | `random` | `custom:<host>`). Returns
+/// null on success, an error-envelope C string on failure. Takes effect on the next mesh start.
+#[no_mangle]
+pub extern "C" fn omni_mesh_tls_server_name_set(
+    handle: *mut OmniAppHandle,
+    name: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_tls_server_name_set_impl(handle, name))) {
+        Ok(Ok(())) => std::ptr::null_mut(),
+        Ok(Err(error)) => to_error_envelope_c_string(error),
+        Err(_) => to_error_envelope_c_string(OmniError::Internal(
+            "panic crossed FFI boundary".to_string(),
+        )),
+    }
+}
+
+/// Get the active profile's fixed direct-TCP listener port as a decimal string (`"0"` = ephemeral /
+/// UPnP). When non-zero, the user is expected to port-forward this TCP port to their machine for a
+/// reliable relay-less inbound path (a mobile peer dials OUT to it, surviving UDP drops).
+#[no_mangle]
+pub extern "C" fn omni_mesh_tcp_listen_port_get(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_tcp_listen_port_get_impl(handle))) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
+/// Get TCP listener reachability as JSON. The address is present only when the state is `open`.
+/// Free the returned string with `omni_string_free`.
+#[no_mangle]
+pub extern "C" fn omni_mesh_tcp_listener_status_get(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_tcp_listener_status_get_impl(handle))) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
+/// Set the active profile's fixed direct-TCP listener port (`"0"`/blank clears it back to
 /// ephemeral). Returns null on success, an error-envelope C string on failure. Takes effect on the
 /// next mesh start.
 #[no_mangle]
-pub extern "C" fn omni_mesh_direct_tcp_port_set(
+pub extern "C" fn omni_mesh_tcp_listen_port_set(
     handle: *mut OmniAppHandle,
     port: *const c_char,
 ) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| mesh_direct_tcp_port_set_impl(handle, port))) {
+    match catch_unwind(AssertUnwindSafe(|| mesh_tcp_listen_port_set_impl(handle, port))) {
         Ok(Ok(())) => std::ptr::null_mut(),
         Ok(Err(error)) => to_error_envelope_c_string(error),
         Err(_) => to_error_envelope_c_string(OmniError::Internal(
@@ -204,7 +246,7 @@ pub extern "C" fn omni_mesh_dial_reach_token(
     }
 }
 
-/// Import a friend's mesh pairing invite (`om3mesh:` token): registers their
+/// Import a friend's mesh pairing invite (`om4:` token): registers their
 /// mesh node as a pairing target so the auto-connect worker dials and pairs over
 /// the mesh (no legacy connection). Returns null on success, an error-envelope
 /// C string on failure.
@@ -588,5 +630,35 @@ pub extern "C" fn omni_network_relay_bundle_import(
             ok: false,
             error: OmniError::Internal("panic crossed FFI boundary".to_string()),
         }),
+    }
+}
+
+/// The network-adapter picker as JSON: the choice, its status and the system's adapters now.
+/// Free the returned string with `omni_string_free`.
+#[no_mangle]
+pub extern "C" fn omni_mesh_network_adapters_get(handle: *mut OmniAppHandle) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_network_adapters_get_impl(handle))) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
+/// Set the network-adapter choice: empty `id` = «Авто», else only that adapter. Applies to the
+/// running mesh at once. Returns null on success, an error-envelope C string on failure.
+#[no_mangle]
+pub extern "C" fn omni_mesh_network_adapter_set(
+    handle: *mut OmniAppHandle,
+    id: *const c_char,
+    name: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| mesh_network_adapter_set_impl(handle, id, name))) {
+        Ok(Ok(())) => std::ptr::null_mut(),
+        Ok(Err(error)) => to_error_envelope_c_string(error),
+        Err(_) => to_error_envelope_c_string(OmniError::Internal(
+            "panic crossed FFI boundary".to_string(),
+        )),
     }
 }

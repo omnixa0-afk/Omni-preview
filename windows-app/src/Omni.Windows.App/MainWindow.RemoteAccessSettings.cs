@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using Omni.Windows.App.Core;
+using Omni.Windows.App.Presentation;
 
 namespace Omni.Windows.App;
 
@@ -30,7 +31,7 @@ public sealed partial class MainWindow
                 .ToList();
             names = rustBridge.ListContacts()
                 .GroupBy(contact => contact.ContactId, StringComparer.Ordinal)
-                .ToDictionary(group => group.Key, group => group.First().Petname, StringComparer.Ordinal);
+                .ToDictionary(group => group.Key, group => MainWindowPresentation.ContactTitle(group.First()), StringComparer.Ordinal);
         }
         catch (Exception)
         {
@@ -49,14 +50,14 @@ public sealed partial class MainWindow
                 string name = names.TryGetValue(record.ContactId, out string? petname) && !string.IsNullOrWhiteSpace(petname)
                     ? petname
                     : record.ContactId;
-                string mode = record.GrantedMode == "unattended" ? "без вопроса" : "с подтверждением";
+                string mode = record.GrantedMode == "unattended" ? Loc.T("без вопроса") : Loc.T("с подтверждением");
                 return $"{name} — {mode}";
             })
             .ToList();
 
         SettingsRemoteAccessSummaryTextBlock.Text = granted.Count == 0
-            ? "Никому — разрешение выдаётся в карточке контакта."
-            : $"Разрешено контактам: {granted.Count}. Забрать у одного — в его карточке.";
+            ? Loc.T("Никому — разрешение выдаётся в карточке контакта.")
+            : Loc.F("Разрешено контактам: {0}. Забрать у одного — в его карточке.", granted.Count);
         // Nothing to revoke — no button (a grey one only asked why).
         SettingsRevokeAllRemoteAccessButton.Visibility = granted.Count > 0 ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
     }
@@ -73,12 +74,12 @@ public sealed partial class MainWindow
             }
 
             SettingsRemoteAccessStatusTextBlock.Text = revoked == 0
-                ? "Нечего отзывать."
-                : $"Удалённый доступ отозван у всех ({revoked}).";
+                ? Loc.T("Нечего отзывать.")
+                : Loc.F("Удалённый доступ отозван у всех ({0}).", revoked);
         }
         catch (Exception ex)
         {
-            SettingsRemoteAccessStatusTextBlock.Text = $"Не удалось отозвать доступ: {NormalizeUserError(ex)}";
+            SettingsRemoteAccessStatusTextBlock.Text = Loc.F("Не удалось отозвать доступ: {0}", NormalizeUserError(ex));
         }
 
         RenderRemoteAccessSettings();

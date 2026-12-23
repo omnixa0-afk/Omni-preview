@@ -11,13 +11,12 @@ internal static partial class NativeMethods
     private static OmniGroupsLeaveNoticeDelegate? omniGroupsLeaveNotice;
     private static OmniGroupsSendTextDelegate? omniGroupsSendText;
     private static OmniGroupsJsonDelegate? omniGroupsSendAttachment;
+    private static OmniGroupsJsonDelegate? omniGroupsSendAttachments;
     private static OmniGroupsInviteDelegate? omniGroupsInvite;
     private static OmniGroupsStartCallDelegate? omniGroupsStartCall;
     private static OmniGroupsLeaveCallDelegate? omniGroupsLeaveCall;
     private static OmniGroupsCallSnapshotDelegate? omniGroupsCallSnapshot;
     private static OmniGroupsSetCallMediaStateDelegate? omniGroupsSetCallMediaState;
-    private static OmniGroupsSetCallAudioLevelDelegate? omniGroupsSetCallAudioLevel;
-    private static OmniGroupsPublishMediaCapabilitiesDelegate? omniGroupsPublishMediaCapabilities;
     // Groups on MLS (docs/decisions/group-crypto-mls.md): invitations, membership, the thread.
     private static OmniGroupsHandleOnlyDelegate? omniGroupsListInvites;
     private static OmniGroupsHandleOnlyDelegate? omniGroupsCallInbox;
@@ -44,13 +43,12 @@ internal static partial class NativeMethods
         LoadExport(ref omniGroupsLeaveNotice, nameof(omni_groups_leave_notice));
         LoadExport(ref omniGroupsSendText, nameof(omni_groups_send_text));
         LoadExport(ref omniGroupsSendAttachment, nameof(omni_groups_send_attachment));
+        LoadExport(ref omniGroupsSendAttachments, nameof(omni_groups_send_attachments));
         LoadExport(ref omniGroupsInvite, nameof(omni_groups_invite));
         LoadExport(ref omniGroupsStartCall, nameof(omni_groups_start_call));
         LoadExport(ref omniGroupsLeaveCall, nameof(omni_groups_leave_call));
         LoadExport(ref omniGroupsCallSnapshot, nameof(omni_groups_call_snapshot));
         LoadExport(ref omniGroupsSetCallMediaState, nameof(omni_groups_set_call_media_state));
-        LoadExport(ref omniGroupsSetCallAudioLevel, nameof(omni_groups_set_call_audio_level));
-        LoadExport(ref omniGroupsPublishMediaCapabilities, nameof(omni_groups_publish_media_capabilities));
         LoadExport(ref omniGroupsListInvites, nameof(omni_groups_list_invites));
         LoadExport(ref omniGroupsCallInbox, nameof(omni_groups_call_inbox));
         LoadExport(ref omniGroupsJoinCall, nameof(omni_groups_join_call));
@@ -67,12 +65,6 @@ internal static partial class NativeMethods
         LoadExport(ref omniGroupsSetAdmin, nameof(omni_groups_set_admin));
         LoadExport(ref omniGroupsSetNewcomerHistory, nameof(omni_groups_set_newcomer_history));
         LoadExport(ref omniGroupsListMessages, nameof(omni_groups_list_messages));
-    }
-
-    internal static IntPtr omni_groups_publish_media_capabilities(IntPtr handle, string requestJson)
-    {
-        EnsureLoaded();
-        return omniGroupsPublishMediaCapabilities!(handle, requestJson);
     }
 
     internal static IntPtr omni_groups_start_call(IntPtr handle, string requestJson)
@@ -99,12 +91,6 @@ internal static partial class NativeMethods
         return omniGroupsSetCallMediaState!(handle, requestJson);
     }
 
-    internal static IntPtr omni_groups_set_call_audio_level(IntPtr handle, string requestJson)
-    {
-        EnsureLoaded();
-        return omniGroupsSetCallAudioLevel!(handle, requestJson);
-    }
-
     internal static IntPtr omni_groups_create(IntPtr handle, string requestJson)
     {
         EnsureLoaded();
@@ -127,6 +113,12 @@ internal static partial class NativeMethods
     {
         EnsureLoaded();
         return omniGroupsLeaveNotice!(handle, requestJson);
+    }
+
+    internal static IntPtr omni_groups_send_attachments(IntPtr handle, string requestJson)
+    {
+        EnsureLoaded();
+        return omniGroupsSendAttachments!(handle, requestJson);
     }
 
     internal static IntPtr omni_groups_send_attachment(IntPtr handle, string requestJson)
@@ -296,16 +288,6 @@ internal static partial class NativeMethods
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniGroupsSetCallMediaStateDelegate(
-        IntPtr handle,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniGroupsSetCallAudioLevelDelegate(
-        IntPtr handle,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
-
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniGroupsPublishMediaCapabilitiesDelegate(
         IntPtr handle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string requestJson);
 }

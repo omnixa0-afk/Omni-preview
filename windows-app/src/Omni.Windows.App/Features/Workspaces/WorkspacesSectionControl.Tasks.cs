@@ -18,12 +18,12 @@ public sealed partial class WorkspacesSectionControl
     // The tasks project (the core's `TASKS_REPO`): its page is this board, not a project page.
     private const string TasksRepo = "omni-tasks";
 
-    private static readonly (string Status, string Column, string Next, string NextLabel)[] TaskColumns =
+    private static (string Status, string Column, string Next, string NextLabel)[] TaskColumns =>
     [
-        ("new", "Новые", "doing", "В работу"),
-        ("doing", "В работе", "review", "На проверку"),
-        ("review", "На проверке", "done", "Готово"),
-        ("done", "Готово", "", ""),
+        ("new", Loc.T("Новые"), "doing", Loc.T("В работу")),
+        ("doing", Loc.T("В работе"), "review", Loc.T("На проверку")),
+        ("review", Loc.T("На проверке"), "done", Loc.T("Готово")),
+        ("done", Loc.T("Готово"), "", ""),
     ];
 
     // A column of the board never gets narrower: four of them fit a 1280 window beside the list column.
@@ -33,7 +33,7 @@ public sealed partial class WorkspacesSectionControl
     // columns fit, the list where they do not (half a board hides what is in the rest).
     private bool? tasksViewChosen;
 
-    private static string TaskStatusName(string status) => TaskColumns.FirstOrDefault(c => c.Status == status).Column ?? "Новые";
+    private static string TaskStatusName(string status) => TaskColumns.FirstOrDefault(c => c.Status == status).Column ?? Loc.T("Новые");
 
     /// The board, in the section instead of the projects («Задачи» of the switcher).
     internal async Task ShowTasksAsync(string? openTask = null)
@@ -64,14 +64,14 @@ public sealed partial class WorkspacesSectionControl
         // edge — the board starts right under it.
         ComboBox who = new() { MinWidth = 180 };
         ComboBox labels = new() { MinWidth = 150 };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(who, "Исполнитель");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(labels, "Метка");
-        Button add = PlainButton("Новая задача", true, null);
-        Button refresh = PlainButton("Обновить", false, null);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(who, Loc.T("Исполнитель"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(labels, Loc.T("Метка"));
+        Button add = PlainButton(Loc.T("Новая задача"), true, null);
+        Button refresh = PlainButton(Loc.T("Обновить"), false, null);
         // Board or list: the same tasks; the list reads on any width and takes no sideways scroll.
         Action<string> markView = _ => { };
         Action redraw = () => { };
-        (FrameworkElement viewSwitch, markView, _) = Segments([("board", "Доска"), ("list", "Список")], tag =>
+        (FrameworkElement viewSwitch, markView, _) = Segments([("board", Loc.T("Доска")), ("list", Loc.T("Список"))], tag =>
         {
             tasksViewChosen = tag == "list";
             redraw();
@@ -132,7 +132,7 @@ public sealed partial class WorkspacesSectionControl
         // The same write for a dialog: what went wrong comes back to it, to be said there; null — written.
         async Task<string?> Write(WorkspaceFilesRequest request)
         {
-            if (busy) return "Предыдущее изменение ещё записывается — попробуйте ещё раз.";
+            if (busy) return Loc.T("Предыдущее изменение ещё записывается — попробуйте ещё раз.");
             busy = true;
             try
             {
@@ -153,7 +153,7 @@ public sealed partial class WorkspacesSectionControl
                 board = fresh;
                 if (BoardSignature(fresh) + "|" + onlyWho + "|" + onlyLabel != drawn) Draw();
             }
-            catch (Exception ex) { Say($"Не удалось прочитать задачи: {WorkspaceErrorText.ForCoreMessage(ex.Message)}", StatusKind.Failed); }
+            catch (Exception ex) { Say(Loc.F("Не удалось прочитать задачи: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
         }
 
         void Draw()
@@ -173,11 +173,11 @@ public sealed partial class WorkspacesSectionControl
             if (!board.Enabled)
             {
                 StackPanel off = new() { Spacing = 10, MaxWidth = 560, HorizontalAlignment = HorizontalAlignment.Left };
-                off.Children.Add(Body("Задачи в этом workspace ещё не включены. Задача — это файл в общем проекте задач: у неё номер, исполнитель, метки, ссылки на файлы проекта и обсуждение. Каждая правка сразу видна всем."));
+                off.Children.Add(Body(Loc.T("Задачи в этом workspace ещё не включены. Задача — это файл в общем проекте задач: у неё номер, исполнитель, метки, ссылки на файлы проекта и обсуждение. Каждая правка сразу видна всем.")));
                 if (board.CanEnable)
-                    off.Children.Add(PlainButton("Включить задачи", true, () => _ = Run(new("tasks_enable", id, TasksRepo), "Задачи включены.")));
+                    off.Children.Add(PlainButton(Loc.T("Включить задачи"), true, () => _ = Run(new("tasks_enable", id, TasksRepo), Loc.T("Задачи включены."))));
                 else
-                    off.Children.Add(Caption("Включает админ workspace."));
+                    off.Children.Add(Caption(Loc.T("Включает админ workspace.")));
                 columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 columns.Children.Add(off);
                 columns.MinWidth = 0;
@@ -264,7 +264,7 @@ public sealed partial class WorkspacesSectionControl
                     Draw();
                     board = saved;
                     if (!await Run(new("task_change", id, TasksRepo, Task: taskId, Status: elsewhere ? state : null, Before: (string?)above?.Tag ?? ""),
-                            elsewhere ? $"#{moved.Number} — «{name}»." : $"#{moved.Number} переставлена.") && Live())
+                            elsewhere ? $"#{moved.Number} — «{name}»." : Loc.F("#{0} переставлена.", moved.Number)) && Live())
                         Draw();
                 }
                 drops.Add(new DropColumn(column, Hover, Unmark, Drop));
@@ -272,7 +272,7 @@ public sealed partial class WorkspacesSectionControl
                 column.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
                 column.Children.Add(SectionLabel($"{name} · {here.Count}"));
                 foreach (WorkspaceTask task in here) cards.Children.Add(TaskCard(task, next, nextLabel));
-                if (here.Count == 0) cards.Children.Add(Caption(state == "new" ? "Новых задач нет." : "Пусто."));
+                if (here.Count == 0) cards.Children.Add(Caption(state == "new" ? Loc.T("Новых задач нет.") : Loc.T("Пусто.")));
                 ScrollViewer down = new() { Content = cards, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
                 Grid.SetRow(down, 1);
                 column.Children.Add(down);
@@ -293,7 +293,7 @@ public sealed partial class WorkspacesSectionControl
                 rows.Children.Add(SectionTitle($"{name} · {here.Count}"));
                 foreach (WorkspaceTask task in here) rows.Children.Add(TaskRow(task, next, nextLabel));
             }
-            if (rows.Children.Count == 0) rows.Children.Add(Caption("Таких задач нет."));
+            if (rows.Children.Count == 0) rows.Children.Add(Caption(Loc.T("Таких задач нет.")));
         }
 
         FrameworkElement TaskRow(WorkspaceTask task, string next, string nextLabel)
@@ -303,10 +303,10 @@ public sealed partial class WorkspacesSectionControl
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             StackPanel text = new() { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
             text.Children.Add(new TextBlock { Text = $"#{task.Number} {task.Title}", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-            string meta = (task.AssigneeName ?? "без исполнителя")
-                + (task.Comments.Count > 0 ? $" · комментариев: {task.Comments.Count}" : "")
+            string meta = (task.AssigneeName ?? Loc.T("без исполнителя"))
+                + (task.Comments.Count > 0 ? Loc.F(" · комментариев: {0}", task.Comments.Count) : "")
                 + (task.Labels.Count > 0 ? " · " + string.Join(", ", task.Labels) : "")
-                + (task.Conflict ? " · две правки описания" : "");
+                + (task.Conflict ? Loc.T(" · две правки описания") : "");
             text.Children.Add(Caption(meta));
             row.Children.Add(text);
             if (next.Length > 0)
@@ -335,11 +335,11 @@ public sealed partial class WorkspacesSectionControl
         {
             if (board is null) return;
             filling = true;
-            List<(string Content, string Tag)> people = [("Все исполнители", ""), ("Без исполнителя", "-")];
-            people.AddRange(board.Members.OrderByDescending(m => m.IsMe).ThenBy(m => m.Name).Select(m => (m.IsMe ? $"{m.Name} (вы)" : m.Name, m.AccountId)));
+            List<(string Content, string Tag)> people = [(Loc.T("Все исполнители"), ""), (Loc.T("Без исполнителя"), "-")];
+            people.AddRange(board.Members.OrderByDescending(m => m.IsMe).ThenBy(m => m.Name).Select(m => (m.IsMe ? Loc.F("{0} (вы)", m.Name) : m.Name, m.AccountId)));
             Fill(who, people, ref whoListed);
             who.SelectedItem = who.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == onlyWho) ?? who.Items[0];
-            List<(string Content, string Tag)> marks = [("Все метки", "")];
+            List<(string Content, string Tag)> marks = [(Loc.T("Все метки"), "")];
             marks.AddRange(board.Tasks.SelectMany(t => t.Labels).Distinct().OrderBy(l => l).Select(l => (l, l)));
             Fill(labels, marks, ref labelsListed);
             labels.SelectedItem = labels.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == onlyLabel) ?? labels.Items[0];
@@ -378,13 +378,13 @@ public sealed partial class WorkspacesSectionControl
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(open, $"#{task.Number} {task.Title}");
             open.Click += (_, _) => _ = OpenTask(task.Id);
             body.Children.Add(open);
-            string meta = (task.AssigneeName is { } name ? name : "без исполнителя")
-                + (task.Comments.Count > 0 ? $" · комментариев: {task.Comments.Count}" : "");
+            string meta = (task.AssigneeName is { } name ? name : Loc.T("без исполнителя"))
+                + (task.Comments.Count > 0 ? Loc.F(" · комментариев: {0}", task.Comments.Count) : "");
             body.Children.Add(Caption(meta));
             if (task.Labels.Count > 0 || task.Conflict)
             {
                 StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 6 };
-                if (task.Conflict) chips.Children.Add(Chip("Две правки описания", "Caution"));
+                if (task.Conflict) chips.Children.Add(Chip(Loc.T("Две правки описания"), "Caution"));
                 foreach (string label in task.Labels.Take(3)) chips.Children.Add(Chip(label, "Neutral"));
                 body.Children.Add(chips);
             }
@@ -477,23 +477,23 @@ public sealed partial class WorkspacesSectionControl
         {
             if (board is null || dialogOpen) return;
             StackPanel form = new() { Spacing = 10, MinWidth = 420 };
-            TextBox name = new() { Header = "Название", MaxLength = 200 };
-            TextBox text = new() { Header = "Описание", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 100 };
+            TextBox name = new() { Header = Loc.T("Название"), MaxLength = 200 };
+            TextBox text = new() { Header = Loc.T("Описание"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 100 };
             ComboBox assignee = AssigneeBox(board, null);
-            TextBox tags = new() { Header = "Метки", PlaceholderText = "через запятую" };
+            TextBox tags = new() { Header = Loc.T("Метки"), PlaceholderText = Loc.T("через запятую") };
             form.Children.Add(name); form.Children.Add(text); form.Children.Add(assignee); form.Children.Add(tags);
             ContentDialog dialog = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = "Новая задача", Content = form,
-                PrimaryButtonText = "Создать", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Primary,
+                Title = Loc.T("Новая задача"), Content = form,
+                PrimaryButtonText = Loc.T("Создать"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
             };
             dialogOpen = true;
             try
             {
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary || name.Text.Trim().Length == 0) return;
                 await Run(new("task_new", id, TasksRepo, Title: name.Text, Body: text.Text, Assignee: (assignee.SelectedItem as ComboBoxItem)?.Tag as string, Labels: SplitList(tags.Text)),
-                    $"Задача «{name.Text.Trim()}» создана.");
+                    Loc.F("Задача «{0}» создана.", name.Text.Trim()));
             }
             finally { dialogOpen = false; }
         };
@@ -509,16 +509,16 @@ public sealed partial class WorkspacesSectionControl
             InfoBar note = new() { IsOpen = false, IsClosable = true };
             form.Children.Add(note);
             if (task.Conflict)
-                form.Children.Add(new InfoBar { IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning, Title = "Две правки описания",
-                    Message = "Описание поправили двое одновременно: второе лежит рядом копией в папке задач. Перенесите нужное в описание и удалите копию." });
-            TextBox name = new() { Text = task.Title, MaxLength = 200, PlaceholderText = "Название", FontSize = 18 };
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(name, "Название");
+                form.Children.Add(new InfoBar { IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning, Title = Loc.T("Две правки описания"),
+                    Message = Loc.T("Описание поправили двое одновременно: второе лежит рядом копией в папке задач. Перенесите нужное в описание и удалите копию.") });
+            TextBox name = new() { Text = task.Title, MaxLength = 200, PlaceholderText = Loc.T("Название"), FontSize = 18 };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(name, Loc.T("Название"));
             form.Children.Add(name);
-            form.Children.Add(Caption($"Создана: {task.AuthorName} · {MainWindowPresentation.FormatMessageTime(task.CreatedUnixMs)}"));
+            form.Children.Add(Caption(Loc.F("Создана: {0} · {1}", task.AuthorName, MainWindowPresentation.FormatMessageTime(task.CreatedUnixMs))));
             // Work of two agents on the task stands first: it is what waits for a person's look.
             StackPanel pairHost = new() { Spacing = 8 };
             form.Children.Add(pairHost);
-            ComboBox state = new() { Header = "Статус", MinWidth = 200 };
+            ComboBox state = new() { Header = Loc.T("Статус"), MinWidth = 200 };
             foreach ((string s, string column, _, _) in TaskColumns) state.Items.Add(new ComboBoxItem { Content = column, Tag = s });
             state.SelectedItem = state.Items.OfType<ComboBoxItem>().First(i => (string)i.Tag == task.Status);
             ComboBox assignee = AssigneeBox(board!, task.Assignee);
@@ -529,11 +529,14 @@ public sealed partial class WorkspacesSectionControl
             Grid.SetColumn(assignee, 1);
             pair.Children.Add(assignee);
             state.HorizontalAlignment = assignee.HorizontalAlignment = HorizontalAlignment.Stretch;
-            TextBox tags = new() { Header = "Метки", Text = string.Join(", ", task.Labels), PlaceholderText = "через запятую" };
-            TextBox links = new() { Header = "Файлы проектов", Text = string.Join(Environment.NewLine, task.Links), PlaceholderText = "проект:путь — по одному в строке", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
-            TextBox text = new() { Header = "Описание", Text = task.Body, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 100 };
+            TextBox tags = new() { Header = Loc.T("Метки"), Text = string.Join(", ", task.Labels), PlaceholderText = Loc.T("через запятую") };
+            // Text after AcceptsReturn: a single-line box keeps only the first line of what it is given.
+            TextBox links = new() { Header = Loc.T("Файлы проектов"), PlaceholderText = Loc.T("проект:путь — по одному в строке"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+            links.Text = string.Join(Environment.NewLine, task.Links);
+            TextBox text = new() { Header = Loc.T("Описание"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 100 };
+            text.Text = task.Body;
             form.Children.Add(pair);
-            form.Children.Add(Caption("Статус и исполнитель меняются сразу. Название, метки, файлы и описание — кнопкой «Сохранить»."));
+            form.Children.Add(Caption(Loc.T("Статус и исполнитель меняются сразу. Название, метки, файлы и описание — кнопкой «Сохранить».")));
             form.Children.Add(tags); form.Children.Add(links); form.Children.Add(text);
 
             // The task's comments live in its file; the conversation about the work, with the agents, is
@@ -541,11 +544,11 @@ public sealed partial class WorkspacesSectionControl
             Grid commentsHead = new() { ColumnSpacing = 8 };
             commentsHead.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             commentsHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            TextBlock discussion = SectionLabel(task.Comments.Count > 0 ? $"Комментарии · {task.Comments.Count}" : "Комментарии");
+            TextBlock discussion = SectionLabel(task.Comments.Count > 0 ? Loc.F("Комментарии · {0}", task.Comments.Count) : Loc.T("Комментарии"));
             discussion.VerticalAlignment = VerticalAlignment.Center;
             commentsHead.Children.Add(discussion);
             bool toTalk = false;
-            Button talkDoor = PlainButton("Обсуждение работы", false, null);
+            Button talkDoor = PlainButton(Loc.T("Обсуждение работы"), false, null);
             Grid.SetColumn(talkDoor, 1);
             commentsHead.Children.Add(talkDoor);
             form.Children.Add(commentsHead);
@@ -558,30 +561,30 @@ public sealed partial class WorkspacesSectionControl
                 one.Children.Add(new TextBlock { Text = said, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
                 comments.Children.Add(one);
             }
-            foreach (WorkspaceTaskComment comment in task.Comments) AddComment(comment.Mine ? "Вы" : comment.AuthorName, comment.AtUnixMs, comment.Text);
+            foreach (WorkspaceTaskComment comment in task.Comments) AddComment(comment.Mine ? Loc.T("Вы") : comment.AuthorName, comment.AtUnixMs, comment.Text);
             Grid replyLine = new() { ColumnSpacing = 8 };
             replyLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             replyLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            TextBox reply = new() { PlaceholderText = "Комментарий", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+            TextBox reply = new() { PlaceholderText = Loc.T("Комментарий"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
             replyLine.Children.Add(reply);
-            Button send = PlainButton("Отправить", false, null);
+            Button send = PlainButton(Loc.T("Отправить"), false, null);
             send.VerticalAlignment = VerticalAlignment.Top;
             Grid.SetColumn(send, 1);
             replyLine.Children.Add(send);
             form.Children.Add(replyLine);
             if (task.Mentions.Count > 0)
             {
-                form.Children.Add(SectionLabel("Версии, где упомянута"));
+                form.Children.Add(SectionLabel(Loc.T("Версии, где упомянута")));
                 foreach (WorkspaceTaskMention mention in task.Mentions)
                     form.Children.Add(Caption($"{mention.Repo} · «{Shorten(mention.Subject, 80)}» · {mention.AuthorName} · {MainWindowPresentation.FormatMessageTime(mention.AtUnixMs)}"));
             }
-            form.Children.Add(Caption($"«закрывает #{task.Number}» в комментарии версии переносит задачу в «Готово»."));
+            form.Children.Add(Caption(Loc.F("«закрывает #{0}» в комментарии версии переносит задачу в «Готово».", task.Number)));
 
             ContentDialog dialog = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
                 Title = $"#{task.Number}", Content = scroll,
-                PrimaryButtonText = "Сохранить", CloseButtonText = "Закрыть", DefaultButton = ContentDialogButton.Primary,
+                PrimaryButtonText = Loc.T("Сохранить"), CloseButtonText = Loc.T("Закрыть"), DefaultButton = ContentDialogButton.Primary,
                 IsPrimaryButtonEnabled = false,
             };
             // What «Сохранить» would send: only what changed.
@@ -603,7 +606,7 @@ public sealed partial class WorkspacesSectionControl
                 if (work is not null)
                     pairHost.Children.Add(PairBlock(work, work.Status == "working" ? () => _ = ClosePair(work) : null));
                 if (work is null || work.Status != "working")
-                    pairHost.Children.Add(PairStart(work is null ? "Проработать вдвоём агентами…" : "Проработать снова…"));
+                    pairHost.Children.Add(PairStart(work is null ? Loc.T("Проработать вдвоём агентами…") : Loc.T("Проработать снова…")));
             }
             async Task ClosePair(WorkspacePair work)
             {
@@ -611,7 +614,7 @@ public sealed partial class WorkspacesSectionControl
                 {
                     await Task.Run(() => core.WorkspaceAgents(new("pair_close", id, Task: task.Id)));
                     ShowPair(work with { Status = "closed" });
-                    Told("Проработка завершена. Черновики и замечания остались в задаче.");
+                    Told(Loc.T("Проработка завершена. Черновики и замечания остались в задаче."));
                 }
                 catch (Exception ex) { Told(WorkspaceErrorText.ForCoreMessage(ex.Message), failed: true); }
             }
@@ -627,7 +630,7 @@ public sealed partial class WorkspacesSectionControl
                     if (loaded) return;
                     loaded = true;
                     panel.Children.Clear();
-                    panel.Children.Add(Caption("Читаю ваших агентов…"));
+                    panel.Children.Add(Caption(Loc.T("Читаю ваших агентов…")));
                     List<WorkspaceAgent> mine;
                     try { mine = (await Task.Run(() => core.WorkspaceAgents(new("view", id)))).Agents.Where(a => a.Mine && a.InGroup).OrderBy(a => a.Name).ToList(); }
                     catch (Exception ex)
@@ -638,12 +641,12 @@ public sealed partial class WorkspacesSectionControl
                         return;
                     }
                     panel.Children.Clear();
-                    panel.Children.Add(Body("Два ваших агента сначала независимо пишут черновик, потом по очереди делают замечания и правят, пока оба не согласятся или не кончатся раунды. Итог проверяете вы."));
+                    panel.Children.Add(Body(Loc.T("Два ваших агента сначала независимо пишут черновик, потом по очереди делают замечания и правят, пока оба не согласятся или не кончатся раунды. Итог проверяете вы.")));
                     if (mine.Count < 2)
                     {
                         panel.Children.Add(Caption(mine.Count == 0
-                            ? "Нужны два ваших агента в этом workspace — подключите их во вкладке «Агенты»."
-                            : $"Нужен второй агент: в workspace сейчас только {mine[0].Name}. Подключите ещё одного во вкладке «Агенты»."));
+                            ? Loc.T("Нужны два ваших агента в этом workspace — подключите их во вкладке «Агенты».")
+                            : Loc.F("Нужен второй агент: в workspace сейчас только {0}. Подключите ещё одного во вкладке «Агенты».", mine[0].Name)));
                         return;
                     }
                     ComboBox Pick(string title, int at)
@@ -653,16 +656,17 @@ public sealed partial class WorkspacesSectionControl
                         box.SelectedIndex = at;
                         return box;
                     }
-                    ComboBox first = Pick("Первый агент", 0), second = Pick("Второй агент", 1);
+                    ComboBox first = Pick(Loc.T("Первый агент"), 0), second = Pick(Loc.T("Второй агент"), 1);
                     Grid both = new() { ColumnSpacing = 12 };
                     both.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     both.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     both.Children.Add(first);
                     Grid.SetColumn(second, 1);
                     both.Children.Add(second);
-                    TextBox topic = new() { Header = "Что проработать", Text = task.Title, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
-                    NumberBox rounds = new() { Header = "Раундов не больше", Value = 4, Minimum = 1, Maximum = 10, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline, HorizontalAlignment = HorizontalAlignment.Left };
-                    Button go = PlainButton("Начать проработку", true, null);
+                    TextBox topic = new() { Header = Loc.T("Что проработать"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap };
+                    topic.Text = task.Title;
+                    NumberBox rounds = new() { Header = Loc.T("Раундов не больше"), Value = 4, Minimum = 1, Maximum = 10, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline, HorizontalAlignment = HorizontalAlignment.Left };
+                    Button go = PlainButton(Loc.T("Начать проработку"), true, null);
                     panel.Children.Add(both);
                     panel.Children.Add(topic);
                     panel.Children.Add(rounds);
@@ -670,7 +674,7 @@ public sealed partial class WorkspacesSectionControl
                     go.Click += async (_, _) =>
                     {
                         if (first.SelectedItem is not ComboBoxItem { Tag: string a } one || second.SelectedItem is not ComboBoxItem { Tag: string b } two) return;
-                        if (a == b) { Told("Выберите двух разных агентов.", failed: true); return; }
+                        if (a == b) { Told(Loc.T("Выберите двух разных агентов."), failed: true); return; }
                         int most = double.IsNaN(rounds.Value) ? 4 : (int)rounds.Value;
                         go.IsEnabled = false;
                         try
@@ -679,7 +683,7 @@ public sealed partial class WorkspacesSectionControl
                             string about = topic.Text.Trim();
                             await Task.Run(() => core.WorkspaceAgents(new("pair_start", id, Task: task.Id, First: a, Second: b, Topic: about, Rounds: most)));
                             ShowPair(new WorkspacePair("", about, [(string)one.Content, (string)two.Content], most, 0, "working", [], [], []));
-                            Told($"{one.Content} и {two.Content} получили задание в обсуждении workspace. Ход проработки — здесь, в задаче.");
+                            Told(Loc.F("{0} и {1} получили задание в обсуждении workspace. Ход проработки — здесь, в задаче.", one.Content, two.Content));
                         }
                         catch (Exception ex) { Told(WorkspaceErrorText.ForCoreMessage(ex.Message), failed: true); }
                         finally { go.IsEnabled = true; }
@@ -721,7 +725,7 @@ public sealed partial class WorkspacesSectionControl
                 await ChangeAtOnce(new("task_change", id, TasksRepo, Task: task.Id, Status: chosen),
                     () => task = task with { Status = chosen },
                     () => state.SelectedItem = state.Items.OfType<ComboBoxItem>().First(i => (string)i.Tag == task.Status),
-                    $"Статус: «{TaskStatusName(chosen)}».");
+                    Loc.F("Статус: «{0}».", TaskStatusName(chosen)));
             };
             assignee.SelectionChanged += async (_, _) =>
             {
@@ -730,7 +734,7 @@ public sealed partial class WorkspacesSectionControl
                 await ChangeAtOnce(new("task_change", id, TasksRepo, Task: task.Id, Assignee: chosen),
                     () => task = task with { Assignee = chosen.Length > 0 ? chosen : null },
                     () => assignee.SelectedItem = assignee.Items.OfType<ComboBoxItem>().FirstOrDefault(i => ((i.Tag as string) ?? "") == (task.Assignee ?? "")),
-                    chosen.Length > 0 ? $"Исполнитель: {(assignee.SelectedItem as ComboBoxItem)?.Content}." : "Без исполнителя.");
+                    chosen.Length > 0 ? Loc.F("Исполнитель: {0}.", (assignee.SelectedItem as ComboBoxItem)?.Content) : Loc.T("Без исполнителя."));
             };
             send.Click += async (_, _) =>
             {
@@ -738,11 +742,11 @@ public sealed partial class WorkspacesSectionControl
                 if (said.Length == 0) return;
                 send.IsEnabled = false;
                 if (await Write(new("task_comment", id, TasksRepo, Task: task.Id, Text: reply.Text)) is { } failed)
-                    Told($"Комментарий не отправлен: {failed}", failed: true);
+                    Told(Loc.F("Комментарий не отправлен: {0}", failed), failed: true);
                 else
                 {
-                    AddComment("Вы", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), said);
-                    discussion.Text = $"Обсуждение · {comments.Children.Count}";
+                    AddComment(Loc.T("Вы"), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), said);
+                    discussion.Text = Loc.F("Обсуждение · {0}", comments.Children.Count);
                     reply.Text = string.Empty;
                 }
                 send.IsEnabled = true;
@@ -756,7 +760,7 @@ public sealed partial class WorkspacesSectionControl
                 {
                     if (name.Text.Trim().Length == 0)
                     {
-                        Told("У задачи должно быть название.", failed: true);
+                        Told(Loc.T("У задачи должно быть название."), failed: true);
                         e.Cancel = true;
                         return;
                     }
@@ -768,7 +772,7 @@ public sealed partial class WorkspacesSectionControl
                         if (await Write(new("task_change", id, TasksRepo, Task: task.Id, TaskTitle: newTitle,
                                 Labels: tagsChanged ? newTags : null, Links: linksChanged ? newLinks : null)) is { } failed)
                         {
-                            Told($"Не сохранено: {failed}", failed: true);
+                            Told(Loc.F("Не сохранено: {0}", failed), failed: true);
                             e.Cancel = true;
                             return;
                         }
@@ -780,21 +784,21 @@ public sealed partial class WorkspacesSectionControl
                         if (await Write(new("task_describe", id, TasksRepo, Task: task.Id, Body: text.Text)) is { } failed)
                         {
                             Told(newTitle is not null || tagsChanged || linksChanged
-                                ? $"Название, метки и файлы сохранены, описание — нет: {failed}"
-                                : $"Описание не сохранено: {failed}", failed: true);
+                                ? Loc.F("Название, метки и файлы сохранены, описание — нет: {0}", failed)
+                                : Loc.F("Описание не сохранено: {0}", failed), failed: true);
                             Track();
                             e.Cancel = true;
                             return;
                         }
                     }
-                    Say($"#{task.Number} сохранена.");
+                    Say(Loc.F("#{0} сохранена.", task.Number));
                 }
                 finally { wait.Complete(); }
             };
             // Closing over anything not saved asks every time, in the dialog: an unsaved field or an unsent
             // comment. «Закрыть без сохранения» is the way out without them.
             bool discard = false;
-            Button leave = PlainButton("Закрыть без сохранения", false, null);
+            Button leave = PlainButton(Loc.T("Закрыть без сохранения"), false, null);
             talkDoor.Click += (_, _) => { toTalk = true; dialog.Hide(); };
             dialog.Closing += (_, e) =>
             {
@@ -803,8 +807,8 @@ public sealed partial class WorkspacesSectionControl
                 if (!Edited() && !unsent) return;
                 toTalk = false;
                 e.Cancel = true;
-                note.Message = Edited() && unsent ? "Есть несохранённые изменения и неотправленный комментарий."
-                    : unsent ? "Комментарий не отправлен." : "Изменения не сохранены.";
+                note.Message = Edited() && unsent ? Loc.T("Есть несохранённые изменения и неотправленный комментарий.")
+                    : unsent ? Loc.T("Комментарий не отправлен.") : Loc.T("Изменения не сохранены.");
                 note.Severity = InfoBarSeverity.Warning;
                 note.ActionButton = leave;
                 note.IsOpen = true;
@@ -850,35 +854,35 @@ public sealed partial class WorkspacesSectionControl
     private FrameworkElement PairBlock(WorkspacePair work, Action? close)
     {
         StackPanel block = new() { Spacing = 6 };
-        string two = string.Join(" и ", work.With);
-        block.Children.Add(SectionLabel($"Проработка вдвоём · {two}"));
+        string two = string.Join(Loc.T(" и "), work.With);
+        block.Children.Add(SectionLabel(Loc.F("Проработка вдвоём · {0}", two)));
         (string chip, string tone, string what) = work.Status switch
         {
-            "agreed" => ("Черновик согласован", "Success", $"Агенты согласовали черновик на раунде {work.Round} — нужна проверка человеком. Перенесите нужное в описание задачи."),
-            "deadlock" => ("Тупик", "Critical", "Два раунда без изменений. Решите сами по черновикам ниже или запустите проработку снова с уточнённой темой."),
-            "limit" => ("Лимит раундов", "Caution", $"За {work.RoundsMax} раундов согласия нет. Решите сами по черновику и замечаниям или запустите снова."),
-            "closed" => ("Завершена", "Neutral", "Проработку завершили до согласия."),
-            _ => ("Идёт", "Accent", work.Round == 0 ? $"Агенты пишут первые черновики · раундов не больше {work.RoundsMax}" : $"Раунд {work.Round} из {work.RoundsMax}"),
+            "agreed" => (Loc.T("Черновик согласован"), "Success", Loc.F("Агенты согласовали черновик на раунде {0} — нужна проверка человеком. Перенесите нужное в описание задачи.", work.Round)),
+            "deadlock" => (Loc.T("Тупик"), "Critical", Loc.T("Два раунда без изменений. Решите сами по черновикам ниже или запустите проработку снова с уточнённой темой.")),
+            "limit" => (Loc.T("Лимит раундов"), "Caution", Loc.F("За {0} раундов согласия нет. Решите сами по черновику и замечаниям или запустите снова.", work.RoundsMax)),
+            "closed" => (Loc.T("Завершена"), "Neutral", Loc.T("Проработку завершили до согласия.")),
+            _ => (Loc.T("Идёт"), "Accent", work.Round == 0 ? Loc.F("Агенты пишут первые черновики · раундов не больше {0}", work.RoundsMax) : Loc.F("Раунд {0} из {1}", work.Round, work.RoundsMax)),
         };
         block.Children.Add(StateLine(chip, tone, what));
-        if (work.Topic.Length > 0) block.Children.Add(Caption($"Тема: {work.Topic}"));
+        if (work.Topic.Length > 0) block.Children.Add(Caption(Loc.F("Тема: {0}", work.Topic)));
         if (work.Drafts.LastOrDefault() is { } latest)
         {
-            block.Children.Add(SectionLabel($"Предложение · {latest.AuthorName}, раунд {latest.Round}"));
+            block.Children.Add(SectionLabel(Loc.F("Предложение · {0}, раунд {1}", latest.AuthorName, latest.Round)));
             block.Children.Add(new TextBlock { Text = latest.Text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
         }
         if (work.Remarks.Count > 0)
         {
             int taken = work.Remarks.Count(r => r.Taken == true), refused = work.Remarks.Count(r => r.Taken == false), open = work.Remarks.Count(r => r.Taken is null);
-            block.Children.Add(SectionLabel($"Замечания · принято {taken}, не принято {refused}, без ответа {open}"));
+            block.Children.Add(SectionLabel(Loc.F("Замечания · принято {0}, не принято {1}, без ответа {2}", taken, refused, open)));
             // The ones still in question first; the taken ones too, to see what changed and why.
             foreach (WorkspacePairRemark remark in work.Remarks.OrderBy(r => r.Taken == true))
             {
                 string answer = remark.Taken switch
                 {
-                    null => "без ответа",
-                    true => string.IsNullOrEmpty(remark.AnswerWhy) ? "принято" : $"принято: {remark.AnswerWhy}",
-                    false => $"не принято: {remark.AnswerWhy}",
+                    null => Loc.T("без ответа"),
+                    true => string.IsNullOrEmpty(remark.AnswerWhy) ? Loc.T("принято") : Loc.F("принято: {0}", remark.AnswerWhy),
+                    false => Loc.F("не принято: {0}", remark.AnswerWhy),
                 };
                 block.Children.Add(Caption($"{remark.AuthorName}: {remark.What} — {answer}"));
             }
@@ -888,12 +892,12 @@ public sealed partial class WorkspacesSectionControl
             StackPanel rounds = new() { Spacing = 8 };
             foreach (WorkspacePairDraft draft in work.Drafts)
             {
-                rounds.Children.Add(Caption($"Раунд {draft.Round} · {draft.AuthorName} · {MainWindowPresentation.FormatMessageTime(draft.AtUnixMs)}"));
+                rounds.Children.Add(Caption(Loc.F("Раунд {0} · {1} · {2}", draft.Round, draft.AuthorName, MainWindowPresentation.FormatMessageTime(draft.AtUnixMs))));
                 rounds.Children.Add(new TextBlock { Text = draft.Text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
             }
-            block.Children.Add(new Expander { Header = $"Все черновики · {work.Drafts.Count}", Content = rounds, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
+            block.Children.Add(new Expander { Header = Loc.F("Все черновики · {0}", work.Drafts.Count), Content = rounds, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch });
         }
-        if (close is not null) block.Children.Add(PlainButton("Завершить проработку", false, close));
+        if (close is not null) block.Children.Add(PlainButton(Loc.T("Завершить проработку"), false, close));
         return block;
     }
 
@@ -904,10 +908,10 @@ public sealed partial class WorkspacesSectionControl
 
     private static ComboBox AssigneeBox(WorkspaceTasks board, string? chosen)
     {
-        ComboBox box = new() { Header = "Исполнитель", MinWidth = 200 };
-        box.Items.Add(new ComboBoxItem { Content = "Без исполнителя", Tag = "" });
+        ComboBox box = new() { Header = Loc.T("Исполнитель"), MinWidth = 200 };
+        box.Items.Add(Loc.Item("Без исполнителя", ""));
         foreach (WorkspaceTaskMember member in board.Members.OrderByDescending(m => m.IsMe).ThenBy(m => m.Name))
-            box.Items.Add(new ComboBoxItem { Content = member.IsMe ? $"{member.Name} (вы)" : member.Name, Tag = member.AccountId });
+            box.Items.Add(new ComboBoxItem { Content = member.IsMe ? Loc.F("{0} (вы)", member.Name) : member.Name, Tag = member.AccountId });
         box.SelectedItem = box.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == (chosen ?? "")) ?? box.Items[0];
         return box;
     }

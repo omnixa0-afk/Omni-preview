@@ -1,0 +1,216 @@
+<UserControl
+  x:Class="Omni.Windows.App.Features.Shared.VideoViewer"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  IsTabStop="True"
+  KeyboardAcceleratorPlacementMode="Hidden"
+  UseSystemFocusVisuals="False"
+  Visibility="Collapsed">
+  <!-- A video of the chat on the whole window. The system player's own bar moves its slider by jumps. -->
+  <Grid Background="Black" PointerMoved="OnPointerMoved">
+    <MediaPlayerElement
+      x:Name="PlayerPart"
+      AreTransportControlsEnabled="False"
+      DoubleTapped="OnPlayerDoubleTapped"
+      Stretch="Uniform"
+      Tapped="OnPlayerTapped">
+      <MediaPlayerElement.ContextFlyout>
+        <MenuFlyout Opening="OnMenuOpening">
+          <MenuFlyoutItem x:Name="SaveItem" Click="OnSaveClicked" Text="{l:Tr Text='Сохранить как…'}">
+            <MenuFlyoutItem.Icon>
+              <FontIcon Glyph="&#xE896;" />
+            </MenuFlyoutItem.Icon>
+          </MenuFlyoutItem>
+          <MenuFlyoutItem x:Name="OpenElsewhereItem" Click="OnOpenElsewhereClicked" Text="{l:Tr Text='Открыть в другой программе'}">
+            <MenuFlyoutItem.Icon>
+              <FontIcon Glyph="&#xE8A7;" />
+            </MenuFlyoutItem.Icon>
+          </MenuFlyoutItem>
+        </MenuFlyout>
+      </MediaPlayerElement.ContextFlyout>
+    </MediaPlayerElement>
+    <ProgressRing
+      x:Name="WaitPart"
+      Width="48"
+      Height="48"
+      HorizontalAlignment="Center"
+      VerticalAlignment="Center"
+      Foreground="White"
+      IsActive="False"
+      IsHitTestVisible="False" />
+    <StackPanel
+      x:Name="FailedPart"
+      MaxWidth="420"
+      Padding="20"
+      HorizontalAlignment="Center"
+      VerticalAlignment="Center"
+      Background="#CC000000"
+      CornerRadius="10"
+      Spacing="12"
+      Visibility="Collapsed">
+      <TextBlock
+        x:Name="FailedTextPart"
+        Foreground="White"
+        TextAlignment="Center"
+        TextWrapping="Wrap" />
+      <Button
+        x:Name="FailedOpenPart"
+        HorizontalAlignment="Center"
+        Click="OnOpenElsewhereClicked"
+        Content="{l:Tr Text='Открыть в другой программе'}"
+        RequestedTheme="Dark" />
+    </StackPanel>
+    <Border
+      x:Name="BarPart"
+      MaxWidth="760"
+      Margin="16"
+      Padding="14,6,10,8"
+      VerticalAlignment="Bottom"
+      Background="#D91C1C1E"
+      CornerRadius="12"
+      RequestedTheme="Dark">
+      <StackPanel>
+        <Slider
+          x:Name="PlacePart"
+          AllowFocusOnInteraction="False"
+          AutomationProperties.Name="{l:Tr Text='Место в видео'}"
+          IsEnabled="False"
+          IsThumbToolTipEnabled="False"
+          Maximum="1"
+          SmallChange="5"
+          StepFrequency="0.01"
+          ValueChanged="OnPlaceChanged" />
+        <Grid ColumnSpacing="4">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <Button
+            x:Name="PlayPart"
+            Grid.Column="0"
+            Width="36"
+            MinWidth="0"
+            Height="36"
+            Padding="0"
+            AllowFocusOnInteraction="False"
+            Background="Transparent"
+            BorderThickness="0"
+            Click="OnPlayClicked"
+            CornerRadius="18">
+            <FontIcon x:Name="PlayIconPart" FontSize="16" Glyph="&#xE768;" />
+          </Button>
+          <TextBlock
+            x:Name="TimePart"
+            Grid.Column="1"
+            Margin="8,0,0,0"
+            VerticalAlignment="Center"
+            FontSize="13" />
+          <Button
+            x:Name="MutePart"
+            Grid.Column="2"
+            Width="36"
+            MinWidth="0"
+            Height="36"
+            Padding="0"
+            AllowFocusOnInteraction="False"
+            Background="Transparent"
+            BorderThickness="0"
+            Click="OnMuteClicked"
+            CornerRadius="18">
+            <FontIcon x:Name="MuteIconPart" FontSize="16" Glyph="&#xE767;" />
+          </Button>
+          <Slider
+            x:Name="VolumePart"
+            Grid.Column="3"
+            Width="96"
+            Margin="4,0,8,0"
+            VerticalAlignment="Center"
+            AllowFocusOnInteraction="False"
+            AutomationProperties.Name="{l:Tr Text='Громкость'}"
+            IsThumbToolTipEnabled="False"
+            Maximum="100"
+            ValueChanged="OnVolumeChanged" />
+          <Button
+            x:Name="SpeedPart"
+            Grid.Column="4"
+            Height="36"
+            MinWidth="44"
+            Padding="6,0"
+            AllowFocusOnInteraction="False"
+            AutomationProperties.Name="{l:Tr Text='Скорость'}"
+            Background="Transparent"
+            BorderThickness="0"
+            Content="1×"
+            CornerRadius="18"
+            ToolTipService.ToolTip="{l:Tr Text='Скорость'}">
+            <Button.Flyout>
+              <MenuFlyout x:Name="SpeedMenu" Placement="Top" />
+            </Button.Flyout>
+          </Button>
+          <Button
+            x:Name="FullScreenPart"
+            Grid.Column="5"
+            Width="36"
+            MinWidth="0"
+            Height="36"
+            Padding="0"
+            AllowFocusOnInteraction="False"
+            Background="Transparent"
+            BorderThickness="0"
+            Click="OnFullScreenClicked"
+            CornerRadius="18">
+            <FontIcon x:Name="FullScreenIconPart" FontSize="16" Glyph="&#xE740;" />
+          </Button>
+        </Grid>
+      </StackPanel>
+    </Border>
+    <Grid
+      x:Name="TopPart"
+      Padding="20,10,10,24"
+      VerticalAlignment="Top"
+      ColumnSpacing="4">
+      <Grid.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Offset="0" Color="#B0000000" />
+          <GradientStop Offset="1" Color="#00000000" />
+        </LinearGradientBrush>
+      </Grid.Background>
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+      <StackPanel VerticalAlignment="Center">
+        <TextBlock x:Name="CaptionPart" Foreground="White" TextTrimming="CharacterEllipsis" />
+        <!-- How the download goes, while it does. -->
+        <TextBlock
+          x:Name="StatusPart"
+          FontSize="12"
+          Foreground="White"
+          Opacity="0.8"
+          Visibility="Collapsed" />
+      </StackPanel>
+      <Button
+        Grid.Column="1"
+        Width="36"
+        MinWidth="0"
+        Height="36"
+        Padding="0"
+        VerticalAlignment="Top"
+        AutomationProperties.AutomationId="VideoViewerCloseButton"
+        AutomationProperties.Name="{l:Tr Text='Закрыть'}"
+        Background="Transparent"
+        BorderThickness="0"
+        Click="OnCloseClicked"
+        CornerRadius="18"
+        Foreground="White"
+        ToolTipService.ToolTip="{l:Tr Text='Закрыть (Esc)'}">
+        <FontIcon FontSize="14" Glyph="&#xE711;" />
+      </Button>
+    </Grid>
+  </Grid>
+</UserControl>

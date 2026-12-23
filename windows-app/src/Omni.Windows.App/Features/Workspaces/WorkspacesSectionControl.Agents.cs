@@ -44,8 +44,8 @@ public sealed partial class WorkspacesSectionControl
         Grid column = TwoAreas(sheet, side);
         column.Margin = new Thickness(Gutter, 16, Gutter, 16);
 
-        Button connect = PlainButton("Подключить агента", true, null);
-        Button stop = PlainButton("Остановить всех агентов", false, null);
+        Button connect = PlainButton(Loc.T("Подключить агента"), true, null);
+        Button stop = PlainButton(Loc.T("Остановить всех агентов"), false, null);
         SetPlaceBar(connect, stop);
 
         void Say(string text, StatusKind kind = StatusKind.Done)
@@ -97,7 +97,7 @@ public sealed partial class WorkspacesSectionControl
                 place = fresh;
                 if (AgentsSignature(fresh) != drawn) Draw();
             }
-            catch (Exception ex) { Say($"Не удалось прочитать агентов: {WorkspaceErrorText.ForCoreMessage(ex.Message)}", StatusKind.Failed); }
+            catch (Exception ex) { Say(Loc.F("Не удалось прочитать агентов: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
         }
 
         void Draw()
@@ -111,10 +111,10 @@ public sealed partial class WorkspacesSectionControl
             if (place.Stopped)
             {
                 StackPanel stopped = new() { Spacing = 8 };
-                string who = string.IsNullOrEmpty(place.StoppedBy) ? "Агенты остановлены." : $"Агентов остановил {place.StoppedBy}.";
-                stopped.Children.Add(StateLine("Остановлены", "Critical", $"{who} В этом workspace они ничего не пишут и не меняют, пока их не пустят. Сами приложения агентов при этом работают."));
+                string who = string.IsNullOrEmpty(place.StoppedBy) ? Loc.T("Агенты остановлены.") : Loc.F("Агентов остановил {0}.", place.StoppedBy);
+                stopped.Children.Add(StateLine(Loc.T("Остановлены"), "Critical", Loc.F("{0} В этом workspace они ничего не пишут и не меняют, пока их не пустят. Сами приложения агентов при этом работают.", who)));
                 if (place.CanStop)
-                    stopped.Children.Add(PlainButton("Пустить агентов", false, () => _ = Run(new("stop", id, Stopped: false), "Агенты снова могут работать в workspace.")));
+                    stopped.Children.Add(PlainButton(Loc.T("Пустить агентов"), false, () => _ = Run(new("stop", id, Stopped: false), Loc.T("Агенты снова могут работать в workspace."))));
                 body.Children.Add(Card(stopped));
             }
 
@@ -122,7 +122,7 @@ public sealed partial class WorkspacesSectionControl
             List<WorkspaceAgentAsk> mine = place.Asks.Where(a => a.CanAnswer).ToList();
             if (mine.Count > 0)
             {
-                body.Children.Add(SectionTitle($"Ждёт вашего решения · {mine.Count}", first: body.Children.Count == 0));
+                body.Children.Add(SectionTitle(Loc.F("Ждёт вашего решения · {0}", mine.Count), first: body.Children.Count == 0));
                 foreach (WorkspaceAgentAsk ask in mine) body.Children.Add(Card(WithTalkLink(AskCard(cards, ask), ask.Thread)));
             }
 
@@ -130,11 +130,11 @@ public sealed partial class WorkspacesSectionControl
             List<WorkspaceReviewAsk> toCheck = (place.ReviewAsks ?? []).Where(r => r.CanReview).ToList();
             if (toCheck.Count > 0)
             {
-                body.Children.Add(SectionTitle($"Ждёт проверки · {toCheck.Count}", first: body.Children.Count == 0));
+                body.Children.Add(SectionTitle(Loc.F("Ждёт проверки · {0}", toCheck.Count), first: body.Children.Count == 0));
                 foreach (WorkspaceReviewAsk ask in toCheck) body.Children.Add(Card(WithTalkLink(ReviewCard(cards, ask), ask.Thread)));
             }
 
-            body.Children.Add(SectionTitle("Агенты", first: body.Children.Count == 0));
+            body.Children.Add(SectionTitle(Loc.T("Агенты"), first: body.Children.Count == 0));
             if (place.Agents.Count == 0) body.Children.Add(Card(EmptyAgents()));
             Features.Shared.PageColumns agents = new() { Spacing = 8, ColumnGap = 12, MinColumn = 480, EachChild = true };
             foreach (WorkspaceAgent agent in place.Agents.OrderByDescending(a => a.Mine).ThenBy(a => a.Name)) agents.Children.Add(AgentRow(agent));
@@ -147,17 +147,17 @@ public sealed partial class WorkspacesSectionControl
                 history.Add((at, HistoryLine(at, AnsweredWhat(ask), Answered(ask), ask.Reason ?? "")));
             }
             foreach (WorkspaceAgentReview review in place.Reviews)
-                history.Add((review.AtUnixMs, HistoryLine(review.AtUnixMs, $"{review.ReviewerName} проверил(а) изменения в «{review.Repo}»",
-                    review.Accepted && review.TestsPassed ? ("Принято", "Success") : review.Accepted ? ("Тесты не прошли", "Caution") : ("Нужны правки", "Caution"),
+                history.Add((review.AtUnixMs, HistoryLine(review.AtUnixMs, Loc.F("{0} проверил(а) изменения в «{1}»", review.ReviewerName, review.Repo),
+                    review.Accepted && review.TestsPassed ? (Loc.T("Принято"), "Success") : review.Accepted ? (Loc.T("Тесты не прошли"), "Caution") : (Loc.T("Нужны правки"), "Caution"),
                     review.Notes)));
             if (history.Count > 0)
             {
-                side.Children.Add(SectionTitle("История", first: true));
+                side.Children.Add(SectionTitle(Loc.T("История"), first: true));
                 List<FrameworkElement> lines = history.OrderByDescending(h => h.At).Select(h => h.Line).ToList();
                 foreach (FrameworkElement line in wholeHistory ? lines : lines.Take(HistoryShown)) side.Children.Add(line);
                 if (lines.Count > HistoryShown)
                 {
-                    HyperlinkButton more = new() { Content = wholeHistory ? "Свернуть" : $"Вся история · {lines.Count}", Padding = new Thickness(0) };
+                    HyperlinkButton more = new() { Content = wholeHistory ? Loc.T("Свернуть") : Loc.F("Вся история · {0}", lines.Count), Padding = new Thickness(0) };
                     more.Click += (_, _) => { wholeHistory = !wholeHistory; Draw(); };
                     side.Children.Add(more);
                 }
@@ -167,9 +167,9 @@ public sealed partial class WorkspacesSectionControl
         FrameworkElement EmptyAgents()
         {
             StackPanel empty = new() { Spacing = 8 };
-            empty.Children.Add(new TextBlock { Text = "Агентов пока нет", Style = CardTitle });
-            empty.Children.Add(Body("Агент — ваш помощник-программа, которая работает в workspace как участник: берёт задачи, пишет в обсуждение, делает свои ветки и правки. Задания ему даёте вы, а в общую версию проекта его работа попадает только после вашего «Применить»."));
-            empty.Children.Add(PlainButton("Подключить агента", true, () => _ = ConnectAsync()));
+            empty.Children.Add(new TextBlock { Text = Loc.T("Агентов пока нет"), Style = CardTitle });
+            empty.Children.Add(Body(Loc.T("Агент — ваш помощник-программа, которая работает в workspace как участник: берёт задачи, пишет в обсуждение, делает свои ветки и правки. Задания ему даёте вы, а в общую версию проекта его работа попадает только после вашего «Применить».")));
+            empty.Children.Add(PlainButton(Loc.T("Подключить агента"), true, () => _ = ConnectAsync()));
             return empty;
         }
 
@@ -184,8 +184,8 @@ public sealed partial class WorkspacesSectionControl
             StackPanel title = new() { Orientation = Orientation.Horizontal, Spacing = 10 };
             title.Children.Add(new TextBlock { Text = agent.Name, Style = CardTitle, VerticalAlignment = VerticalAlignment.Center });
             text.Children.Add(title);
-            string whose = agent.Mine ? "ваш агент" : agent.Confirmed && !string.IsNullOrEmpty(agent.OwnerName) ? $"агент {agent.OwnerName}" : "агент, хозяин не подтвердил";
-            whose += agent.MembersCommand ? " · задания дают все участники" : agent.Mine ? " · задания даёте только вы" : "";
+            string whose = agent.Mine ? Loc.T("ваш агент") : agent.Confirmed && !string.IsNullOrEmpty(agent.OwnerName) ? Loc.F("агент {0}", agent.OwnerName) : Loc.T("агент, хозяин не подтвердил");
+            whose += agent.MembersCommand ? Loc.T(" · задания дают все участники") : agent.Mine ? Loc.T(" · задания даёте только вы") : "";
             text.Children.Add(Caption(whose));
             foreach (string line in Doing(agent))
             {
@@ -197,17 +197,17 @@ public sealed partial class WorkspacesSectionControl
             }
             // Its server runs, but no model waits for lines: what was written to it lies unread.
             if (agent.Mine && agent.Online && !agent.Listening && !place!.Stopped)
-                text.Children.Add(Caption($"Сейчас его никто не слушает: откройте чат с {agent.Name} в его приложении и напишите «Подключись к Omni и жди, когда тебя позовут»."));
+                text.Children.Add(Caption(Loc.F("Сейчас его никто не слушает: откройте чат с {0} в его приложении и напишите «Подключись к Omni и жди, когда тебя позовут».", agent.Name)));
             row.Children.Add(text);
 
             (string chip, string tone) = agent.State switch
             {
-                "invited" => ("Приглашён", "Accent"),
-                "connecting" => ("Ждём связи", "Caution"),
-                _ when place!.Stopped => ("Остановлен", "Critical"),
-                _ when agent.WaitingAnswer > 0 => ("Ждёт ответа", "Caution"),
-                _ when agent.Listening => ("Слушает", "Success"),
-                _ => agent.Online ? ("Не слушает", "Caution") : ("Не в сети", "Neutral"),
+                "invited" => (Loc.T("Приглашён"), "Accent"),
+                "connecting" => (Loc.T("Ждём связи"), "Caution"),
+                _ when place!.Stopped => (Loc.T("Остановлен"), "Critical"),
+                _ when agent.WaitingAnswer > 0 => (Loc.T("Ждёт ответа"), "Caution"),
+                _ when agent.Listening => (Loc.T("Слушает"), "Success"),
+                _ => agent.Online ? (Loc.T("Не слушает"), "Caution") : (Loc.T("Не в сети"), "Neutral"),
             };
             Border state = Chip(chip, tone);
             state.VerticalAlignment = VerticalAlignment.Center;
@@ -217,10 +217,10 @@ public sealed partial class WorkspacesSectionControl
             {
                 StackPanel actions = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
                 if (agent.InGroup && !place!.Stopped)
-                    actions.Children.Add(PlainButton("Дать работу…", false, () => _ = GiveWorkAsync(agent)));
+                    actions.Children.Add(PlainButton(Loc.T("Дать работу…"), false, () => _ = GiveWorkAsync(agent)));
                 // Unlinking is rare and takes the agent away: in the card's «…», not beside «Дать работу…»
                 // as its equal (docs/decisions/omni-app-ux.md R7).
-                MenuFlyoutItem unlink = new() { Text = "Отвязать от меня…" };
+                MenuFlyoutItem unlink = new() { Text = Loc.T("Отвязать от меня…") };
                 MenuFlyout more = new();
                 more.Items.Add(unlink);
                 Button moreButton = new()
@@ -229,8 +229,8 @@ public sealed partial class WorkspacesSectionControl
                     Content = new FontIcon { Glyph = "\uE712", FontSize = 16 },
                     Flyout = more,
                 };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(moreButton, "Ещё действия");
-                ToolTipService.SetToolTip(moreButton, "Ещё действия");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(moreButton, Loc.T("Ещё действия"));
+                ToolTipService.SetToolTip(moreButton, Loc.T("Ещё действия"));
                 unlink.Click += async (_, _) =>
                 {
                     if (cards.DialogOpen) return;
@@ -240,14 +240,14 @@ public sealed partial class WorkspacesSectionControl
                         ContentDialog confirm = new()
                         {
                             XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                            Title = $"Отвязать {agent.Name} от себя?",
-                            Content = Body("Он перестанет быть вашим агентом: вы больше не даёте ему заданий и не отвечаете на его вопросы. Участником workspace он останется — убрать его может админ, как любого участника."),
-                            PrimaryButtonText = "Отвязать",
-                            CloseButtonText = "Отмена",
+                            Title = Loc.F("Отвязать {0} от себя?", agent.Name),
+                            Content = Body(Loc.T("Он перестанет быть вашим агентом: вы больше не даёте ему заданий и не отвечаете на его вопросы. Участником workspace он останется — убрать его может админ, как любого участника.")),
+                            PrimaryButtonText = Loc.T("Отвязать"),
+                            CloseButtonText = Loc.T("Отмена"),
                             DefaultButton = ContentDialogButton.Close,
                         };
                         if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-                            await Run(new("forget", id, AccountId: agent.AccountId), $"{agent.Name} больше не ваш агент.");
+                            await Run(new("forget", id, AccountId: agent.AccountId), Loc.F("{0} больше не ваш агент.", agent.Name));
                     }
                     finally { cards.DialogOpen = false; }
                 };
@@ -272,16 +272,16 @@ public sealed partial class WorkspacesSectionControl
                 try { open = (await Task.Run(() => core.WorkspaceFiles(new("tasks", id, TasksRepo)))).Tasks?.Tasks.Where(t => t.Status != "done").OrderBy(t => t.Number).ToList() ?? []; }
                 catch (Exception ex) { tasksFailed = WorkspaceErrorText.ForCoreMessage(ex.Message); }
                 StackPanel form = new() { Spacing = 10, MinWidth = 460 };
-                form.Children.Add(Body($"Поручение уйдёт в обсуждение этой работы — там видно, что {agent.Name} отвечает, и там же можно ему написать. Обсуждение видят все участники workspace."));
+                form.Children.Add(Body(Loc.F("Поручение уйдёт в обсуждение этой работы — там видно, что {0} отвечает, и там же можно ему написать. Обсуждение видят все участники workspace.", agent.Name)));
                 if (!agent.Listening)
-                    form.Children.Add(Caption($"{agent.Name} сейчас не слушает: поручение дождётся его в обсуждении, он прочитает его, когда его снова подключат."));
+                    form.Children.Add(Caption(Loc.F("{0} сейчас не слушает: поручение дождётся его в обсуждении, он прочитает его, когда его снова подключат.", agent.Name)));
                 if (tasksFailed is not null)
-                    form.Children.Add(Caption($"Задачи прочитать не удалось ({tasksFailed}) — можно поручить словами."));
-                ComboBox task = new() { Header = "Задача", HorizontalAlignment = HorizontalAlignment.Stretch };
-                task.Items.Add(new ComboBoxItem { Content = "Без задачи", Tag = "" });
+                    form.Children.Add(Caption(Loc.F("Задачи прочитать не удалось ({0}) — можно поручить словами.", tasksFailed)));
+                ComboBox task = new() { Header = Loc.T("Задача"), HorizontalAlignment = HorizontalAlignment.Stretch };
+                task.Items.Add(Loc.Item("Без задачи", ""));
                 foreach (WorkspaceTask t in open) task.Items.Add(new ComboBoxItem { Content = $"#{t.Number} {t.Title}", Tag = t.Id });
                 task.SelectedIndex = 0;
-                TextBox what = new() { Header = "Что сделать", PlaceholderText = "Например: проверь размеры крышки по чертежу", AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 80 };
+                TextBox what = new() { Header = Loc.T("Что сделать"), PlaceholderText = Loc.T("Например: проверь размеры крышки по чертежу"), AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 80 };
                 TextBlock preview = Caption("");
                 InfoBar error = new() { IsOpen = false, IsClosable = false, Severity = InfoBarSeverity.Error };
                 form.Children.Add(task);
@@ -291,17 +291,17 @@ public sealed partial class WorkspacesSectionControl
                 ContentDialog dialog = new()
                 {
                     XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                    Title = $"Дать работу {agent.Name}", Content = form,
-                    PrimaryButtonText = "Отправить", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Primary,
+                    Title = Loc.F("Дать работу {0}", agent.Name), Content = form,
+                    PrimaryButtonText = Loc.T("Отправить"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
                 };
                 string? TaskId() => (task.SelectedItem as ComboBoxItem)?.Tag is string { Length: > 0 } t ? t : null;
                 string? opened = null;
                 void Update()
                 {
                     string line = $"@{agent.Name}";
-                    if (task.SelectedItem is ComboBoxItem { Tag: string { Length: > 0 } } item) line += $" возьми задачу {item.Content}" + (what.Text.Trim().Length > 0 ? ":" : "");
+                    if (task.SelectedItem is ComboBoxItem { Tag: string { Length: > 0 } } item) line += Loc.F(" возьми задачу {0}", item.Content) + (what.Text.Trim().Length > 0 ? ":" : "");
                     if (what.Text.Trim().Length > 0) line += " " + what.Text.Trim();
-                    preview.Text = $"В обсуждение уйдёт: {line}" + (TaskId() is not null ? $"\nЗадача станет его — он её исполнитель." : "");
+                    preview.Text = Loc.F("В обсуждение уйдёт: {0}", line) + (TaskId() is not null ? Loc.T("\nЗадача станет его — он её исполнитель.") : "");
                     dialog.IsPrimaryButtonEnabled = TaskId() is not null || what.Text.Trim().Length > 0;
                 }
                 task.SelectionChanged += (_, _) => Update();
@@ -319,8 +319,8 @@ public sealed partial class WorkspacesSectionControl
                         opened = after.Opened;
                         Take(after);
                         Say(agent.Listening
-                            ? $"Задание отправлено {agent.Name}. Его ответ — здесь, в обсуждении."
-                            : $"Задание отправлено {agent.Name}: он прочитает его, когда его снова подключат.");
+                            ? Loc.F("Задание отправлено {0}. Его ответ — здесь, в обсуждении.", agent.Name)
+                            : Loc.F("Задание отправлено {0}: он прочитает его, когда его снова подключат.", agent.Name));
                     }
                     catch (Exception ex)
                     {
@@ -370,14 +370,14 @@ public sealed partial class WorkspacesSectionControl
                 ContentDialog confirm = new()
                 {
                     XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                    Title = "Остановить всех агентов?",
-                    Content = Body("Агенты этого workspace перестанут писать, менять задачи и файлы и публиковать ветки, пока их не пустят. Сами приложения агентов продолжат работать — остановка действует только здесь. Участники увидят, кто остановил."),
-                    PrimaryButtonText = "Остановить",
-                    CloseButtonText = "Отмена",
+                    Title = Loc.T("Остановить всех агентов?"),
+                    Content = Body(Loc.T("Агенты этого workspace перестанут писать, менять задачи и файлы и публиковать ветки, пока их не пустят. Сами приложения агентов продолжат работать — остановка действует только здесь. Участники увидят, кто остановил.")),
+                    PrimaryButtonText = Loc.T("Остановить"),
+                    CloseButtonText = Loc.T("Отмена"),
                     DefaultButton = ContentDialogButton.Close,
                 };
                 if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-                    await Run(new("stop", id, Stopped: true), "Агенты остановлены.");
+                    await Run(new("stop", id, Stopped: true), Loc.T("Агенты остановлены."));
             }
             finally { cards.DialogOpen = false; }
         };
@@ -401,16 +401,16 @@ public sealed partial class WorkspacesSectionControl
         switch (agent.State)
         {
             case "connecting":
-                yield return "Ждём связи с ним: приложение агента должно быть запущено.";
+                yield return Loc.T("Ждём связи с ним: приложение агента должно быть запущено.");
                 yield break;
             case "invited":
-                yield return "Приглашён в workspace — агент примет приглашение сам.";
+                yield return Loc.T("Приглашён в workspace — агент примет приглашение сам.");
                 yield break;
         }
-        if (agent.WaitingAnswer > 0) yield return agent.WaitingAnswer == 1 ? "Ждёт вашего ответа — он выше." : $"Ждёт ваших ответов: {agent.WaitingAnswer} — они выше.";
-        if (agent.Tasks is { Count: > 0 } tasks) yield return $"Задачи: {string.Join(", ", tasks)}";
-        if (!string.IsNullOrEmpty(agent.LastSaid)) yield return $"Последнее: «{agent.LastSaid}» · {MainWindowPresentation.FormatMessageTime(agent.LastActiveUnixMs)}";
-        else if (agent.Tasks is not { Count: > 0 }) yield return "Сейчас без задач — дайте ему работу.";
+        if (agent.WaitingAnswer > 0) yield return agent.WaitingAnswer == 1 ? Loc.T("Ждёт вашего ответа — он выше.") : Loc.F("Ждёт ваших ответов: {0} — они выше.", agent.WaitingAnswer);
+        if (agent.Tasks is { Count: > 0 } tasks) yield return Loc.F("Задачи: {0}", string.Join(", ", tasks));
+        if (!string.IsNullOrEmpty(agent.LastSaid)) yield return Loc.F("Последнее: «{0}» · {1}", agent.LastSaid, MainWindowPresentation.FormatMessageTime(agent.LastActiveUnixMs));
+        else if (agent.Tasks is not { Count: > 0 }) yield return Loc.T("Сейчас без задач — дайте ему работу.");
     }
 
     // «M calc.py» as a person reads it.
@@ -419,22 +419,22 @@ public sealed partial class WorkspacesSectionControl
         string[] parts = line.Split('\t');
         if (parts.Length < 2) return line;
         string path = parts[^1];
-        return parts[0][0] switch { 'A' => $"+ {path}", 'D' => $"− {path}", 'R' => $"{parts[1]} → {path}", _ => $"изменён {path}" };
+        return parts[0][0] switch { 'A' => $"+ {path}", 'D' => $"− {path}", 'R' => $"{parts[1]} → {path}", _ => Loc.F("изменён {0}", path) };
     }
 
     private static string AnsweredWhat(WorkspaceAgentAsk ask) => (ask.Action, ask.Answer) switch
     {
-        ("main", true) => $"Изменения {ask.AgentName} применены в общую версию «{ask.Repo}»",
-        ("main", _) => $"Изменения {ask.AgentName} в «{ask.Repo}» возвращены на доработку",
-        _ => $"{ask.AgentName} спросил(а): «{ask.Text}»",
+        ("main", true) => Loc.F("Изменения {0} применены в общую версию «{1}»", ask.AgentName, ask.Repo),
+        ("main", _) => Loc.F("Изменения {0} в «{1}» возвращены на доработку", ask.AgentName, ask.Repo),
+        _ => Loc.F("{0} спросил(а): «{1}»", ask.AgentName, ask.Text),
     };
 
     private static (string, string) Answered(WorkspaceAgentAsk ask) => (ask.Action, ask.Answer) switch
     {
-        ("main", true) => ("Применено", "Success"),
-        ("main", _) => ("На доработке", "Caution"),
-        (_, true) => ("Да", "Success"),
-        _ => ("Нет", "Neutral"),
+        ("main", true) => (Loc.T("Применено"), "Success"),
+        ("main", _) => (Loc.T("На доработке"), "Caution"),
+        (_, true) => (Loc.T("Да"), "Success"),
+        _ => (Loc.T("Нет"), "Neutral"),
     };
 
     private static string AgentsSignature(WorkspaceAgents place) =>
@@ -478,11 +478,11 @@ public sealed partial class WorkspacesSectionControl
     }
 
     // The agents' applications Omni writes itself into on this computer (the core's add_to_app).
-    private static readonly (string Tag, string Shown, string Name)[] AgentApps =
+    private static (string Tag, string Shown, string Name)[] AgentApps =>
     [
-        ("claude", "Claude (приложение Claude, раздел Code)", "Claude"),
+        ("claude", Loc.T("Claude (приложение Claude, раздел Code)"), "Claude"),
         ("codex", "Codex", "Codex"),
-        ("other", "Другое приложение с MCP", ""),
+        ("other", Loc.T("Другое приложение с MCP"), ""),
     ];
 
     /// Connecting an agent, step by step: its application, name and whose word it takes; where it runs;
@@ -492,43 +492,43 @@ public sealed partial class WorkspacesSectionControl
     private async Task ConnectAgentAsync(RustBridge core, string id, string owner, Action<WorkspaceAgents> done, Action<string, StatusKind> say)
     {
         StackPanel content = new() { Spacing = 12, Width = 560 };
-        ComboBox app = new() { Header = "Приложение агента", HorizontalAlignment = HorizontalAlignment.Stretch };
+        ComboBox app = new() { Header = Loc.T("Приложение агента"), HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach ((string tag, string shown, _) in AgentApps) app.Items.Add(new ComboBoxItem { Content = shown, Tag = tag });
         app.SelectedIndex = 0;
-        TextBox name = new() { Header = "Имя агента", PlaceholderText = "Например, Кодер", Text = AgentApps[0].Name };
-        RadioButtons who = new() { Header = "Кто даёт ему задания", MaxColumns = 2 };
-        who.Items.Add("Только я");
-        who.Items.Add("Все участники workspace");
+        TextBox name = new() { Header = Loc.T("Имя агента"), PlaceholderText = Loc.T("Например, Кодер"), Text = AgentApps[0].Name };
+        RadioButtons who = new() { Header = Loc.T("Кто даёт ему задания"), MaxColumns = 2 };
+        who.Items.Add(Loc.T("Только я"));
+        who.Items.Add(Loc.T("Все участники workspace"));
         who.SelectedIndex = 0;
-        TextBlock whoNote = Caption("В общую версию проекта его работа всё равно попадает только после вашего «Применить».");
-        RadioButtons where = new() { Header = "Где работает агент", MaxColumns = 2 };
-        where.Items.Add("На этом компьютере");
-        where.Items.Add("На другом компьютере");
+        TextBlock whoNote = Caption(Loc.T("В общую версию проекта его работа всё равно попадает только после вашего «Применить»."));
+        RadioButtons where = new() { Header = Loc.T("Где работает агент"), MaxColumns = 2 };
+        where.Items.Add(Loc.T("На этом компьютере"));
+        where.Items.Add(Loc.T("На другом компьютере"));
         where.SelectedIndex = 0;
 
-        TextBlock settingsTitle = SectionLabel("Настройка приложения агента");
+        TextBlock settingsTitle = SectionLabel(Loc.T("Настройка приложения агента"));
         TextBlock settingsHow = Body("");
-        ComboBox format = new() { Header = "Как приложение агента принимает MCP-серверы", HorizontalAlignment = HorizontalAlignment.Stretch };
-        format.Items.Add(new ComboBoxItem { Content = "Файл config.toml (раздел mcp_servers)", Tag = "toml" });
-        format.Items.Add(new ComboBoxItem { Content = "JSON-настройки (раздел mcpServers)", Tag = "json" });
-        format.Items.Add(new ComboBoxItem { Content = "Команда запуска", Tag = "line" });
+        ComboBox format = new() { Header = Loc.T("Как приложение агента принимает MCP-серверы"), HorizontalAlignment = HorizontalAlignment.Stretch };
+        format.Items.Add(Loc.Item("Файл config.toml (раздел mcp_servers)", "toml"));
+        format.Items.Add(Loc.Item("JSON-настройки (раздел mcpServers)", "json"));
+        format.Items.Add(Loc.Item("Команда запуска", "line"));
         format.SelectedIndex = 0;
         TextBox settings = new() { IsReadOnly = true, TextWrapping = TextWrapping.Wrap, AcceptsReturn = true, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"), FontSize = 12 };
-        Button copy = PlainButton("Копировать", false, null);
-        Button add = PlainButton("Добавить в Claude", true, null);
+        Button copy = PlainButton(Loc.T("Копировать"), false, null);
+        Button add = PlainButton(Loc.T("Добавить в Claude"), true, null);
         TextBlock added = Body("");
         added.IsTextSelectionEnabled = true;
 
-        TextBlock stepsTitle = SectionLabel("Подключение");
+        TextBlock stepsTitle = SectionLabel(Loc.T("Подключение"));
         TextBlock stepCopied = Body("");
         TextBlock stepStarted = Body("");
-        TextBox code = new() { Header = "Код агента", PlaceholderText = "Код из файла agent-code.txt в папке агента" };
-        Expander help = new() { Header = "Агент не появляется?", HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+        TextBox code = new() { Header = Loc.T("Код агента"), PlaceholderText = Loc.T("Код из файла agent-code.txt в папке агента") };
+        Expander help = new() { Header = Loc.T("Агент не появляется?"), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         StackPanel helpBody = new() { Spacing = 6 };
-        helpBody.Children.Add(Body("• Настройка добавлена в приложение агента, и оно перезапущено после этого."));
-        helpBody.Children.Add(Body("• В настройке тот же путь к Omni, что показан выше."));
-        helpBody.Children.Add(Body("• При первом запуске агент создаёт свою папку и кладёт в неё файл agent-code.txt — проверьте, что он появился."));
-        Button openFolder = PlainButton("Открыть папку агента", false, null);
+        helpBody.Children.Add(Body(Loc.T("• Настройка добавлена в приложение агента, и оно перезапущено после этого.")));
+        helpBody.Children.Add(Body(Loc.T("• В настройке тот же путь к Omni, что показан выше.")));
+        helpBody.Children.Add(Body(Loc.T("• При первом запуске агент создаёт свою папку и кладёт в неё файл agent-code.txt — проверьте, что он появился.")));
+        Button openFolder = PlainButton(Loc.T("Открыть папку агента"), false, null);
         helpBody.Children.Add(openFolder);
         help.Content = helpBody;
         InfoBar error = new() { IsOpen = false, IsClosable = false, Severity = InfoBarSeverity.Error };
@@ -538,10 +538,10 @@ public sealed partial class WorkspacesSectionControl
         ContentDialog dialog = new()
         {
             XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-            Title = "Подключить агента",
+            Title = Loc.T("Подключить агента"),
             Content = new ScrollViewer { Content = content, MaxHeight = Math.Max(420, (XamlRoot?.Size.Height ?? 800) - 260), VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(0, 0, 12, 0) },
-            PrimaryButtonText = "Подключить",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Подключить"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
             IsPrimaryButtonEnabled = false,
         };
@@ -561,27 +561,27 @@ public sealed partial class WorkspacesSectionControl
         {
             bool named = name.Text.Trim().Length > 0;
             settingsHow.Text = OneButton()
-                ? $"Omni впишет себя в настройки {AppName()} на этом компьютере — прежний файл настроек сохранится рядом. Остальные настройки {AppName()} не меняются."
+                ? Loc.F("Omni впишет себя в настройки {0} на этом компьютере — прежний файл настроек сохранится рядом. Остальные настройки {1} не меняются.", AppName(), AppName())
                 : Here()
-                    ? "Добавьте Omni в настройки приложения агента как MCP-сервер и перезапустите приложение. Omni сам увидит первый запуск агента."
-                    : "На том компьютере должен быть установлен Omni. Добавьте эту запись в настройки агента там, заменив путь к Omni и папку агента на тамошние. Запущенный агент положит в свою папку файл agent-code.txt — вставьте его содержимое ниже.";
-            add.Content = $"Добавить в {AppName()}";
+                    ? Loc.T("Добавьте Omni в настройки приложения агента как MCP-сервер и перезапустите приложение. Omni сам увидит первый запуск агента.")
+                    : Loc.T("На том компьютере должен быть установлен Omni. Добавьте эту запись в настройки агента там, заменив путь к Omni и папку агента на тамошние. Запущенный агент положит в свою папку файл agent-code.txt — вставьте его содержимое ниже.");
+            add.Content = Loc.F("Добавить в {0}", AppName());
             add.Visibility = added.Visibility = OneButton() ? Visibility.Visible : Visibility.Collapsed;
             add.IsEnabled = named;
             added.Text = addedTo.Length > 0
                 ? App() == "claude"
-                    ? $"Готово: {addedTo}. Откройте новую сессию в разделе Code приложения Claude и напишите в ней: «Подключись к Omni и жди, когда тебя позовут»."
-                    : $"Готово: {addedTo}. Перезапустите Codex, откройте новый чат и напишите ему: «Подключись к Omni и жди, когда тебя позовут»."
+                    ? Loc.F("Готово: {0}. Откройте новую сессию в разделе Code приложения Claude и напишите в ней: «Подключись к Omni и жди, когда тебя позовут».", addedTo)
+                    : Loc.F("Готово: {0}. Перезапустите Codex, откройте новый чат и напишите ему: «Подключись к Omni и жди, когда тебя позовут».", addedTo)
                 : "";
             format.Visibility = settings.Visibility = copy.Visibility = OneButton() ? Visibility.Collapsed : Visibility.Visible;
-            settings.Text = named ? AgentSettings(Format(), name.Text, owner) : "Сначала задайте имя агента.";
+            settings.Text = named ? AgentSettings(Format(), name.Text, owner) : Loc.T("Сначала задайте имя агента.");
             copy.IsEnabled = named;
             stepCopied.Text = OneButton()
-                ? (addedTo.Length > 0 ? $"✓ Omni добавлен в {AppName()}" : $"1. Добавьте Omni в {AppName()} кнопкой выше")
-                : copied ? "✓ Настройка скопирована" : "1. Скопируйте настройку и добавьте её в приложение агента";
+                ? (addedTo.Length > 0 ? Loc.F("✓ Omni добавлен в {0}", AppName()) : Loc.F("1. Добавьте Omni в {0} кнопкой выше", AppName()))
+                : copied ? Loc.T("✓ Настройка скопирована") : Loc.T("1. Скопируйте настройку и добавьте её в приложение агента");
             stepStarted.Text = code.Text.Trim().Length > 0
-                ? (found.Length > 0 && code.Text.Trim() == found ? "✓ Код агента найден в его папке — можно подключать" : "✓ Код агента вставлен")
-                : Here() ? "2. Ждём первого запуска агента…" : "2. Вставьте код агента с того компьютера";
+                ? (found.Length > 0 && code.Text.Trim() == found ? Loc.T("✓ Код агента найден в его папке — можно подключать") : Loc.T("✓ Код агента вставлен"))
+                : Here() ? Loc.T("2. Ждём первого запуска агента…") : Loc.T("2. Вставьте код агента с того компьютера");
             code.Visibility = Here() && found.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             openFolder.IsEnabled = named;
             dialog.IsPrimaryButtonEnabled = named && code.Text.Trim().Length > 0;
@@ -635,7 +635,7 @@ public sealed partial class WorkspacesSectionControl
             catch (Exception ex)
             {
                 AppTrace.Write("workspace/agent-connect", $"add to app FAILED: {ex}");
-                error.Message = $"Не удалось вписать Omni в {AppName()}: {WorkspaceErrorText.ForCoreMessage(ex.Message)}";
+                error.Message = Loc.F("Не удалось вписать Omni в {0}: {1}", AppName(), WorkspaceErrorText.ForCoreMessage(ex.Message));
                 error.IsOpen = true;
             }
             Update();
@@ -704,12 +704,12 @@ public sealed partial class WorkspacesSectionControl
                 WorkspaceAgentsRequest connect = new("connect", id, Code: code.Text.Trim(), Name: name.Text.Trim(), MembersCommand: who.SelectedIndex == 1);
                 WorkspaceAgents after = await Task.Run(() => core.WorkspaceAgents(connect));
                 done(after);
-                say($"{name.Text.Trim()} подключается: как только будет связь, он получит приглашение в workspace. Его состояние — в карточке ниже.", StatusKind.Done);
+                say(Loc.F("{0} подключается: как только будет связь, он получит приглашение в workspace. Его состояние — в карточке ниже.", name.Text.Trim()), StatusKind.Done);
             }
             catch (Exception ex)
             {
                 AppTrace.Write("workspace/agent-connect", $"connect FAILED: {ex}");
-                error.Message = $"Не удалось подключить: {WorkspaceErrorText.ForCoreMessage(ex.Message)}";
+                error.Message = Loc.F("Не удалось подключить: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message));
                 error.IsOpen = true;
                 e.Cancel = true;
             }

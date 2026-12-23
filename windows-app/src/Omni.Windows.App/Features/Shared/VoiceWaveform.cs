@@ -21,6 +21,10 @@ public sealed partial class VoiceWaveform : Grid
     private const int BarCount = 64;
     private const double BarWidth = 2;
     private const double BarGap = 1;
+
+    /// What one bar takes of the width.
+    internal const double BarStep = BarWidth + BarGap;
+
     private const double ShownHeight = 26;
     private const double LowestBar = 3;
     private const double FaintOpacity = 0.35;
@@ -62,7 +66,7 @@ public sealed partial class VoiceWaveform : Grid
 
     private void OnTapped(object sender, TappedRoutedEventArgs e)
     {
-        double width = shown.Count * (BarWidth + BarGap);
+        double width = shown.Count * BarStep;
         if (width > 0)
         {
             Sought?.Invoke(this, Math.Clamp(e.GetPosition(row).X / width, 0, 1));

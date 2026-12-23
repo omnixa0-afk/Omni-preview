@@ -33,6 +33,10 @@ pub struct MulticastSocketConfig {
 pub struct MulticastSocket {
     socket: Arc<UdpSocket>,
     target: SocketAddrV4,
+    /// The interface the group is joined on and sent through now (see [`Self::move_to`]).
+    iface: std::sync::Mutex<Ipv4Addr>,
+    /// Neither send nor take anything (the manual network adapter is gone).
+    blocked: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for MulticastSocket {
@@ -84,13 +88,48 @@ impl MulticastSocket {
         Ok(Self {
             socket: Arc::new(tokio_socket),
             target: SocketAddrV4::new(config.group, config.port),
+            iface: std::sync::Mutex::new(config.local_iface),
+            blocked: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Move the group membership and the sending interface to `iface` (the node's LAN address
+    /// changed: a tunnel came up or went down, another network). The old membership is left
+    /// first; a failed join leaves the socket on the old interface and reports the error.
+    pub fn move_to(&self, iface: Ipv4Addr) -> io::Result<()> {
+        let mut current = self.iface.lock().unwrap_or_else(|e| e.into_inner());
+        if *current == iface {
+            return Ok(());
+        }
+        let socket = socket2::SockRef::from(self.socket.as_ref());
+        match socket.join_multicast_v4(self.target.ip(), &iface) {
+            // A retry after a half-done move: the membership is already there.
+            Err(error) if error.kind() != io::ErrorKind::AddrInUse => return Err(error),
+            _ => {}
+        }
+        // The old interface may be gone already; its membership went with it.
+        let _ = socket.leave_multicast_v4(self.target.ip(), &current);
+        socket.set_multicast_if_v4(&iface)?;
+        *current = iface;
+        Ok(())
+    }
+
+    /// Stop (or resume) all traffic on this socket.
+    pub fn set_blocked(&self, blocked: bool) {
+        self.blocked.store(blocked, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blocked.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Broadcast a frame to the multicast group. Returns the source
     /// address that recv_from would report for our own loopback'нутые
     /// frames (target group:port).
     pub async fn broadcast(&self, frame: &[u8]) -> io::Result<()> {
+        if self.is_blocked() {
+            return Ok(());
+        }
         let target: SocketAddr = self.target.into();
         let sent = self.socket.send_to(frame, target).await?;
         if sent != frame.len() {
@@ -117,9 +156,14 @@ impl MulticastSocket {
     /// the receive buffer.
     pub async fn recv(&self, max_len: usize) -> io::Result<(SocketAddr, Vec<u8>)> {
         let mut buf = vec![0u8; max_len];
-        let (len, from) = self.socket.recv_from(&mut buf).await?;
-        buf.truncate(len);
-        Ok((from, buf))
+        loop {
+            let (len, from) = self.socket.recv_from(&mut buf).await?;
+            if self.is_blocked() {
+                continue;
+            }
+            buf.truncate(len);
+            return Ok((from, buf));
+        }
     }
 }
 

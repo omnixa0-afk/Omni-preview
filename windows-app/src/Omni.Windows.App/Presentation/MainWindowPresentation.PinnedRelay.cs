@@ -15,22 +15,22 @@ internal static partial class MainWindowPresentation
         if (linked)
         {
             return (InfoBarSeverity.Success,
-                "Связь идёт только через него, напрямую — нет: собеседники не видят ваш адрес.");
+                Loc.T("Связь идёт только через него, напрямую — нет: собеседники не видят ваш адрес."));
         }
 
         if (lostSecs is not { } secs)
         {
-            return (InfoBarSeverity.Informational, "Подключаюсь к релею…");
+            return (InfoBarSeverity.Informational, Loc.T("Подключаюсь к релею…"));
         }
 
-        string since = secs < 60 ? "меньше минуты" : secs < 3600 ? $"{secs / 60} мин" : $"{secs / 3600} ч";
+        string since = secs < 60 ? Loc.T("меньше минуты") : secs < 3600 ? Loc.F("{0} мин", secs / 60) : Loc.F("{0} ч", secs / 3600);
         string back = always
-            ? " Пробую снова и ищу его в каталоге — вернусь, как только он появится."
-            : " Пробую снова — вернусь, как только он ответит.";
+            ? Loc.T(" Пробую снова и ищу его в каталоге — вернусь, как только он появится.")
+            : Loc.T(" Пробую снова — вернусь, как только он ответит.");
         return keepAddressHidden
             ? (InfoBarSeverity.Warning,
-                $"Релей не отвечает {since}. Адрес не открываю: сообщения подождут, звонков пока не будет.{back}")
+                Loc.F("Релей не отвечает {0}. Адрес не открываю: сообщения подождут, звонков пока не будет.{1}", since, back))
             : (InfoBarSeverity.Warning,
-                $"Релей не отвечает {since}. Пока его нет, связь идёт как обычно — и напрямую тоже.{back}");
+                Loc.F("Релей не отвечает {0}. Пока его нет, связь идёт как обычно — и напрямую тоже.{1}", since, back));
     }
 }

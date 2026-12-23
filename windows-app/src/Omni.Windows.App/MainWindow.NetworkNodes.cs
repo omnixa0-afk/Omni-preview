@@ -77,7 +77,7 @@ public sealed partial class MainWindow
         {
             list.Children.Add(new TextBlock
             {
-                Text = "Список пуст.",
+                Text = Loc.T("Список пуст."),
                 Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
@@ -99,8 +99,8 @@ public sealed partial class MainWindow
         var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         info.Children.Add(new TextBlock { Text = node.Label });
 
-        string where = node.Endpoint ?? node.NodeAddressHex ?? "адрес не задан";
-        string sourceTag = node.Source == "base" ? "базовая нода" : "добавлен вручную";
+        string where = node.Endpoint ?? node.NodeAddressHex ?? Loc.T("адрес не задан");
+        string sourceTag = node.Source == "base" ? Loc.T("базовая нода") : Loc.T("добавлен вручную");
         info.Children.Add(new TextBlock
         {
             Text = $"{where} · {sourceTag}",
@@ -119,10 +119,10 @@ public sealed partial class MainWindow
             // R1c inc.4: an IMPORTED relay from a friend's set — show which set + version (no "share"
             // checkbox: re-propagating a friend's relay is forbidden, first-party-only / no transitive).
             string shortId = bundleId.Length > 8 ? bundleId[..8] : bundleId;
-            string version = node.BundleVersion is { } v ? $" · версия {v}" : string.Empty;
+            string version = node.BundleVersion is { } v ? Loc.F(" · версия {0}", v) : string.Empty;
             info.Children.Add(new TextBlock
             {
-                Text = $"Из набора друга {shortId}{version}",
+                Text = Loc.F("Из набора друга {0}{1}", shortId, version),
                 Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
@@ -134,7 +134,7 @@ public sealed partial class MainWindow
             // programmatic IsChecked set).
             var share = new CheckBox
             {
-                Content = "Поделиться с друзьями",
+                Content = Loc.T("Поделиться с друзьями"),
                 IsChecked = node.Shared,
                 Margin = new Thickness(0, 2, 0, 0),
             };
@@ -144,7 +144,7 @@ public sealed partial class MainWindow
         Grid.SetColumn(info, 0);
         grid.Children.Add(info);
 
-        var remove = new Button { Content = "Удалить", VerticalAlignment = VerticalAlignment.Center };
+        var remove = new Button { Content = Loc.T("Удалить"), VerticalAlignment = VerticalAlignment.Center };
         remove.Click += (_, _) => RemoveNetworkNode(id);
         Grid.SetColumn(remove, 1);
         grid.Children.Add(remove);
@@ -160,10 +160,10 @@ public sealed partial class MainWindow
     // relay is checked against the live mesh; a hint-only entry reads as an entry point until dialed.
     private static string NetworkNodeStatusLabel(string status) => status switch
     {
-        "online" => "● В сети",
-        "offline" => "○ Не дозвонился",
-        "mesh_off" => "Сеть выключена",
-        _ => "Точка входа (опознается при подключении)", // "hint" / unknown
+        "online" => Loc.T("● В сети"),
+        "offline" => Loc.T("○ Не дозвонился"),
+        "mesh_off" => Loc.T("Сеть выключена"),
+        _ => Loc.T("Точка входа (опознается при подключении)"), // "hint" / unknown
     };
 
     private void OnAddNetworkNodeClicked(object sender, RoutedEventArgs e)
@@ -174,7 +174,7 @@ public sealed partial class MainWindow
         if (endpoint.Length == 0)
         {
             SettingsRelaysStatusTextBlock.Text =
-                "Введите IP:порт (например 203.0.113.7:443), узел@IP:порт, или вставьте om3relay:-набор релеев.";
+                Loc.T("Введите IP:порт (например 203.0.113.7:443), узел@IP:порт, или вставьте om3relay:-набор релеев.");
             return;
         }
 
@@ -188,31 +188,31 @@ public sealed partial class MainWindow
                 long imported = rustBridge.ImportRelayBundle(endpoint);
                 ClearRelayInputs();
                 SettingsRelaysStatusTextBlock.Text = imported > 0
-                    ? $"Импортировано релеев: {imported}."
-                    : "Набор релеев не новее уже сохранённого — пропущено.";
+                    ? Loc.F("Импортировано релеев: {0}.", imported)
+                    : Loc.T("Набор релеев не новее уже сохранённого — пропущено.");
             }
             catch (Exception ex)
             {
-                SettingsRelaysStatusTextBlock.Text = $"Не удалось импортировать набор: {ex.Message}";
+                SettingsRelaysStatusTextBlock.Text = Loc.F("Не удалось импортировать набор: {0}", ex.Message);
             }
 
             RefreshNetworkNodes();
             return;
         }
 
-        // The optional TLS-over-TCP bridge rides as a "|tcp=<ip:port>" suffix the core parses
-        // (R1a connection-quality ladder, rung-0 carrier). See connection-quality-ladder.md.
+        // The optional TLS-over-TCP listener rides as a "|tcp=<ip:port>" suffix the core parses
+        // (R1a connection-quality ladder, rung-0 transport). See connection-quality-ladder.md.
         string token = tcpEndpoint.Length == 0 ? endpoint : $"{endpoint}|tcp={tcpEndpoint}";
 
         try
         {
             rustBridge.AddNetworkNode(token, label);
             ClearRelayInputs();
-            SettingsRelaysStatusTextBlock.Text = "Релей добавлен.";
+            SettingsRelaysStatusTextBlock.Text = Loc.T("Релей добавлен.");
         }
         catch (Exception ex)
         {
-            SettingsRelaysStatusTextBlock.Text = $"Не удалось добавить: {ex.Message}";
+            SettingsRelaysStatusTextBlock.Text = Loc.F("Не удалось добавить: {0}", ex.Message);
         }
 
         RefreshNetworkNodes();
@@ -249,7 +249,7 @@ public sealed partial class MainWindow
             // Mesh not started / core not ready — no dialable transport port yet.
             selfSeedAddresses = string.Empty;
             SettingsSelfSeedAddressTextBlock.Text =
-                "Локальный адрес появится, когда запустится сеть.";
+                Loc.T("Локальный адрес появится, когда запустится сеть.");
             SettingsCopySelfSeedButton.IsEnabled = false;
             return;
         }
@@ -282,13 +282,13 @@ public sealed partial class MainWindow
         {
             selfSeedAddresses = string.Empty;
             SettingsSelfSeedAddressTextBlock.Text =
-                $"Транспорт слушает порт {port}. LAN-адрес не определён автоматически — дайте другу «ваш-LAN-IP:{port}» (IP: команда ipconfig).";
+                Loc.F("Транспорт слушает порт {0}. LAN-адрес не определён автоматически — дайте другу «ваш-LAN-IP:{1}» (IP: команда ipconfig).", port, port);
             SettingsCopySelfSeedButton.IsEnabled = false;
             return;
         }
 
         selfSeedAddresses = string.Join(Environment.NewLine, addresses);
-        SettingsSelfSeedAddressTextBlock.Text = "Ваш локальный адрес для сегмента: " + string.Join(", ", addresses);
+        SettingsSelfSeedAddressTextBlock.Text = Loc.T("Ваш локальный адрес для сегмента: ") + string.Join(", ", addresses);
         SettingsCopySelfSeedButton.IsEnabled = true;
     }
 
@@ -302,7 +302,7 @@ public sealed partial class MainWindow
         var package = new DataPackage();
         package.SetText(selfSeedAddresses);
         Clipboard.SetContent(package);
-        SettingsRelaysStatusTextBlock.Text = "Локальный адрес скопирован. Передайте его другу вне сети.";
+        SettingsRelaysStatusTextBlock.Text = Loc.T("Локальный адрес скопирован. Передайте его другу вне сети.");
     }
 
     private static bool IsPrivateIPv4(string ip)
@@ -329,11 +329,11 @@ public sealed partial class MainWindow
         try
         {
             rustBridge.RemoveNetworkNode(id);
-            SettingsRelaysStatusTextBlock.Text = "Узел удалён.";
+            SettingsRelaysStatusTextBlock.Text = Loc.T("Узел удалён.");
         }
         catch (Exception ex)
         {
-            SettingsRelaysStatusTextBlock.Text = $"Не удалось удалить: {ex.Message}";
+            SettingsRelaysStatusTextBlock.Text = Loc.F("Не удалось удалить: {0}", ex.Message);
         }
 
         RefreshNetworkNodes();
@@ -347,12 +347,12 @@ public sealed partial class MainWindow
         {
             rustBridge.SetRelayShared(id, shared);
             SettingsRelaysStatusTextBlock.Text = shared
-                ? "Релей будет предлагаться друзьям."
-                : "Релей больше не предлагается друзьям.";
+                ? Loc.T("Релей будет предлагаться друзьям.")
+                : Loc.T("Релей больше не предлагается друзьям.");
         }
         catch (Exception ex)
         {
-            SettingsRelaysStatusTextBlock.Text = $"Не удалось изменить: {ex.Message}";
+            SettingsRelaysStatusTextBlock.Text = Loc.F("Не удалось изменить: {0}", ex.Message);
         }
 
         RefreshNetworkNodes();

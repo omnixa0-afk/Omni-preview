@@ -630,11 +630,11 @@ impl Storage {
         self.store_working_key(account_id, &working, &key_move.working, password_unlock_key, now_unix_ms)
     }
 
-    /// After a password unlock: a working key that arrived while the password was not at hand goes
-    /// under the password now.
+    /// After a password unlock (or a reset by the phrase): a working key that arrived while the
+    /// password was not at hand goes under the password now — or under none, when it was removed.
     pub(crate) fn adopt_pending_working_key(
         &self,
-        password_unlock_key: &[u8; 32],
+        password_unlock_key: Option<&[u8; 32]>,
         now_unix_ms: i64,
     ) -> OmniResult<()> {
         let Some(account) = self.get_local_account()? else {
@@ -667,7 +667,7 @@ impl Storage {
             .try_into()
             .map_err(|_| OmniError::Storage("pending working key is malformed".to_string()))?;
         let working = omni_crypto::WorkingKey::from_seed(certificate.version, seed);
-        self.store_working_key(&account_id, &working, &certificate, Some(password_unlock_key), now_unix_ms)?;
+        self.store_working_key(&account_id, &working, &certificate, password_unlock_key, now_unix_ms)?;
         self.connection
             .execute(
                 "DELETE FROM pending_working_keys WHERE account_id = ?1",

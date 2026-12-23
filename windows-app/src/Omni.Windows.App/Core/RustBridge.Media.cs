@@ -21,6 +21,22 @@ internal sealed partial class RustBridge
         return Convert.FromBase64String(bytes.BytesB64);
     }
 
+    /// <summary>The file of a message to play, also while it still downloads (media-messages.md §7).</summary>
+    public ChatMediaStream OpenMediaStream(string messageId)
+    {
+        MediaStreamInfo opened = CallJson(
+            () => NativeMethods.omni_media_stream_open(
+                handle,
+                JsonSerializer.Serialize(new MessageIdRequest(messageId), OmniJsonSerializerContext.Default.MessageIdRequest)),
+            OmniJsonSerializerContext.Default.MediaStreamInfo,
+            "media_stream_open");
+        return new ChatMediaStream(opened.Stream, opened.SizeBytes);
+    }
+
+    internal sealed record MediaStreamInfo(
+        [property: JsonPropertyName("stream")] ulong Stream,
+        [property: JsonPropertyName("size_bytes")] long SizeBytes);
+
     /// <summary>
     /// A path an outside program can open the file at: its own path for a file the user saved, a plain
     /// copy (cleared at the next start) for one in Omni's storage.

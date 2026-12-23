@@ -80,8 +80,6 @@
           <SolidColorBrush x:Key="OmniCallControlWarnBrush" Color="#4DE5484D" />
           <SolidColorBrush x:Key="OmniCallControlWarnIconBrush" Color="#FF9A9D" />
           <SolidColorBrush x:Key="OmniCallTileBrush" Color="#18222F" />
-          <Color x:Key="OmniCallScrimColor">#CC000000</Color>
-          <Color x:Key="OmniCallScrimClearColor">#00000000</Color>
 
           <!-- Popups: the surface a menu, a drop-down or a dialog stands on. -->
           <SolidColorBrush x:Key="OmniPopupBrush" Color="#172232" />
@@ -135,8 +133,6 @@
           <SolidColorBrush x:Key="OmniCallControlWarnBrush" Color="#FBDADB" />
           <SolidColorBrush x:Key="OmniCallControlWarnIconBrush" Color="#C42B31" />
           <SolidColorBrush x:Key="OmniCallTileBrush" Color="#DCE4EF" />
-          <Color x:Key="OmniCallScrimColor">#E6EEF2F8</Color>
-          <Color x:Key="OmniCallScrimClearColor">#00EEF2F8</Color>
 
           <SolidColorBrush x:Key="OmniPopupBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="OmniPopupStrokeBrush" Color="#C2CEDE" />
@@ -542,12 +538,20 @@
                 MaxLines="1"
                 Text="{Binding Title}"
                 TextTrimming="CharacterEllipsis" />
-              <TextBlock
-                Grid.Column="1"
-                VerticalAlignment="Center"
-                FontSize="11"
-                Opacity="0.65"
-                Text="{Binding TimeText}" />
+              <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
+                <!-- Notifications muted (a chat row only; other rows bind nothing: empty). -->
+                <TextBlock
+                  VerticalAlignment="Center"
+                  FontFamily="{ThemeResource SymbolThemeFontFamily}"
+                  FontSize="11"
+                  Opacity="0.65"
+                  Text="{Binding MutedMark}" />
+                <TextBlock
+                  VerticalAlignment="Center"
+                  FontSize="11"
+                  Opacity="0.65"
+                  Text="{Binding TimeText}" />
+              </StackPanel>
               <TextBlock
                 Grid.Row="1"
                 FontSize="12.5"

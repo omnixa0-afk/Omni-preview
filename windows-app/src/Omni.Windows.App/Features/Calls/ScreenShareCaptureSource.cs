@@ -23,13 +23,26 @@ internal sealed class ScreenShareCaptureSource : IDisposable
 {
     private readonly object sync = new();
     private IDirect3DDevice? device;
-    private Direct3D11CaptureFramePool? framePool;
+    // Read without the lock by the frame handler, which must never wait on `sync`.
+    private volatile Direct3D11CaptureFramePool? framePool;
     private GraphicsCaptureSession? session;
     private GraphicsCaptureItem? item;
     private Action<SoftwareBitmap>? onFrame;
     private Action<string>? onError;
     private int frameInFlight;
-    private bool disposed;
+    // The newest frame that arrived while the previous one was being copied; the copy takes it
+    // when it ends. On a still desktop it can be the last change for a long time. It is taken
+    // out of the pool at once, so the pool never fills: Windows drops a change that finds no
+    // free buffer and raises nothing for it.
+    private sealed record PendingFrame(Direct3D11CaptureFrame Frame, Direct3D11CaptureFramePool Pool);
+    private PendingFrame? pendingFrame;
+    // Taking the newest frame from the pool and setting it aside is one step: handlers may run on
+    // several threads at once, and without it an older frame could replace a newer one. Short, and
+    // never held together with `sync`.
+    private readonly object pendingSync = new();
+    // One being copied, one pending, one free for the next change.
+    private const int FramePoolBuffers = 3;
+    private volatile bool disposed;
 
     // Frame-rate floor for a STILL screen.
     //
@@ -43,6 +56,13 @@ internal sealed class ScreenShareCaptureSource : IDisposable
     private const int RepeatIntervalMs = 500;
     private System.Threading.Timer? repeatTimer;
     private SoftwareBitmap? lastFrame;
+    // Cumulative for this source. WGC events need not represent distinct images.
+    private long arrivals, superseded, resizes, deliveredFrames, repeats;
+
+    internal string CaptureTotals() =>
+        $"wgc_events={Interlocked.Read(ref arrivals)} superseded={Interlocked.Read(ref superseded)} " +
+        $"resizes={Interlocked.Read(ref resizes)} fresh_callbacks={Interlocked.Read(ref deliveredFrames)} " +
+        $"repeats={Interlocked.Read(ref repeats)}";
     private long lastDeliveryAtMs;
 
     // Show the system picker (monitor/window chooser). `hwnd` is the app window handle the picker
@@ -64,10 +84,8 @@ internal sealed class ScreenShareCaptureSource : IDisposable
     /// <summary>
     /// The primary monitor as a capture target, WITHOUT the system picker.
     ///
-    /// Only the UI test channel uses this. Interactive screen sharing keeps going through
-    /// <see cref="PickAsync"/>, because the picker IS the user's consent — this bypass
-    /// exists so an automated pass can start a share without a human clicking a system
-    /// dialog, and it is reachable only when the channel is explicitly enabled.
+    /// Used by approved owner sessions and the UI test channel.
+    /// Interactive screen sharing keeps going through <see cref="PickAsync"/>.
     /// See docs/decisions/ui-test-channel.md.
     /// </summary>
     internal static GraphicsCaptureItem CreateForPrimaryMonitor()
@@ -262,7 +280,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             onError = errorCallback;
             device = Direct3D11Interop.CreateDevice();
 
-            // Double-buffered pool at the item's current size; BGRA8 matches the encode path's fast copy.
+            // Pool of FramePoolBuffers at the item's current size; BGRA8 matches the encode path's fast copy.
             // FREE-THREADED: `Create` raises FrameArrived through the DispatcherQueue of the thread that
             // made the pool, and a thread-pool thread has none — so a share started off the UI thread
             // (the remote-control owner starts it from Task.Run) got the yellow capture border and
@@ -272,7 +290,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
                 device,
                 DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                numberOfBuffers: 2,
+                numberOfBuffers: FramePoolBuffers,
                 captureItem.Size);
             framePool.FrameArrived += OnFrameArrived;
 
@@ -282,6 +300,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
 
             session = framePool.CreateCaptureSession(captureItem);
             session.StartCapture();
+            Core.AppTrace.Write("screen/capture", $"session started {captureItem.Size.Width}x{captureItem.Size.Height}");
 
             lastDeliveryAtMs = Environment.TickCount64;
             repeatTimer = new System.Threading.Timer(
@@ -294,7 +313,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
 
     private void OnItemClosed(GraphicsCaptureItem sender, object args)
     {
-        onError?.Invoke("Источник демонстрации закрыт.");
+        onError?.Invoke(Loc.T("Источник демонстрации закрыт."));
     }
 
     /// Re-deliver the most recent frame when the screen has been still. Skips whenever a real
@@ -326,6 +345,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
 
             SoftwareBitmap delivered = copy;
             copy = null;
+            Interlocked.Increment(ref repeats);
             callback(delivered);
         }
         catch (Exception)
@@ -338,15 +358,82 @@ internal sealed class ScreenShareCaptureSource : IDisposable
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
-        // Coalesce: if a frame is still being copied/encoded, drop this one (realtime — latest wins).
-        if (Interlocked.Exchange(ref frameInFlight, 1) == 1)
+        if (sender != framePool) return;
+        Interlocked.Increment(ref arrivals);
+        if (Interlocked.Exchange(ref frameInFlight, 1) == 0)
         {
-            using Direct3D11CaptureFrame? skipped = sender.TryGetNextFrame();
-            Interlocked.Exchange(ref frameInFlight, 0);
+            _ = ProcessNextFrameAsync(sender);
             return;
         }
 
-        _ = ProcessNextFrameAsync(sender);
+        // Busy: hold the newest frame aside and keep a buffer free for the next change.
+        PendingFrame? replaced = null;
+        lock (pendingSync)
+        {
+            Direct3D11CaptureFrame? newest;
+            try
+            {
+                newest = TakeNewestFrame(sender);
+            }
+            catch (Exception)
+            {
+                return; // the pool is being closed
+            }
+            if (newest is not null)
+            {
+                replaced = Interlocked.Exchange(ref pendingFrame, new PendingFrame(newest, sender));
+            }
+        }
+        if (replaced is not null)
+        {
+            Release(replaced);
+            Interlocked.Increment(ref superseded);
+        }
+        ProcessWaitingFrame();
+    }
+
+    private static void Release(PendingFrame? pending)
+    {
+        try { pending?.Frame.Dispose(); } catch { /* the pool is already closed */ }
+    }
+
+    /// The newest frame in the pool; older ones are released unread (realtime: latest wins).
+    private Direct3D11CaptureFrame? TakeNewestFrame(Direct3D11CaptureFramePool pool)
+    {
+        Direct3D11CaptureFrame? frame = pool.TryGetNextFrame();
+        try
+        {
+            while (frame is not null && pool.TryGetNextFrame() is { } newer)
+            {
+                frame.Dispose();
+                frame = newer;
+                Interlocked.Increment(ref superseded);
+            }
+            return frame;
+        }
+        catch
+        {
+            frame?.Dispose();
+            throw;
+        }
+    }
+
+    /// Start a copy if a frame is pending and none runs. Both sides publish their own state before
+    /// reading the other's (an arrival: pending, then in-flight; a finished copy: in-flight, then
+    /// pending), so a frame set aside as a copy ends is never left behind.
+    private void ProcessWaitingFrame()
+    {
+        if (Volatile.Read(ref pendingFrame) is null) return;
+        if (Interlocked.Exchange(ref frameInFlight, 1) == 1) return; // the running copy looks again when it ends
+        // No lock: this runs on the capture callback, and `sync` is held while sessions are disposed.
+        Direct3D11CaptureFramePool? pool = disposed ? null : framePool;
+        if (pool is null)
+        {
+            Release(Interlocked.Exchange(ref pendingFrame, null));
+            Interlocked.Exchange(ref frameInFlight, 0);
+            return;
+        }
+        _ = ProcessNextFrameAsync(pool);
     }
 
     private async Task ProcessNextFrameAsync(Direct3D11CaptureFramePool sender)
@@ -354,16 +441,75 @@ internal sealed class ScreenShareCaptureSource : IDisposable
         SoftwareBitmap? bitmap = null;
         try
         {
-            using Direct3D11CaptureFrame? frame = sender.TryGetNextFrame();
-            if (frame is null)
+            // Release the WGC frame before recreating the pool or handing the
+            // CPU copy to the encoder. Neither should hold a checked-out surface.
+            global::Windows.Graphics.SizeInt32 size;
+            Direct3D11CaptureFrame? taken = null;
+            lock (pendingSync)
             {
-                return;
+                if (Interlocked.Exchange(ref pendingFrame, null) is { } pending)
+                {
+                    // A frame of a pool replaced by a resize is no use with this one.
+                    if (pending.Pool == sender) taken = pending.Frame;
+                    else Release(pending);
+                }
+                try
+                {
+                    if (TakeNewestFrame(sender) is { } newer)
+                    {
+                        if (taken is not null)
+                        {
+                            taken.Dispose();
+                            Interlocked.Increment(ref superseded);
+                        }
+                        taken = newer;
+                    }
+                }
+                catch
+                {
+                    taken?.Dispose();
+                    throw;
+                }
             }
 
-            // Surface (GPU texture) -> CPU BGRA SoftwareBitmap, the format the encode path consumes.
-            bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(
-                frame.Surface,
-                BitmapAlphaMode.Premultiplied);
+            using (var frame = taken)
+            {
+                if (frame is null) return;
+                size = frame.ContentSize;
+                if (size.Width <= 0 || size.Height <= 0) return;
+                var surface = frame.Surface;
+                var texture = surface.Description;
+                if (size.Width == texture.Width && size.Height == texture.Height)
+                {
+                    bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(
+                        surface, BitmapAlphaMode.Premultiplied);
+                }
+            }
+
+            // WGC textures keep the original size until the pool changes. A larger desktop
+            // would be clipped and a smaller one would expose undefined pixels.
+            if (bitmap is null)
+            {
+                lock (sync)
+                {
+                    if (disposed || device is null || item is null || sender != framePool) return;
+                    Interlocked.Increment(ref resizes);
+                    lastFrame?.Dispose();
+                    lastFrame = null;
+                    // Recreate alone may deliver nothing on a still desktop until
+                    // the next change. A fresh session requests an initial frame.
+                    session?.Dispose();
+                    sender.FrameArrived -= OnFrameArrived;
+                    Release(Interlocked.Exchange(ref pendingFrame, null));
+                    sender.Dispose();
+                    framePool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+                        device, DirectXPixelFormat.B8G8R8A8UIntNormalized, FramePoolBuffers, size);
+                    framePool.FrameArrived += OnFrameArrived;
+                    session = framePool.CreateCaptureSession(item);
+                    session.StartCapture();
+                }
+                return;
+            }
 
             Action<SoftwareBitmap>? callback;
             lock (sync)
@@ -383,6 +529,12 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             SoftwareBitmap cached = SoftwareBitmap.Copy(bitmap);
             lock (sync)
             {
+                if (disposed || sender != framePool)
+                {
+                    cached.Dispose();
+                    bitmap.Dispose();
+                    return;
+                }
                 lastFrame?.Dispose();
                 lastFrame = cached;
                 lastDeliveryAtMs = Environment.TickCount64;
@@ -391,16 +543,18 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             // Ownership passes to the callback (it disposes after copy/encode).
             SoftwareBitmap delivered = bitmap;
             bitmap = null;
+            Interlocked.Increment(ref deliveredFrames);
             callback(delivered);
         }
         catch (Exception ex)
         {
             bitmap?.Dispose();
-            onError?.Invoke($"Кадр экрана не захвачен: {ex.Message}");
+            onError?.Invoke(Loc.F("Кадр экрана не захвачен: {0}", ex.Message));
         }
         finally
         {
             Interlocked.Exchange(ref frameInFlight, 0);
+            ProcessWaitingFrame();
         }
     }
 
@@ -426,15 +580,24 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             lastFrame = null;
         }
 
+        if (framePool is not null) framePool.FrameArrived -= OnFrameArrived;
         if (session is not null)
         {
-            try { session.Dispose(); } catch { /* teardown best-effort */ }
+            try
+            {
+                session.Dispose();
+                Core.AppTrace.Write("screen/capture", "session closed");
+            }
+            catch (Exception ex)
+            {
+                Core.AppTrace.WriteFailure("screen/capture", "close session", ex);
+            }
             session = null;
         }
 
+        Release(Interlocked.Exchange(ref pendingFrame, null));
         if (framePool is not null)
         {
-            framePool.FrameArrived -= OnFrameArrived;
             try { framePool.Dispose(); } catch { /* teardown best-effort */ }
             framePool = null;
         }
@@ -494,7 +657,7 @@ internal static class Direct3D11Interop
             D3D11_SDK_VERSION,
             out IntPtr d3dDevice,
             out _,
-            out _);
+            out IntPtr immediateContext);
 
         if (hr != 0)
         {
@@ -509,7 +672,15 @@ internal static class Direct3D11Interop
                 D3D11_SDK_VERSION,
                 out d3dDevice,
                 out _,
-                out _);
+                out immediateContext);
+        }
+
+        // The immediate context comes back with its own reference, and it holds the device: a context
+        // left unreleased kept every share's device alive — with its driver threads (~27 on NVIDIA) and
+        // its memory (~100 MB) — for the life of the process. Nothing here uses it.
+        if (immediateContext != IntPtr.Zero)
+        {
+            Marshal.Release(immediateContext);
         }
 
         if (hr != 0 || d3dDevice == IntPtr.Zero)

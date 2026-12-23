@@ -1,4 +1,4 @@
-﻿using System.Runtime.InteropServices.WindowsRuntime;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using Microsoft.UI.Xaml;
 using Omni.Windows.App.Core;
@@ -62,7 +62,8 @@ public sealed partial class MainWindow
     private static Microsoft.UI.Xaml.Controls.ComboBox? FindCombo(DependencyObject node, string header)
     {
         if (node is UIElement { Visibility: Visibility.Collapsed }) return null;
-        if (node is Microsoft.UI.Xaml.Controls.ComboBox combo && (combo.Header as string == header || combo.PlaceholderText == header)) return combo;
+        if (node is Microsoft.UI.Xaml.Controls.ComboBox combo && (combo.Header as string == header || combo.PlaceholderText == header
+                || Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(combo) == header)) return combo;
         int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(node);
         for (int i = 0; i < count; i++)
         {
@@ -195,6 +196,17 @@ public sealed partial class MainWindow
         {
             case "state":
                 return BuildUiTestStateDump();
+
+            case "ui.key":
+                return await PressTestKeysAsync(args);
+
+            case "ui.focus":
+                return "ok " + DescribeTestFocus();
+
+            // ui.columns — the window's keyboard columns as the arrows and F6 see them.
+            case "ui.columns":
+                return "ok " + string.Join(" | ", KeyboardColumns().Select((column, index) =>
+                    $"{index}: " + string.Join(", ", column.Select(DescribeTestElement))));
             case "ui.icon":
                 return DescribeWindowIconForUiTest();
 
@@ -403,7 +415,7 @@ public sealed partial class MainWindow
                 return $"ok\nheap={GC.GetTotalMemory(false) / (1024 * 1024)}MB committed={GC.GetGCMemoryInfo().TotalCommittedBytes / (1024 * 1024)}MB";
             }
 
-            // ui.hold <begin|outside|inside|lock|release> — the record button's gesture, step by step.
+            // ui.hold <begin [camera]|up part|left part|release> — a record button's gesture, step by step.
             case "ui.hold":
             {
                 if (args.Count == 0 || Content is not FrameworkElement root || FindShownComposer(root) is not { } composer)
@@ -411,12 +423,14 @@ public sealed partial class MainWindow
                     return "error: ui.hold <step>, with a composer on screen";
                 }
 
-                string said = composer.HoldForUiTest(args[0]);
+                string said = composer.HoldForUiTest(
+                    args[0],
+                    video: args.Count > 1 && args[1] == "camera",
+                    part: args.Count > 1 && double.TryParse(args[1], System.Globalization.CultureInfo.InvariantCulture, out double pulled) ? pulled : 0);
                 return said.StartsWith("error", StringComparison.Ordinal) ? said : $"ok\n{said}";
             }
 
-            // ui.record — the record button's right click. ui.smiley [emoji] — the panel opened, or one pressed.
-            case "ui.record":
+            // ui.smiley [emoji] — the panel opened, or one pressed.
             case "ui.smiley":
             {
                 if (Content is not FrameworkElement root || FindShownComposer(root) is not { } composer)
@@ -424,9 +438,7 @@ public sealed partial class MainWindow
                     return "error: no composer on screen";
                 }
 
-                return "ok\n" + (command == "ui.record"
-                    ? composer.RecordKindForUiTest()
-                    : composer.EmojiForUiTest(args.Count > 0 ? args[0] : null));
+                return "ok\n" + composer.EmojiForUiTest(args.Count > 0 ? args[0] : null);
             }
 
             // ui.voice <start|cancel|send|state|tone seconds> — the composer on screen's recording.
@@ -633,8 +645,9 @@ public sealed partial class MainWindow
                 }
                 double tapScale = tapRoot.RasterizationScale;
                 global::Windows.Foundation.Point at = new(tapX / tapScale, tapY / tapScale);
-                // An open popup (a dialog, a menu) is above the window: it answers first.
-                List<UIElement> tapRoots = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(tapRoot).Select(p => p.Child).OfType<UIElement>().Reverse().ToList();
+                // An open popup (a dialog, a menu) is above the window: it answers first, and of several the topmost,
+                // which is listed first (a submenu before its menu).
+                List<UIElement> tapRoots = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(tapRoot).Select(p => p.Child).OfType<UIElement>().ToList();
                 tapRoots.Add(tapContent);
                 foreach (UIElement start in tapRoots)
                 {
@@ -860,6 +873,70 @@ public sealed partial class MainWindow
                 return lines.ToString();
             }
 
+            // loc.switch <ru|en|de> — the language picker's switch, without the picker.
+            // loc.scan — every text in the window (every section, open popups) that is still in
+            // Russian, with the nearest named element: after a switch away from Russian, what is left
+            // is either the user's own content or a text built once in code
+            // (docs/decisions/languages.md, «Смена на лету»). loc.unknown — XAML text targets the
+            // switch cannot reach.
+            case "loc.switch":
+                if (args.Count != 1)
+                {
+                    return "error: loc.switch <ru|en|de>";
+                }
+                Loc.Switch(args[0]);
+                return $"ok current={Loc.Current}";
+            case "loc.scan":
+                return "ok" + Environment.NewLine + LocScanText();
+            case "loc.unknown":
+                return $"ok remembered={LocTargets.Count}" + Environment.NewLine
+                    + string.Join(Environment.NewLine, LocTargets.Unknown.Select(u => "unknown\t" + u))
+                    + Environment.NewLine
+                    + string.Join(Environment.NewLine, LocTargets.NoTarget.Select(u => "no_target\t" + u));
+            // notify.log — what the notifications showed lately (docs/decisions/notifications.md): one line each,
+            // whether a pop-up went up, which sound. notify.mute <dialog> <minutes|forever|off> — the chat
+            // menu's mute. notify.settings — the general settings as the core holds them.
+            case "notify.log":
+                return "ok" + Environment.NewLine + NotificationLogText();
+            case "notify.mute":
+            {
+                if (args.Count < 2)
+                {
+                    return "error: notify.mute <dialog_key> <minutes|forever|off>";
+                }
+                uint? minutes = args[1] switch
+                {
+                    "forever" => null,
+                    "off" => 0,
+                    string value => uint.Parse(value, System.Globalization.CultureInfo.InvariantCulture),
+                };
+                ChatNotificationRecord chat = rustBridge.MuteChat(args[0], minutes);
+                RefreshChatsList(force: true);
+                return $"ok muted={chat.Muted} until={chat.MutedUntilUnixMs}";
+            }
+            // notify.act <open|reply> <dialog_key> [text…] — what a press in a message notification does
+            // (the same handler Windows calls; the press itself is Windows').
+            case "notify.act":
+                if (args.Count < 2)
+                {
+                    return "error: notify.act <open|reply> <dialog_key> [text]";
+                }
+                await HandleNotificationActionAsync(args[0], args[1], string.Join(' ', args.Skip(2)));
+                return await SettleUiTestCommandAsync();
+            // callwindow — the incoming call's own window: shown or hidden, what it says.
+            // callwindow.press <accept|decline> — its buttons, as a click.
+            case "callwindow":
+                return "ok " + (incomingCallWindow?.Describe() ?? "hidden");
+            case "callwindow.press":
+                if (incomingCallWindow?.IsShown != true)
+                {
+                    return "error: the call window is hidden";
+                }
+                incomingCallWindow.Press(args.Count > 0 && args[0] == "accept");
+                return await SettleUiTestCommandAsync();
+            case "notify.settings":
+                return "ok " + System.Text.Json.JsonSerializer.Serialize(rustBridge.GetNotificationSettings(), OmniJsonSerializerContext.Default.NotificationSettingsRecord);
+
             // nav <chats|contacts|workspaces|settings|diagnostics> [section] — the same switch a click on the
             // navigation rail makes (section = a Settings / Diagnostics page tag, e.g. `calls`), so a
             // script can shoot a page with ui.shot.
@@ -867,7 +944,7 @@ public sealed partial class MainWindow
             {
                 if (args.Count < 1)
                 {
-                    return "error: nav <chats|contacts|workspaces|settings|diagnostics> [section]";
+                    return "error: nav <chats|contacts|workspaces|settings|diagnostics|proxy> [section]";
                 }
 
                 AuthenticatedNavigationView.SelectedItem = args[0].ToLowerInvariant() switch
@@ -876,6 +953,7 @@ public sealed partial class MainWindow
                     "workspaces" => WorkspacesNavigationItem,
                     "settings" => SettingsNavigationItem,
                     "diagnostics" => DiagnosticsNavigationItem,
+                    "proxy" => ProxyNavigationItem,
                     _ => ChatsNavigationItem,
                 };
                 if (args.Count > 1)
@@ -887,6 +965,10 @@ public sealed partial class MainWindow
                     else if (args[0].Equals("diagnostics", StringComparison.OrdinalIgnoreCase))
                     {
                         DiagnosticsSectionHost.ShowSection(args[1]);
+                    }
+                    else if (args[0].Equals("proxy", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ProxySectionHost.ShowTab(args[1]);
                     }
                 }
 
@@ -1203,18 +1285,18 @@ public sealed partial class MainWindow
                 return $"ok\nactive={rustBridge.GetActiveProfileId()}\nname={reopened.DisplayName}\nrestart the app to load it";
             }
 
-            // The carrier of our hops (Settings → «Для опытных» → «Несущая соединения»), applied at once
+            // The transport of our hops (Settings → «Для опытных» → «Транспорт»), applied at once
             // by the core to the running mesh, as from the picker.
-            case "carrier":
+            case "transport":
                 if (args.Count < 1 || args[0] is not ("auto" or "tcp" or "quic"))
                 {
-                    return $"ok\ncarrier={rustBridge.GetCarrierPolicy()}";
+                    return $"ok\ntransport={rustBridge.GetTransportPolicy()}";
                 }
 
-                string carrier = args[0];
-                await Task.Run(() => rustBridge.SetCarrierPolicy(carrier));
-                RefreshCarrierPolicySelection();
-                return $"ok\ncarrier={rustBridge.GetCarrierPolicy()}";
+                string policy = args[0];
+                await Task.Run(() => rustBridge.SetTransportPolicy(policy));
+                RefreshTransportPolicySelection();
+                return $"ok\ntransport={rustBridge.GetTransportPolicy()}";
 
             case "mesh.start":
                 rustBridge.StartMesh();
@@ -1358,6 +1440,30 @@ public sealed partial class MainWindow
 
             case "viewer.close":
                 ImageViewerHost.Close();
+                VideoViewerHost.Close();
+                return "ok";
+
+            // A tap on the open chat's newest video; then `video.state` and `video.seek <seconds>`.
+            case "video.open":
+            {
+                ChatMessageRecord? video = currentChatMessagesById.Values
+                    .Where(m => m.Attachment?.Presentation is { IsVideo: true })
+                    .OrderByDescending(m => m.CreatedAtUnixMs)
+                    .FirstOrDefault();
+                if (video is null)
+                {
+                    return "error: no video in the open chat";
+                }
+
+                OnAttachmentPhotoClicked(new Microsoft.UI.Xaml.Controls.Border { Tag = video.Id }, new RoutedEventArgs());
+                return $"ok {video.Id}";
+            }
+
+            case "video.state":
+                return $"ok open={VideoViewerHost.IsOpen} {VideoViewerHost.Describe()}";
+
+            case "video.seek":
+                VideoViewerHost.SeekTo(TimeSpan.FromSeconds(double.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture)));
                 return "ok";
 
             // A tap on the open chat's header: the contact's page.
@@ -1391,12 +1497,41 @@ public sealed partial class MainWindow
                     return "error: chat.file needs an existing file path";
                 }
 
+                ClearPendingAttachmentDraft(preserveStatusText: true);
                 string stagedPath = await StageAttachmentSourceAsync(args[0]);
-                SetPendingAttachmentDraft(stagedPath, Path.GetFileName(args[0]));
+                AddToAttachmentDraft([(stagedPath, Path.GetFileName(args[0]))]);
                 // chat.file sends the file itself (the exe deploy rides it); chat.photo a photo.
-                pendingAttachmentAsPhoto = string.Equals(command, "chat.photo", StringComparison.OrdinalIgnoreCase);
+                chatDraft.AsMedia = string.Equals(command, "chat.photo", StringComparison.OrdinalIgnoreCase);
                 MessageInputTextBox.Text = string.Join(' ', args.Skip(1));
                 OnSendClicked(this, new RoutedEventArgs());
+                return await SettleUiTestCommandAsync();
+            }
+
+            // Several files at once, as the attach button or a drop brings them: each argument a path;
+            // pictures go as photos, videos as videos (docs/decisions/multi-file-messages.md).
+            case "chat.files":
+            {
+                if (args.Count == 0 || args.Any(path => !File.Exists(path)))
+                {
+                    return "error: chat.files needs existing file paths";
+                }
+
+                ClearPendingAttachmentDraft(preserveStatusText: true);
+                AddToAttachmentDraft(args.Select(path => (path, (string?)Path.GetFileName(path))).ToList());
+                MessageInputTextBox.Text = string.Empty;
+                OnSendClicked(this, new RoutedEventArgs());
+                return await SettleUiTestCommandAsync();
+            }
+
+            // The same files into the draft without sending: to see the composer with several files.
+            case "chat.draft":
+            {
+                if (args.Any(path => !File.Exists(path)))
+                {
+                    return "error: chat.draft needs existing file paths";
+                }
+
+                AddToAttachmentDraft(args.Select(path => (path, (string?)Path.GetFileName(path))).ToList());
                 return await SettleUiTestCommandAsync();
             }
 
@@ -1512,18 +1647,6 @@ public sealed partial class MainWindow
 
                 CallVideoBitrateComboBox.SelectedItem = callVideoBitratePreferenceOptions.First(o => o.Preference == wanted);
                 return await SettleUiTestCommandAsync();
-            }
-
-            // The codec of one direction "breaks" (§6): out of the passport for the rest of the call,
-            // re-announced, the pair moves to the next codec.
-            case "codec.break":
-            {
-                if (args.Count == 0 || args[0] is not ("encode" or "decode"))
-                {
-                    return "error: codec.break needs encode|decode";
-                }
-
-                return await callVideoService.SimulateVideoCodecFailureAsync(encoder: args[0] == "encode");
             }
 
             // Find by Omni-ID / by name (docs/decisions/find-by-name.md), without touching the window.
@@ -1714,8 +1837,9 @@ public sealed partial class MainWindow
                 // A synthetic, deterministic source that always wants more than the path carries —
                 // for unattended rate/latency measurements, where a real screen may be off (no
                 // frames at all) and a camera in the dark gives one or two a second.
+                // `pattern.on bars` — still colour bars, to see that the far end reads colour right.
                 // Stopped by "screen.off", like any share.
-                await callVideoService.StartSyntheticPatternShareAsync();
+                await callVideoService.StartSyntheticPatternShareAsync(args is ["bars"]);
                 AnnounceGroupMediaStateForUiTest();
                 return await SettleUiTestCommandAsync();
 
@@ -1878,6 +2002,7 @@ public sealed partial class MainWindow
         builder.AppendLine($"camera_usable={callVideoService.LocalCameraUnavailableReason is null}".ToLowerInvariant());
         builder.AppendLine($"screen_sharing={callVideoService.IsScreenSharing.ToString().ToLowerInvariant()}");
         builder.AppendLine($"remote_video={callVideoService.HasRemoteVideo.ToString().ToLowerInvariant()}");
+        builder.AppendLine($"share_sound={callVideoService.ReadShareSound()}");
         builder.AppendLine($"audio_muted={callVideoService.IsLocalAudioMuted.ToString().ToLowerInvariant()}");
         builder.AppendLine($"silent_mic={callVideoService.ReadSilentMicrophone() ?? "none"}");
         // СОСТОЯНИЕ СОГЛАСОВАНИЯ, А НЕ ТОЛЬКО «ЗВОНОК ИДЁТ». Без этой строки закрытые ворота
@@ -1892,6 +2017,7 @@ public sealed partial class MainWindow
         // and "the frozen picture is off the screen" are different claims, and only these
         // three separate them.
         builder.AppendLine($"remote_placeholder_visible={(RemoteCallVideoPlaceholderTextBlock.Visibility == Visibility.Visible).ToString().ToLowerInvariant()}");
+        builder.AppendLine($"path_down={callVideoService.IsPathDown.ToString().ToLowerInvariant()}");
         builder.AppendLine($"remote_image_visible={(RemoteCallVideoImage.Visibility == Visibility.Visible).ToString().ToLowerInvariant()}");
         builder.AppendLine($"remote_swapchain_visible={(RemoteCallVideoSwapChainPanel.Visibility == Visibility.Visible).ToString().ToLowerInvariant()}");
         builder.AppendLine($"video_grid_visible={(ChatCallVideoGrid.Visibility == Visibility.Visible).ToString().ToLowerInvariant()}");
@@ -1944,7 +2070,7 @@ public sealed partial class MainWindow
 
     /// <summary>
     /// Разворачивает DTO ядра (`omni_mesh_connection_state`) в строки, которые разбирает скрипт.
-    /// Ничего не выводит сам: `link`, `carrier`, `relay_hops` и трасса приходят из ядра как есть —
+    /// Ничего не выводит сам: `link`, `transport`, `relay_hops` и трасса приходят из ядра как есть —
     /// иначе оболочка начнёт утверждать про связь то, чего ядро не говорило.
     /// </summary>
     private string BuildUiTestMeshStateDump()
@@ -1970,7 +2096,7 @@ public sealed partial class MainWindow
         {
             builder.AppendLine(
                 $"contact\t{contact.AccountId}\tlink={contact.Link}"
-                + $"\tcarrier={contact.Carrier ?? "none"}"
+                + $"\ttransport={contact.Transport ?? "none"}"
                 + $"\trelay_hops={contact.RelayHops?.ToString() ?? "none"}"
                 + $"\tverified={contact.Verified.ToString().ToLowerInvariant()}"
                 + $"\treason={contact.CannotReachReason ?? "none"}");
@@ -1990,5 +2116,122 @@ public sealed partial class MainWindow
         }
 
         return builder.ToString().TrimEnd();
+    }
+
+    private string LocScanText()
+    {
+        static bool Russian(string? text) => text is not null && text.Any(c => c is >= '\u0400' and <= '\u04FF');
+        var lines = new SortedSet<string>(StringComparer.Ordinal);
+        bool hidden = false;
+        // Texts of another language than the one shown: Russian under en/de, or a translation (a
+        // value of the en/de tables that the current table does not give) — a text not put again.
+        var current = Loc.Current == "ru" ? new HashSet<string>() : Loc.LoadTable(Loc.Current).Values.ToHashSet(StringComparer.Ordinal);
+        var foreign = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string code in new[] { "en", "de" }.Where(code => code != Loc.Current))
+        {
+            foreach ((string key, string value) in Loc.LoadTable(code))
+            {
+                if (value != key && !current.Contains(value) && value.Any(char.IsLetter))
+                {
+                    foreign.Add(value);
+                }
+            }
+        }
+
+        void Note(DependencyObject at, string what, string? text, string owner)
+        {
+            if ((Loc.Current != "ru" && Russian(text)) || (text is not null && foreign.Contains(text)))
+            {
+                lines.Add($"{(hidden ? "hidden" : "shown")}\t{owner}\t{at.GetType().Name}.{what}\t{text!.Replace('\n', ' ')}");
+            }
+        }
+
+        // «hidden» — under a collapsed element: a template's inner text there is redrawn only when
+        // it is shown, so it may lag behind its control without anything being wrong.
+        void Walk(DependencyObject node, string owner)
+        {
+            bool wasHidden = hidden;
+            if (node is UIElement { Visibility: Visibility.Collapsed })
+            {
+                hidden = true;
+            }
+
+            if (node is FrameworkElement { Name: { Length: > 0 } name })
+            {
+                owner = name;
+            }
+
+            if (node is Microsoft.UI.Xaml.Controls.ComboBox { SelectedItem: Microsoft.UI.Xaml.Controls.ComboBoxItem selected } comboBox)
+            {
+                var presenter = FindNamedPresenter(comboBox);
+                string shown = presenter?.Content?.ToString() ?? "-";
+                if (Russian(shown) || Russian(comboBox.SelectionBoxItem?.ToString()))
+                {
+                    lines.Add($"combo\t{owner}\tw={comboBox.ActualWidth:0} box={comboBox.SelectionBoxItem} item={selected.Content} presenter={shown} local={presenter?.ReadLocalValue(Microsoft.UI.Xaml.Controls.ContentPresenter.ContentProperty) != DependencyProperty.UnsetValue}");
+                }
+            }
+
+            switch (node)
+            {
+                case Microsoft.UI.Xaml.Controls.TextBlock block:
+                    Note(node, "Text", block.Text, owner);
+                    break;
+                case Microsoft.UI.Xaml.Controls.TextBox box:
+                    Note(node, "PlaceholderText", box.PlaceholderText, owner);
+                    Note(node, "Header", box.Header as string, owner);
+                    break;
+                case Microsoft.UI.Xaml.Controls.ComboBox combo:
+                    Note(node, "PlaceholderText", combo.PlaceholderText, owner);
+                    Note(node, "Header", combo.Header as string, owner);
+                    break;
+                case Microsoft.UI.Xaml.Controls.ToggleSwitch toggle:
+                    Note(node, "OnContent", toggle.OnContent as string, owner);
+                    Note(node, "OffContent", toggle.OffContent as string, owner);
+                    Note(node, "Header", toggle.Header as string, owner);
+                    break;
+                case Microsoft.UI.Xaml.Controls.ContentControl content:
+                    Note(node, "Content", content.Content as string, owner);
+                    break;
+            }
+
+            Note(node, "AutomationName", Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(node), owner);
+            Note(node, "ToolTip", Microsoft.UI.Xaml.Controls.ToolTipService.GetToolTip(node) as string, owner);
+            int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(node);
+            for (int i = 0; i < count; i++)
+            {
+                Walk(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(node, i), owner);
+            }
+
+            hidden = wasHidden;
+        }
+
+        if (Content is UIElement { XamlRoot: { } root } content)
+        {
+            Walk(content, "window");
+            foreach (var popup in Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root))
+            {
+                Walk(popup.Child, "popup");
+            }
+        }
+
+        return string.Join(Environment.NewLine, lines);
+    }
+
+    private static Microsoft.UI.Xaml.Controls.ContentPresenter? FindNamedPresenter(DependencyObject parent)
+    {
+        int count = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(parent);
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(parent, i);
+            if (child is Microsoft.UI.Xaml.Controls.ContentPresenter { Name: "ContentPresenter" } found)
+            {
+                return found;
+            }
+            if (FindNamedPresenter(child) is { } deeper)
+            {
+                return deeper;
+            }
+        }
+        return null;
     }
 }

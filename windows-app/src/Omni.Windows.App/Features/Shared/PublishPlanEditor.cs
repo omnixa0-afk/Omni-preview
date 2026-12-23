@@ -22,13 +22,13 @@ namespace Omni.Windows.App.Features.Shared;
 /// </summary>
 internal sealed class PublishPlanEditor : UserControl
 {
-    private static readonly (int Secs, string Short, string Long)[] Frequencies =
+    private static (int Secs, string Short, string Long)[] Frequencies =>
     [
-        (5 * 60, "5 мин", "Каждые 5 минут"),
-        (15 * 60, "15 мин", "Каждые 15 минут"),
-        (30 * 60, "30 мин", "Каждые 30 минут"),
-        (60 * 60, "1 ч", "Раз в час"),
-        (12 * 60 * 60, "12 ч", "Раз в 12 часов"),
+        (5 * 60, Loc.T("5 мин"), Loc.T("Каждые 5 минут")),
+        (15 * 60, Loc.T("15 мин"), Loc.T("Каждые 15 минут")),
+        (30 * 60, Loc.T("30 мин"), Loc.T("Каждые 30 минут")),
+        (60 * 60, Loc.T("1 ч"), Loc.T("Раз в час")),
+        (12 * 60 * 60, Loc.T("12 ч"), Loc.T("Раз в 12 часов")),
     ];
 
     private const int NtfyMinEverySecs = 15 * 60;
@@ -81,7 +81,7 @@ internal sealed class PublishPlanEditor : UserControl
         root.Children.Add(BuildUnusedRow());
         if (error is not null)
         {
-            root.Children.Add(new TextBlock { Text = $"Не сохранено: {error}", Style = Caption(), TextWrapping = TextWrapping.WrapWholeWords });
+            root.Children.Add(new TextBlock { Text = Loc.F("Не сохранено: {0}", error), Style = Caption(), TextWrapping = TextWrapping.WrapWholeWords });
         }
     }
 
@@ -93,8 +93,8 @@ internal sealed class PublishPlanEditor : UserControl
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var modes = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
-        var auto = new RadioButton { Content = "Авто", MinWidth = 0, IsChecked = view.Plan.Auto, GroupName = $"plan-{view.Publication}" };
-        var manual = new RadioButton { Content = "Вручную", MinWidth = 0, IsChecked = !view.Plan.Auto, GroupName = $"plan-{view.Publication}" };
+        var auto = new RadioButton { Content = Loc.T("Авто"), MinWidth = 0, IsChecked = view.Plan.Auto, GroupName = $"plan-{view.Publication}" };
+        var manual = new RadioButton { Content = Loc.T("Вручную"), MinWidth = 0, IsChecked = !view.Plan.Auto, GroupName = $"plan-{view.Publication}" };
         auto.Checked += (_, _) =>
         {
             if (!view.Plan.Auto)
@@ -115,7 +115,7 @@ internal sealed class PublishPlanEditor : UserControl
         grid.Children.Add(modes);
         if (!view.Plan.Auto)
         {
-            var reset = new HyperlinkButton { Content = "Сбросить к «Авто»", VerticalAlignment = VerticalAlignment.Center };
+            var reset = new HyperlinkButton { Content = Loc.T("Сбросить к «Авто»"), VerticalAlignment = VerticalAlignment.Center };
             reset.Click += (_, _) => Commit(new PublishPlan(true, []));
             Grid.SetColumn(reset, 1);
             grid.Children.Add(reset);
@@ -134,13 +134,13 @@ internal sealed class PublishPlanEditor : UserControl
         {
             if (n > 0)
             {
-                stack.Children.Add(BuildDivider(n, steps[n - 1].Count > 1 ? "если не приняли" : "если не принял"));
+                stack.Children.Add(BuildDivider(n, steps[n - 1].Count > 1 ? Loc.T("если не приняли") : Loc.T("если не принял")));
             }
 
             stack.Children.Add(BuildStepRow(n, steps[n]));
         }
 
-        stack.Children.Add(BuildDivider(steps.Count, "перетащите сюда — отдельным шагом в конце"));
+        stack.Children.Add(BuildDivider(steps.Count, Loc.T("перетащите сюда — отдельным шагом в конце")));
         return new Border
         {
             Child = stack,
@@ -173,7 +173,7 @@ internal sealed class PublishPlanEditor : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
             },
         };
-        ToolTipService.SetToolTip(badge, index == 0 ? "Шаг 1 — сразу" : $"Шаг {index + 1} — если шаги выше не приняли");
+        ToolTipService.SetToolTip(badge, index == 0 ? Loc.T("Шаг 1 — сразу") : Loc.F("Шаг {0} — если шаги выше не приняли", index + 1));
         grid.Children.Add(badge);
 
         var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -235,13 +235,13 @@ internal sealed class PublishPlanEditor : UserControl
         if (block.Kind == "ntfy")
         {
             var warn = new TextBlock { Text = "⚠", Foreground = Brush("OmniMutedTextBrush"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0) };
-            ToolTipService.SetToolTip(warn, "ntfy.sh: 250 сообщений в сутки на ваш IP — один лимит на всех за роутером.");
+            ToolTipService.SetToolTip(warn, Loc.T("ntfy.sh: 250 сообщений в сутки на ваш IP — один лимит на всех за роутером."));
             content.Children.Add(warn);
         }
 
         var more = SmallButton("⋯");
         more.Flyout = BuildBlockMenu(block.Kind, stepIndex);
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, $"Действия с блоком {KindName(block.Kind)}");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, Loc.F("Действия с блоком {0}", KindName(block.Kind)));
         content.Children.Add(more);
         var chip = Pill(content, dimmed: false);
         chip.CanDrag = true;
@@ -251,10 +251,10 @@ internal sealed class PublishPlanEditor : UserControl
 
     private Button BuildFrequencyButton(PublishBlock block)
     {
-        string current = Frequencies.FirstOrDefault(f => f.Secs == block.EverySecs).Short ?? $"{block.EverySecs / 60} мин";
+        string current = Frequencies.FirstOrDefault(f => f.Secs == block.EverySecs).Short ?? Loc.F("{0} мин", block.EverySecs / 60);
         var button = SmallButton($"{current} ▾");
         button.Foreground = Brush("OmniMutedTextBrush");
-        ToolTipService.SetToolTip(button, "Как часто публиковать");
+        ToolTipService.SetToolTip(button, Loc.T("Как часто публиковать"));
         var menu = new MenuFlyout();
         foreach ((int secs, _, string label) in Frequencies)
         {
@@ -280,7 +280,7 @@ internal sealed class PublishPlanEditor : UserControl
         List<string> off = view.AllowedKinds.Except(used).ToList();
 
         var chips = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        chips.Children.Add(new TextBlock { Text = "Не используются:", Style = Caption(), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) });
+        chips.Children.Add(new TextBlock { Text = Loc.T("Не используются:"), Style = Caption(), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) });
         foreach (string kind in off)
         {
             chips.Children.Add(BuildOffChip(kind));
@@ -290,7 +290,7 @@ internal sealed class PublishPlanEditor : UserControl
         {
             var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
             content.Children.Add(new TextBlock { Text = KindName(unavailable.Kind), VerticalAlignment = VerticalAlignment.Center });
-            content.Children.Add(new TextBlock { Text = "недоступно", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+            content.Children.Add(new TextBlock { Text = Loc.T("недоступно"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
             Border pill = Pill(content, dimmed: true);
             pill.Opacity = 0.55;
             ToolTipService.SetToolTip(pill, unavailable.Reason);
@@ -299,7 +299,7 @@ internal sealed class PublishPlanEditor : UserControl
 
         if (off.Count == 0 && view.Unavailable.Count == 0)
         {
-            chips.Children.Add(new TextBlock { Text = "— перетащите сюда блок, чтобы выключить", Style = Caption(), VerticalAlignment = VerticalAlignment.Center });
+            chips.Children.Add(new TextBlock { Text = Loc.T("— перетащите сюда блок, чтобы выключить"), Style = Caption(), VerticalAlignment = VerticalAlignment.Center });
         }
 
         var stack = new StackPanel { Spacing = 4 };
@@ -328,18 +328,18 @@ internal sealed class PublishPlanEditor : UserControl
         content.Children.Add(new TextBlock { Text = KindName(kind), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 2, 0) });
         var more = SmallButton("⋯");
         var menu = new MenuFlyout();
-        var back = new MenuFlyoutItem { Text = "Включить отдельным шагом в конце" };
+        var back = new MenuFlyoutItem { Text = Loc.T("Включить отдельным шагом в конце") };
         back.Click += (_, _) => MoveAsStep(kind, int.MaxValue);
         menu.Items.Add(back);
         if (view.Plan.Steps.Count > 0)
         {
-            var together = new MenuFlyoutItem { Text = "Включить вместе с шагом 1" };
+            var together = new MenuFlyoutItem { Text = Loc.T("Включить вместе с шагом 1") };
             together.Click += (_, _) => MoveInto(kind, 0);
             menu.Items.Add(together);
         }
 
         more.Flyout = menu;
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, $"Действия с блоком {KindName(kind)}");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, Loc.F("Действия с блоком {0}", KindName(kind)));
         content.Children.Add(more);
         Border chip = Pill(content, dimmed: true);
         chip.CanDrag = true;
@@ -359,12 +359,12 @@ internal sealed class PublishPlanEditor : UserControl
             menu.Items.Add(item);
         }
 
-        Add("Вместе с шагом выше", stepIndex > 0, () => MoveInto(kind, stepIndex - 1));
-        Add("Отдельным шагом", !alone, () => MoveAsStep(kind, stepIndex + 1));
-        Add("Выше", stepIndex > 0 || !alone, () => MoveAsStep(kind, stepIndex));
-        Add("Ниже", stepIndex < stepCount - 1 || !alone, () => MoveAsStep(kind, stepIndex + 2));
+        Add(Loc.T("Вместе с шагом выше"), stepIndex > 0, () => MoveInto(kind, stepIndex - 1));
+        Add(Loc.T("Отдельным шагом"), !alone, () => MoveAsStep(kind, stepIndex + 1));
+        Add(Loc.T("Выше"), stepIndex > 0 || !alone, () => MoveAsStep(kind, stepIndex));
+        Add(Loc.T("Ниже"), stepIndex < stepCount - 1 || !alone, () => MoveAsStep(kind, stepIndex + 2));
         menu.Items.Add(new MenuFlyoutSeparator());
-        Add("Не использовать", true, () => Remove(kind));
+        Add(Loc.T("Не использовать"), true, () => Remove(kind));
         return menu;
     }
 

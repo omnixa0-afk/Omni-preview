@@ -16,6 +16,13 @@
 // of buckets that differ travel, newest first. Merging only adds (a line id is a line), so a summary
 // lost or a frame sent twice changes nothing.
 //
+// A chat may have a horizon (docs/decisions/storage-growth.md §3.3): lines dated at or before it are
+// gone on purpose — the contact was forgotten, or the history cleared. Two devices compare the chat
+// from the later of their two horizons: neither counts, sends or takes a line at or before it, so a
+// line cleared on one device does not come back from another, and a device with the longer history
+// does not keep offering it. Each side tells its horizon with its fingerprints and remembers the
+// other's.
+//
 // Lines a contact handed over are remembered as such («со слов собеседника»): checked against the
 // fingerprint the passport kept, they are verified; otherwise the chat is marked, never rewritten.
 
@@ -47,6 +54,8 @@ struct HistorySyncState {
     /// The newest deletion each device was told.
     deletions_told: HashMap<String, i64>,
     buckets_at_unix_ms: HashMap<(String, String), i64>,
+    /// (device, chat): the horizon that device last told for that chat.
+    peer_horizons: HashMap<(String, String), i64>,
 }
 
 static HISTORY_SYNC: std::sync::OnceLock<Mutex<HashMap<String, HistorySyncState>>> = std::sync::OnceLock::new();
@@ -123,11 +132,13 @@ fn chat_digest<'a>(lines: impl IntoIterator<Item = DigestLine<'a>>) -> ChatDiges
     ChatDigest { count, root, buckets }
 }
 
-/// A chat on this device: the contact's account, the chat's dialog, its lines.
+/// A chat on this device: the contact's account, the chat's dialog, its lines, its horizon.
 struct LocalChat {
     contact_account_id: AccountId,
     chat_dialog_key: String,
     lines: Vec<omni_storage::ChatHistoryLine>,
+    /// `i64::MIN`: none.
+    horizon: i64,
 }
 
 fn local_chat(storage: &Storage, contact_account_id: &AccountId) -> Option<LocalChat> {
@@ -141,16 +152,43 @@ fn local_chat(storage: &Storage, contact_account_id: &AccountId) -> Option<Local
         .unwrap_or_else(|| omni_types::dialog_key_from_account_id(&contact_account_id.0));
     let chat_dialog_key = storage.chat_dialog_key_for(&dialog_key).unwrap_or(dialog_key);
     let lines = storage.list_chat_history_lines(&chat_dialog_key).ok()?;
-    Some(LocalChat { contact_account_id: contact_account_id.clone(), chat_dialog_key, lines })
+    let horizon = storage.chat_history_horizon(contact_account_id).unwrap_or(i64::MIN);
+    Some(LocalChat { contact_account_id: contact_account_id.clone(), chat_dialog_key, lines, horizon })
 }
 
-fn local_chat_digest(own_account_id: &AccountId, chat: &LocalChat) -> ChatDigest {
-    chat_digest(chat.lines.iter().map(|line| DigestLine {
+/// The chat's fingerprint counted from `horizon`: lines dated at or before it are left out.
+fn local_chat_digest(own_account_id: &AccountId, chat: &LocalChat, horizon: i64) -> ChatDigest {
+    chat_digest(chat.lines.iter().filter(|line| line.created_at_unix_ms > horizon).map(|line| DigestLine {
         id: &line.id,
         author: if line.outgoing { own_account_id.0.as_str() } else { chat.contact_account_id.0.as_str() },
         body: &line.body,
         created_at_unix_ms: line.created_at_unix_ms,
     }))
+}
+
+/// A horizon as it goes on the wire, and back.
+fn horizon_to_wire(horizon: i64) -> Option<i64> {
+    (horizon > 0).then_some(horizon)
+}
+
+fn horizon_from_wire(horizon: Option<i64>) -> i64 {
+    horizon.unwrap_or(i64::MIN)
+}
+
+/// The horizon `device` told for `chat`, remembered: from then on we count the chat from the later
+/// of the two, and the fingerprints agree without a round of buckets.
+fn note_peer_horizon(db_path: &str, device: &DeviceId, chat: &AccountId, horizon: i64) {
+    with_history_sync_state(db_path, |state| {
+        state.peer_horizons.insert((device.0.clone(), chat.0.clone()), horizon);
+    });
+}
+
+/// The horizon to count `chat` from with `device`: ours, or the device's if it told a later one.
+fn pair_horizon(db_path: &str, device: &DeviceId, chat: &LocalChat) -> i64 {
+    let theirs = with_history_sync_state(db_path, |state| {
+        state.peer_horizons.get(&(device.0.clone(), chat.contact_account_id.0.clone())).copied().unwrap_or(i64::MIN)
+    });
+    chat.horizon.max(theirs)
 }
 
 /// Who is on the other end of a history frame and which chat it means. `None` for anyone we do not
@@ -214,7 +252,6 @@ fn history_sync_round(storage: &Storage, transport: &TransportManager, now_unix_
     };
     let own_account_id = account.descriptor.account_id;
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let mut summary: Option<Vec<omni_types::HistoryChatSummaryV1>> = None;
     for (device_id, dialog_key) in storage.list_own_device_dialogs().unwrap_or_default() {
         if transport.connection_snapshot_for_dialog(&dialog_key).is_none() {
             continue;
@@ -226,11 +263,12 @@ fn history_sync_round(storage: &Storage, transport: &TransportManager, now_unix_
             continue;
         }
         let Ok(Some(_)) =
-            established_session_with_own_device(storage, transport, &own_account_id, &device_id, &dialog_key, "history sync waits")
+            established_session_with_device(storage, transport, &own_account_id, &device_id, &dialog_key, "history sync waits")
         else {
             continue;
         };
-        let chats = summary.get_or_insert_with(|| own_history_summary(storage, &own_account_id));
+        // Per device: each is counted from the later of our horizon and the one it told.
+        let chats = own_history_summary(storage, &own_account_id, &db_path, &device_id);
         let mut sent = true;
         for page in chats.chunks(omni_protocol::HISTORY_SYNC_MAX_CHATS) {
             if let Err(error) = send_history_message(
@@ -261,7 +299,7 @@ fn history_sync_round(storage: &Storage, transport: &TransportManager, now_unix_
     }
 }
 
-fn own_history_summary(storage: &Storage, own_account_id: &AccountId) -> Vec<omni_types::HistoryChatSummaryV1> {
+fn own_history_summary(storage: &Storage, own_account_id: &AccountId, db_path: &str, device: &DeviceId) -> Vec<omni_types::HistoryChatSummaryV1> {
     let mut chats = Vec::new();
     for contact in storage.list_contacts().unwrap_or_default() {
         let Some(account_id) = contact.remote_account_id.as_ref() else {
@@ -270,11 +308,13 @@ fn own_history_summary(storage: &Storage, own_account_id: &AccountId) -> Vec<omn
         let Some(chat) = local_chat(storage, account_id) else {
             continue;
         };
-        let digest = local_chat_digest(own_account_id, &chat);
+        let horizon = pair_horizon(db_path, device, &chat);
+        let digest = local_chat_digest(own_account_id, &chat, horizon);
         chats.push(omni_types::HistoryChatSummaryV1 {
             chat_account_id: account_id.0.clone(),
             count: digest.count,
             root_hex: hex::encode(digest.root),
+            horizon_unix_ms: horizon_to_wire(horizon),
         });
     }
     chats
@@ -315,7 +355,7 @@ fn history_recovery_round(storage: &Storage, transport: &TransportManager, now_u
         let Some(dialog_key) = reachable_session_dialog(storage, transport, &account_id) else {
             continue;
         };
-        let digest = local_chat_digest(&own_account_id, &chat);
+        let digest = local_chat_digest(&own_account_id, &chat, chat.horizon);
         with_history_sync_state(&db_path, |state| state.summary_at_unix_ms.insert(key.clone(), now_unix_ms));
         asked += 1;
         // From our side the chat's other party is the contact itself.
@@ -324,6 +364,7 @@ fn history_recovery_round(storage: &Storage, transport: &TransportManager, now_u
                 chat_account_id: account_id.0.clone(),
                 count: digest.count,
                 root_hex: hex::encode(digest.root),
+                horizon_unix_ms: horizon_to_wire(chat.horizon),
             }],
         };
         if let Err(error) = send_history_message(storage, transport, &account_id, &dialog_key, message) {
@@ -352,31 +393,39 @@ fn handle_incoming_history_sync(
                 let Some(chat) = local_chat(storage, &peer.contact_account_id) else {
                     continue;
                 };
-                let digest = local_chat_digest(&peer.own_account_id, &chat);
-                if hex::encode(digest.root) == summary.root_hex && digest.count == summary.count {
+                let theirs = horizon_from_wire(summary.horizon_unix_ms);
+                note_peer_horizon(&db_path, &from.remote_device_id, &peer.contact_account_id, theirs);
+                let horizon = chat.horizon.max(theirs);
+                let digest = local_chat_digest(&peer.own_account_id, &chat, horizon);
+                // Their fingerprint is comparable only if counted from the pair's horizon: from an
+                // earlier one it counts lines we do not, and the buckets settle it.
+                if theirs == horizon && hex::encode(digest.root) == summary.root_hex && digest.count == summary.count {
                     continue;
                 }
-                send_history_buckets(storage, transport, &db_path, from, &receive_context.dialog_key, &peer, &digest, true, now_unix_ms);
+                send_history_buckets(storage, transport, &db_path, from, &receive_context.dialog_key, &peer, &digest, horizon, true, now_unix_ms);
             }
             Ok(())
         }
-        omni_types::HistorySyncMessageV1::Buckets { chat_account_id, buckets_hex, answer } => {
+        omni_types::HistorySyncMessageV1::Buckets { chat_account_id, buckets_hex, answer, horizon_unix_ms } => {
             let Some(peer) = resolve_history_peer(storage, from, chat_account_id) else {
                 return Ok(());
             };
             let Some(chat) = local_chat(storage, &peer.contact_account_id) else {
                 return Ok(());
             };
-            let digest = local_chat_digest(&peer.own_account_id, &chat);
+            let theirs = horizon_from_wire(*horizon_unix_ms);
+            note_peer_horizon(&db_path, &from.remote_device_id, &peer.contact_account_id, theirs);
+            let horizon = chat.horizon.max(theirs);
+            let digest = local_chat_digest(&peer.own_account_id, &chat, horizon);
             let differing: Vec<bool> = digest
                 .buckets
                 .iter()
                 .zip(buckets_hex)
                 .map(|(ours, theirs)| hex::encode(ours) != *theirs)
                 .collect();
-            send_history_lines(storage, transport, from, &receive_context.dialog_key, &peer, &chat, &differing);
+            send_history_lines(storage, transport, from, &receive_context.dialog_key, &peer, &chat, &differing, horizon);
             if *answer {
-                send_history_buckets(storage, transport, &db_path, from, &receive_context.dialog_key, &peer, &digest, false, now_unix_ms);
+                send_history_buckets(storage, transport, &db_path, from, &receive_context.dialog_key, &peer, &digest, horizon, false, now_unix_ms);
             }
             Ok(())
         }
@@ -426,6 +475,7 @@ fn send_history_buckets(
     dialog_key: &str,
     peer: &HistoryPeer,
     digest: &ChatDigest,
+    horizon: i64,
     answer: bool,
     now_unix_ms: i64,
 ) {
@@ -444,6 +494,7 @@ fn send_history_buckets(
         chat_account_id: chat_name_for(peer),
         buckets_hex: digest.buckets.iter().map(hex::encode).collect(),
         answer,
+        horizon_unix_ms: horizon_to_wire(horizon),
     };
     if let Err(error) = send_history_message(storage, transport, &to.remote_account_id, dialog_key, message) {
         omni_app_trace_log("history/sync", &format!("buckets not sent: {error}"));
@@ -451,7 +502,9 @@ fn send_history_buckets(
 }
 
 /// Our lines of the buckets that differ, newest first, in frames — at most
-/// [`HISTORY_FRAMES_PER_ANSWER`] of them; the rest goes on the next comparison.
+/// [`HISTORY_FRAMES_PER_ANSWER`] of them; the rest goes on the next comparison. Nothing dated at or
+/// before the pair's `horizon`.
+#[allow(clippy::too_many_arguments)]
 fn send_history_lines(
     storage: &Storage,
     transport: &TransportManager,
@@ -460,6 +513,7 @@ fn send_history_lines(
     peer: &HistoryPeer,
     chat: &LocalChat,
     differing: &[bool],
+    horizon: i64,
 ) {
     let mut frame: Vec<omni_types::HistoryLineV1> = Vec::new();
     let mut frame_bytes = 0usize;
@@ -480,6 +534,9 @@ fn send_history_lines(
         .is_ok()
     };
     for line in &chat.lines {
+        if line.created_at_unix_ms <= horizon {
+            continue;
+        }
         if !differing.get(history_line_bucket(&line.id)).copied().unwrap_or(true) {
             continue;
         }
@@ -569,10 +626,11 @@ fn merge_history_lines(
         None
     };
     let mut refused_as_ours = 0usize;
-    let floor = storage.chat_history_floor(&peer.contact_account_id).unwrap_or(i64::MIN);
+    // Read now, not from `chat`: the horizon may have moved since the chat was loaded.
+    let horizon = storage.chat_history_horizon(&peer.contact_account_id).unwrap_or(i64::MIN).max(chat.horizon);
     for line in lines {
-        // Forgotten with the contact: no copy brings it back.
-        if line.created_at_unix_ms <= floor {
+        // At or before our horizon: gone here on purpose, no copy brings it back.
+        if line.created_at_unix_ms <= horizon {
             continue;
         }
         // Deleted here: no copy brings it back.
@@ -670,6 +728,7 @@ fn take_history_line_attachment(
         offer.content_chunk_size_bytes,
         offer.created_at_unix_ms,
     )?;
+    storage.remember_received_attachment_album(from_dialog_key, offer)?;
     accept_received_attachment_presentation(storage, offer)
 }
 
@@ -690,12 +749,23 @@ fn check_recovered_chat(storage: &Storage, peer: &HistoryPeer, now_unix_ms: i64)
     let Some(chat) = local_chat(storage, &peer.contact_account_id) else {
         return;
     };
+    // Counted from the horizon the passport counted from. Cleared further since: lines it counted are
+    // gone here on purpose, and there is nothing to compare.
+    let counted_from = recovery
+        .fingerprint_horizons
+        .iter()
+        .find(|(account, _)| account == &peer.contact_account_id.0)
+        .map_or(i64::MIN, |(_, horizon)| *horizon);
+    if chat.horizon > counted_from {
+        return;
+    }
     let counted = LocalChat {
         contact_account_id: chat.contact_account_id.clone(),
         chat_dialog_key: chat.chat_dialog_key.clone(),
         lines: chat.lines.into_iter().filter(|line| line.created_at_unix_ms <= through).collect(),
+        horizon: counted_from,
     };
-    let digest = local_chat_digest(&peer.own_account_id, &counted);
+    let digest = local_chat_digest(&peer.own_account_id, &counted, counted.horizon);
     let check = if digest.count < count {
         omni_storage::ChatHistoryCheck::Incomplete
     } else if hex::encode(digest.root) == root_hex && digest.count == count {
@@ -727,7 +797,7 @@ fn passport_chat_fingerprints(storage: &Storage, own_account_id: &AccountId, now
         // An empty chat is counted too: left out, the restored device had nothing to hold a contact's
         // copy against, and lines «by us» it made up for a chat that had none showed unmarked
         // (blind audit 2026-11-11, M1).
-        let digest = local_chat_digest(own_account_id, &chat);
+        let digest = local_chat_digest(own_account_id, &chat, chat.horizon);
         // Through the latest line counted, if it is dated past our clock (the clock was set back):
         // a «through» of now left such a line counted but past it, and a restore took it from no one
         // (blind audit 2026-11-13, pass 23).

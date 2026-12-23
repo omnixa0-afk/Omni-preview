@@ -8,6 +8,7 @@
     x:Name="FramePart"
     Background="{ThemeResource OmniBgElevatedBrush}"
     CornerRadius="10">
-    <Image x:Name="ImagePart" Stretch="UniformToFill" />
+    <!-- Centred: a stretched picture larger than its frame is otherwise cut from its top left corner. -->
+    <Image x:Name="ImagePart" Stretch="UniformToFill" HorizontalAlignment="Center" VerticalAlignment="Center" />
   </Border>
 </UserControl>

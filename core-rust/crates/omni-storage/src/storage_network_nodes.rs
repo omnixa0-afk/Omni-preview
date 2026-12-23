@@ -18,7 +18,7 @@ pub const NETWORK_NODE_SOURCE_MANUAL: &str = "manual";
 /// `id` is the stable handle for removal.
 ///
 /// `endpoint` is the UDP/QUIC hint (rung 1 — relay over native UDP). `tcp_endpoint` is the SEPARATE
-/// TLS-over-TCP bridge address (rung 0 — the rock-solid carrier that survives a UDP-hostile carrier
+/// TLS-over-TCP listener address (rung 0 — the rock-solid carrier that survives a UDP-hostile carrier
 /// like a UDP-dropping carrier); `cert_spki_pin` is the optional SPKI hash that pins the outer TLS for the R2
 /// active-probe-grade fronting. Both are additive and nullable: a node may offer only UDP, only TCP, or
 /// both. See docs/decisions/connection-quality-ladder.md (the rung-0..2 ladder).

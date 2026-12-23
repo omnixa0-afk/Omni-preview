@@ -31,6 +31,7 @@ use thiserror::Error;
 /// Defaults — изначально те же что были в omni-transport (numeric tunables 1:1 при extraction'е).
 /// `QUIC_MAX_IDLE_TIMEOUT` с тех пор снижен 60→30 с (см. ниже).
 pub const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const UDP_ACK_LIVENESS_TIMEOUT: Duration = Duration::from_secs(17);
 /// Idle timeout before quinn declares a connection dead (sets `close_reason()`). Lowered 60→30 с
 /// to halve recovery: `QuicInterface::dial` reuses a cached connection while `close_reason().is_none()`,
 /// so after a relay/peer restart a re-dial keeps returning the DEAD-but-not-yet-timed-out connection
@@ -110,7 +111,7 @@ pub fn bind_quic_udp_socket(
 /// What `OMNI_QUIC_QUEUE_BUDGET_MS` asks of the queue cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueBudget {
-    /// Unset (or malformed): the carrier's own budget — `UDP_QUEUE_BUDGET` / `DOOR_QUEUE_BUDGET`.
+    /// Unset (or malformed): the transport's own budget — `UDP_QUEUE_BUDGET` / `TCP_LISTENER_QUEUE_BUDGET`.
     Default,
     /// `off` or `0`: no cap at all.
     Off,
@@ -361,6 +362,42 @@ pub fn controller_factory_for(
     }
 }
 
+/// What a live connection's controller is, wrappers included, for the `net/congestion` trace:
+/// `bbr`, `cubic+bdp_cap`, `bbr+delay_cap` (outermost last).
+pub fn describe_controller(controller: Box<dyn quinn::congestion::Controller>) -> String {
+    let mut layers = Vec::new();
+    let mut any = controller.into_any();
+    loop {
+        any = match any.downcast::<crate::bdp_cap::BdpCappedController>() {
+            Ok(capped) => {
+                layers.push("bdp_cap");
+                capped.into_inner().into_any()
+            }
+            Err(any) => match any.downcast::<crate::delay_cap::DelayCappedController>() {
+                Ok(capped) => {
+                    layers.push("delay_cap");
+                    capped.into_inner().into_any()
+                }
+                Err(any) => {
+                    let base = if any.is::<quinn::congestion::Bbr>() {
+                        "bbr"
+                    } else if any.is::<quinn::congestion::Cubic>() {
+                        "cubic"
+                    } else if any.is::<quinn::congestion::NewReno>() {
+                        "newreno"
+                    } else {
+                        "unknown"
+                    };
+                    layers.push(base);
+                    break;
+                }
+            },
+        };
+    }
+    layers.reverse();
+    layers.join("+")
+}
+
 /// Считать ли неопознанный канал платным на ЭТОЙ платформе. Единственная платформенная развилка
 /// правила; вынесена сюда, чтобы обе её ветки можно было проверить тестом на любой машине.
 const PLATFORM_DEFAULTS_TO_METERED: bool = cfg!(target_os = "android");
@@ -416,21 +453,21 @@ pub fn datagram_send_buffer_bytes() -> usize {
     .unwrap_or(QUINN_DEFAULT_DATAGRAM_SEND_BUFFER_BYTES)
 }
 
-/// What a connection's packets ride under QUIC. Over TCP (a door, a relay's TCP carrier) there is a
+/// What a connection's packets ride under QUIC. Over TCP (a TCP listener, a relay's TCP transport) there is a
 /// reliable byte-pipe below that hides loss and queues without bound, so the queue is ours to keep
-/// short: such a connection runs with a queue budget by default (`DOOR_QUEUE_BUDGET`).
+/// short: such a connection runs with a queue budget by default (`TCP_LISTENER_QUEUE_BUDGET`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TransportCarrier {
+pub enum TransportKind {
     Udp,
     Tcp,
 }
 
 /// The queue budget a connection over TCP runs with unless `OMNI_QUIC_QUEUE_BUDGET_MS` says
 /// otherwise. Measured live 2026-10-16/17 (laptop Wi-Fi <-> PC, 300 MB, docs/bugs/door-throughput.md):
-/// without it BBR kept tens of MB in flight and the door's RTT under load was 1.6-1.9 s — every
+/// without it BBR kept tens of MB in flight and the TCP listener's RTT under load was 1.6-1.9 s — every
 /// message and call on the link waited behind the file; with 50 ms it was 42-92 ms, throughput
 /// 12% lower in both directions.
-pub const DOOR_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+pub const TCP_LISTENER_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The queue budget of a connection over UDP (the rate cap, `bdp_cap`). Measured live 2026-10-17
 /// (laptop Wi-Fi <-> PC, 300 MB, alternating series, docs/bugs/door-throughput.md): BBR without it
@@ -438,7 +475,7 @@ pub const DOOR_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_mil
 /// message or a call waits behind a file halves; 50 ms cost 17-30%.
 pub const UDP_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// How a connection over `carrier` holds its queue down.
+/// How a connection over `transport` holds its queue down.
 #[derive(Debug, PartialEq, Eq)]
 enum QueueCap {
     /// The rate-based cap (`bdp_cap`) — `OMNI_QUIC_QUEUE_BUDGET_MS`, the experiment knob.
@@ -447,24 +484,24 @@ enum QueueCap {
     Delay(std::time::Duration),
 }
 
-/// Over TCP the delay cap, over UDP the rate cap; with the hand-set budget or the carrier's own.
-fn queue_cap_for(carrier: TransportCarrier, budget: QueueBudget) -> Option<QueueCap> {
+/// Over TCP the delay cap, over UDP the rate cap; with the hand-set budget or the transport's own.
+fn queue_cap_for(transport: TransportKind, budget: QueueBudget) -> Option<QueueCap> {
     let set = match budget {
         QueueBudget::Off => return None,
         QueueBudget::Set(set) => Some(set),
         QueueBudget::Default => None,
     };
-    Some(match carrier {
-        TransportCarrier::Tcp => QueueCap::Delay(set.unwrap_or(DOOR_QUEUE_BUDGET)),
-        TransportCarrier::Udp => QueueCap::Rate(set.unwrap_or(UDP_QUEUE_BUDGET)),
+    Some(match transport {
+        TransportKind::Tcp => QueueCap::Delay(set.unwrap_or(TCP_LISTENER_QUEUE_BUDGET)),
+        TransportKind::Udp => QueueCap::Rate(set.unwrap_or(UDP_QUEUE_BUDGET)),
     })
 }
 
 pub fn omni_transport_config() -> TransportConfig {
-    omni_transport_config_for(TransportCarrier::Udp)
+    omni_transport_config_for(TransportKind::Udp)
 }
 
-pub fn omni_transport_config_for(carrier: TransportCarrier) -> TransportConfig {
+pub fn omni_transport_config_for(kind: TransportKind) -> TransportConfig {
     let mut transport = TransportConfig::default();
     transport.max_concurrent_bidi_streams(QUIC_MAX_BIDI_STREAMS.into());
     transport.max_concurrent_uni_streams(QUIC_MAX_UNI_STREAMS.into());
@@ -485,7 +522,7 @@ pub fn omni_transport_config_for(carrier: TransportCarrier) -> TransportConfig {
     // Bytes allowed in flight, connection-wide. The default here is deliberately huge because on a
     // fast path it must never be the limit -- but on a POLICED MOBILE UPLINK it is the reason a
     // transfer makes the rest of the phone unusable. Measured on the live stand: sending a file
-    // takes the path RTT from 44 ms idle to 400-1284 ms under load, i.e. we fill the carrier's queue
+    // takes the path RTT from 44 ms idle to 400-1284 ms under load, i.e. we fill the transport's queue
     // to the brim and everything else on that radio -- maps, chat, a call -- queues behind our
     // bytes. Throughput is NOT the problem there (we are at the uplink's ceiling either way); the
     // latency we inflict on the user's other traffic is.
@@ -504,6 +541,10 @@ pub fn omni_transport_config_for(carrier: TransportCarrier) -> TransportConfig {
     mtu_discovery.upper_bound(QUIC_MAX_UDP_PAYLOAD_BYTES);
     transport.mtu_discovery_config(Some(mtu_discovery));
     transport.keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL));
+    if matches!(kind, TransportKind::Udp) {
+        // The driver sends a probe after 10 seconds of ACK silence, at least one PTO before expiry.
+        transport.ack_liveness_timeout(Some(UDP_ACK_LIVENESS_TIMEOUT));
+    }
     transport.max_idle_timeout(Some(
         QUIC_MAX_IDLE_TIMEOUT
             .try_into()
@@ -516,10 +557,10 @@ pub fn omni_transport_config_for(carrier: TransportCarrier) -> TransportConfig {
         link_cost(),
         std::env::var("OMNI_QUIC_QUEUE_BUDGET_MS").ok().as_deref(),
     );
-    let cap = queue_cap_for(carrier, budget);
+    let cap = queue_cap_for(kind, budget);
     let mut controller = controller_factory_for(choice);
     // In-flight cap on top of whichever controller was chosen -- see `UDP_QUEUE_BUDGET` /
-    // `DOOR_QUEUE_BUDGET` for the measurements behind the defaults, `queue_budget_from_env` for the
+    // `TCP_LISTENER_QUEUE_BUDGET` for the measurements behind the defaults, `queue_budget_from_env` for the
     // history, and bdp_cap for the earlier multiplier rule this replaced (unsound, not merely
     // mis-tuned).
     //
@@ -576,6 +617,14 @@ pub fn omni_transport_config_for(carrier: TransportCarrier) -> TransportConfig {
             }
         }
     }
+    // Datagrams outside QUIC's congestion control: they carry call media, whose rate GoogCC owns,
+    // and remote input. Two controllers on one path each read the other's queueing and drops as
+    // the network's — quinn's window and pacer held the media back and GoogCC answered with a lower
+    // estimate. Morning stand runs 2026-12-10 (two each, live mobile path): screen-share target p50
+    // 3.5-6.8 Mbit/s with the exemption against 2.2-2.7 without; the owner took it as the product
+    // path the same day. Stream data (files, chat) stays congestion-controlled. See the vendored
+    // quinn's `datagram_congestion_exempt`.
+    transport.datagram_congestion_exempt(true);
     if let Ok(raw) = std::env::var("OMNI_QUIC_LOSS_TIME_THRESHOLD") {
         if let Ok(threshold) = raw.trim().parse::<f32>() {
             if threshold.is_finite() && threshold >= 1.0 {
@@ -594,15 +643,15 @@ pub fn omni_server_config(
     key: PrivateKeyDer<'static>,
     alpn: &[u8],
 ) -> Result<ServerConfig, QuicPrimitiveError> {
-    omni_server_config_for(cert, key, alpn, TransportCarrier::Udp)
+    omni_server_config_for(cert, key, alpn, TransportKind::Udp)
 }
 
-/// [`omni_server_config`] for connections riding `carrier`.
+/// [`omni_server_config`] for connections riding `transport`.
 pub fn omni_server_config_for(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
     alpn: &[u8],
-    carrier: TransportCarrier,
+    transport: TransportKind,
 ) -> Result<ServerConfig, QuicPrimitiveError> {
     let mut server_crypto = quinn::rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -613,17 +662,17 @@ pub fn omni_server_config_for(
         QuicServerConfig::try_from(server_crypto)
             .map_err(|e| QuicPrimitiveError::Config(format!("server quic: {e}")))?,
     ));
-    server_config.transport_config(Arc::new(omni_transport_config_for(carrier)));
+    server_config.transport_config(Arc::new(omni_transport_config_for(transport)));
     Ok(server_config)
 }
 
 /// Build a QUIC client config с OmniServerCertVerifier + given ALPN.
 pub fn omni_client_config(alpn: &[u8]) -> Result<ClientConfig, QuicPrimitiveError> {
-    omni_client_config_for(alpn, TransportCarrier::Udp)
+    omni_client_config_for(alpn, TransportKind::Udp)
 }
 
-/// [`omni_client_config`] for connections riding `carrier`.
-pub fn omni_client_config_for(alpn: &[u8], carrier: TransportCarrier) -> Result<ClientConfig, QuicPrimitiveError> {
+/// [`omni_client_config`] for connections riding `transport`.
+pub fn omni_client_config_for(alpn: &[u8], transport: TransportKind) -> Result<ClientConfig, QuicPrimitiveError> {
     let mut crypto = RustlsClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(OmniServerCertVerifier::new())
@@ -633,7 +682,7 @@ pub fn omni_client_config_for(alpn: &[u8], carrier: TransportCarrier) -> Result<
         QuicClientConfig::try_from(crypto)
             .map_err(|e| QuicPrimitiveError::Config(format!("client quic: {e}")))?,
     ));
-    client_config.transport_config(Arc::new(omni_transport_config_for(carrier)));
+    client_config.transport_config(Arc::new(omni_transport_config_for(transport)));
     Ok(client_config)
 }
 
@@ -723,9 +772,9 @@ mod tests {
         );
         assert_eq!(queue_budget_from_env(Some("off")), QueueBudget::Off);
         assert_eq!(queue_budget_from_env(Some("0")), QueueBudget::Off);
-        assert_eq!(queue_cap_for(TransportCarrier::Udp, QueueBudget::Default), Some(QueueCap::Rate(UDP_QUEUE_BUDGET)));
-        assert_eq!(queue_cap_for(TransportCarrier::Udp, QueueBudget::Off), None);
-        assert_eq!(queue_cap_for(TransportCarrier::Tcp, QueueBudget::Off), None);
+        assert_eq!(queue_cap_for(TransportKind::Udp, QueueBudget::Default), Some(QueueCap::Rate(UDP_QUEUE_BUDGET)));
+        assert_eq!(queue_cap_for(TransportKind::Udp, QueueBudget::Off), None);
+        assert_eq!(queue_cap_for(TransportKind::Tcp, QueueBudget::Off), None);
     }
 
     #[test]
@@ -903,6 +952,25 @@ mod tests {
     }
 
     #[test]
+    fn describe_controller_names_the_controller_under_its_wrappers() {
+        use quinn::congestion::ControllerFactory;
+
+        let now = std::time::Instant::now();
+        let bdp = Arc::new(crate::bdp_cap::BdpCappedControllerFactory::new(
+            controller_factory_for(CongestionChoice::Bbr),
+            UDP_QUEUE_BUDGET,
+        ));
+        assert_eq!(describe_controller(bdp.build(now, 1200)), "bbr+bdp_cap");
+        let delay = Arc::new(crate::delay_cap::DelayCappedControllerFactory::new(
+            controller_factory_for(CongestionChoice::Cubic),
+            Duration::from_millis(25),
+        ));
+        assert_eq!(describe_controller(delay.build(now, 1200)), "cubic+delay_cap");
+        assert_eq!(describe_controller(controller_factory_for(CongestionChoice::Cubic).build(now, 1200)), "cubic");
+        assert_eq!(describe_controller(controller_factory_for(CongestionChoice::NewReno).build(now, 1200)), "newreno");
+    }
+
+    #[test]
     fn the_queue_budget_wraps_the_chosen_controller_instead_of_replacing_it() {
         use quinn::congestion::ControllerFactory;
 
@@ -1019,16 +1087,16 @@ mod tests {
         assert_eq!(link_cost(), LinkCost::Unknown);
     }
 
-    /// Over TCP a connection holds its queue to the door's budget; over UDP it runs uncapped; a
+    /// Over TCP a connection holds its queue to the TCP listener's budget; over UDP it runs uncapped; a
     /// budget set by hand wins on both.
     #[test]
-    fn a_connection_over_tcp_runs_with_the_door_queue_budget() {
+    fn a_connection_over_tcp_runs_with_the_tcp_listener_queue_budget() {
         let hand = std::time::Duration::from_millis(10);
         let default = QueueBudget::Default;
-        assert_eq!(queue_cap_for(TransportCarrier::Tcp, default), Some(QueueCap::Delay(DOOR_QUEUE_BUDGET)));
-        assert_eq!(queue_cap_for(TransportCarrier::Udp, default), Some(QueueCap::Rate(UDP_QUEUE_BUDGET)));
-        assert_eq!(queue_cap_for(TransportCarrier::Tcp, QueueBudget::Set(hand)), Some(QueueCap::Delay(hand)));
-        assert_eq!(queue_cap_for(TransportCarrier::Udp, QueueBudget::Set(hand)), Some(QueueCap::Rate(hand)));
+        assert_eq!(queue_cap_for(TransportKind::Tcp, default), Some(QueueCap::Delay(TCP_LISTENER_QUEUE_BUDGET)));
+        assert_eq!(queue_cap_for(TransportKind::Udp, default), Some(QueueCap::Rate(UDP_QUEUE_BUDGET)));
+        assert_eq!(queue_cap_for(TransportKind::Tcp, QueueBudget::Set(hand)), Some(QueueCap::Delay(hand)));
+        assert_eq!(queue_cap_for(TransportKind::Udp, QueueBudget::Set(hand)), Some(QueueCap::Rate(hand)));
     }
 
     #[test]

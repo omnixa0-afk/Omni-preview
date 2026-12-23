@@ -72,7 +72,7 @@ internal sealed class PhotoCropDialog
             Value = 1,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTipService.SetToolTip(zoomSlider, "Масштаб");
+        ToolTipService.SetToolTip(zoomSlider, Loc.T("Масштаб"));
         zoomSlider.ValueChanged += (_, e) =>
         {
             if (!settingSlider)
@@ -93,8 +93,8 @@ internal sealed class PhotoCropDialog
         {
             Title = title,
             Content = crop.Build(),
-            PrimaryButtonText = "Готово",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Готово"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = root,
             RequestedTheme = theme,
@@ -196,8 +196,8 @@ internal sealed class PhotoCropDialog
             Padding = new Thickness(10, 8, 10, 8),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        ToolTipService.SetToolTip(turn, "Повернуть");
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(turn, "Повернуть");
+        ToolTipService.SetToolTip(turn, Loc.T("Повернуть"));
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(turn, Loc.T("Повернуть"));
         turn.Click += (_, _) => Turn();
 
         Grid controls = new() { ColumnSpacing = 10, Width = Frame, HorizontalAlignment = HorizontalAlignment.Center };
@@ -335,12 +335,12 @@ internal sealed class PhotoCropDialog
         }
         catch (Exception)
         {
-            throw new InvalidOperationException("Это не изображение, которое Windows умеет открыть.");
+            throw new InvalidOperationException(Loc.T("Это не изображение, которое Windows умеет открыть."));
         }
 
         if ((long)decoder.PixelWidth * decoder.PixelHeight > MaxSourcePixels)
         {
-            throw new InvalidOperationException("Изображение слишком большое.");
+            throw new InvalidOperationException(Loc.T("Изображение слишком большое."));
         }
 
         double shrink = Math.Min(1.0, (double)WorkingLongSide / Math.Max(decoder.PixelWidth, decoder.PixelHeight));
@@ -359,7 +359,7 @@ internal sealed class PhotoCropDialog
         int height = (int)(swapped ? scaledWidth : scaledHeight);
         if (pixels.Length != width * height * 4)
         {
-            throw new InvalidOperationException("Не удалось прочитать изображение.");
+            throw new InvalidOperationException(Loc.T("Не удалось прочитать изображение."));
         }
 
         return (pixels, width, height);

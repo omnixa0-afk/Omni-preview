@@ -19,6 +19,7 @@ impl OmniApp {
     pub fn list_chat_thread_projections(&self) -> OmniResult<Vec<ChatThreadProjection>> {
         let _ = self.ensure_runtime_profile_active("list_chat_thread_projections")?;
         let latest_messages_by_dialog = self.storage.list_latest_messages_by_dialog()?;
+        let muted = self.storage.muted_dialogs(crate::current_unix_ms())?;
         let mut items = Vec::new();
 
         for contact in self.storage.list_contacts()? {
@@ -49,6 +50,7 @@ impl OmniApp {
                 None => 0,
             };
             items.push(ChatThreadProjection {
+                muted: muted.contains(&dialog_key),
                 contact,
                 last_message,
                 unread_count,
@@ -87,6 +89,7 @@ impl OmniApp {
         let dialog_key = resolve_canonical_dialog_key_for_selector(&self.storage, selector.trim())?;
         let contact_card = self.storage.resolve_contact_card_for_dialog(&dialog_key)?;
         let (title, subtitle) = if let Some(card) = &contact_card {
+            let title = card.contact.shown_name().unwrap_or(&card.contact.petname).to_string();
             let base_label = card
                 .contact
                 .public_display_name
@@ -98,21 +101,22 @@ impl OmniApp {
                         .map(|value| value.0.clone())
                 })
                 .unwrap_or_else(|| dialog_key.clone());
-            // The header title is the petname; when the public display name equals it, prefixing
+            // When the public display name is the header's title already, prefixing
             // the subtitle with the same name just repeats the title (the name would show twice).
             // Keep only the status part in that case.
-            let name_prefix = if base_label == card.contact.petname {
-                String::new()
-            } else {
-                format!("{base_label} • ")
-            };
+            let named = base_label != title;
             let subtitle = if matches!(
                 card.contact.relationship_state,
                 omni_identity::ContactRelationshipState::Approved
             ) && omni_types::account_id_from_dialog_key(&dialog_key).is_some()
                 && card.contact.remote_instance_id.is_none()
             {
-                format!("{name_prefix}Контакт сохранён, ждём первое подключение")
+                let saved = omni_types::ui_text("Контакт сохранён, ждём первое подключение", &[]);
+                if named {
+                    omni_types::ui_text("{0} • {1}", &[&base_label, &saved])
+                } else {
+                    saved
+                }
             } else if matches!(
                 card.contact.relationship_state,
                 omni_identity::ContactRelationshipState::Approved
@@ -126,7 +130,7 @@ impl OmniApp {
                 // (docs/decisions/reachability-belongs-to-the-session.md). Слово и цвет теперь
                 // обе рисует оболочка из ОДНОГО решения (`ContactPresenceDotKind`), посчитанного
                 // раз за отрисовку, — разойтись им нечем.
-                let base = name_prefix.trim_end_matches(" • ").to_string();
+                let base = if named { base_label.clone() } else { String::new() };
                 // A chat that came back from the contact's copy after a restore and did not match
                 // what the passport counted says so — softly, in the header, never in the way.
                 let note = card
@@ -136,8 +140,8 @@ impl OmniApp {
                     .and_then(|account| self.storage.get_chat_history_check(account).ok().flatten())
                     .and_then(|check| match check {
                         omni_storage::ChatHistoryCheck::Verified => None,
-                        omni_storage::ChatHistoryCheck::Incomplete => Some("история восстановлена не полностью"),
-                        omni_storage::ChatHistoryCheck::Mismatch => Some("история не сходится с сохранённой"),
+                        omni_storage::ChatHistoryCheck::Incomplete => Some(omni_types::ui_text("история восстановлена не полностью", &[])),
+                        omni_storage::ChatHistoryCheck::Mismatch => Some(omni_types::ui_text("история не сходится с сохранённой", &[])),
                     });
                 // A message held until the contact's revocations are read (up to 15 s after a start,
                 // longer with no courier answering) says so, rather than looking stuck (owner's
@@ -149,27 +153,27 @@ impl OmniApp {
                             && item.last_failure_message.as_deref() == Some(crate::WAITING_FOR_REVOCATIONS)
                     })
                 });
-                let note = if waiting { Some("проверяем устройства собеседника…") } else { note };
+                let note = if waiting { Some(omni_types::ui_text("проверяем устройства собеседника…", &[])) } else { note };
                 match note {
-                    Some(note) if base.is_empty() => note.to_string(),
-                    Some(note) => format!("{base} • {note}"),
+                    Some(note) if base.is_empty() => note,
+                    Some(note) => omni_types::ui_text("{0} • {1}", &[&base, &note]),
                     None => base,
                 }
-            } else if base_label == card.contact.petname {
+            } else if base_label == title {
                 String::new()
             } else {
                 base_label
             };
-            (card.contact.petname.clone(), subtitle)
+            (title, subtitle)
         } else if let Some(instance_id) = instance_id_from_dialog_key(&dialog_key) {
-            ("Новый диалог".to_string(), format!("Диалог с узлом {instance_id}"))
+            (omni_types::ui_text("Новый диалог", &[]), omni_types::ui_text("Диалог с узлом {0}", &[&instance_id]))
         } else if let Some(account_id) = omni_types::account_id_from_dialog_key(&dialog_key) {
             (
-                "Новый диалог".to_string(),
-                format!("Контакт по account id {account_id}"),
+                omni_types::ui_text("Новый диалог", &[]),
+                omni_types::ui_text("Контакт по account id {0}", &[&account_id]),
             )
         } else {
-            ("Новый диалог".to_string(), dialog_key.clone())
+            (omni_types::ui_text("Новый диалог", &[]), dialog_key.clone())
         };
 
         Ok(ChatHeaderContactSummary {
@@ -348,10 +352,11 @@ impl OmniApp {
             ));
         };
 
+        let title = contact.shown_name().unwrap_or(&contact.petname).to_string();
         Ok(ContactChatTarget {
             contact_id: contact.contact_id,
             dialog_key,
-            title: contact.petname,
+            title,
         })
     }
 

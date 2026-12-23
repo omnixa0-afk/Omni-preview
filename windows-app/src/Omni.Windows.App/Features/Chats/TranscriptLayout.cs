@@ -1,3 +1,4 @@
+using Omni.Windows.App.Features.Shared;
 using Omni.Windows.App.Presentation;
 
 namespace Omni.Windows.App.Features.Chats;
@@ -27,6 +28,9 @@ internal static class TranscriptLayout
             bool runTail = next is null || next.IsOutgoing != item.IsOutgoing || DayOf(next) != day;
             item.SetLayout(runTail, peer);
         }
+
+        // An album's files are one message: the first draws them all (docs/decisions/multi-file-messages.md).
+        MessageRow.ComposeAlbums(items);
     }
 
     private static DateTime? DayOf(ChatMessageListItem item)

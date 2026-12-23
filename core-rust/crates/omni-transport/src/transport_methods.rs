@@ -128,16 +128,6 @@ impl TransportManager {
             .unwrap_or(false)
     }
 
-    /// Drop the mesh Link to the peer of `dialog_key` — the phantom-link escalation (see
-    /// `PeerCarrier::drop_phantom_link`). Forces a fresh re-dial so a durable-backstopped message
-    /// can reconcile over a working path instead of a dead-but-registered one. Returns `true` if a
-    /// link was dropped. No-op (false) when there is no mesh carrier or route.
-    pub fn drop_phantom_mesh_link_for_dialog_key(&self, dialog_key: &str) -> bool {
-        self.peer_carrier_snapshot()
-            .map(|carrier| carrier.drop_phantom_link(dialog_key))
-            .unwrap_or(false)
-    }
-
     pub fn send_wire_envelope_for_dialog_key(
         &self,
         dialog_key: &str,
@@ -240,17 +230,17 @@ impl TransportManager {
             .and_then(|connection| connection.remote_prekey_bundle.clone())
     }
 
-    /// Peer ids of every live link, in no particular order. One lock, no per-dialog scan: for a
+    /// The number of every live link, in no particular order. One lock, no per-dialog scan: for a
     /// caller that only needs to notice that the set of links changed.
-    pub fn live_peer_ids(&self) -> Vec<String> {
+    pub fn live_links(&self) -> Vec<u64> {
         let state = lock_shared_state(&self.shared);
-        let mut ids: Vec<String> = state.verified_connections.keys().cloned().collect();
+        let mut links: Vec<u64> = state.verified_connections.values().map(|connection| connection.link).collect();
         if let Some(connection) = state.connection.as_ref() {
             if !state.verified_connections.contains_key(&connection.peer_id) {
-                ids.push(connection.peer_id.clone());
+                links.push(connection.link);
             }
         }
-        ids
+        links
     }
 
     pub fn active_dialog_key(&self) -> Option<String> {

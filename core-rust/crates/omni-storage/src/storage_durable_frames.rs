@@ -36,6 +36,34 @@ impl Storage {
         })
     }
 
+    /// Replace the remembered handled frames that are no longer held, `(feed_id, seq, expires_at)`
+    /// (`Network::export_durable_done`).
+    pub fn replace_durable_done(&self, rows: &[(Vec<u8>, i64, i64)]) -> OmniResult<()> {
+        self.with_immediate_transaction("replace_durable_done", |storage| {
+            storage.connection.execute("DELETE FROM durable_done", []).map_err(map_sqlite_error)?;
+            let mut insert = storage
+                .connection
+                .prepare("INSERT INTO durable_done (feed_id, seq, expires_at_unix_secs) VALUES (?1, ?2, ?3)")
+                .map_err(map_sqlite_error)?;
+            for (feed_id, seq, expires_at) in rows {
+                insert.execute(params![feed_id, seq, expires_at]).map_err(map_sqlite_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What [`Self::replace_durable_done`] kept.
+    pub fn load_durable_done(&self) -> OmniResult<Vec<(Vec<u8>, i64, i64)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT feed_id, seq, expires_at_unix_secs FROM durable_done")
+            .map_err(map_sqlite_error)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(map_sqlite_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
+    }
+
     /// Atomically increment and return the next durable feed sequence for `peer`
     /// (per-recipient monotone). Persisted on EVERY call so it survives restart —
     /// a reused seq would let the recipient false-dedup a post-restart message

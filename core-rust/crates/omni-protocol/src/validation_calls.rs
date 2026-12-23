@@ -106,6 +106,52 @@ pub fn validate_call_screen_control_v1(control: &CallScreenControlV1) -> OmniRes
     Ok(())
 }
 
+/// A cursor shape: a bounded PNG, before anything decodes it.
+pub fn validate_call_cursor_shape_v1(shape: &omni_types::CallCursorShapeV1) -> OmniResult<()> {
+    validate_non_empty_field("call cursor shape call_id", &shape.call_id)?;
+    validate_positive_i64("call cursor shape sent_at_unix_ms", shape.sent_at_unix_ms)?;
+    if shape.shape_id == 0 {
+        return Err(OmniError::InvalidInput("call cursor shape_id must be positive".into()));
+    }
+    // Base64 is 4/3 of the bytes.
+    if shape.png.is_empty() || shape.png.len() > omni_types::CALL_CURSOR_PNG_MAX_BYTES.div_ceil(3) * 4 {
+        return Err(OmniError::InvalidInput("call cursor shape png is empty or too large".into()));
+    }
+    Ok(())
+}
+
+/// A clipboard change, offer or receipt: bounded before anything is kept.
+pub fn validate_call_clipboard_v1(clipboard: &omni_types::CallClipboardV1) -> OmniResult<()> {
+    validate_non_empty_field("call clipboard call_id", &clipboard.call_id)?;
+    validate_positive_i64("call clipboard sent_at_unix_ms", clipboard.sent_at_unix_ms)?;
+    if clipboard.seq == 0 {
+        return Err(OmniError::InvalidInput("call clipboard seq must be positive".into()));
+    }
+    match &clipboard.body {
+        omni_types::CallClipboardBodyV1::Text { text } if text.len() > omni_types::CALL_CLIPBOARD_INLINE_TEXT_MAX_BYTES => Err(
+            OmniError::InvalidInput("call clipboard text is longer than an event carries; it is offered instead".into()),
+        ),
+        omni_types::CallClipboardBodyV1::Offer { offer_id, content, size, entries, .. } => {
+            if offer_id.len() != 32 || !offer_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(OmniError::InvalidInput("call clipboard offer_id must be 32 hex digits".into()));
+            }
+            let fits = match content {
+                omni_types::CallClipboardContentKind::Text => *size <= omni_types::CALL_CLIPBOARD_TEXT_MAX_BYTES as u64 && *entries == 1,
+                omni_types::CallClipboardContentKind::Png => *size <= omni_types::CALL_CLIPBOARD_PNG_MAX_BYTES as u64 && *entries == 1,
+                omni_types::CallClipboardContentKind::Files => {
+                    *entries >= 1 && *entries as usize <= omni_types::CALL_CLIPBOARD_FILES_MAX_ENTRIES
+                }
+            };
+            if fits {
+                Ok(())
+            } else {
+                Err(OmniError::InvalidInput("call clipboard offer is out of bounds".into()))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn validate_call_timeout_v1(timeout: &CallTimeoutV1) -> OmniResult<()> {
     validate_non_empty_field("call timeout call_id", &timeout.call_id)?;
     validate_positive_i64(

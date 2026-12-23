@@ -12,91 +12,6 @@ namespace Omni.Windows.App.Features.Calls;
 /// </summary>
 internal static class CallVideoFrameScaler
 {
-    internal static bool TrySelectScaledSize(
-        int sourceWidth,
-        int sourceHeight,
-        int targetWidth,
-        int targetHeight,
-        out int scaledWidth,
-        out int scaledHeight)
-    {
-        scaledWidth = 0;
-        scaledHeight = 0;
-        if (sourceWidth <= 0 ||
-            sourceHeight <= 0 ||
-            targetWidth <= 0 ||
-            targetHeight <= 0)
-        {
-            return false;
-        }
-
-        int boundedTargetWidth = MakeEven(Math.Min(targetWidth, sourceWidth));
-        int boundedTargetHeight = MakeEven(Math.Min(targetHeight, sourceHeight));
-        if (boundedTargetWidth < 2 ||
-            boundedTargetHeight < 2 ||
-            (boundedTargetWidth >= sourceWidth && boundedTargetHeight >= sourceHeight))
-        {
-            return false;
-        }
-
-        double sourceAspect = sourceWidth / (double)sourceHeight;
-        double targetAspect = boundedTargetWidth / (double)boundedTargetHeight;
-        if (Math.Abs(sourceAspect - targetAspect) / sourceAspect <= 0.02)
-        {
-            scaledWidth = boundedTargetWidth;
-            scaledHeight = boundedTargetHeight;
-            return true;
-        }
-
-        double scale = Math.Min(
-            boundedTargetWidth / (double)sourceWidth,
-            boundedTargetHeight / (double)sourceHeight);
-        if (scale >= 1.0)
-        {
-            return false;
-        }
-
-        scaledWidth = MakeEven((int)Math.Round(sourceWidth * scale));
-        scaledHeight = MakeEven((int)Math.Round(sourceHeight * scale));
-        return scaledWidth >= 2 && scaledHeight >= 2;
-    }
-
-    internal static BgraBuffer ScaleBgra(
-        byte[] source,
-        int sourceLength,
-        int sourceWidth,
-        int sourceHeight,
-        int targetWidth,
-        int targetHeight)
-    {
-        int requiredSourceLength = checked(sourceWidth * sourceHeight * 4);
-        if (sourceLength < requiredSourceLength ||
-            source.Length < requiredSourceLength)
-        {
-            throw new InvalidOperationException("BGRA frame is shorter than expected.");
-        }
-
-        int destinationLength = checked(targetWidth * targetHeight * 4);
-        byte[] destination = ArrayPool<byte>.Shared.Rent(destinationLength);
-        try
-        {
-            NativeWebRtcMediaEngine.ScaleBgra(
-                source.AsSpan(0, requiredSourceLength),
-                sourceWidth,
-                sourceHeight,
-                destination.AsSpan(0, destinationLength),
-                targetWidth,
-                targetHeight);
-        }
-        catch
-        {
-            ArrayPool<byte>.Shared.Return(destination);
-            throw;
-        }
-
-        return new BgraBuffer(targetWidth, targetHeight, destination, destinationLength);
-    }
-
     internal static BgraBuffer ConvertNv12ToBgra(
         byte[] nv12,
         int nv12Length,
@@ -170,9 +85,6 @@ internal static class CallVideoFrameScaler
 
         return new Nv12Buffer(targetWidth, targetHeight, scaled, targetLength);
     }
-
-    private static int MakeEven(int value)
-        => value % 2 == 0 ? value : value - 1;
 
     internal sealed class BgraBuffer : IDisposable
     {

@@ -121,6 +121,14 @@ pub(crate) struct UnlockCurrentProfileWithPasswordRequest {
     pub(crate) password: String,
 }
 
+/// The phrase in place of a lost password; `new_password` none — the profile is left without one.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ResetCurrentProfilePasswordWithPhraseRequest {
+    pub(crate) mnemonic: String,
+    #[serde(default)]
+    pub(crate) new_password: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RevealCurrentProfileRecoveryPhraseWithPasswordRequest {
     pub(crate) password: String,

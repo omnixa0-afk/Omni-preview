@@ -1,19 +1,18 @@
 # Developing Omni
 
-How to build, run, test and debug Omni from source. Project rules and the code map are in
-[CONTRIBUTING.md](CONTRIBUTING.md); architecture is in [ARCHITECTURE.md](ARCHITECTURE.md).
-All commands run from the repository root in PowerShell.
+How to build, run, test and debug Omni from source. All commands run from the repository root in PowerShell.
 
-## What the project is made of
+## Components
 
 | Part | Language | Where | Built by |
 |---|---|---|---|
 | Core (protocol, network, crypto, storage, logic) | Rust | `core-rust/` | Cargo |
 | Shell (windows, controls, screens) | C# / WinUI 3 | `windows-app/` | dotnet / MSBuild |
 | Media engine (capture, codecs) — optional | C++ | `native/` | CMake |
+| Android shell | Kotlin / Compose | `android-app/` | Gradle, see [its README](android-app/README.md) |
 
-Rust is the source of truth; C# only renders state and sends commands over a thin C ABI. A feature's
-logic goes into Rust, the shell only displays it.
+Application logic and state live in the Rust core. The shells display that state and send commands over a
+C ABI.
 
 You do not build Rust separately: `dotnet build` (and F5 in an IDE) runs `cargo build` itself and
 places `omni_ffi.dll` next to the app. Without the C++ media DLL the app builds and runs, but native call audio and video are unavailable.
@@ -32,7 +31,7 @@ places `omni_ffi.dll` next to the app. Without the C++ media DLL the app builds 
 rustc --version; dotnet --list-sdks; cmake --version
 ```
 
-## What to open
+## Opening the project
 
 - **Visual Studio:** open `windows-app\Omni.Windows.sln` (not the repository root), choose **Debug**
   and **x64** (not Any CPU), press F5.
@@ -57,10 +56,7 @@ cargo build --manifest-path core-rust\Cargo.toml -p omni-ffi --target x86_64-pc-
 
 # Format / lint
 cargo fmt --manifest-path core-rust\Cargo.toml
-cargo clippy --manifest-path core-rust\Cargo.toml --workspace
-
-# Regenerate the code map, storage schema and FFI surface docs
-powershell -ExecutionPolicy Bypass -File .\scripts\regen-docs.ps1
+cargo clippy --manifest-path core-rust\Cargo.toml --workspace --all-targets -- -D warnings
 ```
 
 ## Two instances on one machine
@@ -90,7 +86,7 @@ they were built.
 ### Native media module (video codecs)
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-libwebrtc.ps1 -Sync   # depot_tools + libwebrtc checkout (large)
+powershell -ExecutionPolicy Bypass -File .\scripts\bootstrap-libwebrtc.ps1 -Sync -RunHooks   # depot_tools + libwebrtc checkout (large)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-libwebrtc.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\build-omni-webrtc-media.ps1 -Configuration Release -UseLibWebRtc
 ```
@@ -105,13 +101,13 @@ the default is `D:\OmniDeps`. The app build picks the DLL up automatically once 
 powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1
 ```
 
-Builds the portable exe, names it `Omni.exe` and writes `SHA256SUMS.txt`. Output goes to `dist\`.
+Checks the dependencies, builds the portable exe, names it `Omni.exe` and writes the third-party notices and
+`SHA256SUMS.txt`. Output goes to `dist\`.
 
-Published releases are not built on a developer machine: `.github/workflows/release.yml` builds
-everything from source on a GitHub-hosted runner when a `v*` tag is pushed — an attested libwebrtc kit when available, otherwise libwebrtc at the revision
-pinned in `scripts/bootstrap-libwebrtc.ps1`, the native media module, the core and the shell — and
-attaches a build provenance attestation. To check that a downloaded `Omni.exe` came from that workflow
-and from which commit:
+Published releases are not built on a developer machine: `.github/workflows/release.yml` builds `Omni.exe` and the
+Android package from source on GitHub-hosted runners when a `v*` tag is pushed, with attested libwebrtc kits from
+`libwebrtc.yml` and `libwebrtc-android.yml`, and attaches a build provenance attestation. The Android package is
+then signed by the maintainer. To check that a downloaded `Omni.exe` came from that workflow and from which commit:
 
 ```powershell
 gh attestation verify Omni.exe -R <owner>/<repo>
@@ -127,11 +123,14 @@ gh attestation verify Omni.exe -R <owner>/<repo>
 | `omni_ffi.dll` is locked | The app is still running; close every `Omni.exe` |
 | Platform errors | Build **x64** only, not Any CPU or x86 |
 | `net10.0` is not recognised | Install the .NET 10 SDK and a current Visual Studio |
-| Want a clean rebuild | Delete `core-rust\target` and `windows-app\src\Omni.Windows.App\bin` + `obj` |
+| A clean rebuild is needed | Delete `core-rust\target` and `windows-app\src\Omni.Windows.App\bin` + `obj` |
 
 ## Before opening a PR
 
 - Run the core tests and build the app.
-- A core/FFI change reaches the C# shell in the same change ("UI in step with the core",
-  [CONTRIBUTING.md](CONTRIBUTING.md)); regenerate the docs maps if exports or migrations changed.
+- The clippy command above passes.
+- A change to the core or its C ABI reaches the shells in the same change.
 - Do not commit build output, local databases, logs or screenshots — they are in `.gitignore`.
+
+Comments in the code refer to `docs/`, `ARCHITECTURE.md` and `CONTRIBUTING.md`: internal notes that are not
+published.

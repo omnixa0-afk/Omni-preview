@@ -24,7 +24,8 @@ public sealed class EmojiRow(string[] cells)
 public sealed class EmojiGroup(string title, string emoji) : List<EmojiRow>(
     emoji.Split(' ', StringSplitOptions.RemoveEmptyEntries).Chunk(EmojiPanel.CellsInRow).Select(cells => new EmojiRow(cells)))
 {
-    public string Title { get; } = title;
+    /// The group's name in the language shown; the Russian name is the key (Loc.N).
+    public string Title => Loc.T(title);
 }
 
 /// See EmojiPanel.xaml. Built when first opened: most conversations never open it.
@@ -35,18 +36,19 @@ public sealed partial class EmojiPanel : UserControl
 
     private static readonly EmojiGroup[] Groups =
     [
-        new("Смайлы", "😀 😃 😄 😁 😆 😅 😂 🤣 🥲 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😮‍💨 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👻 👽 🤖"),
-        new("Жесты и люди", "👋 🤚 🖐️ ✋ 🖖 👌 🤌 🤏 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🧠 👀 👁️ 👅 👄 🙋 🙅 🙆 🤷 🤦 🧑‍💻 🧑‍🔧 🧑‍🚀 🚶 🏃 💃 🕺"),
-        new("Сердца и знаки", "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❤️‍🔥 💕 💞 💓 💗 💖 💘 💝 💯 💢 💥 💫 💦 💨 🔥 ✨ ⭐ 🌟 ⚡ ✅ ❌ ❓ ❗ ⚠️ 🚫 ♻️ 🔔 🔕 💤 💬 👁️‍🗨️ 🎉 🎊 🎈 🎁 🏆 🥇 🥈 🥉"),
-        new("Животные и природа", "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🦆 🦅 🦉 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🕷️ 🐢 🐍 🦎 🐙 🐬 🐳 🦈 🌵 🌲 🌳 🌴 🌱 🍀 🍁 🌸 🌹 🌻 🌞 🌙 ☀️ ⛅ 🌧️ ❄️ ☃️ 🌈 🌊"),
-        new("Еда", "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🥦 🥒 🌶️ 🌽 🥕 🥔 🥐 🍞 🧀 🥚 🍳 🥓 🥩 🍗 🍔 🍟 🍕 🌭 🥪 🌮 🍝 🍜 🍣 🍰 🎂 🍩 🍪 🍫 🍬 🍯 ☕ 🍵 🍺 🍻 🥂 🍷 🥃 🍾"),
-        new("Дела и вещи", "⚽ 🏀 🏐 🎾 🏓 🥊 🎯 🎮 🎲 🧩 🎵 🎶 🎧 🎤 🎬 📷 📹 📱 💻 🖥️ ⌨️ 🖱️ 💾 📁 📄 📊 📈 📉 📌 📎 ✂️ 🔒 🔓 🔑 🔧 🔨 ⚙️ 🧰 🧲 💡 🔋 🔌 💰 💳 📦 ✉️ 📅 ⏰ ⌛ 🚀 ✈️ 🚗 🚲 🏠 🏢 🗺️ 🐛"),
+        new(Loc.N("Смайлы"), "😀 😃 😄 😁 😆 😅 😂 🤣 🥲 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 😚 😙 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 😏 😒 🙄 😬 😮‍💨 🤥 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 😟 🙁 😮 😯 😲 😳 🥺 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👻 👽 🤖"),
+        new(Loc.N("Жесты и люди"), "👋 🤚 🖐️ ✋ 🖖 👌 🤌 🤏 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ 👍 👎 ✊ 👊 🤛 🤜 👏 🙌 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🧠 👀 👁️ 👅 👄 🙋 🙅 🙆 🤷 🤦 🧑‍💻 🧑‍🔧 🧑‍🚀 🚶 🏃 💃 🕺"),
+        new(Loc.N("Сердца и знаки"), "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❤️‍🔥 💕 💞 💓 💗 💖 💘 💝 💯 💢 💥 💫 💦 💨 🔥 ✨ ⭐ 🌟 ⚡ ✅ ❌ ❓ ❗ ⚠️ 🚫 ♻️ 🔔 🔕 💤 💬 👁️‍🗨️ 🎉 🎊 🎈 🎁 🏆 🥇 🥈 🥉"),
+        new(Loc.N("Животные и природа"), "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐨 🐯 🦁 🐮 🐷 🐸 🐵 🙈 🙉 🙊 🐔 🐧 🐦 🦆 🦅 🦉 🐺 🐗 🐴 🦄 🐝 🐛 🦋 🐌 🐞 🐜 🕷️ 🐢 🐍 🦎 🐙 🐬 🐳 🦈 🌵 🌲 🌳 🌴 🌱 🍀 🍁 🌸 🌹 🌻 🌞 🌙 ☀️ ⛅ 🌧️ ❄️ ☃️ 🌈 🌊"),
+        new(Loc.N("Еда"), "🍏 🍎 🍐 🍊 🍋 🍌 🍉 🍇 🍓 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🥑 🥦 🥒 🌶️ 🌽 🥕 🥔 🥐 🍞 🧀 🥚 🍳 🥓 🥩 🍗 🍔 🍟 🍕 🌭 🥪 🌮 🍝 🍜 🍣 🍰 🎂 🍩 🍪 🍫 🍬 🍯 ☕ 🍵 🍺 🍻 🥂 🍷 🥃 🍾"),
+        new(Loc.N("Дела и вещи"), "⚽ 🏀 🏐 🎾 🏓 🥊 🎯 🎮 🎲 🧩 🎵 🎶 🎧 🎤 🎬 📷 📹 📱 💻 🖥️ ⌨️ 🖱️ 💾 📁 📄 📊 📈 📉 📌 📎 ✂️ 🔒 🔓 🔑 🔧 🔨 ⚙️ 🧰 🧲 💡 🔋 🔌 💰 💳 📦 ✉️ 📅 ⏰ ⌛ 🚀 ✈️ 🚗 🚲 🏠 🏢 🗺️ 🐛"),
     ];
 
     public EmojiPanel()
     {
         InitializeComponent();
-        ListPart.ItemsSource = new CollectionViewSource { IsSourceGrouped = true, Source = Groups }.View;
+        // Built again on a language switch: the group headers read their titles when made.
+        Loc.Bind(this, () => ListPart.ItemsSource = new CollectionViewSource { IsSourceGrouped = true, Source = Groups }.View);
     }
 
     /// An emoji pressed.

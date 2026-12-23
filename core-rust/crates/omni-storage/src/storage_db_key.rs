@@ -75,6 +75,7 @@ fn database_key_id(path: &Path) -> OmniResult<String> {
     let absolute = std::path::absolute(path).map_err(|error| {
         OmniError::Storage(format!("failed to resolve database path '{}': {error}", path.display()))
     })?;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut id = absolute.to_string_lossy().to_string();
     #[cfg(windows)]
     id.make_ascii_lowercase();

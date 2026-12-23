@@ -137,9 +137,7 @@ internal sealed record DangerousActionPreview(
     [property: JsonPropertyName("summary")] string Summary,
     [property: JsonPropertyName("consequences")] IReadOnlyList<string> Consequences,
     [property: JsonPropertyName("requires_confirmation")] bool RequiresConfirmation,
-    [property: JsonPropertyName("confirmation_token")] string? ConfirmationToken,
-    [property: JsonPropertyName("supported_now")] bool SupportedNow,
-    [property: JsonPropertyName("unsupported_reason")] string? UnsupportedReason);
+    [property: JsonPropertyName("confirmation_token")] string? ConfirmationToken);
 
 internal sealed record LocalDeviceSnapshot(
     [property: JsonPropertyName("device_id")] string DeviceId,
@@ -151,15 +149,27 @@ internal sealed record LocalDeviceSnapshot(
     [property: JsonPropertyName("updated_at_unix_ms")] long UpdatedAtUnixMs);
 
 /// Remote access with one contact, both directions (remote-access-for-contacts.md). Modes are
-/// "ask" | "unattended" | null. GrantedMode = what WE let them do; ReceivedMode = what they told us
-/// they let us do.
+/// "ask" | "unattended" | null. GrantedMode = what WE let them do on this computer; Received = the
+/// contact's computers that let us control them.
 internal sealed record ContactRemoteAccessRecord(
     [property: JsonPropertyName("contact_id")] string ContactId,
     [property: JsonPropertyName("granted_mode")] string? GrantedMode,
     [property: JsonPropertyName("granted_changed_at_unix_ms")] long? GrantedChangedAtUnixMs,
-    [property: JsonPropertyName("received_mode")] string? ReceivedMode,
-    [property: JsonPropertyName("received_changed_at_unix_ms")] long? ReceivedChangedAtUnixMs,
-    [property: JsonPropertyName("last_session_at_unix_ms")] long? LastSessionAtUnixMs);
+    [property: JsonPropertyName("last_session_at_unix_ms")] long? LastSessionAtUnixMs,
+    // "limited" | "full" (docs/decisions/remote-control-v2.md §1): what the contact may do here.
+    [property: JsonPropertyName("granted_level")] string GrantedLevel = "limited",
+    [property: JsonPropertyName("received")] List<RemoteComputer>? Received = null);
+
+/// A contact's computer that lets us control it. Reachable: a link with this very device stands now.
+internal sealed record RemoteComputer(
+    [property: JsonPropertyName("device_id")] string DeviceId,
+    [property: JsonPropertyName("device_label")] string? DeviceLabel,
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("reachable")] bool Reachable)
+{
+    [JsonIgnore]
+    public string Name => string.IsNullOrWhiteSpace(DeviceLabel) ? Loc.T("Устройство") : DeviceLabel;
+}
 
 /// One device of our own account. Revoked ones stay in the list, marked.
 internal sealed record OwnDeviceView(
@@ -312,6 +322,10 @@ internal sealed partial class RustBridge
         [property: JsonPropertyName("petname")] string Petname);
 
     internal sealed record ContactIdRequest([property: JsonPropertyName("contact_id")] string ContactId);
+
+    internal sealed record RequestRemoteControlRequest(
+        [property: JsonPropertyName("contact_id")] string ContactId,
+        [property: JsonPropertyName("device_id")] string? DeviceId);
     internal sealed record SetContactFriendRelayConsentRequest(
         [property: JsonPropertyName("contact_id")] string ContactId,
         [property: JsonPropertyName("consent")] bool Consent);
@@ -332,6 +346,10 @@ internal sealed partial class RustBridge
     internal sealed record SetContactRemoteAccessGrantedRequest(
         [property: JsonPropertyName("contact_id")] string ContactId,
         [property: JsonPropertyName("mode")] string? Mode);
+
+    internal sealed record SetContactRemoteAccessLevelRequest(
+        [property: JsonPropertyName("contact_id")] string ContactId,
+        [property: JsonPropertyName("level")] string Level);
 
     internal sealed record RenameContactRequest(
         [property: JsonPropertyName("contact_id")] string ContactId,

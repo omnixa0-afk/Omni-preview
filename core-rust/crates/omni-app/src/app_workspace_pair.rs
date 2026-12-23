@@ -235,9 +235,9 @@ fn work_folder(storage: &Storage, group: &GroupRecord) -> OmniResult<std::path::
 }
 
 fn open_session(storage: &Storage, group: &GroupRecord, task: &str, me: &str) -> OmniResult<Session> {
-    let s = latest(&work_folder(storage, group)?, task).ok_or_else(|| OmniError::InvalidInput("у задачи нет проработки — начни её".into()))?;
+    let s = latest(&work_folder(storage, group)?, task).ok_or_else(|| OmniError::InvalidInput(omni_types::ui_text("у задачи нет проработки — начни её", &[])))?;
     if !s.with().iter().any(|w| w == me) {
-        return Err(OmniError::InvalidInput("ты не участник этой проработки".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("ты не участник этой проработки", &[])));
     }
     if s.outcome.is_some() || s.status() != "working" {
         return Err(OmniError::InvalidInput(format!("проработка закончена: {}", s.status())));
@@ -253,11 +253,11 @@ fn path_in(task: &str, s: &Session, kind: &str, me: &str) -> String {
 pub(crate) fn start(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str, with: &str, topic: &str, rounds: Option<u32>) -> OmniResult<String> {
     let (me, _) = author(group, members)?;
     if with == me {
-        return Err(OmniError::InvalidInput("второй участник проработки — другой участник workspace".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("второй участник проработки — другой участник workspace", &[])));
     }
     let claims = crate::app_workspace::agents::claims(storage);
     if claims.contains_key(&me) && claims.contains_key(with) && claims.get(&me) != claims.get(with) {
-        return Err(OmniError::InvalidInput("агенты разных хозяев работают вдвоём только с согласия обоих — пока не сделано".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("агенты разных хозяев работают вдвоём только с согласия обоих — пока не сделано", &[])));
     }
     begin(db_path, storage, group, members, task, [&me, with], topic, rounds)
 }
@@ -268,7 +268,7 @@ pub(crate) fn start_for(db_path: &str, storage: &Storage, group: &GroupRecord, m
     let (me, _) = author(group, members)?;
     let claims = crate::app_workspace::agents::claims(storage);
     if first == second || [first, second].iter().any(|a| claims.get(*a) != Some(&me)) {
-        return Err(OmniError::InvalidInput("проработку начинают двое твоих агентов этого workspace".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("проработку начинают двое твоих агентов этого workspace", &[])));
     }
     // Asked again after the start was made and its line to the group was not said: the same pair,
     // nothing written in it yet — it is that start, not a second one (blind audit 2026-11-11,
@@ -286,10 +286,10 @@ fn begin(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[Group
     let (me, name) = author(group, members)?;
     let found = super::find(storage, group, members, task)?;
     if with.iter().any(|w| !members.iter().any(|m| m.status == "member" && m.account_id == *w)) {
-        return Err(OmniError::InvalidInput("второй участник проработки — другой участник workspace".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("второй участник проработки — другой участник workspace", &[])));
     }
     if latest(&work_folder(storage, group)?, task).is_some_and(|s| s.outcome.is_none() && s.status() == "working") {
-        return Err(OmniError::InvalidInput("у задачи уже идёт проработка".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("у задачи уже идёт проработка", &[])));
     }
     let rounds = rounds.unwrap_or(crate::app_workspace::agents::PAIR_ROUNDS).clamp(1, 10);
     let id = format!("{}-{}", current_unix_ms(), short(&me));
@@ -308,7 +308,7 @@ fn begin(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[Group
 /// Our draft: round 1 independent, then each next round after the other's.
 pub(crate) fn draft(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str, text: &str) -> OmniResult<u32> {
     if text.trim().is_empty() || text.len() > DRAFT_MAX_BYTES {
-        return Err(OmniError::InvalidInput("черновик — текст до 64 КБ".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("черновик — текст до 64 КБ", &[])));
     }
     let (me, name) = author(group, members)?;
     let s = open_session(storage, group, task, &me)?;
@@ -319,7 +319,7 @@ pub(crate) fn draft(db_path: &str, storage: &Storage, group: &GroupRecord, membe
     }
     let other_behind = s.with().iter().filter(|w| **w != me).any(|w| s.draft(w, mine).is_none());
     if round > 1 && other_behind {
-        return Err(OmniError::InvalidInput("второй ещё не дал черновик этого раунда".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("второй ещё не дал черновик этого раунда", &[])));
     }
     let header = vec![("at", current_unix_ms().to_string()), ("author", me.clone()), ("author_name", name), ("round", round.to_string())];
     let found = super::find(storage, group, members, task)?;
@@ -339,13 +339,13 @@ pub(crate) fn draft(db_path: &str, storage: &Storage, group: &GroupRecord, membe
 pub(crate) fn remark(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str, on: &str, what: &str, severity: &str, why: &str) -> OmniResult<()> {
     let (me, name) = author(group, members)?;
     let s = open_session(storage, group, task, &me)?;
-    let (_, target) = s.drafts.iter().find(|(file, _)| file == on).ok_or_else(|| OmniError::InvalidInput("нет такого черновика".into()))?;
+    let (_, target) = s.drafts.iter().find(|(file, _)| file == on).ok_or_else(|| OmniError::InvalidInput(omni_types::ui_text("нет такого черновика", &[])))?;
     if target.get("author") == Some(me.as_str()) {
-        return Err(OmniError::InvalidInput("замечания — к черновику другого".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("замечания — к черновику другого", &[])));
     }
     let what = super::one_line(what);
     if what.is_empty() || what.len() > REMARK_MAX_BYTES || why.len() > REMARK_MAX_BYTES || !SEVERITIES.contains(&severity) {
-        return Err(OmniError::InvalidInput("замечание: что (одной строкой), серьёзность major|minor|nit, обоснование".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("замечание: что (одной строкой), серьёзность major|minor|nit, обоснование", &[])));
     }
     let header = vec![("at", current_unix_ms().to_string()), ("author", me.clone()), ("author_name", name), ("on", on.to_string()), ("severity", severity.to_string()), ("what", what.clone())];
     let found = super::find(storage, group, members, task)?;
@@ -356,17 +356,17 @@ pub(crate) fn remark(db_path: &str, storage: &Storage, group: &GroupRecord, memb
 pub(crate) fn answer(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str, remark: &str, taken: bool, why: &str) -> OmniResult<()> {
     let (me, name) = author(group, members)?;
     let s = open_session(storage, group, task, &me)?;
-    let (_, note) = s.remarks.iter().find(|(id, _)| id == remark).ok_or_else(|| OmniError::InvalidInput("нет такого замечания".into()))?;
+    let (_, note) = s.remarks.iter().find(|(id, _)| id == remark).ok_or_else(|| OmniError::InvalidInput(omni_types::ui_text("нет такого замечания", &[])))?;
     let on = note.get("on").unwrap_or("");
     let draft_author = s.drafts.iter().find(|(file, _)| file == on).and_then(|(_, n)| n.get("author"));
     if draft_author != Some(me.as_str()) {
-        return Err(OmniError::InvalidInput("на замечание отвечает автор черновика".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("на замечание отвечает автор черновика", &[])));
     }
     if s.answer(remark).is_some() {
-        return Err(OmniError::InvalidInput("на это замечание уже ответили".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("на это замечание уже ответили", &[])));
     }
     if !taken && why.trim().is_empty() {
-        return Err(OmniError::InvalidInput("«не согласен» — только с обоснованием".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("«не согласен» — только с обоснованием", &[])));
     }
     let header = vec![("at", current_unix_ms().to_string()), ("author", me.clone()), ("author_name", name), ("remark", remark.to_string()), ("verdict", if taken { "taken" } else { "disagree" }.to_string())];
     let found = super::find(storage, group, members, task)?;
@@ -385,9 +385,9 @@ pub(crate) fn answer(db_path: &str, storage: &Storage, group: &GroupRecord, memb
 pub(crate) fn agree(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str) -> OmniResult<()> {
     let (me, name) = author(group, members)?;
     let s = open_session(storage, group, task, &me)?;
-    let (latest, _) = s.latest_draft().ok_or_else(|| OmniError::InvalidInput("черновиков ещё нет".into()))?;
+    let (latest, _) = s.latest_draft().ok_or_else(|| OmniError::InvalidInput(omni_types::ui_text("черновиков ещё нет", &[])))?;
     if s.open_remarks_on(latest) > 0 {
-        return Err(OmniError::InvalidInput("на последнем черновике есть открытые замечания".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("на последнем черновике есть открытые замечания", &[])));
     }
     let header = vec![("at", current_unix_ms().to_string()), ("author", me.clone()), ("author_name", name), ("draft", latest.clone())];
     let found = super::find(storage, group, members, task)?;
@@ -408,14 +408,14 @@ fn finish_if_over(db_path: &str, storage: &Storage, group: &GroupRecord, members
 /// A person ends a session that goes on: the owner of one of its agents, or an admin.
 pub(crate) fn close(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[GroupMemberRecord], task: &str) -> OmniResult<()> {
     let (me, _) = author(group, members)?;
-    let s = latest(&work_folder(storage, group)?, task).ok_or_else(|| OmniError::InvalidInput("у задачи нет проработки".into()))?;
+    let s = latest(&work_folder(storage, group)?, task).ok_or_else(|| OmniError::InvalidInput(omni_types::ui_text("у задачи нет проработки", &[])))?;
     if s.outcome.is_some() || s.status() != "working" {
-        return Err(OmniError::InvalidInput("проработка уже закончена".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("проработка уже закончена", &[])));
     }
     let claims = crate::app_workspace::agents::claims(storage);
     let owner = s.with().iter().any(|w| claims.get(w) == Some(&me));
     if !owner && !crate::app_workspace::is_admin(members, &group.my_member_pub) {
-        return Err(OmniError::InvalidInput("завершает хозяин одного из агентов или админ".into()));
+        return Err(OmniError::InvalidInput(omni_types::ui_text("завершает хозяин одного из агентов или админ", &[])));
     }
     write_outcome(db_path, storage, group, members, task, &s, "closed")
 }

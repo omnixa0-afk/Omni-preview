@@ -197,6 +197,7 @@ fn persist_contact_presence_ping(
             &omni_types::LogicalEventEnvelopeV1::contact_presence_pong(
                 ping.ping_id.clone(),
                 current_unix_ms(),
+                presence_call_state_for_dialog(&db_path, &receive_context.dialog_key),
             ),
             SecurityPayloadKind::ContactPresencePong,
             current_unix_ms(),
@@ -285,6 +286,11 @@ fn persist_contact_presence_pong(
             "ping_id={} approval={} request={} dialog_key={}",
             pong.ping_id, approval_signal_received, request_signal_received, receive_context.dialog_key
         ),
+    );
+    reconcile_call_with_peer_presence(
+        storage,
+        &receive_context.dialog_key,
+        pong.call_state.as_ref(),
     );
     if request_signal_received {
         let _ = mark_runtime_chat_session_request_signal_observed(

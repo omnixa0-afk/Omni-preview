@@ -15,9 +15,12 @@ internal sealed record NameSearchResult(
 
 // Public relay directory (docs/decisions/public-relay-directory.md).
 
+/// <summary>`Listing` while on: `listed` · `unreachable` (the core did not post: our address is not
+/// reachable from outside) · `pending` (not tried yet).</summary>
 internal sealed record PublicRelayRole(
     [property: JsonPropertyName("on")] bool On,
-    [property: JsonPropertyName("name")] string Name);
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("listing")] string Listing);
 
 /// <summary>`found` · `nobody` (couriers answered, no relay) · `unreachable` (no courier answered).</summary>
 internal sealed record RelaySearchResult(

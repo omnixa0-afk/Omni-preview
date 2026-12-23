@@ -58,7 +58,46 @@ pub struct SendAttachmentRequest {
     /// A round video message: the file is a short MP4 recording, shown as one.
     #[serde(default)]
     pub as_video_note: bool,
+    /// A video, shown by its frame and played in the chat: the file goes as it is, this says what it
+    /// is shown as (kind `video`; the frame any small picture, the core makes the preview of it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<crate::AttachmentPresentationV1>,
     /// The message this one answers, in the same conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+}
+
+/// One file of a send of several (`SendAttachmentsRequest`, a group's `send_group_attachments`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingFile {
+    pub source_file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_file_name: Option<String>,
+    /// «Фото» rather than «Файл»: re-encoded and shown in the chat; photos and files go as
+    /// separate albums.
+    #[serde(default)]
+    pub as_photo: bool,
+    /// A video shown in the chat, as in [`SendAttachmentRequest`]; it goes with the photos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<crate::AttachmentPresentationV1>,
+}
+
+impl OutgoingFile {
+    /// Shown in the chat as a picture is, not as a file line.
+    pub fn is_shown(&self) -> bool {
+        self.as_photo || self.video.is_some()
+    }
+}
+
+/// Several files at once (docs/decisions/multi-file-messages.md): albums of up to 12, photos apart
+/// from files; the caption and the answer go with the first file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAttachmentsRequest {
+    #[serde(rename = "peer_addr", alias = "peer_key", alias = "dialog_key")]
+    pub dialog_key: String,
+    pub body: String,
+    pub files: Vec<OutgoingFile>,
+    pub media_protection_mode: AttachmentMediaProtectionMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
 }
@@ -93,6 +132,57 @@ pub struct ChatMessageRecord {
     pub pinned: bool,
 }
 
+/// One chat on the storage screen: its lines and the files kept here for it, by kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChatStorageView {
+    pub dialog_key: String,
+    pub lines: i64,
+    pub text_bytes: i64,
+    pub attachments: i64,
+    pub media_bytes: i64,
+    pub voice_bytes: i64,
+    pub file_bytes: i64,
+    /// How long this chat keeps its messages, in days (0: always); `None`: as every chat does.
+    pub history_days: Option<u32>,
+}
+
+/// A change of how long things are kept, in days (0: always).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "snake_case")]
+pub enum RetentionChangeV1 {
+    /// Messages of every chat without a term of its own.
+    History { days: u32 },
+    /// Received files.
+    Files { days: u32 },
+    /// One chat's messages; `None`: as every chat does.
+    Chat { dialog_key: String, days: Option<u32> },
+}
+
+/// What a [`RetentionChangeV1`] takes right away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPreviewView {
+    pub lines: i64,
+    pub files: ChatFilesView,
+}
+
+/// What the storage screen shows (docs/decisions/storage-growth.md §3.2): the profile's database and
+/// files, the chats largest first, and the disk's free space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StorageOverviewView {
+    /// The database file, its free pages included.
+    pub database_bytes: i64,
+    /// Our copies of files, photos and voice messages, as the folder holds them.
+    pub attachments_folder_bytes: u64,
+    /// Free bytes on the disk the profile lives on; `None` where the platform does not say.
+    pub disk_free_bytes: Option<u64>,
+    /// They are few: photos and videos are not fetched by themselves.
+    pub disk_low: bool,
+    pub chats: Vec<ChatStorageView>,
+    /// How long messages and received files are kept, in days (0: always).
+    pub history_days: u32,
+    pub files_days: u32,
+}
+
 /// What a conversation's view reads besides its lines: pins and deletions change no line's time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageActionsView {
@@ -102,6 +192,28 @@ pub struct MessageActionsView {
     pub pinned: Vec<MessageReplyPreview>,
     /// The newest lines deleted here.
     pub deleted: Vec<String>,
+    /// Up to when the chat was cleared here (0: never). When it moves, an open view reads the chat anew.
+    pub cleared_up_to_unix_ms: i64,
+}
+
+/// What deleting a chat's files, or clearing it, takes from this disk: told before it is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ChatFilesView {
+    pub files: i64,
+    pub bytes: i64,
+    /// Of them, files that can be asked for again while the other side has them.
+    pub again_files: i64,
+    /// Of them, files with no other copy we know of.
+    pub lost_files: i64,
+    pub lost_bytes: i64,
+}
+
+/// A 1:1 chat cleared by one side, asking the other to clear its copy too: every line dated at or
+/// before `up_to_unix_ms` (docs/decisions/storage-growth.md §3.2, maintainers' decision §6.2). Only the
+/// other side's app carries it out; nothing can check that it did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatClearV1 {
+    pub up_to_unix_ms: i64,
 }
 
 /// A message taken back by its author, from everyone.
@@ -109,6 +221,17 @@ pub struct MessageActionsView {
 pub struct MessageDeleteV1 {
     pub message_id: String,
     pub at_unix_ms: i64,
+}
+
+/// The other side has taken one of our chat actions (a deletion, a clear, a pin, a reaction): only this
+/// settles it. A frame handed to a link may still be lost, and an action has no message to show that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ChatActionTakenV1 {
+    Deletion { message_id: String },
+    Clear { up_to_unix_ms: i64 },
+    Pin { message_id: String, at_unix_ms: i64 },
+    Reaction { message_id: String, at_unix_ms: i64 },
 }
 
 /// A message pinned or unpinned in its conversation; the latest by `at_unix_ms` stands.
@@ -356,6 +479,10 @@ pub enum HistorySyncMessageV1 {
         chat_account_id: String,
         buckets_hex: Vec<String>,
         answer: bool,
+        /// The horizon the buckets were counted from: lines dated at or before it are left out
+        /// (docs/decisions/storage-growth.md §3.3). Absent: none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        horizon_unix_ms: Option<i64>,
     },
     /// Lines of one chat (newest first).
     Lines {
@@ -371,6 +498,11 @@ pub struct HistoryChatSummaryV1 {
     pub chat_account_id: String,
     pub count: u64,
     pub root_hex: String,
+    /// The horizon the fingerprint was counted from: the sender's own, raised to the receiver's if it
+    /// knows it. Lines dated at or before it are left out (docs/decisions/storage-growth.md §3.3).
+    /// Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_unix_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

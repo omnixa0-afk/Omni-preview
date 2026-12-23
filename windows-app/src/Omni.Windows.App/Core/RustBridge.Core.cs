@@ -48,7 +48,7 @@ internal sealed partial class RustBridge : IDisposable
         T result = default!;
         if (!TryWithCoreHandle(current => result = call(current)))
         {
-            throw new InvalidOperationException("Omni ещё запускается — повторите через несколько секунд.");
+            throw new InvalidOperationException(Loc.T("Omni ещё запускается — повторите через несколько секунд."));
         }
 
         return result;
@@ -145,7 +145,7 @@ internal sealed partial class RustBridge : IDisposable
                 Path.GetFullPath(destinationPath),
                 StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Файл резервной копии не должен совпадать с текущей базой данных.");
+            throw new InvalidOperationException(Loc.T("Файл резервной копии не должен совпадать с текущей базой данных."));
         }
 
         lock (syncRoot)
@@ -278,6 +278,11 @@ internal sealed partial class RustBridge : IDisposable
             }
 
             ErrorEnvelope? error = JsonSerializer.Deserialize(payload, OmniJsonSerializerContext.Default.ErrorEnvelope);
+            // The places of refused proxy rules ride the envelope as data (the rules editor marks them).
+            if (error?.Errors is { Count: > 0 } errors)
+            {
+                throw new RustValidationException(errors);
+            }
             if (error?.Error is not null)
             {
                 throw new InvalidOperationException(MapRustErrorToRussian(error.Error, operation));
@@ -359,13 +364,13 @@ internal sealed partial class RustBridge : IDisposable
     {
         if (responsePtr == IntPtr.Zero)
         {
-            throw new InvalidOperationException($"Ядро Omni не ответило ({operation}).");
+            throw new InvalidOperationException(Loc.F("Ядро Omni не ответило ({0}).", operation));
         }
 
         try
         {
             return Marshal.PtrToStringUTF8(responsePtr)
-                ?? throw new InvalidOperationException("Ядро Omni ответило нечитаемо.");
+                ?? throw new InvalidOperationException(Loc.T("Ядро Omni ответило нечитаемо."));
         }
         finally
         {
@@ -377,11 +382,11 @@ internal sealed partial class RustBridge : IDisposable
     {
         if (handle == IntPtr.Zero)
         {
-            throw new InvalidOperationException("Omni ещё запускается — повторите через несколько секунд.");
+            throw new InvalidOperationException(Loc.T("Omni ещё запускается — повторите через несколько секунд."));
         }
     }
 
-    private static string MapRustErrorToRussian(RustError error, string operation)
+    internal static string MapRustErrorToRussian(RustError error, string operation)
     {
         if (TryMapProfileLifecycleError(error.Message, out string? lifecycleMessage))
         {
@@ -390,70 +395,77 @@ internal sealed partial class RustBridge : IDisposable
 
         return error.Kind switch
         {
-            "unsupported_legacy_local_data" => "Эта локальная база данных создана старой неподдерживаемой архитектурой. Удалите локальные данные и начните заново либо восстановитесь по фразе.",
-            "unsupported_database_format" => "Формат локальной базы данных больше не поддерживается. Удалите локальные данные и начните заново либо восстановитесь по фразе.",
-            "unsupported_legacy_profile_state" => "Состояние локального профиля относится к старой неподдерживаемой архитектуре. Удалите локальные данные и начните заново либо восстановитесь по фразе.",
-            "storage_locked" => "Данные зашифрованы ключом другого компьютера. Откройте их фразой восстановления одного из профилей.",
+            "unsupported_legacy_local_data" => Loc.T("Эта локальная база данных создана старой неподдерживаемой архитектурой. Удалите локальные данные и начните заново либо восстановитесь по фразе."),
+            "unsupported_database_format" => Loc.T("Формат локальной базы данных больше не поддерживается. Удалите локальные данные и начните заново либо восстановитесь по фразе."),
+            "unsupported_legacy_profile_state" => Loc.T("Состояние локального профиля относится к старой неподдерживаемой архитектуре. Удалите локальные данные и начните заново либо восстановитесь по фразе."),
+            "storage_locked" => Loc.T("Данные зашифрованы ключом другого компьютера. Откройте их фразой восстановления одного из профилей."),
             "invalid_input" => operation switch
             {
                 "unlock_database_with_mnemonic" when error.Message.Contains("not one of this database", StringComparison.OrdinalIgnoreCase)
-                    => "Эта фраза — не от профиля из этих данных. Введите фразу одного из профилей, которые были на том компьютере.",
+                    => Loc.T("Эта фраза — не от профиля из этих данных. Введите фразу одного из профилей, которые были на том компьютере."),
                 "unlock_database_with_mnemonic" when error.Message.Contains("does not open this database", StringComparison.OrdinalIgnoreCase)
-                    => "Фраза не открывает эти данные — проверьте слова и их порядок.",
+                    => Loc.T("Фраза не открывает эти данные — проверьте слова и их порядок."),
                 "unlock_database_with_mnemonic" when error.Message.Contains("must not be empty", StringComparison.OrdinalIgnoreCase)
-                    => "Введите фразу восстановления.",
+                    => Loc.T("Введите фразу восстановления."),
                 // A recovery phrase that does not parse (restore, backup import, unlock by phrase).
                 _ when Presentation.RecoveryText.ForCoreError(error.Message) is { } phraseText => phraseText,
+                // Anything that widens rights while this computer is controlled with limited access
+                // (remote-control-v2.md §1): the core refuses it, whatever the operation.
+                _ when error.Message.Contains("controlled remotely with limited access", StringComparison.OrdinalIgnoreCase)
+                    => LimitedAccessRefusal,
                 // Change / remove / key move with a wrong current password (QA 2026-10-17: it said
                 // «Некорректные входные данные»).
                 _ when error.Message.Contains("password does not unlock", StringComparison.OrdinalIgnoreCase)
-                    => "Неверный текущий пароль.",
+                    => Loc.T("Неверный текущий пароль."),
                 // TM-006 confinement (save, export, delete): it said «Некорректные входные данные».
                 _ when error.Message.Contains("protected system directory", StringComparison.OrdinalIgnoreCase)
-                    => "В системную папку Windows сохранять нельзя — выберите другую, например «Загрузки».",
+                    => Loc.T("В системную папку Windows сохранять нельзя — выберите другую, например «Загрузки»."),
+                // Saving or exporting into a bare drive root: it said «нет такого диска» (stand 2026-12-10).
+                _ when error.Message.Contains("resolves to a filesystem root", StringComparison.OrdinalIgnoreCase)
+                    => Loc.T("В корень диска сохранять нельзя — выберите папку на нём."),
                 // The rest of the same check: no such drive or folder, not an absolute path.
                 _ when error.Message.Contains("destructive path", StringComparison.OrdinalIgnoreCase)
-                    => "Эта папка недоступна — нет такого диска или папки. Выберите другую, например «Загрузки».",
+                    => Loc.T("Эта папка недоступна — нет такого диска или папки. Выберите другую, например «Загрузки»."),
                 // Before the "body" rule: an over-long message said «Введите сообщение» (QA 2026-10-17).
                 "send_text" when error.Message.Contains("byte limit", StringComparison.OrdinalIgnoreCase)
                     => Presentation.GroupErrorText.TooLongMessage,
-                "send_text" when error.Message.Contains("body", StringComparison.OrdinalIgnoreCase) => "Введите сообщение.",
-                "send_text" => "Укажите узел для отправки сообщения.",
-                "list_messages" => "Укажите узел для загрузки истории.",
-                "identity_create_account" => "Укажите имя профиля и название устройства.",
-                "identity_restore_account_from_export_manifest" => "Проверьте файл экспорта и фразу восстановления.",
-                "identity_restore_account_from_input" => "Проверьте фразу восстановления и название устройства.",
-                "identity_export_current_database_backup" => "Не удалось создать резервную копию базы данных.",
-                "identity_inspect_account_backup_manifest" => "Проверьте файл резервной копии и фразу восстановления.",
-                "contacts_add_from_payload" => "Не удалось импортировать карточку контакта.",
-                "contacts_rename" => "Укажите новое имя контакта.",
+                "send_text" when error.Message.Contains("body", StringComparison.OrdinalIgnoreCase) => Loc.T("Введите сообщение."),
+                "send_text" => Loc.T("Укажите узел для отправки сообщения."),
+                "list_messages" => Loc.T("Укажите узел для загрузки истории."),
+                "identity_create_account" => Loc.T("Укажите имя профиля и название устройства."),
+                "identity_restore_account_from_export_manifest" => Loc.T("Проверьте файл экспорта и фразу восстановления."),
+                "identity_restore_account_from_input" => Loc.T("Проверьте фразу восстановления и название устройства."),
+                "identity_export_current_database_backup" => Loc.T("Не удалось создать резервную копию базы данных."),
+                "identity_inspect_account_backup_manifest" => Loc.T("Проверьте файл резервной копии и фразу восстановления."),
+                "contacts_add_from_payload" => Loc.T("Не удалось импортировать карточку контакта."),
+                "contacts_rename" => Loc.T("Укажите новое имя контакта."),
                 "contacts_block" or "contacts_get_card" or "contacts_get_verification_state" or "contacts_confirm_verification"
-                    => error.Message is null or "" ? "Не удалось обработать данные контакта." : $"Не удалось обработать данные контакта: {error.Message}",
+                    => error.Message is null or "" ? Loc.T("Не удалось обработать данные контакта.") : Loc.F("Не удалось обработать данные контакта: {0}", error.Message),
                 // Group actions: the core says exactly why (rights, membership) — keep it.
                 _ when operation.StartsWith("groups_", StringComparison.Ordinal)
                     => Presentation.GroupErrorText.ForCoreMessage(error.Message),
                 // Workspace actions: the core says which folder, version or role — keep it.
                 _ when operation.StartsWith("workspace_", StringComparison.Ordinal)
                     => Presentation.WorkspaceErrorText.ForCoreMessage(error.Message),
-                _ => "Некорректные входные данные.",
+                _ => Loc.T("Некорректные входные данные."),
             },
             // Принять звонок можно только если согласие ДОШЛО. Ядро отказывает, когда живого пути
             // нет и конверт лёг бы в durable «доставлю позже» — для звонка это не доставка.
             // Звонок при этом остаётся звонящим, поэтому в тексте есть что делать дальше.
             "transport" when operation == "calls_accept_call" =>
-                "Собеседник сейчас недоступен — согласие на звонок не доставлено. Звонок продолжает звонить, попробуйте ещё раз.",
+                Loc.T("Собеседник сейчас недоступен — согласие на звонок не доставлено. Звонок продолжает звонить, попробуйте ещё раз."),
             "transport" when operation == "send_text" => error.Message is null or ""
-                ? "Ошибка отправки."
-                : $"Ошибка отправки: {error.Message}",
+                ? Loc.T("Ошибка отправки.")
+                : Loc.F("Ошибка отправки: {0}", error.Message),
             "transport" when operation.StartsWith("discovery", StringComparison.OrdinalIgnoreCase) => error.Message is null or ""
-                ? "Не удалось обновить поиск узлов в локальной сети."
-                : $"Не удалось обновить поиск узлов в локальной сети: {error.Message}",
+                ? Loc.T("Не удалось обновить поиск узлов в локальной сети.")
+                : Loc.F("Не удалось обновить поиск узлов в локальной сети: {0}", error.Message),
             // A file the user picked the place for (a backup, a download): the place is the likely
             // reason — no such drive, no right to write there. It said only «Ошибка локального
             // хранилища» (QA 2026-10-17).
             "storage" when operation is "identity_export_current_database_backup_bundle" or "export_database_backup_bundle"
-                => "Не удалось записать копию в эту папку — нет такого диска или нет прав на запись. Выберите другую, например «Документы».",
-            "storage" => "Ошибка локального хранилища.",
+                => Loc.T("Не удалось записать копию в эту папку — нет такого диска или нет прав на запись. Выберите другую, например «Документы»."),
+            "storage" => Loc.T("Ошибка локального хранилища."),
             _ => error.Message,
         };
     }
@@ -475,17 +487,17 @@ internal sealed partial class RustBridge : IDisposable
 
         mappedMessage = parts[1] switch
         {
-            "no_active_profile" => "Активный профиль не выбран.",
-            "active_profile_switch_required" => "Сначала выберите активный профиль в списке.",
-            "profile_locked" => "Профиль заблокирован. Разблокируйте его паролем или фразой восстановления.",
-            "profile_deleting" => "Профиль сейчас удаляется. Обычные действия временно недоступны.",
-            "profile_deleted" => "Профиль уже удалён с этого устройства.",
-            "profile_already_present" => "Этот локальный профиль уже существует на устройстве. Откройте его из списка профилей вместо восстановления по фразе.",
-            "lifecycle_transition_not_allowed" => "Это действие недоступно для текущего состояния профиля.",
-            "unlock_failed_invalid_password" => "Неверный пароль разблокировки.",
-            "unlock_failed_invalid_mnemonic" => "Фраза восстановления не подходит для этого профиля.",
-            "dangerous_action_confirmation_required" => "Нужно ввести корректный код подтверждения опасного действия.",
-            "runtime_context_unavailable" => "Контекст профиля сейчас недоступен.",
+            "no_active_profile" => Loc.T("Активный профиль не выбран."),
+            "active_profile_switch_required" => Loc.T("Сначала выберите активный профиль в списке."),
+            "profile_locked" => Loc.T("Профиль заблокирован. Разблокируйте его паролем или фразой восстановления."),
+            "profile_deleting" => Loc.T("Профиль сейчас удаляется. Обычные действия временно недоступны."),
+            "profile_deleted" => Loc.T("Профиль уже удалён с этого устройства."),
+            "profile_already_present" => Loc.T("Этот локальный профиль уже существует на устройстве. Откройте его из списка профилей вместо восстановления по фразе."),
+            "lifecycle_transition_not_allowed" => Loc.T("Это действие недоступно для текущего состояния профиля."),
+            "unlock_failed_invalid_password" => Loc.T("Неверный пароль разблокировки."),
+            "unlock_failed_invalid_mnemonic" => Loc.T("Фраза восстановления не подходит для этого профиля."),
+            "dangerous_action_confirmation_required" => Loc.T("Нужно ввести корректный код подтверждения опасного действия."),
+            "runtime_context_unavailable" => Loc.T("Контекст профиля сейчас недоступен."),
             _ => parts[2],
         };
         return true;
@@ -493,13 +505,13 @@ internal sealed partial class RustBridge : IDisposable
 
     private static string BuildUserMessage(Exception ex, string diagnosticPath)
     {
-        string detailsHint = $" Подробности для разработки: {diagnosticPath}";
+        string detailsHint = Loc.F(" Подробности для разработки: {0}", diagnosticPath);
 
         return ex switch
         {
             NativeLibraryLoadException nativeLoadException => nativeLoadException.Message + detailsHint,
-            BadImageFormatException => "Эта сборка Omni не подходит к компьютеру: нужна версия для другой архитектуры." + detailsHint,
-            DllNotFoundException => "Не найден файл omni_ffi.dll или одна из его зависимостей." + detailsHint,
+            BadImageFormatException => Loc.T("Эта сборка Omni не подходит к компьютеру: нужна версия для другой архитектуры.") + detailsHint,
+            DllNotFoundException => Loc.T("Не найден файл omni_ffi.dll или одна из его зависимостей.") + detailsHint,
             _ => ex.Message,
         };
     }
@@ -575,8 +587,8 @@ internal sealed partial class RustBridge : IDisposable
         catch (IOException)
         {
             throw new InvalidOperationException(
-                $"Эти данные уже открыты в другом окне Omni ({appDirectory}). "
-                + "Закройте то окно или запустите второе с собственной папкой данных.");
+                Loc.F("Эти данные уже открыты в другом окне Omni ({0}). ", appDirectory)
+                + Loc.T("Закройте то окно или запустите второе с собственной папкой данных."));
         }
     }
 
@@ -602,7 +614,7 @@ internal sealed partial class RustBridge : IDisposable
         {
             throw new InvalidOperationException(
                 bootstrapSummary.UnsupportedReason
-                ?? "Старая локальная база данных не поддерживается. Удалите локальные данные и начните заново либо восстановитесь по фразе.");
+                ?? Loc.T("Старая локальная база данных не поддерживается. Удалите локальные данные и начните заново либо восстановитесь по фразе."));
         }
 
         string configJson = JsonSerializer.Serialize(
@@ -621,8 +633,8 @@ internal sealed partial class RustBridge : IDisposable
                 // предключей) можно было узнать только из файла трассы.
                 string reason = NativeMethods.omni_app_last_init_error();
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
-                    ? "Ядро Omni не запустилось."
-                    : $"Ядро Omni не запустилось: {reason}");
+                    ? Loc.T("Ядро Omni не запустилось.")
+                    : Loc.F("Ядро Omni не запустилось: {0}", reason));
             }
 
 #if OMNI_DEV_TOOLS
@@ -728,9 +740,32 @@ internal sealed partial class RustBridge : IDisposable
 
     internal sealed record ErrorEnvelope(
         [property: JsonPropertyName("ok")] bool Ok,
-        [property: JsonPropertyName("error")] RustError? Error);
+        [property: JsonPropertyName("error")] RustError? Error,
+        [property: JsonPropertyName("errors")] List<RustRuleError>? Errors = null);
+
+    /// One refused place of a proxy rule list: the rule and the line (from 0; null — the rule or the
+    /// whole list), and the core's message.
+    internal sealed record RustRuleError(
+        [property: JsonPropertyName("rule_index")] int? RuleIndex,
+        [property: JsonPropertyName("line_index")] int? LineIndex,
+        [property: JsonPropertyName("message")] string Message);
+
+    internal static string LimitedAccessRefusal =>
+        Loc.T("Пока этим компьютером управляют с ограниченным доступом, права не расширяются. Завершите сеанс и повторите.");
 
     internal sealed record RustError(
         [property: JsonPropertyName("kind")] string Kind,
         [property: JsonPropertyName("message")] string Message);
+}
+
+/// A refused proxy rule list: every refused place, for the editor to mark.
+internal sealed class RustValidationException : InvalidOperationException
+{
+    public RustValidationException(IReadOnlyList<RustBridge.RustRuleError> errors)
+        : base(Loc.T("В правилах есть ошибки."))
+    {
+        Errors = errors;
+    }
+
+    public IReadOnlyList<RustBridge.RustRuleError> Errors { get; }
 }

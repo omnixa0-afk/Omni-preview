@@ -35,8 +35,8 @@ public sealed partial class PinnedBar : UserControl
             return;
         }
 
-        TitlePart.Text = pins.Count > 1 ? $"Закреплённое сообщение {shown + 1} из {pins.Count}" : "Закреплённое сообщение";
-        TextPart.Text = pins[shown].Text.Length > 0 ? pins[shown].Text : "Сообщение";
+        TitlePart.Text = pins.Count > 1 ? Loc.F("Закреплённое сообщение {0} из {1}", shown + 1, pins.Count) : Loc.T("Закреплённое сообщение");
+        TextPart.Text = pins[shown].Text.Length > 0 ? pins[shown].Text : Loc.T("Сообщение");
     }
 
     private void OnOpenClicked(object sender, RoutedEventArgs e)

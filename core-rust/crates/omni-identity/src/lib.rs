@@ -304,7 +304,6 @@ pub struct LocalProfileFootprintSummary {
 pub enum DangerousActionKind {
     SignOutProfile,
     DeleteLocalProfile,
-    RevokeCurrentDeviceAndWipe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,8 +315,6 @@ pub struct DangerousActionPreview {
     pub consequences: Vec<String>,
     pub requires_confirmation: bool,
     pub confirmation_token: Option<String>,
-    pub supported_now: bool,
-    pub unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,9 +510,35 @@ pub struct ContactSnapshot {
     pub updated_at_unix_ms: i64,
 }
 
+/// Whether `name` only stands in for a name nobody has given yet: empty, the account id, or its first
+/// characters (contacts back from a passport mark were once named so).
+pub fn name_is_placeholder(name: &str, account_id: Option<&str>) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || account_id.is_some_and(|account| {
+            let account = account.trim();
+            name == account || (name.starts_with("acct-") && account.starts_with(name))
+        })
+}
+
+impl ContactSnapshot {
+    /// The name this contact is shown under: ours for them, else the one they gave themselves.
+    /// `None` while neither is known — a contact paired a moment ago has its account id for a name.
+    pub fn shown_name(&self) -> Option<&str> {
+        let account = self.remote_account_id.as_ref().map(|account| account.0.as_str());
+        [Some(self.petname.as_str()), self.public_display_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|name| !name_is_placeholder(name, account))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactCardSnapshot {
     pub contact: ContactSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omni_id: Option<String>,
     pub trust_state: TrustState,
     pub verification: VerificationSummary,
 }
@@ -1423,6 +1446,18 @@ fn current_unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stand_in_for_a_name_is_told_from_a_name() {
+        let account = Some("acct-56b3842ab61baddc");
+        for stand_in in ["", "  ", "acct-56b3842ab61baddc", "acct-56b3"] {
+            assert!(super::name_is_placeholder(stand_in, account), "{stand_in:?}");
+        }
+        for name in ["Phone", "acct-77", "56b3842ab61baddc"] {
+            assert!(!super::name_is_placeholder(name, account), "{name:?}");
+        }
+        assert!(!super::name_is_placeholder("acct-56b3", None));
+    }
+
     use super::{
         account_root_secret_from_recovery_phrase_v2, build_recovery_input_summary,
         build_recovery_phrase_v2_from_input, build_verification_baseline,

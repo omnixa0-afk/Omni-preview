@@ -16,9 +16,12 @@ namespace Omni.Windows.App.Features.Calls;
 /// more than the network gives — here part of every frame is fresh noise, which no encoder can
 /// compress, so the only limiter left is the path.
 ///
+/// With <c>bars</c> it is a still picture of colour bars instead, their order turned round in the lower half: a
+/// far end that reads the colour planes wrongly shows it at once, and a slow decoder keeps up.
+///
 /// Reached only through the UI test channel (`pattern.on`); not a user-facing source.
 /// </summary>
-internal sealed class SyntheticPatternSource : IDisposable
+internal sealed class SyntheticPatternSource(bool bars) : IDisposable
 {
     internal const int Width = 1280;
     internal const int Height = 720;
@@ -34,7 +37,15 @@ internal sealed class SyntheticPatternSource : IDisposable
 
     internal void Start(Action<SoftwareBitmap> frameCallback)
     {
-        random.NextBytes(pixels);
+        if (bars)
+        {
+            DrawBars();
+        }
+        else
+        {
+            random.NextBytes(pixels);
+        }
+
         cancellation = new CancellationTokenSource();
         CancellationToken token = cancellation.Token;
         thread = new Thread(() => Run(frameCallback, token))
@@ -45,6 +56,21 @@ internal sealed class SyntheticPatternSource : IDisposable
         thread.Start();
     }
 
+    private void DrawBars()
+    {
+        // Red, yellow, green, cyan, blue, magenta (BGRA); the lower half goes the other way.
+        uint[] colours = [0xFFFF0000, 0xFFFFFF00, 0xFF00FF00, 0xFF00FFFF, 0xFF0000FF, 0xFFFF00FF];
+        Span<uint> picture = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(pixels.AsSpan());
+        for (int y = 0; y < Height; y++)
+        {
+            for (int x = 0; x < Width; x++)
+            {
+                int bar = x * colours.Length / Width;
+                picture[y * Width + x] = colours[y < Height / 2 ? bar : colours.Length - 1 - bar];
+            }
+        }
+    }
+
     private void Run(Action<SoftwareBitmap> frameCallback, CancellationToken token)
     {
         long frameIndex = 0;
@@ -53,12 +79,15 @@ internal sealed class SyntheticPatternSource : IDisposable
         {
             // Fresh noise in a band that walks down the frame, plus a bright bar across it so a
             // human looking at the far end can see motion and freezes.
-            int band = (int)(frameIndex % (Height / FreshRowsPerFrame)) * FreshRowsPerFrame;
-            random.NextBytes(pixels.AsSpan(band * Width * 4, FreshRowsPerFrame * Width * 4));
-            int bar = (int)(frameIndex * 8 % Width);
-            for (int y = 0; y < Height; y++)
+            if (!bars)
             {
-                pixels.AsSpan((y * Width + bar) * 4, Math.Min(16, Width - bar) * 4).Fill(0xFF);
+                int band = (int)(frameIndex % (Height / FreshRowsPerFrame)) * FreshRowsPerFrame;
+                random.NextBytes(pixels.AsSpan(band * Width * 4, FreshRowsPerFrame * Width * 4));
+                int bar = (int)(frameIndex * 8 % Width);
+                for (int y = 0; y < Height; y++)
+                {
+                    pixels.AsSpan((y * Width + bar) * 4, Math.Min(16, Width - bar) * 4).Fill(0xFF);
+                }
             }
 
             SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(

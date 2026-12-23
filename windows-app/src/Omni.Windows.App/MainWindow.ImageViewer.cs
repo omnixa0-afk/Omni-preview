@@ -30,9 +30,9 @@ public sealed partial class MainWindow
     {
         string extension = Path.GetExtension(suggestedFileName) is { Length: > 0 } ext ? ext : ".jpg";
         string? destinationPath = ShowDesktopSaveFileDialog(
-            "Сохранить изображение",
+            Loc.T("Сохранить изображение"),
             suggestedFileName,
-            [new DesktopFileDialogFilter($"Изображение (*{extension})", $"*{extension}")],
+            [new DesktopFileDialogFilter(Loc.F("Изображение (*{0})", extension), $"*{extension}")],
             defaultExtension: extension,
             initialDirectory: Environment.GetFolderPath(Environment.SpecialFolder.MyPictures));
         if (string.IsNullOrWhiteSpace(destinationPath))
@@ -46,11 +46,11 @@ public sealed partial class MainWindow
             byte[] bytes = MediaFiles.ReadAllBytes(sourcePath)
                 ?? throw new IOException("the picture can no longer be read");
             File.WriteAllBytes(destinationPath, bytes);
-            SetActionStatus($"Сохранено: {Path.GetFileName(destinationPath)}");
+            SetActionStatus(Loc.F("Сохранено: {0}", Path.GetFileName(destinationPath)));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            SetActionStatus($"Не удалось сохранить: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось сохранить: {0}", NormalizeUserError(ex)));
         }
     }
 

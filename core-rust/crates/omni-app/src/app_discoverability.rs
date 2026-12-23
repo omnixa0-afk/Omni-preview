@@ -102,34 +102,32 @@ impl OmniApp {
         omni_id_str: &str,
         petname: impl Into<String>,
     ) -> OmniResult<omni_identity::ContactSnapshot> {
+        let found = self.omni_id_lookup(omni_id_str)?.run()?;
+        self.add_found_by_omni_id(found, petname)
+    }
+
+    /// What a lookup by Omni-ID needs from the app, taken now; the lookup itself runs without it.
+    pub fn omni_id_lookup(&self, omni_id_str: &str) -> OmniResult<OmniIdLookup> {
         let _ = self.ensure_runtime_profile_active("find_contact_by_omni_id")?;
         let omni_id = omni_crypto::parse_omni_id(omni_id_str).ok_or_else(|| {
             OmniError::InvalidInput("not a valid Omni-ID (expected omni:<40 hex>)".to_string())
         })?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
+        Ok(OmniIdLookup { rendezvous: profile_rendezvous_runtime(&db_path)?, omni_id, db_path })
+    }
 
-        let rendezvous = profile_rendezvous_runtime(&db_path)?;
-        // Three outcomes, three different things to tell the user. Collapsing the last two
-        // into one message is how a courier outage gets reported as "this person is not
-        // findable" — a statement about someone else's settings that we have no evidence
-        // for. Live 2026-08-11: ntfy failed on every call while only nostr answered.
-        let beacons = match lookup_identity_beacon(rendezvous.helper.as_ref(), &omni_id)? {
-            IdentityBeaconLookup::Found(beacons) => beacons,
-            IdentityBeaconLookup::NotPublished => {
-                return Err(OmniError::InvalidInput(
-                    "no identity beacon found for this ID — the peer is either not findable-by-ID \
-                     (discoverability is off by default, they must turn it on) or offline"
-                        .to_string(),
-                ))
-            }
-            IdentityBeaconLookup::Unreachable => {
-                return Err(OmniError::Transport(
-                    "could not reach any rendezvous courier, so nothing could be looked up — \
-                     check connectivity and retry"
-                        .to_string(),
-                ))
-            }
-        };
+    /// Add the person a lookup found: their devices' bundles, the outgoing request, the dials.
+    pub fn add_found_by_omni_id(
+        &self,
+        found: FoundByOmniId,
+        petname: impl Into<String>,
+    ) -> OmniResult<omni_identity::ContactSnapshot> {
+        let _ = self.ensure_runtime_profile_active("find_contact_by_omni_id")?;
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        if found.db_path != db_path {
+            return Err(OmniError::InvalidInput("the profile changed during the search".to_string()));
+        }
+        let beacons = found.beacons;
 
         // Every device of the account that is findable has its own beacon; each is verified
         // (commitment + signature) inside the lookup. Each carries that device's prekey bundle —
@@ -164,18 +162,46 @@ impl OmniApp {
             let hello_bytes =
                 serde_json::to_vec(&self.transport.build_local_session_hello_envelope())
                     .unwrap_or_default();
-            let allow_direct = crate::app_pinned_relay::allows_direct(&self.storage.db_path().to_string_lossy());
-            // Every device: the request reaches whichever of them is up, and each gets its session.
-            for (beacon, _) in &devices {
-                dial_identity_beacon_target(
-                    &runtime,
+            let allow_direct = crate::app_pinned_relay::allows_direct(&db_path);
+            let beacons: Vec<omni_rendezvous::IdentityBeacon> =
+                devices.into_iter().map(|(beacon, _)| beacon).collect();
+            // Recorded now, for every device: pairing targets, relay bundles, address families.
+            for beacon in &beacons {
+                note_identity_beacon_target(
                     &self.storage,
                     &self.mesh_pairing_targets,
                     beacon,
                     MeshNodeAddress::from_bytes(beacon.node),
-                    &hello_bytes,
-                    allow_direct,
                 );
+            }
+            // The dials go on their own thread: each can stand for its whole timeout (UDP, then the
+            // announce/relay fallback — 67 s for one search, live 2026-11-08), and the caller is the
+            // shell waiting to show the new contact. The request is already stored; the link comes
+            // when a dial lands. Stops between devices once this mesh is no longer the running one
+            // (stopped, profile signed out).
+            let mesh = Arc::clone(&self.mesh);
+            let owned = Arc::downgrade(&runtime);
+            let spawned = std::thread::Builder::new().name("omni-find-by-id-dial".to_string()).spawn(
+                move || {
+                    for beacon in &beacons {
+                        let Some(runtime) = crate::owned_mesh_runtime(&mesh, &owned) else {
+                            return;
+                        };
+                        let still_ours = || crate::owned_mesh_runtime(&mesh, &owned).is_some();
+                        dial_identity_beacon_target(
+                            &runtime,
+                            &db_path,
+                            beacon,
+                            MeshNodeAddress::from_bytes(beacon.node),
+                            &hello_bytes,
+                            allow_direct,
+                            &still_ours,
+                        );
+                    }
+                },
+            );
+            if let Err(error) = spawned {
+                omni_app_trace_log("find_by_id/dial", &format!("dial thread not started: {error}"));
             }
         }
         Ok(snapshot)
@@ -239,6 +265,47 @@ impl OmniApp {
     }
 }
 
+/// A lookup by Omni-ID taken out of the app: it waits on every courier (seconds), and under the
+/// app's lock (and the shell's bridge lock) the window froze until they answered.
+pub struct OmniIdLookup {
+    rendezvous: RendezvousRuntime,
+    omni_id: [u8; 20],
+    db_path: String,
+}
+
+/// The verified beacons of the devices a lookup found, for the profile that looked.
+pub struct FoundByOmniId {
+    db_path: String,
+    beacons: Vec<omni_rendezvous::IdentityBeacon>,
+}
+
+impl OmniIdLookup {
+    pub fn run(self) -> OmniResult<FoundByOmniId> {
+        // Three outcomes, three different things to tell the user. Collapsing the last two
+        // into one message is how a courier outage gets reported as "this person is not
+        // findable" — a statement about someone else's settings that we have no evidence
+        // for. Live 2026-08-11: ntfy failed on every call while only nostr answered.
+        let beacons = match lookup_identity_beacon(self.rendezvous.helper.as_ref(), &self.omni_id)? {
+            IdentityBeaconLookup::Found(beacons) => beacons,
+            IdentityBeaconLookup::NotPublished => {
+                return Err(OmniError::InvalidInput(
+                    "no identity beacon found for this ID — the peer is either not findable-by-ID \
+                     (discoverability is off by default, they must turn it on) or offline"
+                        .to_string(),
+                ))
+            }
+            IdentityBeaconLookup::Unreachable => {
+                return Err(OmniError::Transport(
+                    "could not reach any rendezvous courier, so nothing could be looked up — \
+                     check connectivity and retry"
+                        .to_string(),
+                ))
+            }
+        };
+        Ok(FoundByOmniId { db_path: self.db_path, beacons })
+    }
+}
+
 /// Register `node` as a mesh pairing target and dial its identity-beacon endpoints — the shared
 /// body used BOTH by the synchronous `find_contact_by_omni_id` (first attempt) and the background
 /// retry sweep (`retry_unlinked_outgoing_id_pendings`). Extracted so the two can't drift.
@@ -249,8 +316,8 @@ impl OmniApp {
 ///  - relay bundle unconditionally (even RelayOnly): relay propagation exists exactly for when we
 ///    cannot reach directly, so it must not depend on a reachable endpoint.
 ///  - direct dials gated by `allow_direct`: `dial_at` (UDP-direct/reflexive + UPnP) and
-///    `dial_peer_tcp_direct` (TLS-over-TCP front door — the path that survives a mobile carrier
-///    dropping UDP). The beacon now carries the optimistic UPnP-TCP front door (`beacon_tcp_direct`).
+///    `dial_peer_tcp_direct` (TLS-over-TCP listener — the path that survives a mobile carrier
+///    dropping UDP). The beacon now carries the optimistic UPnP-TCP listener (`beacon_tcp_direct`).
 ///  - `runtime.dial(node)` fallback: announce-routed / multi-hop / relay path.
 ///  - hello push when already linked: a coalesced re-dial emits no fresh hello, so pairing stalls
 ///    without this (the second-add-after-forget failure).
@@ -268,14 +335,14 @@ pub(crate) fn dialable_beacon_endpoints(listed: &[String]) -> Vec<std::net::Sock
         .collect()
 }
 
-fn dial_identity_beacon_target(
-    runtime: &Arc<MeshRuntime>,
+/// What a found device's beacon tells us, recorded before any dial: it becomes a pairing target, its
+/// relay bundle is applied, and the families it can be reached on are noted. Quick; the dial is
+/// `dial_identity_beacon_target`.
+fn note_identity_beacon_target(
     storage: &Storage,
     pairing_targets: &std::sync::Mutex<std::collections::HashSet<MeshNodeAddress>>,
     beacon: &omni_rendezvous::IdentityBeacon,
     node: MeshNodeAddress,
-    hello_bytes: &[u8],
-    allow_direct: bool,
 ) {
     if let Ok(mut targets) = pairing_targets.lock() {
         targets.insert(node);
@@ -313,7 +380,20 @@ fn dial_identity_beacon_target(
         node.as_bytes(),
         crate::app_nat_class::AddressFamilies::of(beacon.reflexive.iter().chain(&beacon.tcp_direct)),
     );
+}
 
+/// Dial a found device at what its beacon publishes (after `note_identity_beacon_target`). Each dial
+/// can stand for its whole timeout; `still_ours` is asked after the UDP dial, before the TCP steps and
+/// the knock — a caller off the tick passes whether its mesh is still the running one.
+fn dial_identity_beacon_target(
+    runtime: &Arc<MeshRuntime>,
+    db_path: &str,
+    beacon: &omni_rendezvous::IdentityBeacon,
+    node: MeshNodeAddress,
+    hello_bytes: &[u8],
+    allow_direct: bool,
+    still_ours: &dyn Fn() -> bool,
+) {
     if runtime.has_link(&node) {
         let sent = !hello_bytes.is_empty() && runtime.send_wire(node, hello_bytes).is_ok();
         omni_app_trace_log(
@@ -323,15 +403,8 @@ fn dial_identity_beacon_target(
     } else if allow_direct {
         let udp_endpoints = dialable_beacon_endpoints(&beacon.reflexive);
         let tcp_endpoints = dialable_beacon_endpoints(&beacon.tcp_direct);
-        // S3 honest failover: remember the peer's direct-TCP door so a later phantom-drop can
-        // migrate this peer's connection onto it (the reliable base on a UDP-hostile carrier),
-        // instead of the inert UDP demote. Learned here at pairing; refreshed each approved sweep.
-        if let Some(door) = tcp_endpoints.first() {
-            crate::app_peer_door::set_peer_door(
-                &storage.db_path().to_string_lossy(),
-                node.as_bytes(),
-                *door,
-            );
+        if let Some(&listener) = tcp_endpoints.first() {
+            runtime.remember_tcp_listener(node, listener);
         }
         if !udp_endpoints.is_empty() {
             match runtime.dial_at(node, udp_endpoints.clone()) {
@@ -345,13 +418,17 @@ fn dial_identity_beacon_target(
                 ),
             }
         }
+        if !still_ours() {
+            omni_app_trace_log("find_by_id/dial", &format!("node={node} mesh stopped during the dial"));
+            return;
+        }
         if !tcp_endpoints.is_empty() {
             match runtime.dial_peer_tcp_direct(node, tcp_endpoints.clone()) {
                 Ok(true) => omni_app_trace_log(
                     "find_by_id/dial",
                     &format!("node={node} tcp_direct OK endpoints={tcp_endpoints:?}"),
                 ),
-                // Nothing was migrated: the door is a route for an EXISTING connection, and there
+                // Nothing was migrated: the TCP listener is a route for an EXISTING connection, and there
                 // is none yet. Reported honestly instead of as `OK`, which is what made a search
                 // that found the peer look like it had also reached it.
                 Ok(false) => omni_app_trace_log(
@@ -368,7 +445,7 @@ fn dial_identity_beacon_target(
         }
         // The TCP hole punch, when the device published a punch address: start our window and knock,
         // so it punches towards us too (app_tcp_knock.rs). A window already running is only re-aimed.
-        punch_found_device(runtime, &storage.db_path().to_string_lossy(), beacon, node);
+        punch_found_device(runtime, db_path, beacon, node);
         if udp_endpoints.is_empty() && tcp_endpoints.is_empty() && beacon.tcp_punch.is_none() {
             omni_app_trace_log(
                 "find_by_id/dial",

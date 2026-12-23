@@ -258,11 +258,23 @@ public sealed partial class MainWindow
             messagesListScrollViewer.VerticalOffset);
     }
 
+    // A chat opens at its latest message: the list is built from the top and only then brought down,
+    // over a few layout passes (below), and the frames between showed the start of the dialog for a
+    // moment (owner, 2026-12-21). So a freshly loaded transcript stays transparent until it sits at
+    // the bottom.
+    private void HideTranscriptUntilSettled() => MessagesListView.Opacity = 0;
+
+    private void RevealTranscript() => MessagesListView.Opacity = 1;
+
     private void ScrollTranscriptToBottom(bool disableAnimation = true)
     {
+        // The list starts hidden and gets its scroll viewer at its first layout: without this the first
+        // chat opened after a start stayed at its beginning (2026-12-22).
+        MessagesListView.UpdateLayout();
         EnsureMessagesScrollViewerHooked();
         if (messagesListScrollViewer is null)
         {
+            RevealTranscript();
             return;
         }
 
@@ -294,6 +306,7 @@ public sealed partial class MainWindow
             EnsureMessagesScrollViewerHooked();
             if (messagesListScrollViewer is null)
             {
+                RevealTranscript();
                 return;
             }
 
@@ -304,6 +317,10 @@ public sealed partial class MainWindow
             if (passesLeft > 1 && (bottom > extentBefore + 0.5 || messagesListScrollViewer.VerticalOffset < bottom - 0.5))
             {
                 SettleTranscriptAtBottom(disableAnimation, passesLeft - 1);
+            }
+            else
+            {
+                RevealTranscript();
             }
         });
     }

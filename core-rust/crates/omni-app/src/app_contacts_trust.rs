@@ -634,7 +634,16 @@ impl OmniApp {
 
     pub fn get_contact_card(&self, contact_id: &ContactId) -> OmniResult<ContactCardSnapshot> {
         let _ = self.ensure_runtime_profile_active("get_contact_card")?;
-        self.storage.get_contact_card(contact_id)
+        let mut card = self.storage.get_contact_card(contact_id)?;
+        // Only a certified device gives us the master key behind the shareable ID.
+        if let Some(account) = card.contact.remote_account_id.as_ref() {
+            card.omni_id = self.storage.get_latest_remote_prekey_bundle_for_account(account)?
+                .and_then(|bundle| bundle.device_certificate_chain)
+                .map(|chain| chain.working.master_public_key)
+                .filter(|key| &key.account_id() == account)
+                .map(|key| omni_crypto::omni_id_string(&key));
+        }
+        Ok(card)
     }
 
     pub fn get_contact_card_revision(
@@ -859,7 +868,9 @@ fn transport_snapshot_matches_contact(
 ///
 /// Deliberately does NOT block the peer from re-requesting: if the far side still holds us as a
 /// contact and sends a fresh request, it correctly reappears as a NEW Pending the user can
-/// approve or decline (asserted by `forgotten_contact_can_request_again_over_existing_connection`).
+/// approve or decline. Over the warm connection that needs the dropped Link to let go of its inbox,
+/// so the peer's next frame makes a new one we can answer on (`a_dropped_link_comes_back_on_the_peers_next_frame`;
+/// the test this line used to name never existed, and the flow deadlocked live 2026-12-11).
 /// A local veto there would break that designed re-request flow — a forgotten contact coming back
 /// as Pending is honest, not a resurrection.
 ///

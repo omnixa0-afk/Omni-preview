@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+  x:Class="Omni.Windows.App.Features.Proxy.ProxySectionControl"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  Visibility="Collapsed">
+
+  <!-- The proxy through a contact's device (docs/architecture/friend-exit-proxy.md): «Подключение» —
+       go out through a device; «Правила» — which connections go through it, directly or nowhere;
+       «Мой выход» — let devices out through this one. Everything is the
+       core's snapshot; the rows are built in code (ProxySectionControl.xaml.cs). -->
+  <Grid Padding="24,16,24,16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+    <TextBlock Style="{StaticResource SubtitleTextBlockStyle}" Text="{l:Tr Text='Прокси'}" />
+    <InfoBar
+      x:Name="ProxyErrorBar"
+      Grid.Row="1"
+      Margin="0,8,0,0"
+      IsClosable="True"
+      IsOpen="False"
+      Severity="Error" />
+    <Pivot x:Name="ProxyPivot" Grid.Row="2" Margin="-12,8,0,0">
+      <PivotItem Header="{l:Tr Text='Подключение'}" AutomationProperties.AutomationId="ProxyConnectTab">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="ConnectPanel" MaxWidth="720" HorizontalAlignment="Left" Spacing="12" Padding="0,8,16,16" />
+        </ScrollViewer>
+      </PivotItem>
+      <PivotItem Header="{l:Tr Text='Правила'}" AutomationProperties.AutomationId="ProxyRulesTab">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="RulesPanel" MaxWidth="980" HorizontalAlignment="Left" Spacing="12" Padding="0,8,16,16" />
+        </ScrollViewer>
+      </PivotItem>
+      <PivotItem Header="{l:Tr Text='Мой выход'}" AutomationProperties.AutomationId="ProxyExitTab">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="ExitPanel" MaxWidth="720" HorizontalAlignment="Left" Spacing="12" Padding="0,8,16,16" />
+        </ScrollViewer>
+      </PivotItem>
+    </Pivot>
+  </Grid>
+</UserControl>

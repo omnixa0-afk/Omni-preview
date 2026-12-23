@@ -19,10 +19,16 @@ internal static partial class NativeMethods
     private static OmniMeshConnectionStateDelegate? omniMeshConnectionState;
     private static OmniMeshConnectionPrivacyModeGetDelegate? omniMeshConnectionPrivacyModeGet;
     private static OmniMeshConnectionPrivacyModeSetDelegate? omniMeshConnectionPrivacyModeSet;
-    private static OmniMeshCarrierPolicyGetDelegate? omniMeshCarrierPolicyGet;
-    private static OmniMeshCarrierPolicySetDelegate? omniMeshCarrierPolicySet;
-    private static OmniMeshDirectTcpPortGetDelegate? omniMeshDirectTcpPortGet;
-    private static OmniMeshDirectTcpPortSetDelegate? omniMeshDirectTcpPortSet;
+    private static OmniMeshTransportPolicyGetDelegate? omniMeshTransportPolicyGet;
+    private static OmniMeshTransportPolicySetDelegate? omniMeshTransportPolicySet;
+    private static OmniMeshTlsServerNameGetDelegate? omniMeshTlsServerNameGet;
+    private static OmniMeshTlsServerNameSetDelegate? omniMeshTlsServerNameSet;
+    private static OmniMeshTcpListenPortGetDelegate? omniMeshTcpListenPortGet;
+    private static OmniMeshTcpListenerStatusGetDelegate? omniMeshTcpListenerStatusGet;
+    private static OmniMeshTcpListenPortSetDelegate? omniMeshTcpListenPortSet;
+    private static OmniMeshNetworkAdaptersGetDelegate? omniMeshNetworkAdaptersGet;
+    private static OmniMeshNetworkAdapterSetDelegate? omniMeshNetworkAdapterSet;
+    private static OmniMeshNetworkMovedDelegate? omniMeshNetworkMoved;
     private static OmniMeshGenerateReachTokenDelegate? omniMeshGenerateReachToken;
     private static OmniMeshDialReachTokenDelegate? omniMeshDialReachToken;
     private static OmniMeshRendezvousReachContactDelegate? omniMeshRendezvousReachContact;
@@ -35,7 +41,7 @@ internal static partial class NativeMethods
     private static OmniRendezvousProviderAddDelegate? omniRendezvousProviderAdd;
     private static OmniRendezvousProviderRemoveDelegate? omniRendezvousProviderRemove;
     private static OmniRendezvousProviderSetModeDelegate? omniRendezvousProviderSetMode;
-    private static OmniMeshCarrierPolicyGetDelegate? omniPublishPlansGet;
+    private static OmniMeshTransportPolicyGetDelegate? omniPublishPlansGet;
     private static OmniGroupsJsonDelegate? omniPublishPlanSet;
     private static OmniDhtEntryNodeGetDelegate? omniDhtEntryNodeGet;
     private static OmniDhtEntryNodeSetDelegate? omniDhtEntryNodeSet;
@@ -59,10 +65,16 @@ internal static partial class NativeMethods
         LoadExport(ref omniMeshConnectionState, nameof(omni_mesh_connection_state));
         LoadExport(ref omniMeshConnectionPrivacyModeGet, nameof(omni_mesh_connection_privacy_mode_get));
         LoadExport(ref omniMeshConnectionPrivacyModeSet, nameof(omni_mesh_connection_privacy_mode_set));
-        LoadExport(ref omniMeshCarrierPolicyGet, nameof(omni_mesh_carrier_policy_get));
-        LoadExport(ref omniMeshCarrierPolicySet, nameof(omni_mesh_carrier_policy_set));
-        LoadExport(ref omniMeshDirectTcpPortGet, nameof(omni_mesh_direct_tcp_port_get));
-        LoadExport(ref omniMeshDirectTcpPortSet, nameof(omni_mesh_direct_tcp_port_set));
+        LoadExport(ref omniMeshTransportPolicyGet, nameof(omni_mesh_transport_policy_get));
+        LoadExport(ref omniMeshTransportPolicySet, nameof(omni_mesh_transport_policy_set));
+        LoadExport(ref omniMeshTlsServerNameGet, nameof(omni_mesh_tls_server_name_get));
+        LoadExport(ref omniMeshTlsServerNameSet, nameof(omni_mesh_tls_server_name_set));
+        LoadExport(ref omniMeshTcpListenPortGet, nameof(omni_mesh_tcp_listen_port_get));
+        LoadExport(ref omniMeshTcpListenerStatusGet, nameof(omni_mesh_tcp_listener_status_get));
+        LoadExport(ref omniMeshTcpListenPortSet, nameof(omni_mesh_tcp_listen_port_set));
+        LoadExport(ref omniMeshNetworkAdaptersGet, nameof(omni_mesh_network_adapters_get));
+        LoadExport(ref omniMeshNetworkAdapterSet, nameof(omni_mesh_network_adapter_set));
+        LoadExport(ref omniMeshNetworkMoved, nameof(omni_mesh_network_moved));
         LoadExport(ref omniMeshGenerateReachToken, nameof(omni_mesh_generate_reach_token));
         LoadExport(ref omniMeshDialReachToken, nameof(omni_mesh_dial_reach_token));
         LoadExport(ref omniMeshRendezvousReachContact, nameof(omni_mesh_rendezvous_reach_contact));
@@ -138,28 +150,65 @@ internal static partial class NativeMethods
         return omniMeshConnectionPrivacyModeSet!(handle, mode);
     }
 
-    internal static IntPtr omni_mesh_carrier_policy_get(IntPtr handle)
+    internal static IntPtr omni_mesh_transport_policy_get(IntPtr handle)
     {
         EnsureLoaded();
-        return omniMeshCarrierPolicyGet!(handle);
+        return omniMeshTransportPolicyGet!(handle);
     }
 
-    internal static IntPtr omni_mesh_carrier_policy_set(IntPtr handle, string policy)
+    internal static IntPtr omni_mesh_transport_policy_set(IntPtr handle, string policy)
     {
         EnsureLoaded();
-        return omniMeshCarrierPolicySet!(handle, policy);
+        return omniMeshTransportPolicySet!(handle, policy);
     }
 
-    internal static IntPtr omni_mesh_direct_tcp_port_get(IntPtr handle)
+    internal static IntPtr omni_mesh_tls_server_name_get(IntPtr handle)
     {
         EnsureLoaded();
-        return omniMeshDirectTcpPortGet!(handle);
+        return omniMeshTlsServerNameGet!(handle);
     }
 
-    internal static IntPtr omni_mesh_direct_tcp_port_set(IntPtr handle, string port)
+    internal static IntPtr omni_mesh_tls_server_name_set(IntPtr handle, string name)
     {
         EnsureLoaded();
-        return omniMeshDirectTcpPortSet!(handle, port);
+        return omniMeshTlsServerNameSet!(handle, name);
+    }
+
+    internal static IntPtr omni_mesh_tcp_listen_port_get(IntPtr handle)
+    {
+        EnsureLoaded();
+        return omniMeshTcpListenPortGet!(handle);
+    }
+
+    internal static IntPtr omni_mesh_tcp_listener_status_get(IntPtr handle)
+    {
+        EnsureLoaded();
+        return omniMeshTcpListenerStatusGet!(handle);
+    }
+
+    internal static IntPtr omni_mesh_tcp_listen_port_set(IntPtr handle, string port)
+    {
+        EnsureLoaded();
+        return omniMeshTcpListenPortSet!(handle, port);
+    }
+
+    /// <summary>The device moved to another network: the core looks for unlinked contacts now.</summary>
+    internal static void omni_mesh_network_moved()
+    {
+        EnsureLoaded();
+        omniMeshNetworkMoved!();
+    }
+
+    internal static IntPtr omni_mesh_network_adapters_get(IntPtr handle)
+    {
+        EnsureLoaded();
+        return omniMeshNetworkAdaptersGet!(handle);
+    }
+
+    internal static IntPtr omni_mesh_network_adapter_set(IntPtr handle, string id, string name)
+    {
+        EnsureLoaded();
+        return omniMeshNetworkAdapterSet!(handle, id, name);
     }
 
     internal static IntPtr omni_mesh_generate_reach_token(IntPtr handle)
@@ -341,20 +390,43 @@ internal static partial class NativeMethods
         [MarshalAs(UnmanagedType.LPUTF8Str)] string mode);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniMeshCarrierPolicyGetDelegate(IntPtr handle);
+    private delegate IntPtr OmniMeshTransportPolicyGetDelegate(IntPtr handle);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniMeshCarrierPolicySetDelegate(
+    private delegate IntPtr OmniMeshTransportPolicySetDelegate(
         IntPtr handle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string policy);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniMeshDirectTcpPortGetDelegate(IntPtr handle);
+    private delegate IntPtr OmniMeshTlsServerNameGetDelegate(IntPtr handle);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr OmniMeshDirectTcpPortSetDelegate(
+    private delegate IntPtr OmniMeshTlsServerNameSetDelegate(
+        IntPtr handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniMeshTcpListenPortGetDelegate(IntPtr handle);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniMeshTcpListenerStatusGetDelegate(IntPtr handle);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniMeshTcpListenPortSetDelegate(
         IntPtr handle,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string port);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniMeshNetworkAdaptersGetDelegate(IntPtr handle);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void OmniMeshNetworkMovedDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr OmniMeshNetworkAdapterSetDelegate(
+        IntPtr handle,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string id,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate IntPtr OmniMeshGenerateReachTokenDelegate(IntPtr handle);

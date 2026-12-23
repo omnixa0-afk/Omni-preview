@@ -342,14 +342,4 @@ internal sealed partial class RustBridge
             "identity_confirm_delete_local_profile");
         ThrowIfRustError(payload, "identity_confirm_delete_local_profile");
     }
-
-    public DangerousActionPreview? PreviewRevokeCurrentDeviceAndWipe(string profileId)
-        => CallOptionalJson(
-            () => NativeMethods.omni_identity_preview_revoke_current_device_and_wipe(
-                handle,
-                JsonSerializer.Serialize(
-                    new LocalProfileRequest(profileId),
-                    OmniJsonSerializerContext.Default.LocalProfileRequest)),
-            OmniJsonSerializerContext.Default.DangerousActionPreview,
-            "identity_preview_revoke_current_device_and_wipe");
 }

@@ -23,7 +23,9 @@ internal sealed record NativeWebRtcMediaProbeResult(
     IReadOnlyList<string> SoftwareCodecs,
     string Diagnostics,
     IReadOnlyList<string>? HardwareDecodeCodecs = null,
-    IReadOnlyDictionary<string, uint>? HardwareEncoderVendors = null)
+    IReadOnlyDictionary<string, uint>? HardwareEncoderVendors = null,
+    // The module's answer as it came: the core builds the 1:1 call's passport from it (PlatformFacts.probe).
+    string? Json = null)
 {
     internal string Summary
     {
@@ -37,29 +39,6 @@ internal sealed record NativeWebRtcMediaProbeResult(
                 : "mf_h264_hw=unavailable";
             return $"loaded={DllLoaded.ToString().ToLowerInvariant()} available={Available.ToString().ToLowerInvariant()} backend={Backend} native_scaffold={NativeSessionScaffold.ToString().ToLowerInvariant()} scaffold_codecs={nativeSessionCodecs} native_nv12={NativeSessionNv12Input.ToString().ToLowerInvariant()} native_bgra_in={NativeSessionBgraInput.ToString().ToLowerInvariant()} native_bgra_out={NativeSessionBgraOutput.ToString().ToLowerInvariant()} codec_smoke={CodecRoundtripSmoke.ToString().ToLowerInvariant()} encoded={CodecRoundtripEncodedBytes}B hw={hardware} {hardwareH264} sw={software}; {Diagnostics}";
         }
-    }
-
-    // Hardware encode is what the native proof calls "hw" (it really opened the encoder and ran
-    // frames); hardware decode is its own list; software encode/decode is libwebrtc's built-in set
-    // ("sw": libaom/dav1d for AV1, OpenH264/FFmpeg for H.264).
-    internal bool HardwareEncodes(string codec) => Contains(HardwareCodecs, codec);
-
-    internal bool SoftwareEncodes(string codec) => Contains(SoftwareCodecs, codec);
-
-    internal bool HardwareDecodes(string codec) => Contains(HardwareDecodeCodecs ?? [], codec);
-
-    internal bool SoftwareDecodes(string codec) => Contains(SoftwareCodecs, codec);
-
-    private static bool Contains(IReadOnlyList<string> list, string codec)
-        => list.Any(entry => string.Equals(entry, codec, StringComparison.OrdinalIgnoreCase));
-
-    internal bool SupportsNativeSessionCodec(CallVideoCodecKind codecKind)
-    {
-        string codecName = CallVideoCodecFactory.FormatCodec(codecKind);
-
-        return NativeSessionScaffold &&
-               (NativeSessionScaffoldCodecs.Any(codec => string.Equals(codec, codecName, StringComparison.OrdinalIgnoreCase)) ||
-                string.Equals(NativeSessionScaffoldCodec, codecName, StringComparison.OrdinalIgnoreCase));
     }
 }
 
@@ -85,7 +64,7 @@ internal sealed record NativeVideoDevice(
     bool CanEncodeH264,
     bool CanDecodeH264);
 
-internal static class NativeWebRtcMediaProbe
+internal static partial class NativeWebRtcMediaProbe
 {
     private const uint ExpectedAbiVersion = NativeWebRtcMediaEngine.ExpectedAbiVersion;
     private const int MaxProbeJsonBytes = 1_048_576;
@@ -130,7 +109,9 @@ internal static class NativeWebRtcMediaProbe
     /// Re-run the real native hardware encode/decode smoke on a background thread, keeping the
     /// previous answer usable until the new one is in. Architecture wants the advertised H.264
     /// hardware to be PROVEN, not assumed (docs/decisions/h264-runtime-proof.md) — so the proof is
-    /// refreshed at startup and after every call, while nothing else is using the encoder.
+    /// taken at startup (from the stored proof when the hardware is unchanged, see
+    /// <see cref="ForgetStoredProof"/>) and again after a call whose hardware failed
+    /// (<see cref="RefreshAfterCallIfHardwareFaulted"/>), while nothing else is using the encoder.
     ///
     /// It used to run at call start (first unconditionally, then "if older than 2 min"), which put
     /// the smoke — 2.5–3.5 s measured live 2026-10-06 — between "answered" and "the peer sees
@@ -163,6 +144,34 @@ internal static class NativeWebRtcMediaProbe
                 TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
                 TaskScheduler.Default);
         }
+    }
+
+    private static int hardwareFaultsSinceProof;
+
+    /// <summary>
+    /// The hardware failed a call's session (the core's `hardware_fault`): an encoder error, a fallback
+    /// to software, a hardware decode failure.
+    /// </summary>
+    internal static void NoteHardwareFault() => Interlocked.Increment(ref hardwareFaultsSinceProof);
+
+    /// <summary>
+    /// After a call: re-prove the hardware only if something in that call says it may no longer
+    /// hold (2026-11-29). It used to re-run after every call — ~5–6 s of encoder and decoder
+    /// activations each time (`probe_stage_ms`) to catch "the GPU broke between calls", a case the
+    /// call itself already catches: three encoder failures in a row fall back to software
+    /// (OmniHardwareH264Encoder), and that failure is exactly what brings us here. A call without
+    /// a hardware fault leaves the proof as it was. Returns whether a refresh was started.
+    /// </summary>
+    internal static bool RefreshAfterCallIfHardwareFaulted()
+    {
+        if (Interlocked.Exchange(ref hardwareFaultsSinceProof, 0) == 0)
+        {
+            return false;
+        }
+
+        ForgetStoredProof();
+        RefreshInBackground();
+        return true;
     }
 
     /// How old the proof in use is — for the diagnostics line, so a stale answer is visible.
@@ -238,38 +247,77 @@ internal static class NativeWebRtcMediaProbe
                 $"loaded={loadedPath}; unsupported ABI version {abi}, expected {ExpectedAbiVersion}");
         }
 
+        // The stored proof first: the probe is seconds of codec activations, and its answer only
+        // changes with the hardware, the codecs or this library (see NativeWebRtcMediaProbe.StoredProof).
+        string? proofKey = TryBuildStoredProofKey(libraryHandle, loadedPath);
+        if (proofKey is not null && TryLoadStoredProof(proofKey, out string storedJson, out TimeSpan storedAge))
+        {
+            AdoptVerifiedEncoders(libraryHandle, storedJson);
+            return ParseProbeJson(
+                storedJson,
+                dllLoaded: true,
+                diagnosticsPrefix: $"loaded={loadedPath}; proof=stored age={(long)storedAge.TotalMinutes}min");
+        }
+
         ProbeJsonDelegate probeJson = LoadExport<ProbeJsonDelegate>(libraryHandle, "omni_webrtc_media_probe_json");
         string json = ReadProbeJson(probeJson);
-        return ParseProbeJson(json, dllLoaded: true, diagnosticsPrefix: $"loaded={loadedPath}");
+        if (proofKey is not null)
+        {
+            StoreProof(proofKey, json);
+        }
+
+        return ParseProbeJson(json, dllLoaded: true, diagnosticsPrefix: $"loaded={loadedPath}; proof=fresh");
     }
+
+    // ONE CALL, NOT TWO (2026-11-29). Every call of the probe export RUNS the probe — it is not a
+    // getter. Asking for the size with an empty buffer first and then for the data ran the whole
+    // probe twice, so each start of the app paid ~2 x 5–6 s of encoder and decoder activations
+    // (and a single native test ~13 s, most of it this). A buffer far larger than any probe JSON
+    // (~3 KB) is offered up front; a second call happens only if the native side says it is short.
+    private const int FirstProbeBufferBytes = 64 * 1024;
 
     private static string ReadProbeJson(ProbeJsonDelegate probeJson)
     {
-        OmniWebRtcMediaStatus status = probeJson(IntPtr.Zero, UIntPtr.Zero, out UIntPtr requiredLen);
-        if (requiredLen == UIntPtr.Zero)
+        string? json = TryReadProbeJson(probeJson, FirstProbeBufferBytes, out OmniWebRtcMediaStatus status, out ulong requiredBytes);
+        if (json is not null)
         {
-            throw new InvalidOperationException($"native probe returned zero length with status={status}");
+            return json;
         }
 
-        ulong requiredBytes = requiredLen.ToUInt64();
+        if (status != OmniWebRtcMediaStatus.BufferTooSmall || requiredBytes == 0)
+        {
+            throw new InvalidOperationException($"native probe failed with status={status}, required={requiredBytes}");
+        }
+
         if (requiredBytes > MaxProbeJsonBytes)
         {
             throw new InvalidOperationException($"native probe JSON is too large: {requiredBytes} bytes");
         }
 
-        IntPtr buffer = Marshal.AllocHGlobal(checked((int)requiredBytes));
+        return TryReadProbeJson(probeJson, checked((int)requiredBytes), out status, out requiredBytes)
+            ?? throw new InvalidOperationException($"native probe failed with status={status}, required={requiredBytes}");
+    }
+
+    private static string? TryReadProbeJson(
+        ProbeJsonDelegate probeJson,
+        int bufferBytes,
+        out OmniWebRtcMediaStatus status,
+        out ulong requiredBytes)
+    {
+        IntPtr buffer = Marshal.AllocHGlobal(bufferBytes);
         try
         {
-            status = probeJson(buffer, requiredLen, out UIntPtr writtenLen);
-            if (status != OmniWebRtcMediaStatus.Ok && status != OmniWebRtcMediaStatus.BufferTooSmall)
+            status = probeJson(buffer, (UIntPtr)(uint)bufferBytes, out UIntPtr requiredLen);
+            requiredBytes = requiredLen.ToUInt64();
+            if (status != OmniWebRtcMediaStatus.Ok)
             {
-                throw new InvalidOperationException($"native probe failed with status={status}");
+                return null;
             }
 
             string? json = Marshal.PtrToStringUTF8(buffer);
             if (string.IsNullOrWhiteSpace(json))
             {
-                throw new InvalidOperationException($"native probe returned empty JSON, required={writtenLen.ToUInt64()}");
+                throw new InvalidOperationException($"native probe returned empty JSON, required={requiredBytes}");
             }
 
             return json;
@@ -333,7 +381,26 @@ internal static class NativeWebRtcMediaProbe
             ReadStringArray(root, "software_codecs"),
             diagnostics,
             ReadStringArray(root, "hardware_decode_codecs"),
-            ReadHardwareEncoderVendors(root));
+            ReadHardwareEncoderVendors(root),
+            json);
+    }
+
+    /// <summary>
+    /// A video call is coming: let the library wake the hardware encoder it will use (a sleeping
+    /// NVIDIA card on a hybrid laptop takes seconds). Returns at once; the work runs natively in
+    /// the background. Before the first probe there is nothing to wake: the probe itself runs the
+    /// encoders.
+    /// </summary>
+    internal static void PrepareVideoEncode()
+    {
+        nint libraryHandle = Volatile.Read(ref keptLibraryHandle);
+        if (libraryHandle == 0)
+        {
+            return;
+        }
+
+        // OK or NOT_IMPLEMENTED (no hardware path in this build): either way nothing to report.
+        _ = LoadExport<PrepareVideoEncodeDelegate>(libraryHandle, "omni_webrtc_media_prepare_video_encode")();
     }
 
     private static TDelegate LoadExport<TDelegate>(nint libraryHandle, string exportName)
@@ -528,6 +595,9 @@ internal static class NativeWebRtcMediaProbe
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint AbiVersionDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate OmniWebRtcMediaStatus PrepareVideoEncodeDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate OmniWebRtcMediaStatus ProbeJsonDelegate(

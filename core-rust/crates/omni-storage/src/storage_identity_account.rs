@@ -365,13 +365,51 @@ impl Storage {
             .ok_or_else(|| OmniError::InvalidInput("profile was not found".to_string()))?;
         let unlock_key = validate_profile_password_against_secrets_row(&row, password)?;
         match read_stored_profile_root(&row, Some(&unlock_key))? {
-            StoredProfileRoot::Open(secrets) => Ok(secrets.recovery_phrase_v2),
+            StoredProfileRoot::Open(secrets) => {
+                // The password is at hand: a working key that arrived without it goes under it now
+                // (it waited sealed to the device alone, and this device was not findable on it).
+                self.adopt_pending_working_key(Some(&unlock_key), current_unix_ms())?;
+                Ok(secrets.recovery_phrase_v2)
+            }
             StoredProfileRoot::OtherMachine => Err(OmniError::InvalidInput(
                 "this computer cannot open the stored phrase: the profile came from another computer"
                     .to_string(),
             )),
             StoredProfileRoot::Absent | StoredProfileRoot::NeedsPassword => Err(OmniError::InvalidInput(
                 "this profile keeps no recovery phrase on this computer".to_string(),
+            )),
+        }
+    }
+
+    /// The phrase of a profile without a password, whose key the device itself guards (Android
+    /// Keystore). The shell confirms the device owner before it asks (Android: the screen lock): that
+    /// is the gate here, where a profile with a password is opened by the password and nothing else.
+    pub fn reveal_profile_recovery_phrase_on_device(
+        &self,
+        profile_id: &LocalProfileId,
+    ) -> OmniResult<omni_identity::RecoveryPhraseV2> {
+        let profile = self
+            .get_local_profile_summary(profile_id)?
+            .ok_or_else(|| OmniError::InvalidInput("profile was not found".to_string()))?;
+        if profile.state != omni_identity::LocalProfileState::SignedIn {
+            return Err(OmniError::InvalidInput("sign in to the profile first".to_string()));
+        }
+        let row = self
+            .get_profile_secrets_row(profile_id)?
+            .ok_or_else(|| OmniError::InvalidInput("profile was not found".to_string()))?;
+        if row.password_enabled {
+            return Err(OmniError::InvalidInput(
+                "this profile has a password: the phrase opens with it".to_string(),
+            ));
+        }
+        match read_stored_profile_root(&row, None)? {
+            StoredProfileRoot::Open(secrets) => Ok(secrets.recovery_phrase_v2),
+            StoredProfileRoot::OtherMachine => Err(OmniError::InvalidInput(
+                "this device cannot open the stored phrase: the profile came from another device"
+                    .to_string(),
+            )),
+            StoredProfileRoot::Absent | StoredProfileRoot::NeedsPassword => Err(OmniError::InvalidInput(
+                "this profile keeps no recovery phrase on this device".to_string(),
             )),
         }
     }
@@ -663,6 +701,89 @@ impl Storage {
         Ok(password_protection_summary(profile.profile_id, true))
     }
 
+    /// The password replaced with the phrase, when the password itself is gone: a profile restored on
+    /// another device under a password nobody there knows (on Android the "password" is a secret kept
+    /// by the old phone's Keystore). The phrase re-derives the root and the working key, both are
+    /// sealed again for this device — under `new_password`, or under none.
+    pub fn reset_local_profile_password_with_phrase(
+        &self,
+        profile_id: &LocalProfileId,
+        mnemonic: &str,
+        new_password: Option<&str>,
+    ) -> OmniResult<PasswordProtectionSummary> {
+        let new_password = new_password.map(validate_non_empty_password).transpose()?;
+        let password = match new_password {
+            Some(password) => {
+                let salt = random_salt_hex()?;
+                let unlock_key = derive_password_unlock_key(password, &salt)?;
+                Some((salt, unlock_key))
+            }
+            None => None,
+        };
+        let unlock_key = password.as_ref().map(|(_, key)| key);
+        let now = current_unix_ms();
+        // One transaction: checking the phrase may reseal the root here (a folder from another
+        // device), and that must not stay without the rest.
+        self.with_immediate_transaction("reset_local_profile_password_with_phrase", |storage| {
+            storage.reset_profile_password_in_transaction(profile_id, mnemonic, unlock_key, password.as_ref(), now)
+        })?;
+        self.ensure_database_key_wraps()?;
+        Ok(password_protection_summary(profile_id.clone(), password.is_some()))
+    }
+
+    fn reset_profile_password_in_transaction(
+        &self,
+        profile_id: &LocalProfileId,
+        mnemonic: &str,
+        unlock_key: Option<&[u8; 32]>,
+        password: Option<&(String, [u8; 32])>,
+        now: i64,
+    ) -> OmniResult<()> {
+        let (account_id, root_secret) = self.take_profile_root_from_mnemonic(profile_id, mnemonic)?;
+        let keys = self
+            .get_account_keys(&account_id)?
+            .ok_or_else(|| OmniError::InvalidInput("the account has no key chain".to_string()))?;
+        let master = omni_crypto::AccountMasterKey::derive(&root_secret)?;
+        if master.public_key() != keys.master_public_key {
+            return Err(OmniError::InvalidInput(
+                "the phrase does not belong to this account's master key".to_string(),
+            ));
+        }
+        let working = master.working_key(keys.working_certificate.version)?;
+        if working.public_key() != keys.working_certificate.working_public_key {
+            return Err(OmniError::Storage(
+                "the phrase's working key does not match the stored certificate".to_string(),
+            ));
+        }
+        self.store_working_key(&account_id, &working, &keys.working_certificate, unlock_key, now)?;
+        self.reseal_profile_secrets(profile_id, &account_id, &root_secret)?;
+        if unlock_key.is_some() {
+            self.rewrap_profile_root(profile_id, None, unlock_key, now)?;
+        }
+        self
+                .connection
+                .execute(
+                    "
+                    UPDATE profile_secrets
+                    SET password_enabled = ?2,
+                        password_salt_hex = ?3,
+                        password_verifier_hex = ?4,
+                        updated_at_unix_ms = ?5
+                    WHERE profile_id = ?1
+                    ",
+                    params![
+                        profile_id.0.as_str(),
+                        bool_to_sqlite_integer(password.is_some()),
+                        password.map(|(salt, _)| salt.clone()),
+                        password.map(|(_, key)| password_verifier_hex(key)),
+                        now,
+                    ],
+                )
+                .map_err(map_sqlite_error)?;
+        // A working key that arrived meanwhile is taken now, as at an unlock.
+        self.adopt_pending_working_key(unlock_key, now)
+    }
+
     pub fn change_local_profile_password(
         &self,
         profile_id: &LocalProfileId,
@@ -731,7 +852,7 @@ impl Storage {
         let Some(profile) = self.get_local_profile_summary(profile_id)? else {
             return Ok(());
         };
-        let attachment_file_paths = self.attachment_file_paths_for_profile(profile_id)?;
+        let attachment_file_paths = self.files_to_remove_with_rows(profile_id, "1", &[])?;
 
         self.with_immediate_transaction("delete_local_profile", |storage| {
             let account_id = profile.account_id.0.as_str();
@@ -757,12 +878,12 @@ impl Storage {
     /// other profile goes, and the key file beside the copy keeps the wrap of this profile's account
     /// alone. Rows only — the files those rows name belong to the live profiles and are not touched.
     /// The copy is then rebuilt, so the removed rows are not left in its free pages. Returns the
-    /// attachment files the kept profile's rows name.
+    /// kept profile's attachment files in the store of `live_db_path`, the database the copy is of.
     ///
     /// A backup was a snapshot of the whole install under one profile's key: whoever held that
     /// profile's phrase read the chats and keys of every other profile on the machine (blind audit
     /// 2026-11-11, pass 14).
-    pub fn keep_one_profile_in_copy(copy_db_path: &Path, keep: &LocalProfileId) -> OmniResult<Vec<PathBuf>> {
+    pub fn keep_one_profile_in_copy(copy_db_path: &Path, live_db_path: &Path, keep: &LocalProfileId) -> OmniResult<Vec<PathBuf>> {
         let kept_files = {
             let copy = Storage::open(copy_db_path)?;
             let Some(kept) = copy.get_local_profile_summary(keep)? else {
@@ -790,7 +911,11 @@ impl Storage {
                 .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
                 .map_err(map_sqlite_error)?;
             Self::keep_one_account_key_wrap(copy_db_path, &kept.account_id)?;
-            copy.attachment_file_paths_for_profile(keep)?
+            copy
+                .attachment_files_in_store(live_db_path, keep, "1", &[])?
+                .into_iter()
+                .flat_map(|files| files.own.into_iter().chain(files.temp))
+                .collect()
         };
         Self::forget_key_of_database(copy_db_path);
         Ok(kept_files)
@@ -830,18 +955,18 @@ impl Storage {
         Ok(Some(DangerousActionPreview {
             profile_id: profile_id.clone(),
             action: DangerousActionKind::SignOutProfile,
-            title: "Выйти из локального профиля".to_string(),
-            summary: "Профиль останется на устройстве в заблокированном состоянии. Для повторного входа потребуется пароль (если задан) или фраза восстановления.".to_string(),
+            title: omni_types::ui_text("Выйти из профиля", &[]),
+            summary: omni_types::ui_text("Профиль останется на этом устройстве, закрытый. Чтобы войти снова, нужен пароль (если он задан) или фраза восстановления.", &[]),
             consequences: vec![
-                "Текущая сессия этого профиля будет завершена.".to_string(),
-                "Очереди и фоновые операции для этого профиля остановятся до разблокировки.".to_string(),
-                format!("Локальные данные сохранятся: {} контактов, {} сообщений.", footprint.contacts_count, footprint.messages_count),
-                "Это не удаляет аккаунт глобально и не отзывает устройства.".to_string(),
+                omni_types::ui_text("Переписка и звонки этого профиля остановятся до входа.", &[]),
+                omni_types::ui_text(
+                    "Данные на устройстве сохранятся: контактов — {0}, сообщений — {1}.",
+                    &[&footprint.contacts_count.to_string(), &footprint.messages_count.to_string()],
+                ),
+                omni_types::ui_text("Аккаунт не удаляется, устройства не отзываются.", &[]),
             ],
             requires_confirmation: true,
             confirmation_token: Some("SIGN_OUT".to_string()),
-            supported_now: true,
-            unsupported_reason: None,
         }))
     }
 
@@ -857,30 +982,33 @@ impl Storage {
         // case the user is in rather than promising the same thing both times.
         let is_last_profile = self.list_local_profiles()?.profiles.len() <= 1;
         let device_consequence = if is_last_profile {
-            "This is the last local profile, so this device's Omni footprint goes with it: the mesh node identity (a new profile will be a NEW node), the DHT peer cache, downloaded attachments, and the connectivity/discovery settings all get wiped."
+            omni_types::ui_text(
+                "Это последний профиль на устройстве, поэтому уходит и узел сети: новый профиль будет новым узлом. Скачанные файлы и настройки сети тоже сотрутся.",
+                &[],
+            )
         } else {
-            "Other local profiles stay intact — so this device's mesh node identity and settings stay too. This action does not delete the remote account or any remote device state."
+            omni_types::ui_text("Другие профили на устройстве остаются, а с ними узел сети и его настройки.", &[])
         };
 
         Ok(Some(DangerousActionPreview {
             profile_id: profile_id.clone(),
             action: DangerousActionKind::DeleteLocalProfile,
-            title: "Delete local profile".to_string(),
-            summary: "Remove this local profile from this device. The wipe is irreversible for the profile-owned local data, but it does not delete the remote account, other profiles, or other devices.".to_string(),
+            title: omni_types::ui_text("Удалить профиль с устройства", &[]),
+            summary: omni_types::ui_text("Профиль удаляется с этого устройства без возврата. Аккаунт, другие профили и другие устройства остаются.", &[]),
             consequences: vec![
-                format!(
-                    "Local chat/contact history, send queue state, dedup cache, and delivery receipts will be wiped, including {} contacts, {} messages, and {} sessions.",
-                    footprint.contacts_count,
-                    footprint.messages_count,
-                    footprint.sessions_count
+                omni_types::ui_text(
+                    "Сотрутся переписка, контакты и очередь отправки: контактов — {0}, сообщений — {1}, сессий — {2}.",
+                    &[
+                        &footprint.contacts_count.to_string(),
+                        &footprint.messages_count.to_string(),
+                        &footprint.sessions_count.to_string(),
+                    ],
                 ),
-                "Local profile registry, secrets, current-device metadata, route hints, and the installation-local account shadow for this profile will be removed.".to_string(),
-                device_consequence.to_string(),
+                omni_types::ui_text("Сотрутся ключи профиля и всё, что он хранит на этом устройстве.", &[]),
+                device_consequence,
             ],
             requires_confirmation: true,
             confirmation_token: Some("DELETE_LOCAL_PROFILE".to_string()),
-            supported_now: true,
-            unsupported_reason: None,
         }))
     }
 
@@ -962,32 +1090,6 @@ impl Storage {
             .map_err(map_sqlite_error)?;
 
         Ok(())
-    }
-
-    pub fn preview_revoke_current_device_and_wipe(
-        &self,
-        profile_id: &LocalProfileId,
-    ) -> OmniResult<Option<DangerousActionPreview>> {
-        let Some(_profile) = self.get_local_profile_summary(profile_id)? else {
-            return Ok(None);
-        };
-
-        Ok(Some(DangerousActionPreview {
-            profile_id: profile_id.clone(),
-            action: DangerousActionKind::RevokeCurrentDeviceAndWipe,
-            title: "Отозвать текущее устройство и очистить данные".to_string(),
-            summary: "Операция пока недоступна в этом pass: требуется отдельная безопасная оркестрация с sync/device registry.".to_string(),
-            consequences: vec![
-                "Когда будет реализовано: устройство отзывается в реестре аккаунта.".to_string(),
-                "Когда будет реализовано: локальные данные устройства очищаются после успешного подтверждения отзыва.".to_string(),
-            ],
-            requires_confirmation: false,
-            confirmation_token: None,
-            supported_now: false,
-            unsupported_reason: Some(
-                "Функция отзыва текущего устройства с безопасным wipe будет добавлена отдельным проходом.".to_string(),
-            ),
-        }))
     }
 
     pub(crate) fn count_profile_rows(
@@ -1293,7 +1395,7 @@ fn password_protection_summary(
         parallelism: PASSWORD_ARGON2_PARALLELISM,
         protection_model: "local_unlock_gate".to_string(),
         protection_summary:
-            "Protects against casual local access and UI reopening, but not malware or another process running as the same Windows user."
+            "Protects the account root, the recovery phrase and the working key; messages and the keys that deliver them stay readable to the running app."
                 .to_string(),
     }
 }

@@ -89,15 +89,11 @@ pub enum FrameKind {
     /// Reply to a `PathRequest`: the answerer can reach `target` at `cost` hops. Relayed back toward
     /// the requester, filling each hop's path_table so the requester can then `dial_multihop`.
     PathReply = 0xB8,
-    /// TCP-direct reachability request (task 3): «TCP-connect to my `candidate` front door and tell
-    /// me if it's reachable». The TCP analog of `DialBackRequest`, but the proof can't be a probe the
-    /// requester receives (its TCP door is a QUIC bridge, opaque to its reachability logic) — so the
-    /// verifier reports the result back. See docs/decisions/tcp-direct-peer-fallback.md.
-    TcpReachabilityRequest = 0xB9,
-    /// Reply to `TcpReachabilityRequest`: the verifier's TCP-connect to `candidate` succeeded (or
-    /// not). A `reachable=true` confirms our TCP front door before we advertise it (validate-before-
-    /// advertise, like AutoNAT for UDP).
-    TcpReachabilityResult = 0xBA,
+    /// Ask a verifier to complete a TCP hop TLS handshake to our candidate listener.
+    /// The former bare-connect tags (0xB9/0xBA) are retired so they cannot confirm a TLS probe.
+    TcpReachabilityRequest = 0xC7,
+    /// Report whether the verifier completed the requested TCP hop TLS handshake.
+    TcpReachabilityResult = 0xC8,
     /// Routed end-to-end liveness probe (relay-path liveness): forwarded hop-by-hop toward an end-peer
     /// reached ONLY over a relay, so the prober can tell when that peer dies — the link-local `Ping`
     /// only proves the relay neighbour. See docs/bugs/relay-presence-false-online-dead-peer.md.
@@ -144,8 +140,6 @@ impl FrameKind {
             0xB6 => Some(Self::Pong),
             0xB7 => Some(Self::PathRequest),
             0xB8 => Some(Self::PathReply),
-            0xB9 => Some(Self::TcpReachabilityRequest),
-            0xBA => Some(Self::TcpReachabilityResult),
             0xBB => Some(Self::PeerPing),
             0xBC => Some(Self::PeerPong),
             0xBD => Some(Self::DhtProxyRequest),
@@ -155,6 +149,8 @@ impl FrameKind {
             0xC4 => Some(Self::DhtBootResp),
             0xC5 => Some(Self::RelayCardReq),
             0xC6 => Some(Self::RelayCardResp),
+            0xC7 => Some(Self::TcpReachabilityRequest),
+            0xC8 => Some(Self::TcpReachabilityResult),
             0xC1 => Some(Self::ChallengeRequest),
             0xC2 => Some(Self::ChallengeResponse),
             0xD0 => Some(Self::Data),
@@ -635,8 +631,27 @@ pub struct AntiEntropyRequestFrame {
     pub msg_ids: Vec<u64>,
 }
 
-/// Anti-DoS cap on the number of entries in one anti-entropy frame.
+/// Anti-DoS cap on the number of entries in one anti-entropy frame, as received.
 pub const MAX_ANTI_ENTROPY_ENTRIES: usize = 8192;
+
+/// Offer entries one hop frame holds (kind, count, 32 bytes an entry). The offer is the oldest past
+/// the peer's marks; the rest is offered on later rounds as the peer catches up. Capped by count
+/// alone (8192), a holder with 2048 or more frames past a peer sent an offer no hop took — every
+/// round, the same one.
+pub const MAX_OFFER_ENTRIES: usize = (MAX_WIRE_FRAME - 1 - 4) / 32;
+
+/// Requested ids one hop frame holds (kind, count, 8 bytes an id).
+pub const MAX_REQUEST_IDS: usize = (MAX_WIRE_FRAME - 1 - 4) / 8;
+
+/// Interests a `have` holds in one hop frame with no marks.
+pub const MAX_HAVE_INTERESTS: usize = (MAX_WIRE_FRAME - 1 - 4 - 4) / 20;
+
+/// Marks a `have` holds in one hop frame next to `interests` interests (kind, two counts, 24 bytes a
+/// mark, 20 an interest). A feed left out reads as not held: the peer offers it from the start, and
+/// what we already have is not requested again.
+pub fn max_have_marks(interests: usize) -> usize {
+    (MAX_WIRE_FRAME - 1 - 4 - 4).saturating_sub(interests * 20) / 24
+}
 
 /// AutoNAT dial-back request (P2 reachability). Asks the verified peer to make a
 /// FRESH connection to `candidate` and send back a `DialBackProbe` carrying
@@ -658,26 +673,21 @@ pub struct DialBackProbeFrame {
     pub nonce: u64,
 }
 
-/// TCP-direct reachability request (task 3). Asks a verified peer to TCP-connect to `candidate`
-/// (our direct-TCP front door) and report back whether it succeeded — the TCP analog of
-/// [`DialBackRequestFrame`]. See docs/decisions/tcp-direct-peer-fallback.md.
+/// Ask a verified peer to complete the TCP hop TLS handshake to our listener candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpReachabilityRequestFrame {
     /// Random correlator: echoed in the result so we match it to this request.
     pub nonce: u64,
-    /// Our direct-TCP front door the peer should try to TCP-connect to.
+    /// The direct TCP listener to probe.
     pub candidate: SocketAddr,
 }
 
-/// Reply to [`TcpReachabilityRequestFrame`]: whether the verifier's TCP-connect to `candidate`
-/// succeeded. `reachable=true` confirms our front door is externally reachable (validate-before-
-/// advertise). Reported back over the existing verified path (no probe to the candidate itself,
-/// unlike the UDP `DialBackProbe`).
+/// Reply to [`TcpReachabilityRequestFrame`] over the existing verified path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcpReachabilityResultFrame {
     /// Echo of the request nonce, so the requester matches it to a pending request.
     pub nonce: u64,
-    /// Whether the verifier could TCP-connect to the candidate.
+    /// Whether the verifier completed the TCP hop TLS handshake.
     pub reachable: bool,
 }
 
@@ -1613,10 +1623,30 @@ fn decode_socket_addr(body: &[u8]) -> Result<SocketAddr, NetworkFrameError> {
     }
 }
 
-/// Max payload bytes в одном Data frame. Frames больше этого размера
-/// caller'у нужно chunk'ать на куски. 64 KB = разумный compromise
-/// между MTU и practicality.
-pub const MAX_DATA_PAYLOAD: usize = 64 * 1024;
+/// The largest frame, whole and encoded, a hop takes: a QUIC hop reads one uni stream up to this, a
+/// TCP hop refuses a longer control frame. A longer one was dropped by the receiving hop while the
+/// sender counted it sent (QUIC); senders now refuse it (`Link::send`, `Network::send_durable`, the
+/// QUIC interface's `send_frame`).
+pub const MAX_WIRE_FRAME: usize = 64 * 1024;
+
+/// What a Data frame adds to its payload on the wire: kind, from, to, hop limit, message id, length.
+const DATA_FRAME_OVERHEAD: usize = 1 + 20 + 20 + 1 + 8 + 4;
+
+/// Max payload bytes in one Data frame: what fits `MAX_WIRE_FRAME` with its header. Bigger content
+/// goes in pieces or over a bulk stream. A friend's carry re-wraps the same payload as a Data frame,
+/// so this bounds that path too.
+pub const MAX_DATA_PAYLOAD: usize = MAX_WIRE_FRAME - DATA_FRAME_OVERHEAD;
+
+/// `Err(InvalidInput)` for a frame no hop would take whole.
+pub(crate) fn check_wire_frame_size(frame: &[u8]) -> std::io::Result<()> {
+    if frame.len() > MAX_WIRE_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("frame of {} bytes is over the {MAX_WIRE_FRAME}-byte limit of a hop", frame.len()),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum NetworkFrameError {
@@ -1965,6 +1995,50 @@ mod tests {
         }
     }
 
+    /// Anti-entropy frames built to their caps fit one hop frame, and one entry more would not: a
+    /// count-only cap (8192) let an offer of 2048+ entries out that no hop took.
+    #[test]
+    fn anti_entropy_frames_at_their_caps_fit_a_hop_frame() {
+        let feed = [3_u8; 16];
+        let offer = |n: usize| {
+            NetworkFrame::AntiEntropyOffer(AntiEntropyOfferFrame { entries: vec![(feed, 1, 2); n] }).encode_to_wire().len()
+        };
+        assert!(offer(MAX_OFFER_ENTRIES) <= MAX_WIRE_FRAME);
+        assert!(offer(MAX_OFFER_ENTRIES + 1) > MAX_WIRE_FRAME);
+        let request = |n: usize| {
+            NetworkFrame::AntiEntropyRequest(AntiEntropyRequestFrame { msg_ids: vec![7; n] }).encode_to_wire().len()
+        };
+        assert!(request(MAX_REQUEST_IDS) <= MAX_WIRE_FRAME);
+        assert!(request(MAX_REQUEST_IDS + 1) > MAX_WIRE_FRAME);
+        let interests = vec![NodeAddress::from_bytes([4; 20]); 5];
+        let have = |n: usize| {
+            NetworkFrame::AntiEntropyHave(AntiEntropyHaveFrame { marks: vec![(feed, 9); n], interests: interests.clone() })
+                .encode_to_wire()
+                .len()
+        };
+        assert!(have(max_have_marks(interests.len())) <= MAX_WIRE_FRAME);
+        assert!(have(max_have_marks(interests.len()) + 1) > MAX_WIRE_FRAME);
+        let only_interests = NetworkFrame::AntiEntropyHave(AntiEntropyHaveFrame {
+            marks: Vec::new(),
+            interests: vec![NodeAddress::from_bytes([4; 20]); MAX_HAVE_INTERESTS],
+        });
+        assert!(only_interests.encode_to_wire().len() <= MAX_WIRE_FRAME);
+        assert_eq!(max_have_marks(MAX_HAVE_INTERESTS), 0);
+    }
+
+    /// The largest Data payload makes a frame of exactly the hop limit, and decodes back.
+    #[test]
+    fn the_largest_data_payload_fills_a_hop_frame_exactly() {
+        let frame = NetworkFrame::Data(DataFrame::origin(
+            NodeAddress::from_bytes([1; 20]),
+            NodeAddress::from_bytes([2; 20]),
+            vec![5; MAX_DATA_PAYLOAD],
+        ))
+        .encode_to_wire();
+        assert_eq!(frame.len(), MAX_WIRE_FRAME);
+        assert!(matches!(NetworkFrame::decode_from_wire(&frame), Ok(NetworkFrame::Data(data)) if data.payload.len() == MAX_DATA_PAYLOAD));
+    }
+
     #[test]
     fn data_frame_oversized_payload_rejected_at_decode() {
         // Forge wire bytes claiming payload size > MAX. Decoder должен
@@ -2022,18 +2096,22 @@ mod tests {
                 nonce: 0x1122_3344_5566_7788,
                 candidate,
             });
-            let wire = req.encode_to_wire();
-            assert_eq!(wire[0], FrameKind::TcpReachabilityRequest as u8);
+            let mut wire = req.encode_to_wire();
+            assert_eq!(wire[0], 0xC7);
             assert_eq!(NetworkFrame::decode_from_wire(&wire).unwrap(), req);
+            wire[0] = 0xB9;
+            assert!(matches!(NetworkFrame::decode_from_wire(&wire), Err(NetworkFrameError::UnknownKind(0xB9))));
         }
         for reachable in [true, false] {
             let res = NetworkFrame::TcpReachabilityResult(TcpReachabilityResultFrame {
                 nonce: 99,
                 reachable,
             });
-            let wire = res.encode_to_wire();
-            assert_eq!(wire[0], FrameKind::TcpReachabilityResult as u8);
+            let mut wire = res.encode_to_wire();
+            assert_eq!(wire[0], 0xC8);
             assert_eq!(NetworkFrame::decode_from_wire(&wire).unwrap(), res);
+            wire[0] = 0xBA;
+            assert!(matches!(NetworkFrame::decode_from_wire(&wire), Err(NetworkFrameError::UnknownKind(0xBA))));
         }
     }
 

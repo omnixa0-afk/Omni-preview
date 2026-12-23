@@ -1,0 +1,36 @@
+{
+  "comment": "C sources shipped inside -sys/-src crates. Every crate in the full build closure whose name ends in -sys or -src must appear here: either licenseFiles (and optional noticeFiles) or bundledC=false with a reason. Relative licenseFiles/noticeFiles paths are under the crate directory; paths starting with notices/ are under scripts/notices/.",
+  "crates": {
+    "openssl-src": {
+      "displayName": "OpenSSL (vendored by openssl-src)",
+      "license": "Apache-2.0 / MIT (openssl-src wrapper)",
+      "licenseFiles": ["openssl/LICENSE.txt", "LICENSE-APACHE", "LICENSE-MIT"],
+      "copyright": [
+        "Copyright 1995-2025 The OpenSSL Project Authors. All Rights Reserved.",
+        "Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved."
+      ]
+    },
+    "libsqlite3-sys": {
+      "displayName": "SQLCipher / SQLite (vendored by libsqlite3-sys)",
+      "license": "BSD-3-Clause (SQLCipher) / SQLite public domain",
+      "licenseFiles": ["sqlcipher/LICENSE"],
+      "noticeFiles": ["notices/sqlite-public-domain.txt"]
+    },
+    "openssl-sys": {
+      "bundledC": false,
+      "reason": "Rust bindings only; the C sources are built by openssl-src, which carries the OpenSSL license."
+    },
+    "linux-raw-sys": {
+      "bundledC": false,
+      "reason": "Generated bindings to the Linux kernel's interface; no C sources are bundled."
+    },
+    "jni-sys": {
+      "bundledC": false,
+      "reason": "Bindings to the JNI types; no C sources are bundled."
+    },
+    "windows-sys": {
+      "bundledC": false,
+      "reason": "Windows API bindings; no C sources are bundled."
+    }
+  }
+}

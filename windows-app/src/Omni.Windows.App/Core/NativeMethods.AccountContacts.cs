@@ -45,7 +45,6 @@ internal static partial class NativeMethods
         LoadExport(ref omniIdentityPrepareDeleteCurrentProfile, nameof(omni_identity_prepare_delete_current_profile));
         LoadExport(ref omniIdentityConfirmDeleteLocalProfile, nameof(omni_identity_confirm_delete_local_profile));
         LoadExport(ref omniIdentityConfirmDeleteCurrentProfile, nameof(omni_identity_confirm_delete_current_profile));
-        LoadExport(ref omniIdentityPreviewRevokeCurrentDeviceAndWipe, nameof(omni_identity_preview_revoke_current_device_and_wipe));
         LoadExport(ref omniIdentityDeleteLocalProfile, nameof(omni_identity_delete_local_profile));
         LoadExport(ref omniContactsList, nameof(omni_contacts_list));
         LoadExport(ref omniContactsGetRefreshSummary, nameof(omni_contacts_get_refresh_summary));
@@ -59,6 +58,7 @@ internal static partial class NativeMethods
         LoadExport(ref omniContactsGetRemoteAccess, nameof(omni_contacts_get_remote_access));
         LoadExport(ref omniContactsListRemoteAccess, nameof(omni_contacts_list_remote_access));
         LoadExport(ref omniContactsSetRemoteAccessGranted, nameof(omni_contacts_set_remote_access_granted));
+        LoadExport(ref omniContactsSetRemoteAccessLevel, nameof(omni_contacts_set_remote_access_level));
         LoadExport(ref omniAccountDevicesList, nameof(omni_account_devices_list));
         LoadExport(ref omniAccountDeviceRevoke, nameof(omni_account_device_revoke));
         LoadExport(ref omniAccountDevicesAcknowledge, nameof(omni_account_devices_acknowledge));

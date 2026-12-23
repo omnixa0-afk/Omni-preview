@@ -29,6 +29,57 @@ fn message_delete_impl(handle: *mut OmniAppHandle, request_json: *const c_char) 
     to_result_payload(result)
 }
 
+fn chat_clear_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: ChatClearRequest = parse_json_request(request_json, "chat_clear request")?;
+        require_handle(handle)?.inner.clear_chat_history(&request.dialog_key, request.up_to_unix_ms, request.for_both)
+    })();
+
+    to_result_payload(result)
+}
+
+fn chat_files_summary_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: ChatFilesRequest = parse_json_request(request_json, "chat_files_summary request")?;
+        require_handle(handle)?.inner.chat_files_summary(&request.dialog_key, request.filter())
+    })();
+
+    to_result_payload(result)
+}
+
+fn chat_files_delete_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: ChatFilesRequest = parse_json_request(request_json, "chat_files_delete request")?;
+        require_handle(handle)?.inner.delete_chat_files(&request.dialog_key, request.filter())
+    })();
+
+    to_result_payload(result)
+}
+
+fn storage_overview_impl(handle: *mut OmniAppHandle) -> *mut c_char {
+    let result = (|| -> OmniResult<_> { require_handle(handle)?.inner.storage_overview() })();
+
+    to_result_payload(result)
+}
+
+fn storage_retention_preview_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let change: omni_types::RetentionChangeV1 = parse_json_request(request_json, "storage_retention_preview request")?;
+        require_handle(handle)?.inner.preview_retention(&change)
+    })();
+
+    to_result_payload(result)
+}
+
+fn storage_retention_set_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let change: omni_types::RetentionChangeV1 = parse_json_request(request_json, "storage_retention_set request")?;
+        require_handle(handle)?.inner.set_retention(&change)
+    })();
+
+    to_result_payload(result)
+}
+
 fn message_pin_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
         let request: MessagePinRequest = parse_json_request(request_json, "message_pin request")?;
@@ -51,6 +102,19 @@ fn message_react_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -
     let result = (|| -> OmniResult<_> {
         let request: MessageReactRequest = parse_json_request(request_json, "message_react request")?;
         require_handle(handle)?.inner.react_to_message(&request.message_id, &request.emoji)
+    })();
+
+    to_result_payload(result)
+}
+
+fn chat_send_attachments_impl(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: omni_types::SendAttachmentsRequest =
+            parse_json_request(request_json, "send_attachments request")?;
+        require_handle(handle)?.inner.send_attachments(request)
     })();
 
     to_result_payload(result)
@@ -82,6 +146,27 @@ fn chat_request_attachment_download_impl(
     })();
 
     to_result_payload(result)
+}
+
+fn chat_control_attachment_download_impl(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+    operation: &str,
+    apply: impl FnOnce(&OmniApp, String) -> OmniResult<omni_types::ChatMessageRecord>,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let result = (|| {
+            let request: MessageIdRequest = parse_json_request(request_json, operation)?;
+            apply(&require_handle(handle)?.inner, request.message_id)
+        })();
+        to_result_payload(result)
+    })) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
 }
 
 fn chat_revoke_attachment_access_impl(

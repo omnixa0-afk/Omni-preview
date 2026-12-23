@@ -49,6 +49,27 @@ internal static class MediaFiles
     internal static string OpenablePath(string path, string fileName)
         => bridge is { IsInitialized: true } core ? core.OpenMediaFileCopy(path, fileName) : path;
 
+    /// <summary>The picture on the clipboard — its plaintext: a file in Omni's storage is encrypted at rest.</summary>
+    internal static async Task CopyPictureAsync(string path)
+    {
+        try
+        {
+            if (await Task.Run(() => ReadAllBytes(path)) is not { } bytes)
+            {
+                return;
+            }
+
+            global::Windows.ApplicationModel.DataTransfer.DataPackage package = new();
+            package.SetBitmap(RandomAccessStreamReference.CreateFromStream(await ToStreamAsync(bytes)));
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.Flush();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        {
+            // The picture went from the disk, or another program holds the clipboard: nothing copied.
+        }
+    }
+
     /// <summary>The bytes as a stream a <c>BitmapImage</c> or the clipboard takes.</summary>
     internal static async Task<InMemoryRandomAccessStream> ToStreamAsync(byte[] bytes)
     {

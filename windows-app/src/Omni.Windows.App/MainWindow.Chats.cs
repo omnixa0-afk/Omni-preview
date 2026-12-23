@@ -114,6 +114,10 @@ public sealed partial class MainWindow
         if (payload.IsFullReload)
         {
             activeChatTranscriptState.HasTrimmedOlderMessages = false;
+            if (shouldAutoScroll)
+            {
+                HideTranscriptUntilSettled();
+            }
             RebuildTranscriptFromPayload(payload);
         }
         else
@@ -503,7 +507,11 @@ public sealed partial class MainWindow
         NoteUnreadCounts(threads);
         if (groupRows is not null)
         {
+            mutedGroupDialogs.Clear();
+            mutedGroupDialogs.UnionWith(groupRows.Groups.Where(group => group.Muted).Select(group => group.DialogKey));
+            lastGroupCalls = groupRows.Calls;
             UpdateGroupCallRing(groupRows.Calls);
+            UpdateCallSurfaces();
         }
         // Search filter: drop non-matching dialogs before the patcher runs, so selection stability
         // and the patcher are reused as-is. An open chat that's filtered out simply loses its list
@@ -542,7 +550,7 @@ public sealed partial class MainWindow
             {
                 MessagesEmptyStateTitleTextBlock.Text = ChatPresentationText.BuildTranscriptSelectionHeading(chatThreadItems.Count > 0, chatPartnerCount > 0);
                 MessagesEmptyStateTextBlock.Text = ChatPresentationText.BuildTranscriptChatSelectionPrompt(chatThreadItems.Count > 0, chatPartnerCount > 0);
-                OpenContactsFromChatsButton.Content = chatThreadItems.Count == 0 && chatPartnerCount > 0 ? "Открыть контакты" : "Добавить контакт";
+                OpenContactsFromChatsButton.Content = chatThreadItems.Count == 0 && chatPartnerCount > 0 ? Loc.T("Открыть контакты") : Loc.T("Добавить контакт");
             }
 
             // An open group keeps its row selected across refreshes (it is not the 1:1 "current peer").
@@ -644,7 +652,6 @@ public sealed partial class MainWindow
         ClearCurrentChatMessageCache();
 
         messageItems.Clear();
-        _ = callVideoService.StopAsync();
         pendingChatAutoScrollToLatest = false;
         windowState.CurrentPeerKey = null;
         windowState.CurrentTransportPeerKey = null;
@@ -699,7 +706,6 @@ public sealed partial class MainWindow
         {
             // Keep chat opening resilient even if the runtime lease cannot be refreshed immediately.
         }
-        WatchCallVideoDialog(dialogKey);
         pendingChatAutoScrollToLatest = true;
 
         double openLease = System.Diagnostics.Stopwatch.GetElapsedTime(openStarted).TotalMilliseconds;
@@ -776,7 +782,7 @@ public sealed partial class MainWindow
         }
 
         ReconnectContactButton.IsEnabled = false;
-        ChatIdentitySubtitleTextBlock.Text = "Подключаюсь…";
+        ChatIdentitySubtitleTextBlock.Text = Loc.T("Подключаюсь…");
         TryReachContactOverRendezvous(accountId);
         WakeChatRefresh();
         await Task.Delay(TimeSpan.FromSeconds(6));
@@ -892,8 +898,8 @@ public sealed partial class MainWindow
                     Visibility.Visible,
                     Visibility.Collapsed,
                     title,
-                    $"Не удалось загрузить чат: {NormalizeUserError(ex)}",
-                    "Ошибка",
+                    Loc.F("Не удалось загрузить чат: {0}", NormalizeUserError(ex)),
+                    Loc.T("Ошибка"),
                     MainWindowPresentation.FormatMessageTime(contact.UpdatedAtUnixMs),
                     contact.UpdatedAtUnixMs,
                     $"{contact.ContactId}:{dialogKey}:error:{contact.UpdatedAtUnixMs}:{ex.Message}",
@@ -945,7 +951,7 @@ public sealed partial class MainWindow
         (Visibility presenceDotVisibility, Brush presenceDotBrush) =
             MainWindowPresentation.MapContactPresenceDot(presenceDotKind);
 
-        ChatThreadListItem item = new(dialogKey);
+        ChatThreadListItem item = new(dialogKey) { IsMuted = projection.Muted };
         item.ApplyFrom(
             contact.ContactId,
             MainWindowPresentation.BuildAvatarText(title),
@@ -961,7 +967,7 @@ public sealed partial class MainWindow
             // Решение по точке — В ПОДПИСИ: оно зависит от живости линка и от текущего времени, а
             // ни то, ни другое из полей контакта не выводится. Без этого список показывал зелёную
             // точку на выключенной машине, пока шапка рядом честно писала «Офлайн».
-            $"{contact.ContactId}:{dialogKey}:{contact.Petname}:{contact.PublicDisplayName}:{contact.PublicAvatarHashHex}:{contact.PublicAvatarPendingHashHex}:{contact.PublicAvatarPendingMimeType}:{contact.PublicProfileUpdatedAtUnixMs}:{contact.RemoteAccountId}:{contact.RemoteInstanceId}:{lastMessage?.Id ?? "none"}:{lastMessage?.UpdatedAtUnixMs ?? 0}:{contact.RelationshipState}:{contact.IsBlocked}:{contact.RemovedAtUnixMs}:{contact.PresenceState}:{contact.PresenceLastActivityAtUnixMs}:{presenceDotKind}:{projection.UnreadCount}",
+            $"{contact.ContactId}:{dialogKey}:{contact.Petname}:{contact.PublicDisplayName}:{contact.PublicAvatarHashHex}:{contact.PublicAvatarPendingHashHex}:{contact.PublicAvatarPendingMimeType}:{contact.PublicProfileUpdatedAtUnixMs}:{contact.RemoteAccountId}:{contact.RemoteInstanceId}:{lastMessage?.Id ?? "none"}:{lastMessage?.UpdatedAtUnixMs ?? 0}:{contact.RelationshipState}:{contact.IsBlocked}:{contact.RemovedAtUnixMs}:{contact.PresenceState}:{contact.PresenceLastActivityAtUnixMs}:{presenceDotKind}:{projection.UnreadCount}:{projection.Muted}",
             presenceDotVisibility,
             presenceDotBrush,
             MainWindowPresentation.AvatarSeed(contact),

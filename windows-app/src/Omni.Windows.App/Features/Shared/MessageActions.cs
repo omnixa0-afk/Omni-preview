@@ -30,7 +30,7 @@ internal static class MessageActions
         }
 
         CheckBox forEveryone = new() { Content = everyone ?? string.Empty, IsChecked = true };
-        string question = count == 1 ? "Удалить это сообщение?" : $"Удалить сообщения ({count})?";
+        string question = count == 1 ? Loc.T("Удалить это сообщение?") : Loc.F("Удалить сообщения ({0})?", count);
         StackPanel content = new() { Spacing = 8 };
         content.Children.Add(new TextBlock { Text = question, TextWrapping = TextWrapping.Wrap });
         if (everyone is not null && !everyoneOnly)
@@ -42,10 +42,10 @@ internal static class MessageActions
         {
             XamlRoot = root,
             RequestedTheme = MainWindowPresentation.ActiveTheme,
-            Title = "Удаление",
+            Title = Loc.T("Удаление"),
             Content = content,
-            PrimaryButtonText = "Удалить",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Удалить"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Close,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary)
@@ -112,15 +112,30 @@ internal static class MessageActions
 
             if (notHere > 0)
             {
-                return "Часть файлов ещё не скачана: их не переслать. Скачайте и повторите.";
+                return Loc.T("Часть файлов ещё не скачана: их не переслать. Скачайте и повторите.");
             }
 
-            return failed > 0 ? "Не всё удалось переслать: проверьте, кому ушло." : null;
+            return failed > 0 ? Loc.T("Не всё удалось переслать: проверьте, кому ушло.") : null;
         });
     }
 
     private static void Send(RustBridge bridge, ForwardChoice target, MessageRow row, string? file)
     {
+        if (file is not null && row.Attachment is { Presentation: { IsVideo: true } video })
+        {
+            List<OutgoingFile> files = [new OutgoingFile(file, row.AttachmentFileName, AsPhoto: false, video)];
+            if (target.GroupId is { } toGroup)
+            {
+                bridge.SendGroupAttachments(toGroup, row.Body, files);
+            }
+            else
+            {
+                bridge.SendAttachments(target.DialogKey, row.Body, files);
+            }
+
+            return;
+        }
+
         bool asPhoto = row.PhotoVisibility == Visibility.Visible;
         bool asVoice = row.VoiceVisibility == Visibility.Visible;
         bool asVideoNote = row.VideoNoteVisibility == Visibility.Visible;
@@ -200,9 +215,9 @@ internal static class MessageActions
         {
             XamlRoot = root,
             RequestedTheme = MainWindowPresentation.ActiveTheme,
-            Title = count == 1 ? "Переслать сообщение" : $"Переслать сообщения ({count})",
+            Title = count == 1 ? Loc.T("Переслать сообщение") : Loc.F("Переслать сообщения ({0})", count),
             Content = picker,
-            CloseButtonText = "Отмена",
+            CloseButtonText = Loc.T("Отмена"),
         };
         dialog.Resources["ContentDialogMaxHeight"] = ForwardPickerTallest + ForwardDialogChrome;
         List<ForwardChoice>? sentAtOnce = null;
@@ -214,7 +229,7 @@ internal static class MessageActions
         picker.PickedChanged += () =>
         {
             int picked = picker.Picked.Count;
-            dialog.PrimaryButtonText = picked > 0 ? $"Переслать ({picked})" : string.Empty;
+            dialog.PrimaryButtonText = picked > 0 ? Loc.F("Переслать ({0})", picked) : string.Empty;
         };
         dialog.Opened += (_, _) => picker.FocusSearch();
         ContentDialogResult result = await dialog.ShowAsync();

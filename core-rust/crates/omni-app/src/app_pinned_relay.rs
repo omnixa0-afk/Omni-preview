@@ -13,14 +13,15 @@
 // pin stays and the relay is redialed, slower; a pin «всегда» also looks for it in the directory now
 // and then, in case it came back on another address.
 //
-// Held over its TCP door, the link climbs to UDP (`UPGRADE_EVERY_MS`): the direct gate is about
+// Held over its TCP listener, the link climbs to UDP (`UPGRADE_EVERY_MS`): the direct gate is about
 // contacts, and the relay itself is dialed direct either way. Rendezvous upgrades the other peers, but
-// with direct forbidden it never dials, so the relay would stay on the door for good (live 2026-10-16:
+// with direct forbidden it never dials, so the relay would stay on the TCP listener for good (live 2026-10-16:
 // a whole evening at ~4 MB/s and 1-2 s RTT against 20 MB/s over UDP on the same two machines).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use omni_mesh_runtime::{MeshNodeAddress, MeshRuntime};
 use omni_types::{OmniError, OmniResult};
@@ -31,11 +32,13 @@ use crate::{current_unix_ms, omni_app_trace_log, OmniApp};
 const LOST_AFTER_MS: u64 = 30_000;
 /// Redial while the relay is held: three tries inside `LOST_AFTER_MS`.
 const REDIAL_HELD_MS: u64 = 10_000;
-/// Redial once lost: it may come back on the same address.
-const REDIAL_LOST_MS: u64 = 60_000;
+/// Redial once lost: it may come back on the same address. 30 s: until 2026-12-09 the relay list also
+/// redialed this relay on the tick, synchronously, so a returning relay was back within about one
+/// 30 s dial timeout; this upkeep is now its only dialer and keeps that.
+const REDIAL_LOST_MS: u64 = 30_000;
 /// A pin «всегда» that is lost looks for its relay in the directory this often.
 const DIRECTORY_LOOK_MS: u64 = 5 * 60_000;
-/// Held over the door: try UDP this often (rendezvous retries its peers about as often).
+/// Held over the TCP listener: try UDP this often (rendezvous retries its peers about as often).
 const UPGRADE_EVERY_MS: u64 = 30_000;
 
 /// The relay the profile goes through, as the user pinned it.
@@ -73,8 +76,8 @@ struct Pin {
     last_dial_ms: u64,
     last_directory_look_ms: u64,
     last_upgrade_ms: u64,
-    /// A dial or a door→UDP try under way, off the maintenance tick: either takes up to its timeout
-    /// when the address is dead (a door dial held the tick 30 s, live 2026-10-16). Never two at once.
+    /// A dial or a TCP listener→UDP try under way, off the maintenance tick: either takes up to its timeout
+    /// when the address is dead (a TCP listener dial held the tick 30 s, live 2026-10-16). Never two at once.
     connecting: Arc<AtomicBool>,
 }
 
@@ -123,6 +126,11 @@ fn with_pin<T>(db_path: &str, f: impl FnOnce(&mut Option<Pin>) -> T) -> T {
     f(pin)
 }
 
+/// The pinned relay's node: `tend_pinned_relay` alone dials it.
+pub(crate) fn pinned_relay_node(db_path: &str) -> Option<MeshNodeAddress> {
+    with_pin(db_path, |pin| pin.as_ref().map(|pin| pin.node))
+}
+
 pub(crate) fn pinned_relay(db_path: &str) -> Option<PinnedRelayV1> {
     with_pin(db_path, |pin| pin.as_ref().map(|pin| pin.relay.clone()))
 }
@@ -159,6 +167,10 @@ fn relay_nodes(storage: &omni_storage::Storage, db_path: &str) -> std::collectio
 pub(crate) fn apply_direct_gate(storage: &omni_storage::Storage, runtime: &MeshRuntime, db_path: &str) {
     let allow = allows_direct(db_path);
     runtime.set_allow_direct_punch(allow);
+    // A pinned relay is a route the user chose by name; «Без посредников» with one pinned would leave
+    // the node with no way to anyone (direct links are kept only with the relays above).
+    let pinned = with_pin(db_path, |pin| pin.is_some());
+    runtime.set_allow_routes(crate::load_connection_privacy_mode(db_path).uses_intermediaries() || pinned);
     runtime.keep_direct_links_only_with((!allow).then(|| relay_nodes(storage, db_path)));
 }
 
@@ -175,44 +187,48 @@ pub(crate) fn pinned_relay_bundle_entry(db_path: &str) -> Option<crate::RelayBun
     })
 }
 
-/// UDP first, then the relay's TCP door — straight away, not after the 30 s of a loss: with only
+/// UDP first, then the relay's TCP listener — straight away, not after the 30 s of a loss: with only
 /// UDP tried, a profile whose hops are TCP (or whose UDP is dead) never reached its relay this way,
 /// went «lost», went direct through rendezvous, came «back», and round again every half minute (live
-/// 2026-10-16). Held over the door, the link climbs to UDP later (`upgrade_due`).
+/// 2026-10-16). Held over the TCP listener, the link climbs to UDP later (`upgrade_due`).
 fn dial(runtime: &MeshRuntime, relay: &PinnedRelayV1, node: MeshNodeAddress) {
     let Ok(udp) = relay.udp.parse::<std::net::SocketAddr>() else {
         return;
     };
     let tcp = relay.tcp.as_deref().and_then(|tcp| tcp.parse::<std::net::SocketAddr>().ok());
-    let udp_allowed = runtime.carrier_preference() != omni_mesh_runtime::CarrierPreference::Tcp;
+    let udp_allowed = runtime.transport_preference() != omni_mesh_runtime::TransportPreference::Tcp;
     if udp_allowed {
         let _ = runtime.autoconnect_network_node(node, udp, tcp);
         if runtime.has_link(&node) {
             return;
         }
     }
-    if let Some(door) = tcp {
-        let up = runtime.dial_peer_tcp_direct(node, vec![door]);
-        omni_app_trace_log("pinned-relay/door", &format!("door={door} udp_tried={udp_allowed} result={up:?}"));
+    if let Some(tcp_listener) = tcp {
+        let up = runtime.dial_peer_tcp_direct(node, vec![tcp_listener]);
+        omni_app_trace_log(
+            "pinned-relay/tcp-listener",
+            &format!("tcp_listener={tcp_listener} udp_tried={udp_allowed} result={up:?}"),
+        );
     }
 }
 
 /// One maintenance tick: hold the link, notice a loss and a return, redial. Called from the
-/// autoconnect loop.
+/// autoconnect loop. The only dialer of the pinned relay: the relay list leaves it to this
+/// (`pinned_relay_node`), whose dial also falls back to the relay's TCP listener.
 pub(crate) fn tend_pinned_relay(storage: &omni_storage::Storage, runtime: &Arc<MeshRuntime>, db_path: &str) {
     let now = current_unix_ms() as u64;
-    // Decide under the lock, dial and look outside it: a dial or a directory read can take seconds.
-    let (to_dial, look, upgrade) = with_pin(db_path, |slot| {
+    // Decide under the lock and dial outside it.
+    let (to_dial, upgrade) = with_pin(db_path, |slot| {
         let Some(pin) = slot.as_mut() else {
-            return (None, None, None);
+            return (None, None);
         };
         if runtime.has_link(&pin.node) {
             pin.down_since_ms = None;
             if pin.lost_since_ms.take().is_some() {
                 omni_app_trace_log("pinned-relay/back", &format!("relay={}", pin.relay.node_id));
             }
-            let upgrade = upgrade_due(pin, runtime.peer_on_door(&pin.node), now);
-            return (None, None, upgrade);
+            let upgrade = upgrade_due(pin, runtime.peer_on_tcp_listener(&pin.node), now);
+            return (None, upgrade);
         }
         let down_since = *pin.down_since_ms.get_or_insert(now);
         if pin.lost_since_ms.is_none() && now.saturating_sub(down_since) >= LOST_AFTER_MS {
@@ -229,20 +245,10 @@ pub(crate) fn tend_pinned_relay(storage: &omni_storage::Storage, runtime: &Arc<M
                 pin.last_dial_ms = now;
                 (pin.relay.clone(), pin.node, Arc::clone(&pin.connecting))
             });
-        let look = (pin.lost_since_ms.is_some()
-            && pin.relay.always
-            && now.saturating_sub(pin.last_directory_look_ms) >= DIRECTORY_LOOK_MS)
-            .then(|| {
-                pin.last_directory_look_ms = now;
-                pin.relay.node_id.clone()
-            });
-        (to_dial, look, None)
+        (to_dial, None)
     });
     // Every tick, not only on a loss or a return: the relay list changes under it too.
     apply_direct_gate(storage, runtime, db_path);
-    if let Some(node_id) = look {
-        look_in_directory(runtime, db_path, &node_id);
-    }
     if let Some((relay, node, connecting)) = to_dial {
         off_the_tick(runtime, connecting, "omni-pinned-relay-dial", move |runtime| dial(runtime, &relay, node));
     }
@@ -251,6 +257,78 @@ pub(crate) fn tend_pinned_relay(storage: &omni_storage::Storage, runtime: &Arc<M
             let up = runtime.upgrade_peer_to_udp(node, vec![udp]);
             omni_app_trace_log("pinned-relay/upgrade-udp", &format!("udp={udp} up={up}"));
         });
+    }
+}
+
+const DIRECTORY_SEARCH_BUDGET: Duration = Duration::from_secs(10);
+const DIRECTORY_RESULT_BUDGET: Duration = Duration::from_secs(12);
+
+/// One background directory lookup per rendezvous worker.
+#[derive(Default)]
+pub(crate) struct PinDirectoryLookup {
+    pending: Option<PendingLookup>,
+}
+
+struct PendingLookup {
+    result: mpsc::Receiver<(Instant, crate::app_relay_directory::PublicRelayV1)>,
+    pin_generation: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl PinDirectoryLookup {
+    pub(crate) fn poll(
+        &mut self,
+        runtime: &Arc<MeshRuntime>,
+        mesh: &Mutex<Option<Arc<MeshRuntime>>>,
+        db_path: &str,
+        stop: &mpsc::Receiver<()>,
+    ) {
+        if let Some(pending) = &self.pending {
+            match pending.result.try_recv() {
+                Ok((completed, found)) if completed < pending.deadline => {
+                    apply_directory_result(runtime, mesh, db_path, &pending.pin_generation, found, stop);
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                _ => {}
+            }
+            self.pending = None;
+            return;
+        }
+
+        let now = current_unix_ms() as u64;
+        let lookup = with_pin(db_path, |slot| {
+            let pin = slot.as_mut()?;
+            if pin.lost_since_ms.is_none() || !pin.relay.always
+                || now.saturating_sub(pin.last_directory_look_ms) < DIRECTORY_LOOK_MS
+            {
+                return None;
+            }
+            pin.last_directory_look_ms = now;
+            Some((pin.relay.node_id.clone(), Arc::clone(&pin.connecting)))
+        });
+        let Some((node_id, pin_generation)) = lookup else {
+            return;
+        };
+        let (send, result) = mpsc::channel();
+        let started = Instant::now();
+        let read_by = started + DIRECTORY_SEARCH_BUDGET;
+        let worker_runtime = Arc::clone(runtime);
+        let worker_db = db_path.to_owned();
+        match std::thread::Builder::new().name("omni-pinned-relay-directory".into()).spawn(move || {
+            if let Some(found) = look_in_directory(&worker_runtime, &worker_db, &node_id, read_by) {
+                // A disconnected receiver means the rendezvous worker stopped.
+                if send.send((Instant::now(), found)).is_err() {
+                    omni_app_trace_log("pinned-relay/directory", "mesh stopped before lookup completed");
+                }
+            }
+        }) {
+            Ok(_) => self.pending = Some(PendingLookup {
+                result,
+                pin_generation,
+                deadline: started + DIRECTORY_RESULT_BUDGET,
+            }),
+            Err(error) => omni_app_trace_log("pinned-relay/directory", &format!("could not start directory lookup: {error}")),
+        }
     }
 }
 
@@ -272,10 +350,14 @@ fn off_the_tick(
     }
 }
 
-/// Held over the door, no try under way and the last one long enough ago: the relay's UDP address
-/// to try, its node and the in-flight flag (already raised).
-fn upgrade_due(pin: &mut Pin, on_door: bool, now: u64) -> Option<(std::net::SocketAddr, MeshNodeAddress, Arc<AtomicBool>)> {
-    if !on_door || now.saturating_sub(pin.last_upgrade_ms) < UPGRADE_EVERY_MS {
+/// Held over the TCP listener, no try under way and the last one long enough ago: the relay's UDP
+/// address to try, its node and the in-flight flag (already raised).
+fn upgrade_due(
+    pin: &mut Pin,
+    on_tcp_listener: bool,
+    now: u64,
+) -> Option<(std::net::SocketAddr, MeshNodeAddress, Arc<AtomicBool>)> {
+    if !on_tcp_listener || now.saturating_sub(pin.last_upgrade_ms) < UPGRADE_EVERY_MS {
         return None;
     }
     let udp = pin.relay.udp.parse().ok()?;
@@ -286,40 +368,74 @@ fn upgrade_due(pin: &mut Pin, on_door: bool, now: u64) -> Option<(std::net::Sock
     Some((udp, pin.node, Arc::clone(&pin.connecting)))
 }
 
-/// A lost pin «всегда»: is the relay in the directory again, maybe on another address? Take the new
-/// address; the next redial goes there.
-fn look_in_directory(runtime: &MeshRuntime, db_path: &str, node_id: &str) {
-    let Ok(rendezvous) = crate::profile_rendezvous_runtime(db_path) else {
-        return;
+fn look_in_directory(
+    runtime: &MeshRuntime,
+    db_path: &str,
+    node_id: &str,
+    deadline: Instant,
+) -> Option<crate::app_relay_directory::PublicRelayV1> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let rendezvous = crate::relay_directory_runtime(db_path).ok()?;
+    let mainline = crate::app_relay_directory::LiveMainline {
+        db_path,
+        runtime,
+        deadline: Some(deadline),
+        helper_endpoint: rendezvous.dht_helper.as_ref().map(|helper| helper.endpoint()),
     };
-    let mut sightings = HashMap::new();
-    let mainline = crate::app_relay_directory::LiveMainline { db_path, runtime };
-    let result = crate::app_relay_directory::search_public_relays_via(
+    crate::app_relay_directory::search_public_relays_before(
         rendezvous.helper.as_ref(),
         Some(&mainline),
         None,
-        &mut sightings,
+        &mut HashMap::new(),
         current_unix_ms() as u64,
-    );
-    let Some(found) = result.relays.into_iter().find(|relay| relay.node_id.eq_ignore_ascii_case(node_id)) else {
+        Some(deadline),
+    ).relays.into_iter().find(|relay| relay.node_id.eq_ignore_ascii_case(node_id))
+}
+
+fn apply_directory_result(
+    runtime: &Arc<MeshRuntime>,
+    mesh: &Mutex<Option<Arc<MeshRuntime>>>,
+    db_path: &str,
+    generation: &Arc<AtomicBool>,
+    found: crate::app_relay_directory::PublicRelayV1,
+    stop: &mpsc::Receiver<()>,
+) {
+    let Some(udp) = found.udp.into_iter().next() else {
         return;
     };
-    let Some(udp) = found.udp.first().cloned() else {
+    let tcp = found.tcp.into_iter().next();
+    // Stop and restart replace the mesh under this lock. Keep the check and the write ordered
+    // together, and also verify that the original pin still owns the lookup.
+    let Ok(active) = mesh.lock() else {
         return;
     };
-    let relay = with_pin(db_path, |slot| {
-        let pin = slot.as_mut().filter(|pin| pin.relay.node_id.eq_ignore_ascii_case(node_id))?;
-        if pin.relay.udp == udp && pin.relay.tcp == found.tcp.first().cloned() {
-            return None;
+    if !active.as_ref().is_some_and(|active| Arc::ptr_eq(active, runtime)) {
+        return;
+    }
+    let mut slots = pins();
+    let Some(pin) = slots.get_mut(db_path).and_then(Option::as_mut)
+        .filter(|pin| Arc::ptr_eq(&pin.connecting, generation) && pin.lost_since_ms.is_some())
+    else {
+        return;
+    };
+    if pin.relay.udp == udp && pin.relay.tcp == tcp {
+        return;
+    }
+    let mut relay = pin.relay.clone();
+    relay.udp = udp;
+    relay.tcp = tcp;
+    if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+        return;
+    }
+    match store_pinned_relay(db_path, Some(&relay)) {
+        Ok(()) => {
+            omni_app_trace_log("pinned-relay/moved", &format!("relay={} udp={}", relay.node_id, relay.udp));
+            pin.relay = relay;
+            pin.last_dial_ms = 0;
         }
-        pin.relay.udp = udp;
-        pin.relay.tcp = found.tcp.first().cloned();
-        pin.last_dial_ms = 0;
-        Some(pin.relay.clone())
-    });
-    if let Some(relay) = relay {
-        omni_app_trace_log("pinned-relay/moved", &format!("relay={} udp={}", relay.node_id, relay.udp));
-        let _ = store_pinned_relay(db_path, Some(&relay));
+        Err(error) => omni_app_trace_log("pinned-relay/directory", &format!("could not save updated pin: {error}")),
     }
 }
 
@@ -340,7 +456,7 @@ fn store_pinned_relay(db_path: &str, relay: Option<&PinnedRelayV1>) -> OmniResul
 }
 
 impl OmniApp {
-    /// Go through this relay (replaces a pin there was). `udp` — its `ip:port`; `tcp` — its TCP door.
+    /// Go through this relay (replaces a pin there was). `udp` — its `ip:port`; `tcp` — its TCP listener.
     pub fn pin_relay(&self, relay: PinnedRelayV1) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("pin_relay")?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
@@ -353,7 +469,7 @@ impl OmniApp {
         })?;
         if let Some(tcp) = &relay.tcp {
             tcp.parse::<std::net::SocketAddr>()
-                .map_err(|_| OmniError::InvalidInput(format!("'{tcp}' is not an ip:port TCP door")))?;
+                .map_err(|_| OmniError::InvalidInput(format!("'{tcp}' is not an ip:port TCP listener")))?;
         }
         let Some(pin) = pin_from(relay.clone()) else {
             return Err(OmniError::InvalidInput(format!("'{}' is not a relay node id", relay.node_id)));
@@ -365,8 +481,10 @@ impl OmniApp {
         {
             return Err(OmniError::InvalidInput("this is this device itself".to_string()));
         }
-        store_pinned_relay(&db_path, Some(&relay))?;
-        let previous = with_pin(&db_path, |slot| slot.replace(pin).map(|old| old.relay));
+        let previous = with_pin(&db_path, |slot| {
+            store_pinned_relay(&db_path, Some(&relay))?;
+            Ok::<_, OmniError>(slot.replace(pin).map(|old| old.relay))
+        })?;
         omni_app_trace_log(
             "pinned-relay/pin",
             &format!("relay={} udp={} always={} keep_address_hidden={}", relay.node_id, relay.udp, relay.always, relay.keep_address_hidden),
@@ -379,8 +497,10 @@ impl OmniApp {
     pub fn unpin_relay(&self) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("unpin_relay")?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        store_pinned_relay(&db_path, None)?;
-        let had = with_pin(&db_path, |slot| slot.take().is_some());
+        let had = with_pin(&db_path, |slot| {
+            store_pinned_relay(&db_path, None)?;
+            Ok::<_, OmniError>(slot.take().is_some())
+        })?;
         omni_app_trace_log("pinned-relay/unpin", &format!("had={had}"));
         self.after_pin_change(had);
         Ok(())
@@ -458,13 +578,13 @@ mod tests {
         }
     }
 
-    /// Held over the door, the relay gets a UDP try every `UPGRADE_EVERY_MS`, one at a time; held
+    /// Held over the TCP listener, the relay gets a UDP try every `UPGRADE_EVERY_MS`, one at a time; held
     /// over UDP, none.
     #[test]
-    fn a_relay_held_over_the_door_is_tried_on_udp_now_and_then() {
+    fn a_relay_held_over_the_tcp_listener_is_tried_on_udp_now_and_then() {
         let mut pin = pin_from(relay(true, false)).unwrap();
         assert!(upgrade_due(&mut pin, false, 1_000_000).is_none(), "over UDP: nothing to climb");
-        let (udp, node, connecting) = upgrade_due(&mut pin, true, 1_000_000).expect("over the door: try");
+        let (udp, node, connecting) = upgrade_due(&mut pin, true, 1_000_000).expect("over the TCP listener: try");
         assert_eq!(udp, "203.0.113.5:51820".parse().unwrap());
         assert_eq!(node, pin.node);
         assert!(upgrade_due(&mut pin, true, 1_000_000 + UPGRADE_EVERY_MS).is_none(), "one try at a time");
@@ -485,6 +605,63 @@ mod tests {
         clear_pinned_relay_for_profile(&db);
         assert_eq!(pinned_relay(&db), None, "a session pin leaves no file");
         clear_pinned_relay_for_profile(&db);
+    }
+
+    #[test]
+    fn directory_lookup_ignores_late_results_and_stopped_meshes() {
+        let db = db("directory-lane");
+        let original = relay(true, false);
+        let mut pin = pin_from(original.clone()).unwrap();
+        pin.lost_since_ms = Some(1);
+        let pin_generation = Arc::clone(&pin.connecting);
+        with_pin(&db, |slot| *slot = Some(pin));
+
+        let mut config = omni_mesh_runtime::MeshConfig::same_host(omni_crypto::generate_group_key());
+        config.multicast_iface = std::net::Ipv4Addr::LOCALHOST;
+        config.discover_nat_endpoints = false;
+        let callbacks = omni_mesh_runtime::MeshCallbacks {
+            on_wire: None,
+            on_durable_wire: None,
+            on_media: Arc::new(|_, _| {}),
+            make_hello: None,
+            on_peer_down: None,
+            on_dht_proxy_request: None,
+            on_dht_bootstrap_request: None,
+        };
+        let runtime = Arc::new(MeshRuntime::start(config, callbacks).unwrap());
+        let mesh = Mutex::new(Some(Arc::clone(&runtime)));
+        let found = crate::app_relay_directory::PublicRelayV1 {
+            node_id: original.node_id.clone(),
+            name: "relay".into(),
+            udp: vec!["127.0.0.1:12345".into()],
+            tcp: vec![],
+            load: "free".into(),
+            seniority_secs: 0,
+            found_on: vec![],
+            score: 0.0,
+        };
+        let (stop, stopped) = mpsc::channel();
+        let (send, result) = mpsc::channel();
+        let mut lookup = PinDirectoryLookup {
+            pending: Some(PendingLookup {
+                result,
+                pin_generation: Arc::clone(&pin_generation),
+                deadline: Instant::now(),
+            }),
+        };
+        lookup.poll(&runtime, &mesh, &db, &stopped);
+        assert!(lookup.pending.is_some(), "poll returns while the lookup is pending");
+        send.send((Instant::now(), found.clone())).unwrap();
+        lookup.poll(&runtime, &mesh, &db, &stopped);
+        assert_eq!(pinned_relay(&db), Some(original.clone()));
+
+        drop(stop);
+        apply_directory_result(&runtime, &mesh, &db, &pin_generation, found, &stopped);
+        assert_eq!(pinned_relay(&db), Some(original));
+        assert!(!pinned_relay_path(&db).exists());
+        runtime.shutdown();
+        clear_pinned_relay_for_profile(&db);
+        std::fs::remove_dir(std::path::Path::new(&db).parent().unwrap()).unwrap();
     }
 
     #[test]

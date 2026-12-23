@@ -10,7 +10,7 @@ using Windows.Storage.Streams;
 
 namespace Omni.Windows.App.Features.Shared;
 
-/// What a drag onto a conversation brings to attach: files from disk, or a picture dragged out of a
+/// What a drag onto a conversation, or Ctrl+V in its composer, brings to attach: files from disk, or a picture dragged out of a
 /// browser or another app (no file of its own — saved here as a PNG). One reader for the 1:1 chat, the
 /// group and the chat list, so they accept the same things.
 internal static class DroppedFiles
@@ -20,6 +20,18 @@ internal static class DroppedFiles
 
     internal static bool CanAttach(DataPackageView view) =>
         view.Contains(StandardDataFormats.StorageItems) || view.Contains(StandardDataFormats.Bitmap);
+
+    /// Ctrl+V in the composer attaches instead of typing: copied files, or a picture that came without
+    /// text. A copy from Word or a web page carries text and a picture of it — that pastes as text, as
+    /// in Telegram.
+    internal static bool PasteAttaches(DataPackageView view) =>
+        PasteAttaches(
+            view.Contains(StandardDataFormats.StorageItems),
+            view.Contains(StandardDataFormats.Bitmap),
+            view.Contains(StandardDataFormats.Text));
+
+    internal static bool PasteAttaches(bool hasFiles, bool hasPicture, bool hasText) =>
+        hasFiles || (hasPicture && !hasText);
 
     /// The files on the drag, folders left out; a picture without a file becomes one PNG.
     internal static async Task<IReadOnlyList<StorageFile>> ReadAsync(DataPackageView view)
@@ -53,10 +65,4 @@ internal static class DroppedFiles
 
         return Array.Empty<StorageFile>();
     }
-
-    /// What to tell the person when more than one file came: a message carries one file.
-    internal static string? MoreThanOneNote(IReadOnlyList<StorageFile> files) =>
-        files.Count > 1
-            ? $"Прикреплён {files[0].Name}. В сообщении один файл — остальные {files.Count - 1} перетащите после отправки."
-            : null;
 }

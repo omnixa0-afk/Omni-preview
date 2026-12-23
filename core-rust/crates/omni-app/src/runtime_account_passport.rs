@@ -50,8 +50,8 @@ const PASSPORT_SEALED_MAX_BYTES: usize = omni_protocol::ACCOUNT_PASSPORT_SEALED_
 /// An unpacked passport larger than this is not one of ours (a compression bomb).
 const PASSPORT_PLAIN_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// The avatar rides along only if it is small (the profile keeps it at a few dozen KB).
-const PASSPORT_AVATAR_MAX_BYTES: usize = 64 * 1024;
+/// The avatar's share of the passport: a bigger one is made smaller for it.
+const PASSPORT_AVATAR_MAX_BYTES: usize = 7 * 1024;
 
 const PASSPORT_SIGNING_CONTEXT: &[u8] = b"omni-account-passport-v1\0";
 
@@ -96,7 +96,13 @@ struct AccountPassportV1 {
     /// device checks a contact's copy of the chat against (Б2). Refreshed daily, not on every line.
     #[serde(default)]
     chat_fingerprints: Vec<(String, u64, String, i64)>,
-    /// Ed25519 by the device of the chain over [`passport_signing_bytes`].
+    /// Each 1:1 chat's history horizon on the writing device (account, unix ms): what was cleared there,
+    /// or went with a forgotten contact, does not come back to a restored one, and the fingerprints
+    /// above are counted from it (docs/decisions/storage-growth.md §3.3).
+    #[serde(default)]
+    chat_horizons: Vec<(String, i64)>,
+    /// Ed25519 by the device of the chain over [`passport_signing_bytes`]. Stays the last field:
+    /// [`verify_passport_signature`].
     #[serde(default)]
     signature_hex: String,
 }
@@ -117,6 +123,9 @@ struct PassportGroupV1 {
     name: String,
     /// `admin` or `member`.
     role: String,
+    /// Up to when the group's chat was cleared on the writing device (0: never).
+    #[serde(default)]
+    cleared_up_to_unix_ms: i64,
 }
 
 fn passport_signing_bytes(passport: &AccountPassportV1) -> Vec<u8> {
@@ -124,6 +133,21 @@ fn passport_signing_bytes(passport: &AccountPassportV1) -> Vec<u8> {
     let mut bytes = PASSPORT_SIGNING_CONTEXT.to_vec();
     bytes.extend_from_slice(&serde_json::to_vec(&unsigned).unwrap_or_default());
     bytes
+}
+
+/// The signature over the passport as it was written, not as this build would write it: a passport
+/// kept at a friend for months comes from another build, and one field more or less here would make
+/// it unverifiable just when it is needed.
+fn verify_passport_signature(chain: &omni_crypto::DeviceCertificateChainV1, plain: &[u8], signature_hex: &str) -> OmniResult<()> {
+    let written = plain
+        .strip_suffix(format!("\"{signature_hex}\"}}").as_bytes())
+        .filter(|rest| rest.ends_with(b"\"signature_hex\":"))
+        .ok_or_else(|| OmniError::InvalidInput("the signature is not where a passport has it".to_string()))?;
+    let mut bytes = PASSPORT_SIGNING_CONTEXT.to_vec();
+    bytes.extend_from_slice(written);
+    bytes.extend_from_slice(b"\"\"}");
+    let signature = omni_crypto::Signature { bytes: hex::decode(signature_hex).unwrap_or_default() };
+    omni_crypto::verify_signature(&chain.device.identity_signing_public_key, &bytes, &signature)
 }
 
 /// What the passport says, without when and by whom it was written.
@@ -197,6 +221,9 @@ struct AccountRecoveryStateV1 {
     /// The newest chat fingerprint any passport gave for each chat.
     #[serde(default)]
     chat_fingerprints: Vec<(String, u64, String, i64)>,
+    /// The horizon each of those was counted from; not listed: from the chat's start.
+    #[serde(default)]
+    fingerprint_horizons: Vec<(String, i64)>,
 }
 
 fn load_account_recovery(storage: &Storage) -> Option<AccountRecoveryStateV1> {
@@ -228,7 +255,8 @@ fn current_passport_content(storage: &Storage, own_account_id: &AccountId) -> Om
     let profile = storage.get_local_public_profile_state().ok().map(|state| {
         let avatar = state
             .avatar_bytes
-            .filter(|bytes| bytes.len() <= PASSPORT_AVATAR_MAX_BYTES)
+            .map(|bytes| omni_storage::shrink_avatar_for_passport(&bytes, PASSPORT_AVATAR_MAX_BYTES))
+            .filter(|bytes| !bytes.is_empty())
             .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
         PassportProfileV1 {
             display_name: state.display_name,
@@ -254,7 +282,8 @@ fn current_passport_content(storage: &Storage, own_account_id: &AccountId) -> Om
             .into_iter()
             .find(|member| member.member_pub == group.my_member_pub)
             .map_or_else(|| "member".to_string(), |member| member.role);
-        groups.push(PassportGroupV1 { group_id: group.group_id, name: group.name, role });
+        let cleared_up_to_unix_ms = storage.chat_cleared_up_to(&group.dialog_key)?;
+        groups.push(PassportGroupV1 { group_id: group.group_id, name: group.name, role, cleared_up_to_unix_ms });
     }
     let mut contact_device_keys = Vec::new();
     for contact in storage.list_contacts()? {
@@ -279,7 +308,16 @@ fn current_passport_content(storage: &Storage, own_account_id: &AccountId) -> Om
     }
     contact_device_keys.sort();
     let chat_fingerprints = passport_chat_fingerprints(storage, own_account_id, current_unix_ms());
-    Ok(AccountPassportV1 { profile, contacts, groups, contact_device_keys, chat_fingerprints, ..Default::default() })
+    let chat_horizons = storage.list_chat_history_horizons()?;
+    Ok(AccountPassportV1 {
+        profile,
+        contacts,
+        groups,
+        contact_device_keys,
+        chat_fingerprints,
+        chat_horizons,
+        ..Default::default()
+    })
 }
 
 /// Sign, compress and seal `content` as written by this device at `now_unix_ms`. Contact device
@@ -488,7 +526,7 @@ fn reachable_session_dialog(storage: &Storage, transport: &TransportManager, acc
             continue;
         };
         let device_id = &device_id;
-        if let Ok(Some(_)) = established_session_with_own_device(
+        if let Ok(Some(_)) = established_session_with_device(
             storage,
             transport,
             account_id,
@@ -743,9 +781,13 @@ fn handle_incoming_account_passport(
                         }
                         match state.chat_fingerprints.iter_mut().find(|known| known.0 == fingerprint.0) {
                             Some(known) if known.3 < fingerprint.3 => *known = fingerprint.clone(),
-                            Some(_) => {}
+                            Some(_) => continue,
                             None => state.chat_fingerprints.push(fingerprint.clone()),
                         }
+                        state.fingerprint_horizons.retain(|(account, _)| account != &fingerprint.0);
+                        state.fingerprint_horizons.extend(
+                            passport.chat_horizons.iter().find(|(account, _)| account == &fingerprint.0).cloned(),
+                        );
                     }
                     for (account, node) in contacts_to_dial(storage, &passport) {
                         if !state.dial_nodes.iter().any(|(_, known)| known == &node) {
@@ -789,8 +831,7 @@ fn open_and_verify_passport(storage: &Storage, secret: &[u8; 32], sealed: &[u8])
     if chain.working.master_public_key != keys.master_public_key {
         return Err(OmniError::InvalidInput("written by another account".to_string()));
     }
-    let signature = omni_crypto::Signature { bytes: hex::decode(&passport.signature_hex).unwrap_or_default() };
-    omni_crypto::verify_signature(&chain.device.identity_signing_public_key, &passport_signing_bytes(&passport), &signature)?;
+    verify_passport_signature(&chain, &plain, &passport.signature_hex)?;
     Ok(passport)
 }
 
@@ -874,8 +915,36 @@ fn apply_recovered_passport(
         {
             groups += 1;
         }
+        // No later than now: a clock ahead must not take what is still to come.
+        let cleared_up_to = group.cleared_up_to_unix_ms.min(now_unix_ms);
+        if cleared_up_to > 0 {
+            if let Err(error) = storage.clear_chat_history_here(&format!("group:{}", group.group_id), cleared_up_to) {
+                omni_app_trace_log("passport/recover", &format!("group {} not cleared: {error}", group.group_id));
+            }
+        }
     }
-    format!("contacts={contacts} removed={} failed={failed} profile={profile} groups={groups}", removed.len())
+    let mut cleared = 0;
+    for (account, horizon) in &passport.chat_horizons {
+        match adopt_passport_horizon(storage, &AccountId(account.clone()), (*horizon).min(now_unix_ms)) {
+            Ok(()) => cleared += 1,
+            Err(error) => omni_app_trace_log("passport/recover", &format!("horizon of {account} not taken: {error}")),
+        }
+    }
+    format!("contacts={contacts} removed={} failed={failed} profile={profile} groups={groups} horizons={cleared}", removed.len())
+}
+
+/// What was cleared on the device that wrote the passport stays cleared here. The holder's copy of the
+/// chat may have come before its passport: those lines go again.
+fn adopt_passport_horizon(storage: &Storage, account_id: &AccountId, horizon: i64) -> OmniResult<()> {
+    if horizon <= storage.chat_history_horizon(account_id)? {
+        return Ok(());
+    }
+    let dialog_key = storage
+        .find_contact_by_remote_account_id(account_id)?
+        .and_then(|contact| contact.primary_dialog_key)
+        .unwrap_or_else(|| omni_types::dialog_key_from_account_id(&account_id.0));
+    let chat_dialog_key = storage.chat_dialog_key_for(&dialog_key)?;
+    crate::app_message_actions::clear_chat_and_raise_horizon(storage, &chat_dialog_key, Some(account_id), horizon).map(|_| ())
 }
 
 /// A holder found by its mark is taken as an approved contact before the passport is in hand: it
@@ -1196,15 +1265,9 @@ fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>,
             match adopt_passport_holder_mark(&storage, &beacon, current_unix_ms()) {
                 Ok(_) => {
                     let targets = std::sync::Mutex::new(std::collections::HashSet::new());
-                    dial_identity_beacon_target(
-                        &runtime,
-                        &storage,
-                        &targets,
-                        &beacon,
-                        MeshNodeAddress::from_bytes(beacon.node),
-                        &[],
-                        allow_direct,
-                    );
+                    let node = MeshNodeAddress::from_bytes(beacon.node);
+                    note_identity_beacon_target(&storage, &targets, &beacon, node);
+                    dial_identity_beacon_target(&runtime, &db_path, &beacon, node, &[], allow_direct, &|| true);
                 }
                 Err(error) => omni_app_trace_log("passport/marks", &format!("mark refused: {error}")),
             }

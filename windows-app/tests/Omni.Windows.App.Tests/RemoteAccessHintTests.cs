@@ -1,3 +1,4 @@
+﻿using System.Linq;
 using Omni.Windows.App;
 using Omni.Windows.App.Core;
 using Xunit;
@@ -8,7 +9,10 @@ namespace Omni.Windows.App.Tests;
 /// must steer an unverified contact to verification first, and name the mode plainly when granted.
 public sealed class RemoteAccessHintTests
 {
-    private static ContactRemoteAccessRecord Granted(string? mode) => new("c", mode, null, null, null, null);
+    private static ContactRemoteAccessRecord Granted(string? mode) => new("c", mode, null, null);
+
+    private static RemoteComputer[] Computers(params (string? Label, string Mode, bool Online)[] each) =>
+        [.. each.Select((c, i) => new RemoteComputer($"d{i}", c.Label, c.Mode, c.Online))];
 
     [Fact]
     public void An_unverified_contact_without_a_grant_is_pointed_to_verification()
@@ -34,7 +38,8 @@ public sealed class RemoteAccessHintTests
         MainWindow.RemoteAccessWarning ask = MainWindow.BuildRemoteAccessWarning("Аня", unattended: false);
         string text = string.Join(" ", ask.Paragraphs);
         Assert.Contains("весь экран", text);
-        Assert.Contains("экран блокировки", text);
+        Assert.Contains("Экран блокировки недоступен", text);
+        Assert.Contains("ограниченный", text);
         Assert.Contains("Отозвать у всех", text);
         Assert.Contains("подтвердить", text);
         // Negative half: asking each time needs no extra acknowledgement.
@@ -53,12 +58,16 @@ public sealed class RemoteAccessHintTests
     [Fact]
     public void The_other_direction_is_shown_only_when_given()
     {
-        string? online = MainWindow.BuildRemoteAccessReceivedText("ПК", "unattended", online: true);
+        string? online = MainWindow.BuildRemoteAccessReceivedText("ПК", Computers(("A", "unattended", true)));
         Assert.Contains("разрешил вам управлять", online);
         Assert.Contains("без вопроса", online);
-        Assert.Contains("не в сети", MainWindow.BuildRemoteAccessReceivedText("ПК", "ask", online: false));
+        Assert.Contains("не в сети", MainWindow.BuildRemoteAccessReceivedText("ПК", Computers(("A", "ask", false))));
+        // Several computers are named, each with its own rule.
+        Assert.Contains("DESK (без вопроса), Устройство (с подтверждением каждый раз)",
+            MainWindow.BuildRemoteAccessReceivedText("ПК", Computers(("DESK", "unattended", true), (null, "ask", true))));
         // Negative half: nothing given, nothing said.
-        Assert.Null(MainWindow.BuildRemoteAccessReceivedText("ПК", null, online: true));
+        Assert.Null(MainWindow.BuildRemoteAccessReceivedText("ПК", null));
+        Assert.Null(MainWindow.BuildRemoteAccessReceivedText("ПК", []));
     }
 
     [Fact]

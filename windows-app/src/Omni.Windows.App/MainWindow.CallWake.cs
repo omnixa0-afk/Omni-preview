@@ -1,4 +1,4 @@
-using Omni.Windows.App.Core;
+﻿using Omni.Windows.App.Core;
 
 namespace Omni.Windows.App;
 
@@ -41,6 +41,7 @@ public sealed partial class MainWindow
                     }
 
                     RefreshCallInbox();
+                    sessionClipboard?.PullFromCore();
                     nextCallRefreshAt = DateTimeOffset.UtcNow + GetCallRefreshCadence();
                 });
             }

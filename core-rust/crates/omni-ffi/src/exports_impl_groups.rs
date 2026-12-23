@@ -54,6 +54,23 @@ fn groups_send_text_impl(
     to_result_payload(result)
 }
 
+fn groups_send_attachments_impl(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    let result = (|| -> OmniResult<_> {
+        let request: SendGroupAttachmentsRequest =
+            parse_json_request(request_json, "send_group_attachments request")?;
+        require_handle(handle)?.inner.send_group_attachments(
+            &request.group_id,
+            &request.body,
+            &request.files,
+            request.reply_to.as_deref(),
+        )
+    })();
+    to_result_payload(result)
+}
+
 fn groups_send_attachment_impl(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
@@ -146,34 +163,6 @@ fn groups_set_call_media_state_impl(
             request.camera_off,
             request.screen_sharing,
         )
-    })();
-    to_result_payload(result)
-}
-
-fn groups_set_call_audio_level_impl(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    let result = (|| -> OmniResult<_> {
-        let request: SetGroupCallAudioLevelRequest =
-            parse_json_request(request_json, "set_group_call_audio_level request")?;
-        require_handle(handle)?.inner.set_group_call_audio_level(&request.group_id, request.level)
-    })();
-    to_result_payload(result)
-}
-
-fn groups_publish_media_capabilities_impl(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    let result = (|| -> OmniResult<_> {
-        let request: PublishRealtimeMediaCapabilitiesRequest = parse_json_request(
-            request_json,
-            "publish_group_media_capabilities request",
-        )?;
-        require_handle(handle)?
-            .inner
-            .publish_group_media_capabilities(request.capabilities)
     })();
     to_result_payload(result)
 }

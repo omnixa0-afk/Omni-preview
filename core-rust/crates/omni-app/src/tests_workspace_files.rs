@@ -8,9 +8,7 @@ fn workspace_files_command(
 }
 
 fn workspace_git(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = crate::app_git_bridge::git_in(dir)
         .args(args)
         .output()
         .unwrap();
@@ -28,23 +26,22 @@ fn workspace_git(dir: &Path, args: &[&str]) -> String {
 fn workspace_content_stream(
     published: PathBuf,
     work: Option<PathBuf>,
-) -> impl Fn(omni_mesh_runtime::MeshNodeAddress) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream>
+) -> impl Fn(omni_mesh_runtime::MeshNodeAddress, [u8; 4]) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream>
 {
-    move |_| {
+    move |_, tag| {
         use omni_mesh_runtime::BulkStream;
         use tokio::io::AsyncReadExt as _;
         let (a, b) = tokio::io::duplex(1 << 20);
         let (a_recv, a_send) = tokio::io::split(a);
-        let (mut b_recv, b_send) = tokio::io::split(b);
+        let (b_recv, b_send) = tokio::io::split(b);
         let (published, work) = (published.clone(), work.clone());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let mut magic = [0_u8; 4];
-            rt.block_on(b_recv.read_exact(&mut magic)).unwrap();
-            if magic == crate::app_workspace::content::blocks::BLOCKS_MAGIC {
+            let mut b_recv = b_recv;
+            if tag == crate::app_workspace::content::blocks::BLOCKS_MAGIC {
                 let request = crate::app_workspace::content::blocks::read_blocks_request(&mut b_recv, &rt).unwrap();
                 let file = crate::app_workspace::test_object_path(&published, work.as_deref(), &request.oid)
                     .unwrap_or_else(|| published.join("not-here"));
@@ -83,7 +80,7 @@ fn workspace_stream_from(
     app: &OmniApp,
     group: &str,
     repo: &str,
-) -> impl Fn(omni_mesh_runtime::MeshNodeAddress) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream>
+) -> impl Fn(omni_mesh_runtime::MeshNodeAddress, [u8; 4]) -> omni_types::OmniResult<omni_mesh_runtime::BulkStream>
 {
     let record = app.storage.get_workspace_repo(group, repo).unwrap().unwrap();
     workspace_content_stream(PathBuf::from(record.published_path), record.work_path.map(PathBuf::from))
@@ -441,7 +438,7 @@ fn workspace_files_metadata_does_not_download_content_and_member_versions_wait_f
         bob.workspace_main(&gid, "files").unwrap().oid.as_deref(),
         Some(v1.as_str())
     );
-    let no_stream = |_: omni_mesh_runtime::MeshNodeAddress| -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> { panic!("metadata-only member requested file content") };
+    let no_stream = |_: omni_mesh_runtime::MeshNodeAddress, _: [u8; 4]| -> omni_types::OmniResult<omni_mesh_runtime::BulkStream> { panic!("metadata-only member requested file content") };
     let sync = crate::app_workspace::files_work(&bob.storage, &gid, "files", &[], &no_stream).unwrap();
     assert_eq!(sync.content_total_bytes, 0);
     let details = workspace_files_command(
@@ -879,7 +876,7 @@ fn workspace_thinning_waits_for_the_admins_rule_and_spares_revisions_and_kept_ve
     }
     let stored = |text: &str| crate::app_workspace::content::existing_object_path(Path::new(&record.published_path), &hex::encode(sha2::Sha256::digest(text.as_bytes()))).is_file();
     let round = |app: &OmniApp| {
-        let open = |_| Err(omni_types::OmniError::Transport("no members here".into()));
+        let open = |_, _| Err(omni_types::OmniError::Transport("no members here".into()));
         crate::app_workspace::files_work(&app.storage, &gid, "files", &[], &open).unwrap();
     };
     let command = |app: &OmniApp, json: serde_json::Value| workspace_files_command(app, json);
@@ -941,7 +938,7 @@ fn workspace_masked_files_keep_only_the_current_version_and_a_restore_leaves_the
     }
     let stored = |text: &str| crate::app_workspace::content::existing_object_path(Path::new(&record.published_path), &hex::encode(sha2::Sha256::digest(text.as_bytes()))).is_file();
     let round = |app: &OmniApp| {
-        let open = |_| Err(omni_types::OmniError::Transport("no members here".into()));
+        let open = |_, _| Err(omni_types::OmniError::Transport("no members here".into()));
         crate::app_workspace::files_work(&app.storage, &gid, "files", &[], &open).unwrap();
     };
     let command = |app: &OmniApp, json: serde_json::Value| workspace_files_command(app, json);
@@ -1382,15 +1379,15 @@ fn workspace_tasks_are_files_two_changes_of_one_task_both_stay_and_a_version_com
     command(&bob, serde_json::json!({"action":"task_change","task":id,"labels":["корпус","срочно"]})).unwrap();
     command(&bob, serde_json::json!({"action":"task_comment","task":id,"text":"Метку поставил."})).unwrap();
     both_ways();
-    let lines: Vec<String> = alice.list_group_messages(&gid).unwrap().into_iter().map(|m| m.body).filter(|b| b.starts_with("Bob · задачи:")).collect();
+    let lines: Vec<String> = alice.list_group_messages(&gid).unwrap().into_iter().map(|m| omni_types::ui_text_russian(&m.body)).filter(|b| b.starts_with("Bob · задачи:")).collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     // The same lines are «Что нового» on Alice's projects' page, newest first, each about its project;
     // Bob's own page has none of his.
     let news = alice.workspace_view(&gid).unwrap().news;
-    let about_tasks: Vec<&str> = news.iter().filter(|n| n.text.starts_with("Bob · задачи:")).map(|n| n.about.as_str()).collect();
+    let about_tasks: Vec<&str> = news.iter().filter(|n| omni_types::ui_text_russian(&n.text).starts_with("Bob · задачи:")).map(|n| n.about.as_str()).collect();
     assert_eq!(about_tasks, vec![crate::app_workspace::tasks::TASKS_REPO; 2], "{news:?}");
     assert!(news.windows(2).all(|w| w[0].at_unix_ms >= w[1].at_unix_ms), "newest first");
-    assert!(bob.workspace_view(&gid).unwrap().news.iter().all(|n| !n.text.starts_with("Bob ·")));
+    assert!(bob.workspace_view(&gid).unwrap().news.iter().all(|n| !omni_types::ui_text_russian(&n.text).starts_with("Bob ·")));
 
     // A version of another project that says «Закрывает #1» closes it.
     let model = std::env::temp_dir().join(format!("omni-workspace-tasks-model-{}", unique_suffix()));
@@ -1695,7 +1692,7 @@ fn leaving_a_group_takes_its_projects_from_this_computer_and_leaves_the_persons_
     assert!(!workspaces(&bob).join(&other).exists());
     assert!(bob.storage.list_workspace_repos(&other).unwrap().is_empty());
     let said = |app: &OmniApp, group: &str| {
-        app.list_group_messages(group).unwrap().iter().filter(|m| m.kind == "system" && m.body == "Данные проектов группы удалены с этого компьютера").count()
+        app.list_group_messages(group).unwrap().iter().filter(|m| m.kind == "system" && omni_types::ui_text_russian(&m.body) == "Данные проектов группы удалены с этого компьютера").count()
     };
     assert_eq!(said(&bob, &other), 1);
     sweep(&bob);
@@ -1839,7 +1836,7 @@ fn a_downloaded_file_is_never_a_damaged_copy_and_one_damaged_member_does_not_sto
         (omni_mesh_runtime::MeshNodeAddress::from_bytes([1; 20]), omni_mesh_runtime::MeshNodeAddress::from_bytes([7; 20]));
     let from_damaged = workspace_content_stream(damaged_member, None);
     let from_alice = workspace_stream_from(&alice, &gid, "files");
-    let open = |node: omni_mesh_runtime::MeshNodeAddress| if node == damaged_node { from_damaged(node) } else { from_alice(node) };
+    let open = |node: omni_mesh_runtime::MeshNodeAddress, tag: [u8; 4]| if node == damaged_node { from_damaged(node, tag) } else { from_alice(node, tag) };
 
     let target = root.join("downloaded.txt");
     workspace_files_command(&bob, serde_json::json!({"action":"download","group_id":gid,"repo":"files","path":"a.txt","target":target})).unwrap();

@@ -180,7 +180,8 @@ impl<H: Copy + Eq + Hash> PullPlan<H> {
     }
 
     /// The asks to start now, one per idle holder of `holders` (in their order of preference).
-    pub(crate) fn assign(&mut self, have: &[bool], holders: &[H], now_ms: i64) -> Vec<Ask<H>> {
+    /// `play`: the block a player waits for — the blocks from it on go before any other, rarest or not.
+    pub(crate) fn assign(&mut self, have: &[bool], holders: &[H], play: Option<u64>, now_ms: i64) -> Vec<Ask<H>> {
         let blocks = have.len() as u64;
         let mut started = Vec::new();
         for holder in holders {
@@ -191,10 +192,12 @@ impl<H: Copy + Eq + Hash> PullPlan<H> {
             }
             let fresh = |plan: &Self, block: u64| plan.askable(holder, block, have, holders, now_ms) && plan.askers_of(block) == 0;
             // Blocks this holder was named for first; then the rarest (several holders) or the first.
-            let named_here = (0..blocks).find(|&block| fresh(self, block) && self.hinted(block, holders, now_ms) == Some(*holder));
+            let named_here = (0..blocks).filter(|_| play.is_none()).find(|&block| fresh(self, block) && self.hinted(block, holders, now_ms) == Some(*holder));
             let first = named_here.or_else(|| {
                 let mut candidates = (0..blocks).filter(|&block| fresh(self, block));
-                if holders.len() > 1 {
+                if let Some(play) = play {
+                    candidates.min_by_key(|&block| (block < play, block))
+                } else if holders.len() > 1 {
                     candidates.min_by_key(|&block| (self.rarity(block, holders, now_ms), block))
                 } else {
                     candidates.next()
@@ -217,11 +220,16 @@ impl<H: Copy + Eq + Hash> PullPlan<H> {
                 },
             };
             // A block someone was named for, that can no longer be asked of them: no more names.
-            let insist = range.clone().any(|block| self.hints.contains_key(&block) && self.hinted(block, holders, now_ms).is_none());
+            let insist = play.is_some_and(|play| range.contains(&play)) || range.clone().any(|block| self.hints.contains_key(&block) && self.hinted(block, holders, now_ms).is_none());
             self.asked.push((*holder, range.clone()));
             started.push(Ask { holder: *holder, blocks: range, insist });
         }
         started
+    }
+
+    /// The asks running are let go: a player jumped, and their holders are asked for its place now.
+    pub(crate) fn let_go(&mut self) {
+        self.asked.clear();
     }
 
     /// An ask ended; `have` is the map after what it brought was counted (its note was `noted`).
@@ -268,9 +276,9 @@ mod tests {
     fn idle_holders_get_the_next_missing_blocks_in_order_a_couple_each() {
         let mut plan = PullPlan::new();
         let have = [true, false, false, false, false, false];
-        assert_eq!(asks(plan.assign(&have, &["a", "b"], 0)), vec![("a", 1..3), ("b", 3..5)]);
+        assert_eq!(asks(plan.assign(&have, &["a", "b"], None, 0)), vec![("a", 1..3), ("b", 3..5)]);
         // Busy holders get nothing more; a new one gets what is left.
-        assert_eq!(asks(plan.assign(&have, &["a", "b", "c"], 0)), vec![("c", 5..6)]);
+        assert_eq!(asks(plan.assign(&have, &["a", "b", "c"], None, 0)), vec![("c", 5..6)]);
         assert_eq!(plan.asked(), 3);
         assert_eq!(plan.sources(), 3);
     }
@@ -279,26 +287,26 @@ mod tests {
     fn what_a_holder_did_not_send_is_asked_of_another_and_of_it_again_later() {
         let mut plan = PullPlan::new();
         let mut have = vec![false; 4];
-        assert_eq!(asks(plan.assign(&have, &["a"], 0)), vec![("a", 0..2)]);
+        assert_eq!(asks(plan.assign(&have, &["a"], None, 0)), vec![("a", 0..2)]);
         // It had block 0, not block 1.
         have[0] = true;
         plan.finished("a", 0..2, &have, AskOutcome::Answered, 10);
-        assert_eq!(asks(plan.assign(&have, &["a", "b"], 20)), vec![("a", 2..4), ("b", 1..2)]);
+        assert_eq!(asks(plan.assign(&have, &["a", "b"], None, 20)), vec![("a", 2..4), ("b", 1..2)]);
         plan.finished("a", 2..4, &have, AskOutcome::Failed, 30);
         plan.finished("b", 1..2, &have, AskOutcome::Failed, 30);
         // After a while block 1 is asked of "a" again: its copy may have grown.
         let later = 30 + KNOWN_MAP_TRUST_MS.max(REST_AFTER_FAILURE_MS);
-        assert_eq!(asks(plan.assign(&have, &["a"], later)), vec![("a", 1..3)]);
+        assert_eq!(asks(plan.assign(&have, &["a"], None, later)), vec![("a", 1..3)]);
     }
 
     #[test]
     fn at_the_end_an_idle_holder_doubles_a_block_asked_of_another() {
         let mut plan = PullPlan::new();
         let have = [true, true, false];
-        assert_eq!(asks(plan.assign(&have, &["slow"], 0)), vec![("slow", 2..3)]);
-        assert_eq!(asks(plan.assign(&have, &["slow", "fast"], 0)), vec![("fast", 2..3)]);
+        assert_eq!(asks(plan.assign(&have, &["slow"], None, 0)), vec![("slow", 2..3)]);
+        assert_eq!(asks(plan.assign(&have, &["slow", "fast"], None, 0)), vec![("fast", 2..3)]);
         // Never a third time.
-        assert_eq!(asks(plan.assign(&have, &["slow", "fast", "third"], 0)), vec![]);
+        assert_eq!(asks(plan.assign(&have, &["slow", "fast", "third"], None, 0)), vec![]);
     }
 
     #[test]
@@ -307,13 +315,13 @@ mod tests {
         let have = [false; 2];
         for round in 0..STRIKES_TO_EXCLUDE as i64 {
             let now = round * (REST_AFTER_FAILURE_MS + 1);
-            assert_eq!(asks(plan.assign(&have, &["bad"], now)), vec![("bad", 0..2)]);
+            assert_eq!(asks(plan.assign(&have, &["bad"], None, now)), vec![("bad", 0..2)]);
             plan.finished("bad", 0..2, &have, AskOutcome::Corrupt, now);
         }
         assert!(plan.excluded(&"bad"));
-        assert_eq!(asks(plan.assign(&have, &["bad"], i64::MAX / 2)), vec![]);
+        assert_eq!(asks(plan.assign(&have, &["bad"], None, i64::MAX / 2)), vec![]);
         // Another holder is asked meanwhile.
-        assert_eq!(asks(plan.assign(&have, &["bad", "good"], i64::MAX / 2)), vec![("good", 0..2)]);
+        assert_eq!(asks(plan.assign(&have, &["bad", "good"], None, i64::MAX / 2)), vec![("good", 0..2)]);
     }
 
     #[test]
@@ -330,7 +338,7 @@ mod tests {
         assert!(!plan.nobody_has_the_rest(&have, &["a", "b"], 1));
         // A holder that failed rests: nothing to wait for from it either.
         let mut plan = PullPlan::new();
-        assert_eq!(asks(plan.assign(&have, &["gone"], 0)), vec![("gone", 1..3)]);
+        assert_eq!(asks(plan.assign(&have, &["gone"], None, 0)), vec![("gone", 1..3)]);
         plan.finished("gone", 1..3, &have, AskOutcome::Failed, 1);
         assert!(plan.nobody_has_the_rest(&have, &["gone"], 2));
     }
@@ -341,11 +349,11 @@ mod tests {
     fn a_holder_that_said_it_has_nothing_is_not_asked_until_its_word_goes_stale() {
         let mut plan = PullPlan::new();
         let have = [false; 8];
-        assert_eq!(asks(plan.assign(&have, &["empty"], 0)), vec![("empty", 0..2)]);
+        assert_eq!(asks(plan.assign(&have, &["empty"], None, 0)), vec![("empty", 0..2)]);
         plan.noted("empty", Some(vec![false; 8]), Vec::new(), 1);
         plan.finished("empty", 0..2, &have, AskOutcome::Answered, 1);
-        assert_eq!(asks(plan.assign(&have, &["empty"], 2)), vec![]);
-        assert_eq!(asks(plan.assign(&have, &["empty"], 2 + KNOWN_MAP_TRUST_MS)), vec![("empty", 0..2)]);
+        assert_eq!(asks(plan.assign(&have, &["empty"], None, 2)), vec![]);
+        assert_eq!(asks(plan.assign(&have, &["empty"], None, 2 + KNOWN_MAP_TRUST_MS)), vec![("empty", 0..2)]);
     }
 
     /// Stage 4: with several holders, the blocks the fewest of them have come first — what only the
@@ -357,7 +365,7 @@ mod tests {
         plan.noted("author", None, Vec::new(), 0);
         plan.noted("member", Some(vec![true, true, false, false]), Vec::new(), 0);
         // The member is asked only for what it has; the author for what only the author has.
-        assert_eq!(asks(plan.assign(&have, &["member", "author"], 1)), vec![("member", 0..2), ("author", 2..4)]);
+        assert_eq!(asks(plan.assign(&have, &["member", "author"], None, 1)), vec![("member", 0..2), ("author", 2..4)]);
     }
 
     /// Stage 4: a seeding author names a member for blocks it just gave that member. They are asked
@@ -368,7 +376,7 @@ mod tests {
         let mut plan = PullPlan::new();
         let mut have = vec![false; 4];
         // The author gives blocks 2 and 3, and names "x" for 0 and 1.
-        let started = plan.assign(&have, &["author", "x"], 0);
+        let started = plan.assign(&have, &["author", "x"], None, 0);
         assert_eq!(asks(started), vec![("author", 0..2), ("x", 2..4)]);
         plan.noted("author", None, vec![(0, "x"), (1, "x")], 1);
         plan.finished("author", 0..2, &have, AskOutcome::Answered, 2);
@@ -376,25 +384,34 @@ mod tests {
         plan.finished("x", 2..4, &have, AskOutcome::Answered, 3);
         // Named, not rested: "x" is asked for 0..2 — not the author — once it said it lacks them
         // no more, and while the name holds the author is not asked for them at all.
-        assert_eq!(asks(plan.assign(&have, &["author", "x"], 4)), vec![("author", 2..4)]);
-        let started = plan.assign(&have, &["author", "x"], KNOWN_MAP_TRUST_MS + 4);
+        assert_eq!(asks(plan.assign(&have, &["author", "x"], None, 4)), vec![("author", 2..4)]);
+        let started = plan.assign(&have, &["author", "x"], None, KNOWN_MAP_TRUST_MS + 4);
         assert_eq!(asks(started), vec![("x", 0..2)]);
         // "x" did not have them yet: asked again a second later.
         plan.finished("x", 0..2, &have, AskOutcome::Answered, KNOWN_MAP_TRUST_MS + 5);
-        assert_eq!(asks(plan.assign(&have, &["x"], KNOWN_MAP_TRUST_MS + 6)), vec![]);
-        assert_eq!(asks(plan.assign(&have, &["x"], KNOWN_MAP_TRUST_MS + 6 + HINT_RECHECK_MS)), vec![("x", 0..2)]);
+        assert_eq!(asks(plan.assign(&have, &["x"], None, KNOWN_MAP_TRUST_MS + 6)), vec![]);
+        assert_eq!(asks(plan.assign(&have, &["x"], None, KNOWN_MAP_TRUST_MS + 6 + HINT_RECHECK_MS)), vec![("x", 0..2)]);
         plan.finished("x", 0..2, &have, AskOutcome::Failed, KNOWN_MAP_TRUST_MS + 7 + HINT_RECHECK_MS);
         // The name went stale: the author, insisting.
         have[2] = true;
         have[3] = true;
         plan.finished("author", 2..4, &have, AskOutcome::Answered, HINT_TRUST_MS);
-        let started = plan.assign(&have, &["author"], HINT_TRUST_MS + 1);
+        let started = plan.assign(&have, &["author"], None, HINT_TRUST_MS + 1);
         assert_eq!(started, vec![Ask { holder: "author", blocks: 0..2, insist: true }]);
 
         // A name that is not one of our holders is not followed: the author is asked, insisting.
         let mut plan = PullPlan::new();
         let have = [false; 2];
         plan.noted("author", None, vec![(0, "stranger")], 0);
-        assert_eq!(plan.assign(&have, &["author"], 1), vec![Ask { holder: "author", blocks: 0..2, insist: true }]);
+        assert_eq!(plan.assign(&have, &["author"], None, 1), vec![Ask { holder: "author", blocks: 0..2, insist: true }]);
+    }
+
+    #[test]
+    fn the_blocks_a_player_waits_for_go_before_any_other() {
+        let mut plan = PullPlan::new();
+        let have = [true, false, false, false, false, false, false];
+        assert_eq!(asks(plan.assign(&have, &["a", "b"], None, 0)), vec![("a", 1..3), ("b", 3..5)]);
+        plan.let_go();
+        assert_eq!(asks(plan.assign(&have, &["a", "b"], Some(5), 0)), vec![("a", 5..7), ("b", 1..3)]);
     }
 }

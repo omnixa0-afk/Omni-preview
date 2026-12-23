@@ -8,14 +8,14 @@ internal static partial class MainWindowPresentation
     public static string MapMessageStatus(string status)
         => status.ToLowerInvariant() switch
         {
-            "queued" => "В очереди",
-            "sending" => "Отправляется",
-            "sent" => "Отправлено, ждём подтверждения",
-            "delivered" => "Доставлено",
-            "retrying" => "Повторная отправка",
-            "failed" => "Ошибка отправки",
-            "expired" => "Срок ожидания истёк",
-            _ => "Неизвестный статус",
+            "queued" => Loc.T("В очереди"),
+            "sending" => Loc.T("Отправляется"),
+            "sent" => Loc.T("Отправлено, ждём подтверждения"),
+            "delivered" => Loc.T("Доставлено"),
+            "retrying" => Loc.T("Повторная отправка"),
+            "failed" => Loc.T("Ошибка отправки"),
+            "expired" => Loc.T("Срок ожидания истёк"),
+            _ => Loc.T("Неизвестный статус"),
         };
 
     internal static MessageDeliveryVisualState MapMessageDeliveryVisualState(string status)
@@ -83,7 +83,7 @@ internal static partial class MainWindowPresentation
     internal static string BuildMessageDeliveryAutomationName(string? semanticStatusText)
         => string.IsNullOrWhiteSpace(semanticStatusText)
             ? string.Empty
-            : $"Статус сообщения: {semanticStatusText}";
+            : Loc.F("Статус сообщения: {0}", semanticStatusText);
 
     internal static double CalculateTranscriptBubbleMaxWidth(double hostWidth, double horizontalPadding)
     {
@@ -121,28 +121,28 @@ internal static partial class MainWindowPresentation
     {
         if (summary is null)
         {
-            return "Данные безопасности для текущего диалога пока недоступны.";
+            return Loc.T("Данные безопасности для текущего диалога пока недоступны.");
         }
 
         List<string> lines =
         [
-            $"Статус соединения: {BuildChatConnectionStatus(summary, card)}",
-            $"Шифрование канала: {(summary.UsesEncryptedTransport ? "включено" : "не включено")}",
-            $"Сессия: {(summary.HasEstablishedSession ? "готова" : "ещё не установлена")}",
-            $"Состояние bootstrap: {MapSessionState(summary.SessionState)}",
-            $"Последняя активность сессии: {(summary.LastSessionUpdateUnixMs.HasValue ? FormatTimestamp(summary.LastSessionUpdateUnixMs.Value) : "нет")}",
-            $"Состояние доверия: {MapTrustState(card?.TrustState ?? summary.TrustState ?? "unverified")}",
-            $"Предупреждение безопасности: {MapSecurityWarning(summary.Warning)}",
+            Loc.F("Статус соединения: {0}", BuildChatConnectionStatus(summary, card)),
+            Loc.F("Шифрование канала: {0}", (summary.UsesEncryptedTransport ? Loc.T("включено") : Loc.T("не включено"))),
+            Loc.F("Сессия: {0}", (summary.HasEstablishedSession ? Loc.T("готова") : Loc.T("ещё не установлена"))),
+            Loc.F("Состояние bootstrap: {0}", MapSessionState(summary.SessionState)),
+            Loc.F("Последняя активность сессии: {0}", (summary.LastSessionUpdateUnixMs.HasValue ? FormatTimestamp(summary.LastSessionUpdateUnixMs.Value) : Loc.T("нет"))),
+            Loc.F("Состояние доверия: {0}", MapTrustState(card?.TrustState ?? summary.TrustState ?? "unverified")),
+            Loc.F("Предупреждение безопасности: {0}", MapSecurityWarning(summary.Warning)),
         ];
 
         if (!string.IsNullOrWhiteSpace(summary.RemoteAccountId))
         {
-            lines.Add($"Удалённый аккаунт: {summary.RemoteAccountId}");
+            lines.Add(Loc.F("Удалённый аккаунт: {0}", summary.RemoteAccountId));
         }
 
         if (!string.IsNullOrWhiteSpace(summary.RemoteDeviceId))
         {
-            lines.Add($"Удалённое устройство: {summary.RemoteDeviceId}");
+            lines.Add(Loc.F("Удалённое устройство: {0}", summary.RemoteDeviceId));
         }
 
         return string.Join('\n', lines);
@@ -152,68 +152,68 @@ internal static partial class MainWindowPresentation
     {
         if (summary is null)
         {
-            return "Статус: диалог не выбран";
+            return Loc.T("Статус: диалог не выбран");
         }
 
         if (card is null)
         {
-            return "Статус: диалог не привязан";
+            return Loc.T("Статус: диалог не привязан");
         }
 
         if (card.Contact.RelationshipState.Equals("declined", StringComparison.OrdinalIgnoreCase))
         {
-            return "Статус: контакт отклонён";
+            return Loc.T("Статус: контакт отклонён");
         }
 
         if (card.Contact.RelationshipState.Equals("pending", StringComparison.OrdinalIgnoreCase))
         {
-            return $"Статус: {BuildPendingContactStatus(card.Contact).ToLowerInvariant()}";
+            return Loc.F("Статус: {0}", BuildPendingContactStatus(card.Contact).ToLowerInvariant());
         }
 
         if ((summary.Warning ?? string.Empty).ToLowerInvariant() is "blockedcontact" or "blocked_contact")
         {
-            return "Статус: контакт отклонён";
+            return Loc.T("Статус: контакт отклонён");
         }
 
         if (IsAccountDialogAwaitingFirstConnection(summary, card))
         {
-            return "Статус: ждём первое подключение";
+            return Loc.T("Статус: ждём первое подключение");
         }
 
         if (summary.HasEstablishedSession)
         {
-            return "Статус: зашифровано";
+            return Loc.T("Статус: зашифровано");
         }
 
         if (summary.HasRemotePrekeyBundle)
         {
-            return "Статус: подключение";
+            return Loc.T("Статус: подключение");
         }
 
-        return "Статус: обмен ключами";
+        return Loc.T("Статус: обмен ключами");
     }
 
     public static string BuildSecurityDiagnostics(ChatSecuritySummary? summary, ContactCardSnapshot? card)
     {
         if (summary is null)
         {
-            return "Для текущего диалога ещё нет сводки безопасности.";
+            return Loc.T("Для текущего диалога ещё нет сводки безопасности.");
         }
 
-        return $"Состояние доверия: {MapTrustState(card?.TrustState ?? summary.TrustState ?? "unverified")}\n" +
-               $"Предупреждение безопасности: {MapSecurityWarning(summary.Warning)}\n" +
-               $"Статус соединения: {BuildChatConnectionStatus(summary, card)}\n" +
-               $"Сессия присутствует: {(summary.HasEstablishedSession ? "да" : "нет")}\n" +
-               $"Состояние bootstrap: {MapSessionState(summary.SessionState)}\n" +
-               $"Последняя активность сессии: {(summary.LastSessionUpdateUnixMs.HasValue ? FormatTimestamp(summary.LastSessionUpdateUnixMs.Value) : "нет")}\n" +
-               $"Шифрование канала: {(summary.UsesEncryptedTransport ? "включено" : "не включено")}";
+        return Loc.F("Состояние доверия: {0}\n", MapTrustState(card?.TrustState ?? summary.TrustState ?? "unverified")) +
+               Loc.F("Предупреждение безопасности: {0}\n", MapSecurityWarning(summary.Warning)) +
+               Loc.F("Статус соединения: {0}\n", BuildChatConnectionStatus(summary, card)) +
+               Loc.F("Сессия присутствует: {0}\n", (summary.HasEstablishedSession ? Loc.T("да") : Loc.T("нет"))) +
+               Loc.F("Состояние bootstrap: {0}\n", MapSessionState(summary.SessionState)) +
+               Loc.F("Последняя активность сессии: {0}\n", (summary.LastSessionUpdateUnixMs.HasValue ? FormatTimestamp(summary.LastSessionUpdateUnixMs.Value) : Loc.T("нет"))) +
+               Loc.F("Шифрование канала: {0}", (summary.UsesEncryptedTransport ? Loc.T("включено") : Loc.T("не включено")));
     }
 
     public static string BuildQueueDiagnostics(QueueDiagnosticsSnapshot? snapshot, string? currentDialogKey)
     {
         if (snapshot is null)
         {
-            return "Очередь сообщений недоступна.";
+            return Loc.T("Очередь сообщений недоступна.");
         }
 
         DialogQueueDiagnostics? currentDialog = string.IsNullOrWhiteSpace(currentDialogKey)
@@ -223,25 +223,25 @@ internal static partial class MainWindowPresentation
 
         List<string> lines =
         [
-            $"Всего в очереди: {snapshot.QueueLength}",
-            $"В очереди: {snapshot.QueuedCount}",
-            $"Отправляется: {snapshot.SendingCount}",
-            $"Ждут подтверждение: {snapshot.SentWaitingAckCount}",
-            $"Повторная отправка: {snapshot.RetryingCount}",
-            $"Ошибок: {snapshot.FailedCount}",
-            $"Последняя ошибка доставки: {FormatOptional(snapshot.LastDeliveryError)}",
-            $"Последняя причина сбоя: {FormatFailure(snapshot.LastFailureKind, snapshot.LastFailureMessage)}",
+            Loc.F("Всего в очереди: {0}", snapshot.QueueLength),
+            Loc.F("В очереди: {0}", snapshot.QueuedCount),
+            Loc.F("Отправляется: {0}", snapshot.SendingCount),
+            Loc.F("Ждут подтверждение: {0}", snapshot.SentWaitingAckCount),
+            Loc.F("Повторная отправка: {0}", snapshot.RetryingCount),
+            Loc.F("Ошибок: {0}", snapshot.FailedCount),
+            Loc.F("Последняя ошибка доставки: {0}", FormatOptional(snapshot.LastDeliveryError)),
+            Loc.F("Последняя причина сбоя: {0}", FormatFailure(snapshot.LastFailureKind, snapshot.LastFailureMessage)),
         ];
 
         if (currentDialog is not null)
         {
             lines.Add(string.Empty);
-            lines.Add("Текущий диалог:");
-            lines.Add($"Ожидают отправку: {currentDialog.PendingCount}");
-            lines.Add($"Ждут подтверждение: {currentDialog.SentWaitingAckCount}");
-            lines.Add($"Повторная отправка: {currentDialog.RetryingCount}");
-            lines.Add($"Ошибок: {currentDialog.FailedCount}");
-            lines.Add($"Причина: {FormatFailure(currentDialog.LastFailureKind, currentDialog.LastFailureMessage)}");
+            lines.Add(Loc.T("Текущий диалог:"));
+            lines.Add(Loc.F("Ожидают отправку: {0}", currentDialog.PendingCount));
+            lines.Add(Loc.F("Ждут подтверждение: {0}", currentDialog.SentWaitingAckCount));
+            lines.Add(Loc.F("Повторная отправка: {0}", currentDialog.RetryingCount));
+            lines.Add(Loc.F("Ошибок: {0}", currentDialog.FailedCount));
+            lines.Add(Loc.F("Причина: {0}", FormatFailure(currentDialog.LastFailureKind, currentDialog.LastFailureMessage)));
         }
 
         return string.Join('\n', lines);
@@ -255,40 +255,40 @@ internal static partial class MainWindowPresentation
     {
         List<string> lines =
         [
-            $"ID сообщения: {message.Id}",
-            $"Ключ диалога: {message.PeerKey}",
-            $"Обновлено: {FormatTimestamp(message.UpdatedAtUnixMs)}",
-            $"Статус доставки: {MapMessageStatus(message.Status)}",
+            Loc.F("ID сообщения: {0}", message.Id),
+            Loc.F("Ключ диалога: {0}", message.PeerKey),
+            Loc.F("Обновлено: {0}", FormatTimestamp(message.UpdatedAtUnixMs)),
+            Loc.F("Статус доставки: {0}", MapMessageStatus(message.Status)),
         ];
 
         if (message.RemoteDeliveredAtUnixMs.HasValue)
         {
-            lines.Add($"Подтверждение доставки: {FormatTimestamp(message.RemoteDeliveredAtUnixMs.Value)}");
+            lines.Add(Loc.F("Подтверждение доставки: {0}", FormatTimestamp(message.RemoteDeliveredAtUnixMs.Value)));
         }
 
         if (securityDetails is not null)
         {
-            lines.Add($"Шифрование сообщения: {MapEncryptionState(securityDetails.EncryptionState)}");
-            lines.Add($"Тип защищённого сообщения: {MapPayloadKind(securityDetails.PayloadKind)}");
-            lines.Add($"Сессия: {MapSessionState(securityDetails.BootstrapState)}");
-            lines.Add($"Зашифрованные данные в хранилище: {(securityDetails.HasEncryptedPayload ? "есть" : "нет")}");
-            lines.Add($"Удалённый аккаунт: {FormatOptional(securityDetails.RemoteAccountId)}");
-            lines.Add($"Удалённое устройство: {FormatOptional(securityDetails.RemoteDeviceLabel ?? securityDetails.RemoteDeviceId)}");
-            lines.Add($"Состояние доверия: {MapTrustState(linkedContact?.TrustState ?? securityDetails.TrustState ?? "unverified")}");
+            lines.Add(Loc.F("Шифрование сообщения: {0}", MapEncryptionState(securityDetails.EncryptionState)));
+            lines.Add(Loc.F("Тип защищённого сообщения: {0}", MapPayloadKind(securityDetails.PayloadKind)));
+            lines.Add(Loc.F("Сессия: {0}", MapSessionState(securityDetails.BootstrapState)));
+            lines.Add(Loc.F("Зашифрованные данные в хранилище: {0}", (securityDetails.HasEncryptedPayload ? Loc.T("есть") : Loc.T("нет"))));
+            lines.Add(Loc.F("Удалённый аккаунт: {0}", FormatOptional(securityDetails.RemoteAccountId)));
+            lines.Add(Loc.F("Удалённое устройство: {0}", FormatOptional(securityDetails.RemoteDeviceLabel ?? securityDetails.RemoteDeviceId)));
+            lines.Add(Loc.F("Состояние доверия: {0}", MapTrustState(linkedContact?.TrustState ?? securityDetails.TrustState ?? "unverified")));
         }
 
         if (chatSecuritySummary is not null)
         {
-            lines.Add($"Предупреждение безопасности: {MapSecurityWarning(chatSecuritySummary.Warning)}");
+            lines.Add(Loc.F("Предупреждение безопасности: {0}", MapSecurityWarning(chatSecuritySummary.Warning)));
         }
 
         if (message.Attachment is not null)
         {
             bool isOutgoingAttachment = message.Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase);
-            lines.Add($"Вложение: {message.Attachment.FileName}");
-            lines.Add($"Размер файла: {FormatFileSize(message.Attachment.FileSizeBytes)}");
-            lines.Add($"Режим защиты: {BuildAttachmentProtectionText(message.Attachment)}");
-            lines.Add($"Статус вложения: {BuildAttachmentStatusText(message.Attachment, isOutgoingAttachment)}");
+            lines.Add(Loc.F("Вложение: {0}", message.Attachment.FileName));
+            lines.Add(Loc.F("Размер файла: {0}", FormatFileSize(message.Attachment.FileSizeBytes)));
+            lines.Add(Loc.F("Режим защиты: {0}", BuildAttachmentProtectionText(message.Attachment)));
+            lines.Add(Loc.F("Статус вложения: {0}", BuildAttachmentStatusText(message.Attachment, isOutgoingAttachment)));
         }
 
         return string.Join('\n', lines);
@@ -311,15 +311,27 @@ internal static partial class MainWindowPresentation
             : $"{value:0.0} {units[unitIndex]}";
     }
 
-    // A file already on this disk shows no bar, whatever the transfer state says (a saved copy kept a
-    // half-full bar under «Сохранено», seen 2026-10-13).
+    // The bar stands while a download runs, waits or is paused. The saved path does not hide it: it
+    // names a copy that is already there only once the download is done (the core used to fill it in
+    // at the request, and «Сохранить как» lost its bar — 2026-12-05).
     internal static bool ShouldShowAttachmentProgress(AttachmentRecord attachment)
         => IsAttachmentPreparing(attachment) ||
-           !attachment.LocalBlobAvailable && string.IsNullOrWhiteSpace(attachment.LocalSavedPath) &&
-           (attachment.State.Equals("downloading", StringComparison.OrdinalIgnoreCase) ||
-           attachment.State.Equals("requested", StringComparison.OrdinalIgnoreCase) ||
-           attachment.State.Equals("waiting_for_reconnect", StringComparison.OrdinalIgnoreCase) ||
+           !attachment.LocalBlobAvailable &&
+           (IsAttachmentDownloadRunning(attachment) || IsAttachmentDownloadPaused(attachment) ||
            attachment.State.Equals("verifying", StringComparison.OrdinalIgnoreCase));
+
+    /// A download asked for and not finished: sent for, coming in, or waiting for the link.
+    internal static bool IsAttachmentDownloadRunning(AttachmentRecord attachment)
+        => attachment.State.Equals("requested", StringComparison.OrdinalIgnoreCase) ||
+           attachment.State.Equals("downloading", StringComparison.OrdinalIgnoreCase) ||
+           attachment.State.Equals("waiting_for_reconnect", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsAttachmentDownloadPaused(AttachmentRecord attachment)
+        => attachment.State.Equals("paused", StringComparison.OrdinalIgnoreCase);
+
+    /// Stopping a download, for now or for good: what came in stays for «Продолжить», goes on «Отменить».
+    internal static bool CanCancelAttachmentDownload(AttachmentRecord attachment)
+        => IsAttachmentDownloadRunning(attachment) || IsAttachmentDownloadPaused(attachment);
 
     internal static double BuildAttachmentProgressValue(AttachmentRecord attachment)
     {
@@ -340,11 +352,12 @@ internal static partial class MainWindowPresentation
     internal static bool CanDownloadAttachment(AttachmentRecord attachment)
         => !IsAttachmentPreparing(attachment) &&
            (!string.IsNullOrWhiteSpace(attachment.LocalSavedPath) ||
+           !string.IsNullOrWhiteSpace(attachment.LocalCopyPath) ||
            attachment.LocalBlobAvailable ||
            (attachment.RemoteHolderAvailable &&
             !attachment.State.Equals("unavailable", StringComparison.OrdinalIgnoreCase) &&
-            !attachment.State.Equals("requested", StringComparison.OrdinalIgnoreCase) &&
-            !attachment.State.Equals("downloading", StringComparison.OrdinalIgnoreCase) &&
+            !IsAttachmentDownloadRunning(attachment) &&
+            !IsAttachmentDownloadPaused(attachment) &&
             !attachment.State.Equals("verifying", StringComparison.OrdinalIgnoreCase)));
 
     /// Only the one who offered a file takes it back. A copy we downloaded may be served on too (a
@@ -364,7 +377,9 @@ internal static partial class MainWindowPresentation
     internal static string FormatVoiceTime(int milliseconds)
     {
         int seconds = Math.Max(0, milliseconds) / 1000;
-        return $"{seconds / 60}:{seconds % 60:00}";
+        return seconds < 3600
+            ? $"{seconds / 60}:{seconds % 60:00}"
+            : $"{seconds / 3600}:{seconds / 60 % 60:00}:{seconds % 60:00}";
     }
 
     /// The outline a voice message came with; a broken one draws evenly, like a missing one.
@@ -408,6 +423,24 @@ internal static partial class MainWindowPresentation
         return peaks.Select(peak => (byte)Math.Clamp((int)(255 * Math.Sqrt(peak / scale)), 0, 255)).ToArray();
     }
 
+    /// On a video in a bubble: its length when it is here; what is left of it, or why it does not come.
+    internal static string BuildVideoBadgeText(AttachmentRecord attachment, bool isOutgoing)
+    {
+        string length = FormatVoiceTime(attachment.Presentation?.DurationMs ?? 0);
+        if (ShownFileAwaitsTap(attachment) && attachment.State.Equals("offered", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{length} · {FormatFileSize(attachment.FileSizeBytes)}";
+        }
+
+        if (attachment.State.Equals("downloading", StringComparison.OrdinalIgnoreCase))
+        {
+            return Loc.F("{0} из {1}", FormatFileSize(attachment.BytesTransferred), FormatFileSize(attachment.FileSizeBytes));
+        }
+
+        bool here = !string.IsNullOrWhiteSpace(attachment.LocalCopyPath) && !IsAttachmentPreparing(attachment);
+        return !here && BuildAttachmentStatusText(attachment, isOutgoing) is { Length: > 0 } state ? state : length;
+    }
+
     internal static bool CanSendAsPhoto(string? fileName, long fileSizeBytes)
         => fileSizeBytes is > 0 and <= PhotoSourceMaxBytes &&
            PhotoExtensions.Contains(Path.GetExtension(fileName ?? string.Empty), StringComparer.OrdinalIgnoreCase);
@@ -425,20 +458,28 @@ internal static partial class MainWindowPresentation
 
         double scale = Math.Min(PhotoBubbleMaxWidth / width, PhotoBubbleMaxHeight / height);
         double shownWidth = Math.Max(120d, Math.Round(width * scale));
-        return (shownWidth, Math.Round(shownWidth * height / width));
+        // A strip is cropped, not drawn as tall as its sides claim.
+        return (shownWidth, Math.Min(PhotoBubbleMaxHeight, Math.Round(shownWidth * height / width)));
     }
 
     internal static string BuildAttachmentProtectionText(AttachmentRecord attachment)
         => attachment.ContentEncryption switch
         {
-            "chacha20_poly1305_v1" => "Сквозное шифрование",
-            "e2ee_media" => "Сквозное шифрование",
-            null or "" => "Режим защиты не указан",
-            _ => $"Режим: {attachment.ContentEncryption}",
+            "chacha20_poly1305_v1" => Loc.T("Сквозное шифрование"),
+            "e2ee_media" => Loc.T("Сквозное шифрование"),
+            null or "" => Loc.T("Режим защиты не указан"),
+            _ => Loc.F("Режим: {0}", attachment.ContentEncryption),
         };
 
     /// A group file: one a member downloaded is handed on to the others (core
     /// `serve_downloaded_attachment`) — say so, not the 1:1 «available at both ends».
+    /// A photo, voice or video message that is not here and does not come by itself: a tap fetches it.
+    internal static bool ShownFileAwaitsTap(AttachmentRecord attachment)
+        => attachment.Presentation is not null &&
+           string.IsNullOrWhiteSpace(attachment.LocalCopyPath) &&
+           (attachment.State.Equals("offered", StringComparison.OrdinalIgnoreCase) ||
+            attachment.State.Equals("failed", StringComparison.OrdinalIgnoreCase));
+
     internal static string BuildGroupAttachmentStatusText(AttachmentRecord attachment, bool isMine)
         => !isMine &&
            attachment.State.Equals("downloaded", StringComparison.OrdinalIgnoreCase) &&
@@ -454,57 +495,66 @@ internal static partial class MainWindowPresentation
     {
         bool hasSavedCopy = !string.IsNullOrWhiteSpace(attachment.LocalSavedPath);
 
+        // The core's `ATTACHMENT_SOURCE_CHANGED`: only sending it anew helps. Before «here», for the
+        // sender has the file: the changed one.
+        if (attachment.LastError == "source_changed")
+        {
+            return isOutgoing ? Loc.T("Файл изменился, отправьте ещё раз") : Loc.T("Файл изменился у отправителя");
+        }
+
         bool downloaded = attachment.State.Equals("downloaded", StringComparison.OrdinalIgnoreCase);
         if (hasSavedCopy && (!attachment.LocalServingEnabled || downloaded))
         {
             return attachment.State.Equals("revoked", StringComparison.OrdinalIgnoreCase)
-                ? "Отправитель закрыл доступ — ваша копия осталась"
+                ? Loc.T("Отправитель закрыл доступ — ваша копия осталась")
                 : string.Empty;
         }
 
         if (attachment.LocalBlobAvailable)
         {
             return attachment.State.Equals("revoked", StringComparison.OrdinalIgnoreCase)
-                ? "Отправитель закрыл доступ — ваша копия осталась"
+                ? Loc.T("Отправитель закрыл доступ — ваша копия осталась")
                 : string.Empty;
         }
 
         return attachment.State.ToLowerInvariant() switch
         {
-            "preparing" => $"Подготовка {BuildAttachmentProgressValue(attachment):0}%",
+            "preparing" => Loc.F("Подготовка {0:0}%", BuildAttachmentProgressValue(attachment)),
+            "offered" => Loc.T("Можно скачать"),
             "available" when attachment.RemoteHolderAvailable
-                => "Можно скачать",
-            "requested" => "Запрос отправлен",
+                => Loc.T("Можно скачать"),
+            "requested" => Loc.T("Запрос отправлен"),
             "downloading" when attachment.SourceCount >= 2
-                => $"Загрузка {BuildAttachmentProgressValue(attachment):0}% · источников: {attachment.SourceCount}",
-            "downloading" => $"Загрузка {BuildAttachmentProgressValue(attachment):0}%",
-            "verifying" => "Проверка файла",
-            "waiting_for_reconnect" => "Ждём подключения",
-            "downloaded" => isOutgoing ? "Доставлен" : string.Empty,
-            "revoked" => "Доступ закрыт",
+                => Loc.F("Загрузка {0:0}% · источников: {1}", BuildAttachmentProgressValue(attachment), attachment.SourceCount),
+            "downloading" => Loc.F("Загрузка {0:0}%", BuildAttachmentProgressValue(attachment)),
+            "verifying" => Loc.T("Проверка файла"),
+            "waiting_for_reconnect" => Loc.T("Ждём подключения"),
+            "paused" => Loc.F("Приостановлено, {0:0}%", BuildAttachmentProgressValue(attachment)),
+            "downloaded" => isOutgoing ? Loc.T("Доставлен") : string.Empty,
+            "revoked" => Loc.T("Доступ закрыт"),
             // The core's reason is for the logs: the bubble showed «abandoned by sender (TM-005
             // stale-transfer GC)» verbatim (seen 2026-10-10).
-            "unavailable" => "Файл недоступен",
-            "failed" when attachment.LastError == "cancelled" => "Отправка отменена",
-            "failed" => isOutgoing ? "Не удалось передать" : "Передача прервалась",
-            _ => "Вложение доступно",
+            "unavailable" => Loc.T("Файл недоступен"),
+            "failed" when attachment.LastError == "cancelled" => Loc.T("Отправка отменена"),
+            "failed" => isOutgoing ? Loc.T("Не удалось передать") : Loc.T("Передача прервалась"),
+            _ => Loc.T("Вложение доступно"),
         };
     }
 
     public static string MapChatSessionState(string? state)
         => (state ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            "connected" => "подключена",
-            "reconnecting" => "переподключаемся",
-            "paused" => "завершена пользователем",
-            "idle" => "ожидание",
-            _ => "ожидание",
+            "connected" => Loc.T("подключена"),
+            "reconnecting" => Loc.T("переподключаемся"),
+            "paused" => Loc.T("завершена пользователем"),
+            "idle" => Loc.T("ожидание"),
+            _ => Loc.T("ожидание"),
         };
 
     public static string BuildChatSessionPingText(ChatSessionSummary? summary)
         => summary?.LastRoundTripMs is long roundTripMs && roundTripMs >= 0
-            ? $"Пинг: {roundTripMs} мс"
-            : "Пинг: —";
+            ? Loc.F("Пинг: {0} мс", roundTripMs)
+            : Loc.T("Пинг: —");
 
     public static string BuildChatSessionKeepaliveText(ChatSessionSummary? summary, long nowUnixMs)
     {
@@ -537,7 +587,7 @@ internal static partial class MainWindowPresentation
 
         if (IsPublicIpv4InternetHost(peerHost))
         {
-            return "Интернет";
+            return Loc.T("Интернет");
         }
 
         if (TryBuildLoopbackNetworkLabel(localHost, peerHost) is string loopbackLabel)
@@ -586,12 +636,12 @@ internal static partial class MainWindowPresentation
             ? null
             : TryBuildLoopbackNetworkLabel(null, peerHost) is not null ||
               inventory.Any(network => NetworkHasAddress(network, peerHost))
-                ? "на этом же компьютере"
+                ? Loc.T("на этом же компьютере")
                 : IsPublicIpv4InternetHost(peerHost) || IsIpv6Host(peerHost)
-                    ? "через интернет"
-                    : "в локальной сети";
-        string which = count > 1 ? $"одно из {count}" : "единственное";
-        return where is null ? $"Устройство собеседника: {which}" : $"Устройство собеседника: {which}, {where}";
+                    ? Loc.T("через интернет")
+                    : Loc.T("в локальной сети");
+        string which = count > 1 ? Loc.F("одно из {0}", count) : Loc.T("единственное");
+        return where is null ? Loc.F("Устройство собеседника: {0}", which) : Loc.F("Устройство собеседника: {0}, {1}", which, where);
     }
 
     public static string BuildChatSessionEndpointText(ChatSessionSummary? summary)

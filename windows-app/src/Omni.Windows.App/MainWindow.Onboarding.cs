@@ -26,7 +26,7 @@ public sealed partial class MainWindow
         windowState.Onboarding.SelectedProfileId = null;
         SavedProfilesListView.SelectedItem = null;
         windowState.Onboarding.RecoveryPreview = null;
-        RestoreScenarioSummaryTextBlock.Text = "Фразу проверим, прежде чем что-то менять на компьютере.";
+        RestoreScenarioSummaryTextBlock.Text = Loc.T("Фразу проверим, прежде чем что-то менять на компьютере.");
         ShowOnboardingStep(OnboardingStep.RestoreAccount, string.Empty);
     }
 
@@ -38,7 +38,7 @@ public sealed partial class MainWindow
         if (!string.IsNullOrWhiteSpace(windowState.Onboarding.PendingImportFilePath))
         {
             PopulateImportAccountScreen(
-                windowState.Onboarding.PendingImportFileName ?? "Выбранный файл");
+                windowState.Onboarding.PendingImportFileName ?? Loc.T("Выбранный файл"));
         }
     }
 
@@ -72,7 +72,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.Onboarding.SelectedProfileId))
         {
-            OnboardingStatusTextBlock.Text = "Выберите профиль для входа.";
+            OnboardingStatusTextBlock.Text = Loc.T("Выберите профиль для входа.");
             return;
         }
 
@@ -80,7 +80,7 @@ public sealed partial class MainWindow
             value => value.ProfileId == windowState.Onboarding.SelectedProfileId);
         if (selected is null)
         {
-            OnboardingStatusTextBlock.Text = "Выберите профиль для входа.";
+            OnboardingStatusTextBlock.Text = Loc.T("Выберите профиль для входа.");
             return;
         }
 
@@ -95,12 +95,12 @@ public sealed partial class MainWindow
             UnlockPasswordBox.Password = string.Empty;
             UnlockMnemonicTextBox.Text = string.Empty;
 
-            UnlockProfileTitleTextBlock.Text = $"Профиль: {selected.DisplayName}";
-            EnterAuthenticatedShell("Профиль открыт.");
+            UnlockProfileTitleTextBlock.Text = Loc.F("Профиль: {0}", selected.DisplayName);
+            EnterAuthenticatedShell(Loc.T("Профиль открыт."));
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось открыть профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось открыть профиль: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -108,7 +108,7 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(windowState.Onboarding.SelectedProfileId))
         {
-            OnboardingStatusTextBlock.Text = "Выберите профиль для удаления с устройства.";
+            OnboardingStatusTextBlock.Text = Loc.T("Выберите профиль для удаления с устройства.");
             return;
         }
 
@@ -119,25 +119,25 @@ public sealed partial class MainWindow
             DangerousActionPreview? preview = rustBridge.PreviewDeleteLocalProfile(profileId);
             if (preview is not null)
             {
-                OnboardingStatusTextBlock.Text = preview.Title;
+                OnboardingStatusTextBlock.Text = Loc.Core(preview.Title);
             }
 
             if (preview is null)
             {
-                OnboardingStatusTextBlock.Text = "Не удалось подготовить подтверждение удаления.";
+                OnboardingStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение удаления.");
                 return;
             }
 
             (bool confirmed, string? confirmationToken) =
-                await ConfirmDangerousActionAsync(preview, "Удалить с устройства");
+                await ConfirmDangerousActionAsync(preview, Loc.T("Удалить с устройства"));
             if (!confirmed)
             {
-                OnboardingStatusTextBlock.Text = "Удаление отменено.";
+                OnboardingStatusTextBlock.Text = Loc.T("Удаление отменено.");
                 return;
             }
             if (preview.RequiresConfirmation && string.IsNullOrWhiteSpace(confirmationToken))
             {
-                OnboardingStatusTextBlock.Text = "Не удалось подготовить подтверждение для удаления.";
+                OnboardingStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение для удаления.");
                 return;
             }
 
@@ -156,22 +156,22 @@ public sealed partial class MainWindow
 
             if (!deleteCompleted)
             {
-                throw new InvalidOperationException("Не удалось удалить профиль с устройства.");
+                throw new InvalidOperationException(Loc.T("Не удалось удалить профиль с устройства."));
             }
 
             try
             {
-                ReturnToInitialShellAfterProfileExit("Профиль удалён с этого компьютера.");
+                ReturnToInitialShellAfterProfileExit(Loc.T("Профиль удалён с этого компьютера."));
             }
             catch
             {
                 await BootAsync();
-                OnboardingStatusTextBlock.Text = "Профиль удалён с этого компьютера.";
+                OnboardingStatusTextBlock.Text = Loc.T("Профиль удалён с этого компьютера.");
             }
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось удалить профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось удалить профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -186,14 +186,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(GetCurrentProfileId()))
         {
-            OnboardingStatusTextBlock.Text = "Сначала откройте профиль из списка.";
+            OnboardingStatusTextBlock.Text = Loc.T("Сначала откройте профиль из списка.");
             return;
         }
 
         string password = UnlockPasswordBox.Password.Trim();
         if (string.IsNullOrWhiteSpace(password))
         {
-            OnboardingStatusTextBlock.Text = "Введите пароль для входа.";
+            OnboardingStatusTextBlock.Text = Loc.T("Введите пароль для входа.");
             return;
         }
 
@@ -208,11 +208,11 @@ public sealed partial class MainWindow
             windowState.Onboarding.LocalAccount = rustBridge.GetLocalAccount();
             windowState.Onboarding.LocalDevice = rustBridge.GetLocalDevice();
             UpdateIdentityHeader();
-            EnterAuthenticatedShell("Профиль разблокирован по паролю.");
+            EnterAuthenticatedShell(Loc.T("Профиль разблокирован по паролю."));
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось разблокировать профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось разблокировать профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -226,14 +226,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(GetCurrentProfileId()))
         {
-            OnboardingStatusTextBlock.Text = "Сначала откройте профиль из списка.";
+            OnboardingStatusTextBlock.Text = Loc.T("Сначала откройте профиль из списка.");
             return;
         }
 
         string mnemonic = UnlockMnemonicTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(mnemonic))
         {
-            OnboardingStatusTextBlock.Text = "Введите фразу восстановления.";
+            OnboardingStatusTextBlock.Text = Loc.T("Введите фразу восстановления.");
             return;
         }
 
@@ -248,11 +248,11 @@ public sealed partial class MainWindow
             windowState.Onboarding.LocalAccount = rustBridge.GetLocalAccount();
             windowState.Onboarding.LocalDevice = rustBridge.GetLocalDevice();
             UpdateIdentityHeader();
-            EnterAuthenticatedShell("Профиль разблокирован по фразе восстановления.");
+            EnterAuthenticatedShell(Loc.T("Профиль разблокирован по фразе восстановления."));
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось разблокировать профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось разблокировать профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -269,13 +269,13 @@ public sealed partial class MainWindow
 
         if (string.IsNullOrWhiteSpace(displayName))
         {
-            OnboardingStatusTextBlock.Text = "Введите имя.";
+            OnboardingStatusTextBlock.Text = Loc.T("Введите имя.");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(deviceLabel))
         {
-            OnboardingStatusTextBlock.Text = "Введите название устройства.";
+            OnboardingStatusTextBlock.Text = Loc.T("Введите название устройства.");
             return;
         }
 
@@ -300,7 +300,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось создать локальный профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось создать локальный профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -319,7 +319,7 @@ public sealed partial class MainWindow
             string.IsNullOrWhiteSpace(mnemonic) ||
             string.IsNullOrWhiteSpace(deviceLabel))
         {
-            OnboardingStatusTextBlock.Text = "Заполните все поля восстановления.";
+            OnboardingStatusTextBlock.Text = Loc.T("Заполните все поля восстановления.");
             return;
         }
 
@@ -352,11 +352,11 @@ public sealed partial class MainWindow
             PopulateSavedProfiles(rustBridge.ListLocalProfiles());
             RefreshCurrentLifecycleContracts();
             UpdateIdentityHeader();
-            EnterAuthenticatedShell("Новый локальный профиль восстановлен.");
+            EnterAuthenticatedShell(Loc.T("Новый локальный профиль восстановлен."));
         }
         catch (Exception ex)
         {
-            OnboardingStatusTextBlock.Text = $"Не удалось восстановить локальный профиль: {NormalizeUserError(ex)}";
+            OnboardingStatusTextBlock.Text = Loc.F("Не удалось восстановить локальный профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -393,11 +393,11 @@ public sealed partial class MainWindow
                 OmniJsonSerializerContext.Default.RecoveryPhraseV2);
             File.WriteAllText(filePath, payload);
 
-            SetRecoverySaveStatus($"Файл сохранён: {filePath}");
+            SetRecoverySaveStatus(Loc.F("Файл сохранён: {0}", filePath));
         }
         catch (Exception ex)
         {
-            SetRecoverySaveStatus($"Не удалось сохранить файл: {ex.Message}");
+            SetRecoverySaveStatus(Loc.F("Не удалось сохранить файл: {0}", ex.Message));
         }
     }
 
@@ -408,7 +408,7 @@ public sealed partial class MainWindow
             AccountExportManifestV1? manifest = await Task.Run(() => rustBridge.GetCurrentAccountExportManifest());
             if (manifest is null)
             {
-                SettingsExportStatusTextBlock.Text = "Сначала откройте локальный профиль.";
+                SettingsExportStatusTextBlock.Text = Loc.T("Сначала откройте локальный профиль.");
                 return;
             }
 
@@ -419,7 +419,7 @@ public sealed partial class MainWindow
             StorageFolder? folder = await picker.PickSingleFolderAsync();
             if (folder is null)
             {
-                SettingsExportStatusTextBlock.Text = "Выбор папки отменён.";
+                SettingsExportStatusTextBlock.Text = Loc.T("Выбор папки отменён.");
                 return;
             }
 
@@ -427,11 +427,11 @@ public sealed partial class MainWindow
             string destinationPath = Path.Combine(folder.Path, fileName);
             await Task.Run(() => rustBridge.ExportCurrentDatabaseBackupBundle(destinationPath));
 
-            SettingsExportStatusTextBlock.Text = $"Резервная копия сохранена: {destinationPath}. Открыть её можно только этим аккаунтом или по фразе восстановления.";
+            SettingsExportStatusTextBlock.Text = Loc.F("Резервная копия сохранена: {0}. Открыть её можно только этим аккаунтом или по фразе восстановления.", destinationPath);
         }
         catch (Exception ex)
         {
-            SettingsExportStatusTextBlock.Text = $"Не удалось сохранить резервную копию: {NormalizeUserError(ex)}";
+            SettingsExportStatusTextBlock.Text = Loc.F("Не удалось сохранить резервную копию: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -440,34 +440,34 @@ public sealed partial class MainWindow
         try
         {
             string? importPath = ShowDesktopOpenFileDialog(
-                "Выберите резервную копию аккаунта",
+                Loc.T("Выберите резервную копию аккаунта"),
                 [
-                    new DesktopFileDialogFilter("Резервные копии Omni (*.omnibackup;*.db)", "*.omnibackup;*.db;*.sqlite;*.sqlite3"),
-                    new DesktopFileDialogFilter("Все файлы (*.*)", "*.*"),
+                    new DesktopFileDialogFilter(Loc.T("Резервные копии Omni (*.omnibackup;*.db)"), "*.omnibackup;*.db;*.sqlite;*.sqlite3"),
+                    new DesktopFileDialogFilter(Loc.T("Все файлы (*.*)"), "*.*"),
                 ],
                 Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
 
             if (string.IsNullOrWhiteSpace(importPath))
             {
-                ImportAccountStatusTextBlock.Text = "Выбор резервной копии отменён.";
+                ImportAccountStatusTextBlock.Text = Loc.T("Выбор резервной копии отменён.");
                 return;
             }
 
             FileInfo file = new(importPath);
             if (!file.Exists || (file.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
             {
-                throw new InvalidOperationException("Выберите существующий файл резервной копии.");
+                throw new InvalidOperationException(Loc.T("Выберите существующий файл резервной копии."));
             }
 
             windowState.Onboarding.PendingImportFilePath = file.FullName;
             windowState.Onboarding.PendingImportFileName = file.Name;
             backupImportSession.SelectFile(file.FullName);
             PopulateImportAccountScreen(file.Name);
-            ShowOnboardingStep(OnboardingStep.ImportAccount, "Копия выбрана — введите фразу восстановления.");
+            ShowOnboardingStep(OnboardingStep.ImportAccount, Loc.T("Копия выбрана — введите фразу восстановления."));
         }
         catch (Exception ex)
         {
-            ImportAccountStatusTextBlock.Text = $"Не удалось открыть резервную копию: {NormalizeUserError(ex)}";
+            ImportAccountStatusTextBlock.Text = Loc.F("Не удалось открыть резервную копию: {0}", NormalizeUserError(ex));
             ClearPendingImportAccountSelection(keepStatus: true);
         }
     }
@@ -477,14 +477,14 @@ public sealed partial class MainWindow
         string? backupPath = windowState.Onboarding.PendingImportFilePath;
         if (string.IsNullOrWhiteSpace(backupPath))
         {
-            ImportAccountStatusTextBlock.Text = "Сначала выберите резервную копию.";
+            ImportAccountStatusTextBlock.Text = Loc.T("Сначала выберите резервную копию.");
             return;
         }
 
         string mnemonic = ImportAccountMnemonicTextBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(mnemonic))
         {
-            ImportAccountStatusTextBlock.Text = "Введите фразу восстановления.";
+            ImportAccountStatusTextBlock.Text = Loc.T("Введите фразу восстановления.");
             return;
         }
 
@@ -497,17 +497,17 @@ public sealed partial class MainWindow
                 rustBridge.InspectAccountBackupManifest(backupPath, mnemonic));
             backupImportSession.RecordInspection(backupPath, backupInspection);
 
-            ImportAccountStatusTextBlock.Text = "Резервная копия проверена. Заменяем локальную базу данных...";
+            ImportAccountStatusTextBlock.Text = Loc.T("Резервная копия проверена. Заменяем локальную базу данных...");
             await Task.Run(() => rustBridge.ImportDatabaseBackup(
                 backupPath,
                 backupImportSession.GetRequiredInspectionToken(backupPath)));
             ClearPendingImportAccountSelection(keepStatus: true);
             await BootAsync();
-            ImportAccountStatusTextBlock.Text = $"Резервная копия восстановлена: {backupInspection.Manifest.DisplayName}.";
+            ImportAccountStatusTextBlock.Text = Loc.F("Резервная копия восстановлена: {0}.", backupInspection.Manifest.DisplayName);
         }
         catch (Exception ex)
         {
-            ImportAccountStatusTextBlock.Text = $"Не удалось восстановить резервную копию: {NormalizeUserError(ex)}";
+            ImportAccountStatusTextBlock.Text = Loc.F("Не удалось восстановить резервную копию: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -520,7 +520,7 @@ public sealed partial class MainWindow
     {
         if (windowState.Onboarding.LocalAccount is null)
         {
-            OnboardingStatusTextBlock.Text = "Сначала создайте профиль.";
+            OnboardingStatusTextBlock.Text = Loc.T("Сначала создайте профиль.");
             return;
         }
 
@@ -535,12 +535,12 @@ public sealed partial class MainWindow
             RecoveryPhraseV2? recoveryPhraseV2 = await PromptForRecoveryPhraseAsync(showRecoveryDialog: true);
             if (recoveryPhraseV2 is not null)
             {
-                SetRecoverySaveStatus("Данные восстановления показаны только в отдельном окне.");
+                SetRecoverySaveStatus(Loc.T("Данные восстановления показаны только в отдельном окне."));
             }
         }
         catch (Exception ex)
         {
-            SetRecoverySaveStatus($"Не удалось показать данные восстановления: {NormalizeUserError(ex)}");
+            SetRecoverySaveStatus(Loc.F("Не удалось показать данные восстановления: {0}", NormalizeUserError(ex)));
         }
         finally
         {
@@ -562,18 +562,18 @@ public sealed partial class MainWindow
 
         if (currentPasswordProtectionSummary?.Enabled != true)
         {
-            SetRecoverySaveStatus("Сначала включите локальную парольную защиту, чтобы снова открыть данные восстановления.");
+            SetRecoverySaveStatus(Loc.T("Сначала включите локальную парольную защиту, чтобы снова открыть данные восстановления."));
             return null;
         }
 
         if (Content is not FrameworkElement rootElement || rootElement.XamlRoot is null)
         {
-            throw new InvalidOperationException("Окно подтверждения пароля пока не готово.");
+            throw new InvalidOperationException(Loc.T("Окно подтверждения пароля пока не готово."));
         }
 
         PasswordBox passwordBox = new()
         {
-            PlaceholderText = "Пароль",
+            PlaceholderText = Loc.T("Пароль"),
         };
         StackPanel dialogContent = new()
         {
@@ -582,18 +582,18 @@ public sealed partial class MainWindow
         dialogContent.Children.Add(new TextBlock
         {
             Text = showRecoveryDialog
-                ? "Введите локальный пароль, чтобы временно показать данные восстановления."
-                : "Введите локальный пароль, чтобы сохранить данные восстановления в файл.",
+                ? Loc.T("Введите локальный пароль, чтобы временно показать данные восстановления.")
+                : Loc.T("Введите локальный пароль, чтобы сохранить данные восстановления в файл."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         dialogContent.Children.Add(passwordBox);
 
         ContentDialog dialog = new()
         {
-            Title = "Подтвердите локальный пароль",
+            Title = Loc.T("Подтвердите локальный пароль"),
             Content = dialogContent,
-            PrimaryButtonText = "Продолжить",
-            CloseButtonText = "Отмена",
+            PrimaryButtonText = Loc.T("Продолжить"),
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = rootElement.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -608,7 +608,7 @@ public sealed partial class MainWindow
         passwordBox.Password = string.Empty;
         if (string.IsNullOrWhiteSpace(password))
         {
-            SetRecoverySaveStatus("Пароль.");
+            SetRecoverySaveStatus(Loc.T("Пароль."));
             return null;
         }
 
@@ -627,7 +627,7 @@ public sealed partial class MainWindow
     {
         if (Content is not FrameworkElement rootElement || rootElement.XamlRoot is null)
         {
-            throw new InvalidOperationException("Окно просмотра данных восстановления пока не готово.");
+            throw new InvalidOperationException(Loc.T("Окно просмотра данных восстановления пока не готово."));
         }
 
         TextBox mnemonicTextBox = new()
@@ -651,25 +651,25 @@ public sealed partial class MainWindow
         };
         dialogContent.Children.Add(new TextBlock
         {
-            Text = "Данные восстановления показаны только для этого действия и не сохраняются на экране настроек.",
+            Text = Loc.T("Данные восстановления показаны только для этого действия и не сохраняются на экране настроек."),
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         dialogContent.Children.Add(new TextBlock
         {
-            Text = "Фраза восстановления",
+            Text = Loc.T("Фраза восстановления"),
         });
         dialogContent.Children.Add(mnemonicTextBox);
         dialogContent.Children.Add(new TextBlock
         {
-            Text = "Полное представление для сохранения",
+            Text = Loc.T("Полное представление для сохранения"),
         });
         dialogContent.Children.Add(payloadTextBox);
 
         ContentDialog dialog = new()
         {
-            Title = "Данные восстановления",
+            Title = Loc.T("Данные восстановления"),
             Content = dialogContent,
-            CloseButtonText = "Закрыть",
+            CloseButtonText = Loc.T("Закрыть"),
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = rootElement.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -696,14 +696,14 @@ public sealed partial class MainWindow
     }
     private void PopulateRecoveryScreen(LocalAccountSnapshot account, RecoveryPhraseV2 recoveryPhraseV2)
     {
-        RecoveryDisplayNameTextBlock.Text = $"Профиль: {account.Descriptor.DisplayName}";
-        RecoveryAccountIdTextBlock.Text = $"ID профиля: {account.Descriptor.AccountId}";
+        RecoveryDisplayNameTextBlock.Text = Loc.F("Профиль: {0}", account.Descriptor.DisplayName);
+        RecoveryAccountIdTextBlock.Text = Loc.F("ID профиля: {0}", account.Descriptor.AccountId);
         RecoveryPhraseTextBox.Text = recoveryPhraseV2.Mnemonic;
         RecoveryPayloadTextBox.Text = JsonSerializer.Serialize(
             recoveryPhraseV2,
             OmniJsonSerializerContext.Default.RecoveryPhraseV2);
         RecoverySaveStatusTextBlock.Text =
-            "Сохраните фразу восстановления. Без неё и без устройств восстановить профиль не получится.";
+            Loc.T("Сохраните фразу восстановления. Без неё и без устройств восстановить профиль не получится.");
     }
 
 }

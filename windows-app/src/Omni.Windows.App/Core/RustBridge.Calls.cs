@@ -40,13 +40,14 @@ internal sealed partial class RustBridge
             "calls_place_call");
 
     /// Start controlling a contact's computer (standing remote access) — a remote-control call.
-    public CallSummary RequestRemoteControl(string contactId)
+    /// deviceId: which of the contact's computers; null while only one lets us.
+    public CallSummary RequestRemoteControl(string contactId, string? deviceId)
         => CallJson(
             () => NativeMethods.omni_calls_request_remote_control(
                 handle,
                 JsonSerializer.Serialize(
-                    new ContactIdRequest(contactId),
-                    OmniJsonSerializerContext.Default.ContactIdRequest)),
+                    new RequestRemoteControlRequest(contactId, deviceId),
+                    OmniJsonSerializerContext.Default.RequestRemoteControlRequest)),
             OmniJsonSerializerContext.Default.CallSummary,
             "calls_request_remote_control");
 
@@ -76,16 +77,6 @@ internal sealed partial class RustBridge
             OmniJsonSerializerContext.Default.CallInboxSnapshot,
             "calls_get_inbox_snapshot");
 
-    public RealtimeMediaNegotiationSnapshot PublishRealtimeMediaCapabilities(RealtimeMediaCapabilities capabilities)
-        => CallJson(
-            () => NativeMethods.omni_calls_publish_realtime_media_capabilities(
-                handle,
-                JsonSerializer.Serialize(
-                    new PublishRealtimeMediaCapabilitiesRequest(capabilities),
-                    OmniJsonSerializerContext.Default.PublishRealtimeMediaCapabilitiesRequest)),
-            OmniJsonSerializerContext.Default.RealtimeMediaNegotiationSnapshot,
-            "calls_publish_realtime_media_capabilities");
-
     public RealtimeMediaNegotiationSnapshot GetRealtimeMediaNegotiation(string dialogKey)
         => CallJson(
             () => NativeMethods.omni_calls_get_realtime_media_negotiation(
@@ -95,17 +86,4 @@ internal sealed partial class RustBridge
                     OmniJsonSerializerContext.Default.RealtimeMediaDialogRequest)),
             OmniJsonSerializerContext.Default.RealtimeMediaNegotiationSnapshot,
             "calls_get_realtime_media_negotiation");
-
-    public void ClearRealtimeMediaNegotiation(string dialogKey)
-    {
-        const string operation = "calls_clear_realtime_media_negotiation";
-        string payload = CallRaw(
-            () => NativeMethods.omni_calls_clear_realtime_media_negotiation(
-                handle,
-                JsonSerializer.Serialize(
-                    new RealtimeMediaDialogRequest(dialogKey),
-                    OmniJsonSerializerContext.Default.RealtimeMediaDialogRequest)),
-            operation);
-        ThrowIfRustError(payload, operation);
-    }
 }

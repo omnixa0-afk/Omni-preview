@@ -1,8 +1,10 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Omni.Windows.App.Core;
 using Omni.Windows.App.Features.Chats;
 using Omni.Windows.App.Features.Shared;
+using Omni.Windows.App.Presentation;
 
 namespace Omni.Windows.App;
 
@@ -11,6 +13,7 @@ public sealed partial class MainWindow
 {
     private MessageSelection? chatSelection;
     private string messageActionsSeen = string.Empty;
+    private (string DialogKey, long UpTo) chatClearedSeen = (string.Empty, 0);
 
     private MessageSelection ChatSelection => chatSelection ??= new MessageSelection(() => messageItems, ChatSelectionBar);
 
@@ -24,6 +27,13 @@ public sealed partial class MainWindow
         };
         ChatSelectionBar.ForwardRequested += async (_, _) => await ForwardChatMessagesAsync(ChatSelection.Picked);
         ChatSelectionBar.DeleteRequested += async (_, _) => await DeleteChatMessagesAsync(ChatSelection.Picked);
+        ChatSelectionBar.DownloadRequested += async (_, _) =>
+        {
+            List<MessageRow> files = ChatSelection.PickedFiles;
+            ChatSelection.Stop();
+            await DownloadFilesAsync(files);
+        };
+        ChatsSectionHost.AlbumDownloadRequested += async (_, head) => await DownloadFilesAsync(head.AlbumRows);
         ChatPinnedBar.Opened += (_, id) => GoToChatMessage(id);
         ChatPinnedBar.UnpinRequested += (_, id) => PinChatMessage(id, false);
     }
@@ -34,9 +44,10 @@ public sealed partial class MainWindow
 
     private void OnMessageSelectionToggled(object? sender, MessageRow row) => ChatSelection.Toggle(row);
 
-    private async void OnMessageForwardRequested(object? sender, MessageRow row) => await ForwardChatMessagesAsync([row]);
+    // On an album, forwarding and deleting take all of its files.
+    private async void OnMessageForwardRequested(object? sender, MessageRow row) => await ForwardChatMessagesAsync(MessageRow.WithAlbum(row).ToList());
 
-    private async void OnMessageDeleteRequested(object? sender, MessageRow row) => await DeleteChatMessagesAsync([row]);
+    private async void OnMessageDeleteRequested(object? sender, MessageRow row) => await DeleteChatMessagesAsync(MessageRow.WithAlbum(row).ToList());
 
     private void PinChatMessage(string messageId, bool pinned)
     {
@@ -47,7 +58,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось закрепить: {ex.Message}");
+            SetActionStatus(Loc.F("Не удалось закрепить: {0}", ex.Message));
         }
     }
 
@@ -73,7 +84,7 @@ public sealed partial class MainWindow
         }
 
         // Only one's own can go from the other side.
-        string? everyone = rows.All(r => r.IsOutgoing) ? "Удалить и у собеседника" : null;
+        string? everyone = rows.All(r => r.IsOutgoing) ? Loc.T("Удалить и у собеседника") : null;
         if (await MessageActions.AskDeleteAsync(root, rows.Count, everyone) is not { } forEveryone)
         {
             return;
@@ -88,12 +99,45 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось удалить: {ex.Message}");
+            SetActionStatus(Loc.F("Не удалось удалить: {0}", ex.Message));
         }
 
         ChatSelection.Stop();
         RefreshMessageActions(force: true);
         WakeChatRefresh();
+    }
+
+    private void AddChatCleanupMenuItems()
+    {
+        Add(Loc.N("Удалить файлы…"), "DeleteChatFilesMenuItem", ChatCleanupDialogs.DeleteFilesAsync);
+        Add(Loc.N("Очистить историю…"), "ClearChatHistoryMenuItem", ChatCleanupDialogs.ClearHistoryAsync);
+
+        void Add(string text, string id, Func<RustBridge, string, string, XamlRoot, Task<bool>> ask)
+        {
+            MenuFlyoutItem item = new();
+            Loc.Put(item, "Text", text);
+            AutomationProperties.SetAutomationId(item, id);
+            item.Click += (_, _) => CleanUpCurrentChat(ask);
+            chatHeaderMenuFlyout.Items.Add(item);
+        }
+    }
+
+    /// Ask about the open chat, do it, and show the chat as it is now.
+    private async void CleanUpCurrentChat(Func<RustBridge, string, string, XamlRoot, Task<bool>> ask)
+    {
+        string? dialogKey = GetResolvedCurrentDialogKey();
+        if (string.IsNullOrWhiteSpace(dialogKey) || currentChatHeaderSummary?.ContactCard?.Contact is not { } contact)
+        {
+            SetActionStatus(Loc.T("Сначала откройте чат, привязанный к контакту."));
+            return;
+        }
+
+        if (await ask(rustBridge, dialogKey, MainWindowPresentation.ContactTitle(contact), Content.XamlRoot) && GetResolvedCurrentDialogKey() == dialogKey)
+        {
+            RefreshMessageActions(force: true);
+            RefreshMessages(force: true);
+            RefreshChatsList(true);
+        }
     }
 
     /// A deletion or a pin, ours or from the other side: they change no line's time, so a feed reading
@@ -115,6 +159,15 @@ public sealed partial class MainWindow
         }
 
         messageActionsSeen = seen;
+        // Cleared here, or by the other side's request: a cleared line leaves no mark of its own, so the
+        // chat is read anew. A chat just opened was read after its clearing.
+        bool cleared = chatClearedSeen.DialogKey == dialogKey && chatClearedSeen.UpTo != view.ClearedUpToUnixMs;
+        chatClearedSeen = (dialogKey, view.ClearedUpToUnixMs);
+        if (cleared)
+        {
+            ClearMessagesView(dialogKey);
+            RefreshMessages(force: true);
+        }
         ChatPinnedBar.Show(view.Pinned);
         HashSet<string> pinned = view.Pinned.Select(p => p.MessageId).ToHashSet(StringComparer.Ordinal);
         bool removed = false;
@@ -150,7 +203,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            SetActionStatus("Это сообщение выше в истории: прокрутите к нему.");
+            SetActionStatus(Loc.T("Это сообщение выше в истории: прокрутите к нему."));
         }
     }
 }

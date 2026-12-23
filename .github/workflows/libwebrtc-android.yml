@@ -1,0 +1,97 @@
+name: libwebrtc-android
+
+# The Android counterpart of the libwebrtc workflow: builds the pinned libwebrtc for arm64 once and
+# publishes the part the native media module needs on the release "libwebrtc-android-<key>", with a signed
+# build provenance attestation. WebRTC builds for Android only on Linux; the app itself is built by the
+# release workflow, which takes this kit after checking who built it:
+#
+#   gh attestation verify libwebrtc-android-kit.tar.gz -R <owner>/<repo> --signer-workflow <owner>/<repo>/.github/workflows/libwebrtc-android.yml
+#
+# The key is a hash of the pinned revision and the scripts that decide the build
+# (scripts/android/pack-libwebrtc-android-kit.sh --key); an existing kit is never rebuilt.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - scripts/bootstrap-libwebrtc.ps1
+      - scripts/android/bootstrap-libwebrtc-android.sh
+      - scripts/android/build-libwebrtc-android.sh
+      - scripts/android/pack-libwebrtc-android-kit.sh
+      - .github/workflows/libwebrtc-android.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: libwebrtc-android
+  cancel-in-progress: false
+
+jobs:
+  libwebrtc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      WEBRTC_SRC: /opt/omni/webrtc/src
+      DEPOT_TOOLS: /opt/omni/depot_tools
+      CPUS: arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kit key
+        id: kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          key=$(bash scripts/android/pack-libwebrtc-android-kit.sh --key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          if gh release view "libwebrtc-android-$key" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "kit libwebrtc-android-$key is already published - nothing to do"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The checkout and the build take about 25 GB, more than a hosted runner has free by default.
+      - name: Make room
+        if: steps.kit.outputs.exists != 'true'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          sudo mkdir -p /opt/omni
+          sudo chown "$USER" /opt/omni
+          df -h /
+
+      - name: libwebrtc sources (pinned revision)
+        if: steps.kit.outputs.exists != 'true'
+        run: bash scripts/android/bootstrap-libwebrtc-android.sh
+
+      - name: Build dependencies
+        if: steps.kit.outputs.exists != 'true'
+        run: sudo "$WEBRTC_SRC/build/install-build-deps.sh" --no-prompt --no-chromeos-fonts
+
+      - name: libwebrtc build
+        if: steps.kit.outputs.exists != 'true'
+        run: bash scripts/android/build-libwebrtc-android.sh
+
+      - name: Pack the kit
+        if: steps.kit.outputs.exists != 'true'
+        run: KIT_DIR=$PWD/kit bash scripts/android/pack-libwebrtc-android-kit.sh
+
+      - uses: actions/attest-build-provenance@v2
+        if: steps.kit.outputs.exists != 'true'
+        with:
+          subject-path: kit/libwebrtc-android-kit.tar.gz
+
+      - name: Publish the kit
+        if: steps.kit.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.kit.outputs.key }}
+        run: |
+          gh release create "libwebrtc-android-$KEY" kit/libwebrtc-android-kit.tar.gz --repo "$GITHUB_REPOSITORY" \
+            --prerelease --latest=false --target "$GITHUB_SHA" --title "libwebrtc kit for Android $KEY" \
+            --notes "libwebrtc build used by the release workflow (not an Omni release). Built by this repository's libwebrtc-android workflow from $GITHUB_SHA."

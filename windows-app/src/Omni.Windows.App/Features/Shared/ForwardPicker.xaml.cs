@@ -80,6 +80,25 @@ public sealed partial class ForwardPicker : UserControl
 
     private void OnSearchChanged(object sender, TextChangedEventArgs e) => ShowMatching();
 
+    // From the search by keys: Down goes into the list, Enter sends to the one conversation found.
+    private void OnSearchKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (ListPart.ItemsSource is not List<ForwardChoice> shown || shown.Count == 0)
+        {
+            return;
+        }
+
+        if (e.Key == VirtualKey.Down && ListPart.ContainerFromIndex(0) is Control first)
+        {
+            e.Handled = first.Focus(FocusState.Keyboard);
+        }
+        else if (e.Key == VirtualKey.Enter && shown.Count == 1 && !choices.Any(c => c.Picked))
+        {
+            e.Handled = true;
+            SendTo?.Invoke(shown[0]);
+        }
+    }
+
     private void OnTabChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args) => ShowMatching();
 
     private void ShowMatching()

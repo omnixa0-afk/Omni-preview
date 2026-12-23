@@ -2,6 +2,7 @@
 <UserControl
   x:Class="Omni.Windows.App.Features.Workspaces.WorkspacesSectionControl"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:l="using:Omni.Windows.App"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
   xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -157,16 +158,16 @@
             <Button
               x:Name="NewWorkspaceButton"
               Style="{StaticResource PaneHeaderButtonStyle}"
-              AutomationProperties.Name="Новый workspace"
+              AutomationProperties.Name="{l:Tr Text='Новый workspace'}"
               Click="OnNewWorkspaceClicked"
-              ToolTipService.ToolTip="Новый workspace из папки с git-репозиторием">
+              ToolTipService.ToolTip="{l:Tr Text='Новый workspace из папки с git-репозиторием'}">
               <StackPanel Orientation="Horizontal" Spacing="6">
                 <FontIcon FontSize="12" Glyph="&#xE710;" />
                 <TextBlock Text="Workspace" />
               </StackPanel>
             </Button>
           </Grid>
-          <TextBox x:Name="WorkspaceSearchBox" PlaceholderText="Поиск" TextChanged="OnSearchChanged" />
+          <TextBox x:Name="WorkspaceSearchBox" PlaceholderText="{l:Tr Text='Поиск'}" TextChanged="OnSearchChanged" />
         </StackPanel>
         <!-- The row of the chat and contact lists (App.xaml, PersonRowTemplate). -->
         <ListView
@@ -183,8 +184,8 @@
           Margin="8,8,8,0"
           Spacing="8"
           Visibility="Collapsed">
-          <TextBlock Opacity="0.8" TextWrapping="Wrap" Text="Workspace — общий проект группы: код (git) или файлы — модели, чертежи, документы. Подключите рабочую папку — она будет держать последнюю версию — или скачивайте нужные файлы по одному." />
-          <TextBlock FontSize="12" Opacity="0.65" TextWrapping="Wrap" Text="Нажмите «+ Workspace» или перетащите сюда папку проекта." />
+          <TextBlock Opacity="0.8" TextWrapping="Wrap" Text="{l:Tr Text='Workspace — общий проект группы: код (git) или файлы — модели, чертежи, документы. Подключите рабочую папку — она будет держать последнюю версию — или скачивайте нужные файлы по одному.'}" />
+          <TextBlock FontSize="12" Opacity="0.65" TextWrapping="Wrap" Text="{l:Tr Text='Нажмите «+ Workspace» или перетащите сюда папку проекта.'}" />
         </StackPanel>
       </Grid>
     </Border>
@@ -208,18 +209,18 @@
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Button
               x:Name="WorkspaceChatButton"
-              AutomationProperties.Name="Чат"
+              AutomationProperties.Name="{l:Tr Text='Чат'}"
               Click="OnOpenChatClicked"
               Style="{StaticResource GhostIconButtonStyle}"
-              ToolTipService.ToolTip="Чат группы workspace">
+              ToolTipService.ToolTip="{l:Tr Text='Чат группы workspace'}">
               <FontIcon FontSize="16" Glyph="&#xE8BD;" />
             </Button>
             <Button
               x:Name="WorkspaceInviteButton"
-              AutomationProperties.Name="Пригласить"
+              AutomationProperties.Name="{l:Tr Text='Пригласить'}"
               Click="OnInviteClicked"
               Style="{StaticResource GhostIconButtonStyle}"
-              ToolTipService.ToolTip="Пригласить участников">
+              ToolTipService.ToolTip="{l:Tr Text='Пригласить участников'}">
               <FontIcon FontSize="16" Glyph="&#xE8FA;" />
             </Button>
           </StackPanel>
@@ -247,11 +248,11 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
           <SelectorBar x:Name="WorkspaceSwitcher" SelectionChanged="OnSwitcherChanged">
-            <SelectorBarItem x:Name="WorkspaceOverviewTab" IsSelected="True" Text="Обзор" />
-            <SelectorBarItem x:Name="WorkspaceProjectsTab" Text="Проекты" />
-            <SelectorBarItem x:Name="WorkspaceTasksTab" Text="Задачи" />
-            <SelectorBarItem x:Name="WorkspaceTalkTab" Text="Обсуждения" />
-            <SelectorBarItem x:Name="WorkspaceAgentsTab" Text="Агенты" />
+            <SelectorBarItem x:Name="WorkspaceOverviewTab" IsSelected="True" Text="{l:Tr Text='Обзор'}" />
+            <SelectorBarItem x:Name="WorkspaceProjectsTab" Text="{l:Tr Text='Проекты'}" />
+            <SelectorBarItem x:Name="WorkspaceTasksTab" Text="{l:Tr Text='Задачи'}" />
+            <SelectorBarItem x:Name="WorkspaceTalkTab" Text="{l:Tr Text='Обсуждения'}" />
+            <SelectorBarItem x:Name="WorkspaceAgentsTab" Text="{l:Tr Text='Агенты'}" />
           </SelectorBar>
           <!-- An open project: a hairline after the places, its name and its own tabs. -->
           <StackPanel
@@ -305,7 +306,7 @@
         IsHitTestVisible="False"
         Opacity="0.92"
         Visibility="Collapsed">
-        <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="16" Text="Отпустите папку — она станет папкой проекта: с кодом или с файлами" />
+        <TextBlock HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="16" Text="{l:Tr Text='Отпустите папку — она станет папкой проекта: с кодом или с файлами'}" />
       </Border>
     </Grid>
 
@@ -315,6 +316,6 @@
       HorizontalAlignment="Center"
       VerticalAlignment="Center"
       Opacity="0.6"
-      Text="Выберите workspace слева" />
+      Text="{l:Tr Text='Выберите workspace слева'}" />
   </Grid>
 </UserControl>

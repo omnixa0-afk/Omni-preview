@@ -91,6 +91,7 @@ public sealed partial class MainWindow
             refreshLoopCancellation = new CancellationTokenSource();
             _ = RunAuthenticatedRefreshLoopAsync(refreshLoopCancellation);
             StartCallChangeWatcher();
+            StartNotificationWatcher();
         }
     }
 

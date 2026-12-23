@@ -190,32 +190,43 @@ fn derive_rendezvous_pair_secret(shared_secret: &[u8; 32]) -> OmniResult<[u8; 32
     hkdf_expand(None, shared_secret, b"omni-rendezvous-pair-secret-v1")
 }
 
+/// The random number a mesh pairing invite carries: 16 bytes (128 bits) — it only has to be
+/// unguessable, and every byte costs the invite about 1.3 characters.
+pub type InviteNonce = [u8; 16];
+
 /// The rendezvous secret for the FIRST-contact bootstrap, derived from the random nonce carried in a
 /// mesh pairing invite (not from an X3DH session — there is none yet). Both the inviter (who minted the
 /// nonce) and the importer (who reads it from the invite) derive the identical secret, so they meet on
 /// the same blinded bootstrap topic to exchange current endpoints and connect across networks BEFORE
 /// the durable [`derive_rendezvous_pair_secret`] exists. Domain-separated by its own HKDF info so a
-/// bootstrap topic can never alias a durable one even if a nonce coincided with a pair secret. The
-/// nonce is shared out-of-band in the invite, so this secret is only as private as the invite itself —
-/// it bootstraps reachability, not message confidentiality (the X3DH session does the latter).
+/// bootstrap topic can never alias a durable one. The nonce is shared out-of-band in the invite, so
+/// this secret is only as private as the invite itself — it bootstraps reachability, not message
+/// confidentiality (the X3DH session does the latter).
 /// See docs/decisions/invite-bootstrap-rendezvous.md.
-pub fn derive_rendezvous_bootstrap_secret(invite_nonce: &[u8; 32]) -> OmniResult<[u8; 32]> {
-    hkdf_expand(None, invite_nonce, b"omni-rendezvous-bootstrap-secret-v1")
+pub fn derive_rendezvous_bootstrap_secret(invite_nonce: &InviteNonce) -> OmniResult<[u8; 32]> {
+    hkdf_expand(None, invite_nonce, b"omni-rendezvous-bootstrap-secret-v2")
 }
 
-/// The inviter's X25519 key for answers to one invite: importers seal their beacons on the invite's
-/// topic to its public half (carried in the invite), so one importer cannot read another's addresses
-/// the way it reads the topic. Derived from the inviter's identity signing seed and the invite's
-/// nonce — re-derivable from the persisted nonce, never stored, a different key per invite, and not
-/// the identity key itself (that one only signs). Returns `(secret, public)`.
-/// See docs/decisions/invite-bootstrap-rendezvous.md.
-pub fn derive_invite_reply_key(
-    identity_signing_seed: &[u8; 32],
-    invite_nonce: &[u8; 32],
-) -> OmniResult<([u8; 32], [u8; 32])> {
-    let secret = hkdf_expand(Some(invite_nonce), identity_signing_seed, b"omni-invite-reply-key-v1")?;
+/// The inviter's X25519 key for answers to its invites: the X25519 form of its Ed25519 identity key
+/// (the scalar of the signing key — SHA-512 of the seed, first half; `StaticSecret` clamps it). An
+/// importer computes the public half from the signing key the invite already carries
+/// ([`invite_reply_public`]) and seals its beacon to it, so another holder of the same invite cannot
+/// read its addresses (docs/bugs/an-invite-importer-dialed-another-importer.md) — and the invite needs
+/// no key of its own. Using one key pair for Ed25519 and X25519 is analysed in
+/// <https://eprint.iacr.org/2021/509>; why it is acceptable here: docs/decisions/invite-bootstrap-rendezvous.md.
+/// Returns `(secret, public)`.
+pub fn invite_reply_key(identity_signing_seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let secret = Ed25519SigningKey::from_bytes(identity_signing_seed).to_scalar_bytes();
     let public = X25519PublicKey::from(&StaticSecret::from(secret)).to_bytes();
-    Ok((secret, public))
+    (secret, public)
+}
+
+/// The public half of [`invite_reply_key`], from the inviter's identity signing public key (Edwards →
+/// Montgomery). Fails for bytes that are not a valid Ed25519 point.
+pub fn invite_reply_public(identity_signing_public_key: &[u8; 32]) -> OmniResult<[u8; 32]> {
+    Ed25519VerifyingKey::from_bytes(identity_signing_public_key)
+        .map(|key| key.to_montgomery().to_bytes())
+        .map_err(|error| OmniError::InvalidInput(format!("not an identity signing key: {error}")))
 }
 
 /// A findable device's X25519 key for knocks: someone who found it by Omni-ID and wants a TCP hole
@@ -235,12 +246,12 @@ pub fn derive_knock_key(identity_signing_seed: &[u8; 32]) -> OmniResult<([u8; 32
 /// cannot move the claim into a request of their own — only someone holding the nonce can make it.
 /// The inviter accepts the first valid claim as the invite's answer (docs/decisions/pairing-over-mesh-adoption.md).
 pub fn invite_claim(
-    invite_nonce: &[u8; 32],
+    invite_nonce: &InviteNonce,
     initiator_identity_signing_public_key: &str,
     initiator_ephemeral_public_key: &str,
 ) -> OmniResult<[u8; 32]> {
-    let key = hkdf_expand(None, invite_nonce, b"omni-invite-claim-key-v1")?;
-    let mut info = b"omni-invite-claim-v1\0".to_vec();
+    let key = hkdf_expand(None, invite_nonce, b"omni-invite-claim-key-v2")?;
+    let mut info = b"omni-invite-claim-v2\0".to_vec();
     info.extend_from_slice(initiator_identity_signing_public_key.as_bytes());
     info.push(0);
     info.extend_from_slice(initiator_ephemeral_public_key.as_bytes());
@@ -251,7 +262,7 @@ pub fn invite_claim(
 /// time: the claim comes from the network, and an early exit would tell a forger how many leading
 /// bytes it got right.
 pub fn invite_claim_matches(
-    invite_nonce: &[u8; 32],
+    invite_nonce: &InviteNonce,
     initiator_identity_signing_public_key: &str,
     initiator_ephemeral_public_key: &str,
     claim_hex: &str,

@@ -116,7 +116,7 @@ public sealed partial class MainWindow
     {
         if (account is null)
         {
-            return "Войдите в локальный профиль, чтобы задать публичное имя и аватар.";
+            return Loc.T("Войдите в локальный профиль, чтобы задать публичное имя и аватар.");
         }
 
         if (!string.IsNullOrWhiteSpace(pendingPublicAvatarSourcePath))
@@ -124,19 +124,19 @@ public sealed partial class MainWindow
             string avatarName = string.IsNullOrWhiteSpace(pendingPublicAvatarDisplayName)
                 ? Path.GetFileName(pendingPublicAvatarSourcePath)
                 : pendingPublicAvatarDisplayName;
-            return $"Выбран новый аватар: {avatarName}. Сохраните профиль, чтобы отправить обновление контактам.";
+            return Loc.F("Выбран новый аватар: {0}. Сохраните профиль, чтобы отправить обновление контактам.", avatarName);
         }
 
         if (pendingPublicAvatarClearRequested)
         {
-            return "Фото уберётся, когда вы нажмёте «Сохранить».";
+            return Loc.T("Фото уберётся, когда вы нажмёте «Сохранить».");
         }
 
         string draftDisplayName = SettingsPublicDisplayNameTextBox.Text.Trim();
         if (!string.IsNullOrWhiteSpace(draftDisplayName) &&
             !string.Equals(draftDisplayName, account.Descriptor.DisplayName, StringComparison.Ordinal))
         {
-            return "Имя изменено — нажмите «Сохранить», и контакты увидят новое.";
+            return Loc.T("Имя изменено — нажмите «Сохранить», и контакты увидят новое.");
         }
 
         // Saved: nothing to say — the date of the last save told nobody anything (owner, 2026-10-13).
@@ -278,30 +278,30 @@ public sealed partial class MainWindow
     {
         if (windowState.Onboarding.LocalAccount is null)
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Сначала войдите в локальный профиль.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Сначала войдите в локальный профиль.");
             return;
         }
 
         try
         {
             string? avatarPath = ShowDesktopOpenFileDialog(
-                "Выберите изображение аватара",
+                Loc.T("Выберите изображение аватара"),
                 [
-                    new DesktopFileDialogFilter("Изображения (*.jpg;*.jpeg;*.png;*.bmp)", "*.jpg;*.jpeg;*.png;*.bmp"),
-                    new DesktopFileDialogFilter("Все файлы (*.*)", "*.*"),
+                    new DesktopFileDialogFilter(Loc.T("Изображения (*.jpg;*.jpeg;*.png;*.bmp)"), "*.jpg;*.jpeg;*.png;*.bmp"),
+                    new DesktopFileDialogFilter(Loc.T("Все файлы (*.*)"), "*.*"),
                 ],
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures));
 
             if (string.IsNullOrWhiteSpace(avatarPath))
             {
-                SettingsProfileEditorStatusTextBlock.Text = "Выбор аватара отменён.";
+                SettingsProfileEditorStatusTextBlock.Text = Loc.T("Выбор аватара отменён.");
                 return;
             }
 
             FileInfo file = new(avatarPath);
             if (!file.Exists || (file.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
             {
-                throw new InvalidOperationException("Выберите существующий файл изображения, а не папку.");
+                throw new InvalidOperationException(Loc.T("Выберите существующий файл изображения, а не папку."));
             }
 
             await CropPublicAvatarAsync(file.FullName);
@@ -309,7 +309,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             string errorText = NormalizeUserError(ex);
-            SettingsProfileEditorStatusTextBlock.Text = $"Не удалось выбрать аватар: {errorText}";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.F("Не удалось выбрать аватар: {0}", errorText);
             SettingsStatusTextBlock.Text = SettingsProfileEditorStatusTextBlock.Text;
         }
     }
@@ -319,9 +319,9 @@ public sealed partial class MainWindow
     {
         string croppedPath = GetUiTempFilePath(BuildStagedPublicAvatarFileName("avatar.png"));
         if (!await Features.Shared.PhotoCropDialog.ShowAsync(
-                Content.XamlRoot, MainWindowPresentation.ActiveTheme, "Фото профиля", sourcePath, croppedPath))
+                Content.XamlRoot, MainWindowPresentation.ActiveTheme, Loc.T("Фото профиля"), sourcePath, croppedPath))
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Выбор аватара отменён.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Выбор аватара отменён.");
             return;
         }
 
@@ -339,7 +339,7 @@ public sealed partial class MainWindow
     {
         if (windowState.Onboarding.LocalAccount is null)
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Сначала войдите в локальный профиль.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Сначала войдите в локальный профиль.");
             return;
         }
 
@@ -348,7 +348,7 @@ public sealed partial class MainWindow
         pendingPublicAvatarDisplayName = null;
         pendingPublicAvatarClearRequested = true;
         RenderLocalPublicProfileEditor();
-        SettingsStatusTextBlock.Text = "Фото уберётся, когда вы нажмёте «Сохранить».";
+        SettingsStatusTextBlock.Text = Loc.T("Фото уберётся, когда вы нажмёте «Сохранить».");
         UpdateControlStates();
     }
 
@@ -357,7 +357,7 @@ public sealed partial class MainWindow
         LocalAccountSnapshot? currentAccount = windowState.Onboarding.LocalAccount;
         if (currentAccount is null)
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Сначала войдите в локальный профиль.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Сначала войдите в локальный профиль.");
             return;
         }
 
@@ -368,13 +368,13 @@ public sealed partial class MainWindow
         }
         if (string.IsNullOrWhiteSpace(displayName))
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Введите публичное имя профиля.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Введите публичное имя профиля.");
             return;
         }
 
         if (!HasPendingPublicProfileEditorChanges())
         {
-            SettingsProfileEditorStatusTextBlock.Text = "Изменений пока нет.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Изменений пока нет.");
             return;
         }
 
@@ -397,13 +397,13 @@ public sealed partial class MainWindow
             pendingPublicAvatarClearRequested = false;
             UpdateIdentityHeader();
             RenderLocalPublicProfileEditor(preserveDraft: false);
-            SettingsProfileEditorStatusTextBlock.Text = "Сохранено — контакты увидят при следующей связи.";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.T("Сохранено — контакты увидят при следующей связи.");
             SettingsStatusTextBlock.Text = SettingsProfileEditorStatusTextBlock.Text;
         }
         catch (Exception ex)
         {
             string errorText = NormalizeUserError(ex);
-            SettingsProfileEditorStatusTextBlock.Text = $"Не удалось обновить публичный профиль: {errorText}";
+            SettingsProfileEditorStatusTextBlock.Text = Loc.F("Не удалось обновить публичный профиль: {0}", errorText);
             SettingsStatusTextBlock.Text = SettingsProfileEditorStatusTextBlock.Text;
         }
         finally

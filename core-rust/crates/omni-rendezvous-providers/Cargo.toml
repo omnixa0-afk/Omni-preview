@@ -14,6 +14,8 @@ publish = false
 [dependencies]
 omni-rendezvous = { path = "../omni-rendezvous" }
 ureq = "2"
+# `Proxy-Authorization: Basic` of the egress proxy (friend-exit, `EgressProxy`).
+base64 = { workspace = true }
 serde_json = { workspace = true }
 # Nostr courier (NIP-01 over WebSocket) — a second, cross-PROTOCOL provider so one rate-limited or
 # blocked broker can't sink rendezvous (R7). Pure-Rust deps (Android-readiness; no C libsecp256k1):
@@ -24,7 +26,7 @@ sha2 = { workspace = true }
 getrandom = "0.2"
 # WebSocket client for the Nostr relay (NIP-01 is WS-only), rustls (pure-Rust, portable) for wss://. Async:
 # one connection per relay is held while needed and carries every request at once (nostr_link.rs).
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 # NB: the BT-DHT courier (`btdht.rs`) is now an IPC CLIENT to the separate `omni-dht-helper` process

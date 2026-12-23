@@ -21,8 +21,23 @@ members = [
     "crates/omni-node",
     "crates/omni-mcp",
     "crates/omni-group-mls",
+    "crates/omni-call-media",
 ]
+# The vendored quinn-proto is not a member (its upstream code and dev-dependencies stay out of the
+# workspace's clippy gate and lockfile); its own tests run as a separate step:
+# `cargo test --manifest-path vendor/quinn-proto/Cargo.toml --lib` (scripts/test-core.ps1, CI).
+exclude = ["vendor/quinn-proto"]
 resolver = "2"
+
+# quinn-proto 0.11.19 with one change: while the current path delivers, a peer address whose path
+# validation failed does not migrate the connection again until a backoff ends; once the current
+# path stalls (two PTOs with nothing acknowledged), it does at once (every change is marked
+# `OMNI PATCH (failed paths)`).
+# Without it a NAT that sends one flow out of two ports, only one of which carries replies back,
+# makes the server migrate to the dead port on every packet from it. Drop the patch once upstream
+# has the same.
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
 
 [workspace.package]
 edition = "2021"
@@ -70,3 +85,18 @@ opt-level = 2
 debug = 1
 lto = "fat"
 codegen-units = 1
+
+# Keep unwinding for the C ABI. Optimise the mobile shell for size, but leave
+# the memory-hard password KDF and image decoders optimised for throughput.
+[profile.android]
+inherits = "release"
+debug = 0
+opt-level = "s"
+lto = "thin"
+codegen-units = 8
+
+[profile.android.package.argon2]
+opt-level = 3
+
+[profile.android.package.image]
+opt-level = 3

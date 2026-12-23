@@ -86,6 +86,8 @@ const MAX_WS_MESSAGE: usize = 256 * 1024;
 pub(crate) struct LinkConfig {
     pub(crate) url: String,
     pub(crate) public_only: bool,
+    /// Tunnel through this HTTP CONNECT proxy (friend-exit); the far end resolves the name.
+    pub(crate) proxy: Option<crate::EgressProxy>,
     pub(crate) timings: Timings,
     pub(crate) connections: Arc<AtomicU64>,
 }
@@ -807,6 +809,28 @@ async fn open(config: &LinkConfig) -> Result<Ws, ChannelError> {
     let (host, port, _tls) = crate::nostr::parse_ws_url(&config.url)?;
     let public_only = config.public_only;
     let connect = async {
+        let stream = match &config.proxy {
+            Some(proxy) => {
+                config.connections.fetch_add(1, Ordering::Relaxed);
+                proxy.connect(&host, port).await.map_err(|e| ChannelError(format!("nostr connect {host} via proxy: {e}")))?
+            }
+            None => direct(config, &host, port, public_only).await?,
+        };
+        let _ = stream.set_nodelay(true);
+        let ws_config = WebSocketConfig::default().max_message_size(Some(MAX_WS_MESSAGE)).max_frame_size(Some(MAX_WS_MESSAGE));
+        let (ws, _response) = tokio_tungstenite::client_async_tls_with_config(config.url.as_str(), stream, Some(ws_config), None)
+            .await
+            .map_err(|e| ChannelError(format!("nostr ws handshake: {e}")))?;
+        Ok(ws)
+    };
+    tokio::time::timeout(config.timings.connect, connect)
+        .await
+        .unwrap_or_else(|_| Err(ChannelError(format!("nostr connect {}: timed out", config.url))))
+}
+
+/// Resolve the relay's name here and connect to it straight.
+async fn direct(config: &LinkConfig, host: &str, port: u16, public_only: bool) -> Result<tokio::net::TcpStream, ChannelError> {
+    {
         let target = format!("{host}:{port}");
         let resolved = tokio::task::spawn_blocking(move || {
             if public_only {
@@ -820,19 +844,10 @@ async fn open(config: &LinkConfig) -> Result<Ws, ChannelError> {
         .map_err(|e| ChannelError(format!("nostr resolve {host}: {e}")))?
         .map_err(|e| ChannelError(format!("nostr resolve {host}: {e}")))?;
         config.connections.fetch_add(1, Ordering::Relaxed);
-        let stream = tokio::net::TcpStream::connect(resolved)
+        tokio::net::TcpStream::connect(resolved)
             .await
-            .map_err(|e| ChannelError(format!("nostr connect {resolved}: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        let ws_config = WebSocketConfig::default().max_message_size(Some(MAX_WS_MESSAGE)).max_frame_size(Some(MAX_WS_MESSAGE));
-        let (ws, _response) = tokio_tungstenite::client_async_tls_with_config(config.url.as_str(), stream, Some(ws_config), None)
-            .await
-            .map_err(|e| ChannelError(format!("nostr ws handshake: {e}")))?;
-        Ok(ws)
-    };
-    tokio::time::timeout(config.timings.connect, connect)
-        .await
-        .unwrap_or_else(|_| Err(ChannelError(format!("nostr connect {}: timed out", config.url))))
+            .map_err(|e| ChannelError(format!("nostr connect {resolved}: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -1040,6 +1055,7 @@ mod tests {
         let link = RelayLink::start(LinkConfig {
             url: relay.url.clone(),
             public_only: false,
+            proxy: None,
             timings,
             connections: Arc::clone(&connections),
         });
@@ -1060,6 +1076,7 @@ mod tests {
         let link = RelayLink::start(LinkConfig {
             url: relay.url.clone(),
             public_only: false,
+            proxy: None,
             timings: Timings { io: Duration::from_millis(300), ..TIMINGS },
             connections: Arc::clone(&connections),
         });
@@ -1078,6 +1095,7 @@ mod tests {
         RelayLink::start(LinkConfig {
             url: relay.url.clone(),
             public_only: false,
+            proxy: None,
             timings: Timings { ask_again_after: Duration::from_millis(300), ..TIMINGS },
             connections: Arc::clone(connections),
         })
@@ -1131,7 +1149,7 @@ mod tests {
             format!("ws://{}", listener.local_addr().unwrap())
         };
         let connections = Arc::new(AtomicU64::new(0));
-        let link = RelayLink::start(LinkConfig { url, public_only: false, timings: TIMINGS, connections: Arc::clone(&connections) });
+        let link = RelayLink::start(LinkConfig { url, public_only: false, proxy: None, timings: TIMINGS, connections: Arc::clone(&connections) });
         let filter = serde_json::json!({ "kinds": [crate::nostr::RENDEZVOUS_KIND], "#d": ["x"] });
         assert!(link.query(filter.clone()).is_err());
         assert!(link.query(filter.clone()).is_err());

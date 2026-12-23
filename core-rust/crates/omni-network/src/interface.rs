@@ -4,8 +4,8 @@
 // Цель: routing/identity/announce не должны знать какой физический
 // transport под капотом. Один trait, реализации:
 // - QuicOverUdpInterface (point-to-point, primary v1)
+// - TcpHopInterface (TLS 1.3 over TCP with our own multiplexing)
 // - MdnsInterface (LAN multicast, для discovery)
-// - [future] QuicOverTcp, LoRa, Serial, etc.
 //
 // Это позволит позднее добавить multi-transport без переписывания
 // routing layer'а — см. plan в networking-overlay.md.
@@ -26,12 +26,27 @@ pub struct InterfaceId(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterfaceKind {
     QuicOverUdp,
-    QuicOverTcp,
+    /// A hop over TLS over TCP with our own multiplexing (`tcp_hop_interface`).
+    Tcp,
     Mdns,
     // Future:
     // LoRa,
     // Serial,
     // I2P,
+}
+
+impl InterfaceKind {
+    /// True when this hop rides TCP. Callers use this for "this link is a TCP link", never for
+    /// "this is the relay's transport".
+    pub fn rides_tcp(self) -> bool {
+        matches!(self, Self::Tcp)
+    }
+
+    /// True when an outgoing hop over this transport presents a TLS server name (SNI) we chose:
+    /// QUIC-over-UDP and the TCP hop both do. Discovery carries no TLS session.
+    pub fn rides_tls(self) -> bool {
+        matches!(self, Self::QuicOverUdp | Self::Tcp)
+    }
 }
 
 /// Identifies a directly-connected neighbor on a specific interface.
@@ -138,6 +153,8 @@ pub trait Interface: Debug + Send + Sync {
 
     /// Send an unreliable datagram to a neighbor. Unlike `send_frame`, no
     /// retransmit / ordering — dropped under loss. Used for realtime media.
+    /// `InvalidInput` for a datagram too large for this path or `Unsupported` for a path
+    /// without datagrams leaves the path usable for reliable frames.
     /// Default: `Unsupported` (only datagram-capable interfaces override).
     async fn send_datagram(&self, neighbor: &NeighborId, payload: &[u8]) -> io::Result<()> {
         let _ = (neighbor, payload);
@@ -192,6 +209,16 @@ pub trait Interface: Debug + Send + Sync {
         std::future::pending().await
     }
 
+    /// Like `recv_closed`, with the transport's timeout indication when available.
+    async fn recv_closed_with_timeout(&self) -> io::Result<(NeighborId, bool)> {
+        self.recv_closed().await.map(|neighbor| (neighbor, false))
+    }
+
+    /// Whether the transport owns the neighbour's keepalive, deadline and close notification.
+    fn owns_liveness(&self) -> bool {
+        false
+    }
+
     /// Close every connection this interface holds, telling each peer we are gone, and give the
     /// close a brief moment to reach the wire. Called once when the node stops. Without it a peer
     /// learns of our departure only from its idle timeout or liveness prune (~20 s), and until then
@@ -202,11 +229,14 @@ pub trait Interface: Debug + Send + Sync {
 
     /// Close the one connection `neighbor` names, telling the peer — a direct link the node will not
     /// keep (`Network::keep_direct_only_with`). Default: nothing to close (connectionless interfaces).
-    async fn close_neighbor(&self, _neighbor: &NeighborId) {}
+    fn close_neighbor(&self, _neighbor: &NeighborId) {}
+
+    /// Lift a hop's auth deadline. Returns false if the transport already closed the hop.
+    fn mark_verified(&self, _neighbor: &NeighborId) -> bool { true }
 
     /// What public STUN servers say about our address, asked FROM THIS INTERFACE'S OWN SOCKET — so
     /// the mapping is the one a peer's dial reaches. Default: `None` (only the native-UDP QUIC
-    /// carrier has a socket of its own to ask from). See `crate::stun_socket`.
+    /// transport has a socket of its own to ask from). See `crate::stun_socket`.
     async fn stun_probe(
         &self,
         servers: &[&str],
@@ -236,16 +266,6 @@ pub trait Interface: Debug + Send + Sync {
         None
     }
 
-    /// Total bytes received on `neighbor`'s connection (across ALL QUIC streams + datagrams + acks),
-    /// if this interface is connection-based (QUIC). Lets the mesh treat connection-level activity —
-    /// e.g. an inbound bulk attachment stream, which never reaches the mesh-frame path that refreshes
-    /// `last_seen` — as liveness, so an actively-receiving connection is not pruned for mesh-frame
-    /// idle alone. Default: `None`. See docs/bugs/chat-gated-on-stale-has-link.md.
-    fn connection_rx_bytes(&self, neighbor: &NeighborId) -> Option<u64> {
-        let _ = neighbor;
-        None
-    }
-
     /// Проход туда-обратно, ИЗМЕРЕННЫЙ транспортом на соединении с `neighbor` — сглаженный RTT
     /// QUIC (RFC 9002), тот же, что уходит в трассу `quic/stats`. Только для connection-based
     /// интерфейсов; по умолчанию `None`.
@@ -260,6 +280,22 @@ pub trait Interface: Debug + Send + Sync {
         None
     }
 
+    /// Whether the connection to `neighbor` has stopped answering: something was sent and nothing
+    /// has come back for [`crate::path_liveness::silent_after`] its round trip. Path choice puts such a path after
+    /// every answering one instead of sending into it until the idle timeout. Default: `false` —
+    /// an interface without a per-connection answer signal never claims silence.
+    fn path_silent(&self, neighbor: &NeighborId) -> bool {
+        let _ = neighbor;
+        false
+    }
+
+    /// When the connection to `neighbor` last received anything, if this interface tracks it.
+    /// `None` — unknown: such a path is never reported down (see `Network::peer_path_answering`).
+    fn path_last_heard(&self, neighbor: &NeighborId) -> Option<std::time::Instant> {
+        let _ = neighbor;
+        None
+    }
+
     /// Применить смену контроллера перегрузки к ЖИВОМУ интерфейсу: пересобрать конфиги и закрыть
     /// соединения, которые едут на прежнем (quinn не умеет менять контроллер на живом соединении).
     /// Возвращает число закрытых соединений. По умолчанию — нечего делать.
@@ -270,49 +306,24 @@ pub trait Interface: Debug + Send + Sync {
         Ok(0)
     }
 
-    /// Route `peer_quic`'s single quinn connection over its direct-TCP door at `door_tcp` — the
-    /// connection MIGRATES onto the door path (same connection id), no re-dial. `peer_quic` is the
-    /// address quinn dialed the peer at. Only the native-UDP QUIC carrier supports this (it rides a
-    /// `MuxRouter`); the default errors. See `mux_socket` + tcp-direct-peer-fallback.md.
-    async fn route_peer_over_door(
-        &self,
-        peer_quic: std::net::SocketAddr,
-        door_tcp: std::net::SocketAddr,
-    ) -> io::Result<()> {
-        let _ = (peer_quic, door_tcp);
-        Err(io::Error::other("interface does not support door routing"))
+    /// TLS-CLIENT handshake over an already-connected TCP stream — the dialing side of the TCP
+    /// hole punch. Default: `Unsupported` (only the TCP hop interface carries such a stream).
+    async fn connect_tcp_over(&self, stream: tokio::net::TcpStream) -> io::Result<NeighborId> {
+        let _ = stream;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface does not accept a punched TCP stream",
+        ))
     }
 
-    /// Route `peer` (its TCP punch address, which is how quinn will address it) over `stream`, a TCP
-    /// connection the hole punch already made to it from our door's `door_port`. Only the native-UDP
-    /// QUIC carrier supports this (it owns the `MuxRouter`); the default errors.
-    /// See docs/decisions/tcp-hole-punch.md.
-    fn route_peer_over_punched(
-        &self,
-        peer: std::net::SocketAddr,
-        stream: tokio::net::TcpStream,
-        door_port: u16,
-    ) -> io::Result<()> {
-        let _ = (peer, stream, door_port);
-        Err(io::Error::other("interface does not support door routing"))
-    }
-
-    /// Route `peer_quic` back over the UDP base (the optimistic upgrade); the connection migrates
-    /// back and its door tunnel is torn down. Default: no-op.
-    fn route_peer_over_udp(&self, peer_quic: std::net::SocketAddr) {
-        let _ = peer_quic;
-    }
-
-    /// Whether `peer_quic` is currently routed over its door on this interface. Default: `false`.
-    fn peer_on_door(&self, peer_quic: std::net::SocketAddr) -> bool {
-        let _ = peer_quic;
-        false
-    }
-
-    /// The door `peer_quic` is currently routed over on this interface, if any. Default: `None`.
-    fn peer_door_of(&self, peer_quic: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
-        let _ = peer_quic;
-        None
+    /// TLS-SERVER handshake over an already-connected TCP stream — the accepting side of the TCP
+    /// hole punch. Default: `Unsupported`.
+    async fn accept_tcp_over(&self, stream: tokio::net::TcpStream) -> io::Result<NeighborId> {
+        let _ = stream;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "interface does not accept a punched TCP stream",
+        ))
     }
 }
 

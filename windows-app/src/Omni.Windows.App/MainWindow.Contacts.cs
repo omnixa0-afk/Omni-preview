@@ -24,9 +24,9 @@ public sealed partial class MainWindow
 {
     private void ResetPrekeyExchangeUi()
     {
-        LocalPrekeyBundleTextBox.Text = "Сведения о ключах скрыты из обычного чата.";
+        LocalPrekeyBundleTextBox.Text = Loc.T("Сведения о ключах скрыты из обычного чата.");
         RemotePrekeyBundleTextBox.Text = string.Empty;
-        PrekeyBundleStatusTextBlock.Text = "Статус: обмен ключами выполняется автоматически.";
+        PrekeyBundleStatusTextBlock.Text = Loc.T("Статус: обмен ключами выполняется автоматически.");
     }
 
     private static MenuFlyoutItem CreateContactActionMenuItem(string text, string automationId)
@@ -57,12 +57,12 @@ public sealed partial class MainWindow
         try
         {
             ContactSnapshot attached = rustBridge.AttachDialogToContact(contact.ContactId, currentPeerKey);
-            statusText = $"Контакт {attached.Petname} добавлен и привязан к текущему диалогу.";
+            statusText = Loc.F("Контакт {0} добавлен и привязан к текущему диалогу.", MainWindowPresentation.ContactTitle(attached));
             return attached;
         }
         catch (Exception ex)
         {
-            statusText = $"Контакт {contact.Petname} добавлен, но привязать текущий диалог не удалось: {NormalizeUserError(ex)}";
+            statusText = Loc.F("Контакт {0} добавлен, но привязать текущий диалог не удалось: {1}", MainWindowPresentation.ContactTitle(contact), NormalizeUserError(ex));
             return contact;
         }
     }
@@ -118,12 +118,12 @@ public sealed partial class MainWindow
         if (activeRemoteContact is not null &&
             string.Equals(activeRemoteContact.RelationshipState, "approved", StringComparison.OrdinalIgnoreCase))
         {
-            return "Подключение выполнено. Контакт найден; ждём ping/keepalive в диалоге.";
+            return Loc.T("Подключение выполнено. Контакт найден; ждём ping/keepalive в диалоге.");
         }
 
         return dialogReady
-            ? "Подключение выполнено, запрос отправлен. Диалог создан; ждём ping/keepalive."
-            : "Подключение выполнено, запрос отправлен. Ждём подтверждения контакта.";
+            ? Loc.T("Подключение выполнено, запрос отправлен. Диалог создан; ждём ping/keepalive.")
+            : Loc.T("Подключение выполнено, запрос отправлен. Ждём подтверждения контакта.");
     }
 
     private void RefreshContactsForActiveRemote()
@@ -216,7 +216,7 @@ public sealed partial class MainWindow
 
             if (root.ValueKind != JsonValueKind.Object)
             {
-                error = "Данные контакта должны быть JSON-объектом.";
+                error = Loc.T("Данные контакта должны быть JSON-объектом.");
                 return false;
             }
 
@@ -227,14 +227,14 @@ public sealed partial class MainWindow
 
             if (rootVersion is not 1)
             {
-                error = $"Неподдерживаемая версия данных контакта: {rootVersion}.";
+                error = Loc.F("Неподдерживаемая версия данных контакта: {0}.", rootVersion);
                 return false;
             }
 
             if (!root.TryGetProperty("account", out JsonElement accountElement) ||
                 accountElement.ValueKind != JsonValueKind.Object)
             {
-                error = "В данных контакта отсутствует или неверно задано поле 'account'.";
+                error = Loc.T("В данных контакта отсутствует или неверно задано поле 'account'.");
                 return false;
             }
 
@@ -245,7 +245,7 @@ public sealed partial class MainWindow
 
             if (accountVersion is not 1)
             {
-                error = $"Неподдерживаемая версия профиля контакта: {accountVersion}.";
+                error = Loc.F("Неподдерживаемая версия профиля контакта: {0}.", accountVersion);
                 return false;
             }
 
@@ -262,7 +262,7 @@ public sealed partial class MainWindow
             if (!root.TryGetProperty("devices", out JsonElement devicesElement) ||
                 devicesElement.ValueKind != JsonValueKind.Array)
             {
-                error = "В данных контакта отсутствует или неверно задано поле 'devices'.";
+                error = Loc.T("В данных контакта отсутствует или неверно задано поле 'devices'.");
                 return false;
             }
 
@@ -271,7 +271,7 @@ public sealed partial class MainWindow
             {
                 if (deviceElement.ValueKind != JsonValueKind.Object)
                 {
-                    error = "Каждое устройство должно быть JSON-объектом.";
+                    error = Loc.T("Каждое устройство должно быть JSON-объектом.");
                     return false;
                 }
 
@@ -282,7 +282,7 @@ public sealed partial class MainWindow
 
                 if (deviceVersion is not 1)
                 {
-                    error = $"Неподдерживаемая версия устройства: {deviceVersion}.";
+                    error = Loc.F("Неподдерживаемая версия устройства: {0}.", deviceVersion);
                     return false;
                 }
 
@@ -327,7 +327,7 @@ public sealed partial class MainWindow
             {
                 if (!string.Equals(device.AccountId, accountId, StringComparison.OrdinalIgnoreCase))
                 {
-                    error = "Идентификатор устройства не совпадает с идентификатором профиля.";
+                    error = Loc.T("Идентификатор устройства не совпадает с идентификатором профиля.");
                     return false;
                 }
             }
@@ -343,7 +343,7 @@ public sealed partial class MainWindow
         }
         catch (JsonException ex)
         {
-            error = $"Не удалось разобрать данные контакта: {NormalizeUserError(ex)}";
+            error = Loc.F("Не удалось разобрать данные контакта: {0}", NormalizeUserError(ex));
             return false;
         }
     }
@@ -367,7 +367,7 @@ public sealed partial class MainWindow
         }
 
         value = string.Empty;
-        error = $"В данных контакта отсутствует или неверно задано поле '{propertyName}'.";
+        error = Loc.F("В данных контакта отсутствует или неверно задано поле '{0}'.", propertyName);
         return false;
     }
 
@@ -386,7 +386,7 @@ public sealed partial class MainWindow
         }
 
         value = 0;
-        error = $"В данных контакта отсутствует или неверно задано поле '{propertyName}'.";
+        error = Loc.F("В данных контакта отсутствует или неверно задано поле '{0}'.", propertyName);
         return false;
     }
 
@@ -404,7 +404,7 @@ public sealed partial class MainWindow
         }
 
         value = 0;
-        error = "В данных контакта отсутствует или неверно задано поле 'version'.";
+        error = Loc.T("В данных контакта отсутствует или неверно задано поле 'version'.");
         return false;
     }
 
@@ -517,9 +517,9 @@ public sealed partial class MainWindow
         ContactsAddPanel.Visibility = adding ? Visibility.Visible : Visibility.Collapsed;
         ContactsDetailScroll.Visibility = adding ? Visibility.Collapsed : Visibility.Visible;
         ContactsAddToggleIcon.Glyph = adding ? "\uE711" : "\uE710";
-        ContactsAddToggleText.Text = adding ? "Закрыть" : "Добавить";
+        ContactsAddToggleText.Text = adding ? Loc.T("Закрыть") : Loc.T("Добавить");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            ContactsAddToggleButton, adding ? "Закрыть добавление" : "Добавить контакт");
+            ContactsAddToggleButton, adding ? Loc.T("Закрыть добавление") : Loc.T("Добавить контакт"));
     }
 
     private void ApplyContactsFilterMode(ContactsFilterMode mode)
@@ -555,9 +555,9 @@ public sealed partial class MainWindow
 
     private void UpdateContactsFilterButtons()
     {
-        ContactsFilterApprovedButton.Content = BuildContactsFilterLabel("Контакты", approvedContactItems.Count);
-        ContactsFilterPendingButton.Content = BuildContactsFilterLabel("Заявки", pendingContactItems.Count);
-        ContactsFilterDeclinedButton.Content = BuildContactsFilterLabel("Отказы", declinedContactItems.Count);
+        ContactsFilterApprovedButton.Content = BuildContactsFilterLabel(Loc.T("Контакты"), approvedContactItems.Count);
+        ContactsFilterPendingButton.Content = BuildContactsFilterLabel(Loc.T("Заявки"), pendingContactItems.Count);
+        ContactsFilterDeclinedButton.Content = BuildContactsFilterLabel(Loc.T("Отказы"), declinedContactItems.Count);
 
         SetPillButtonState(ContactsFilterPendingButton, currentContactsFilterMode == ContactsFilterMode.Pending);
         SetPillButtonState(ContactsFilterApprovedButton, currentContactsFilterMode == ContactsFilterMode.Approved);
@@ -577,10 +577,10 @@ public sealed partial class MainWindow
     private string BuildContactsEmptyStateText()
         => currentContactsFilterMode switch
         {
-            ContactsFilterMode.Pending => "Новых заявок нет.",
-            ContactsFilterMode.Approved => "Пока никого. Нажмите «Добавить» вверху.",
-            ContactsFilterMode.Declined => "Отказов нет.",
-            _ => "В этой категории пока ничего нет.",
+            ContactsFilterMode.Pending => Loc.T("Новых заявок нет."),
+            ContactsFilterMode.Approved => Loc.T("Пока никого. Нажмите «Добавить» вверху."),
+            ContactsFilterMode.Declined => Loc.T("Отказов нет."),
+            _ => Loc.T("В этой категории пока ничего нет."),
         };
 
     private void SetPillButtonState(Button button, bool isActive)
@@ -733,7 +733,7 @@ public sealed partial class MainWindow
         SelectedContactDetailBody.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
         SelectedContactActionPanel.Visibility = hasSelection ? Visibility.Visible : Visibility.Collapsed;
         SelectedContactTitleTextBlock.Text = selectedContactCard is null
-            ? contactItems.Count == 0 ? "Контактов пока нет" : "Выберите контакт"
+            ? contactItems.Count == 0 ? Loc.T("Контактов пока нет") : Loc.T("Выберите контакт")
             : MainWindowPresentation.ContactTitle(selectedContactCard.Contact);
         // One status under the name, details under «Подробнее» (MainWindow.Chats.Header.cs).
         RefreshSelectedContactConnection(nowUnixMs);
@@ -762,11 +762,11 @@ public sealed partial class MainWindow
             ? Visibility.Collapsed
             : Visibility.Visible;
         bool verified = string.Equals(selectedContactCard?.TrustState, "verified", StringComparison.OrdinalIgnoreCase);
-        ToggleManualVerificationButton.Content = verified ? "Сверить ещё раз" : "Сверить ключи вручную";
+        ToggleManualVerificationButton.Content = verified ? Loc.T("Сверить ещё раз") : Loc.T("Сверить ключи вручную");
         RenderSelectedContactRemoteAccess();
         ContactCardSummaryTextBlock.Text = MainWindowPresentation.BuildContactDetails(selectedContactCard, nowUnixMs);
         ContactCardIdTextBlock.Text = selectedContactCard?.Contact.RemoteAccountId ?? string.Empty;
-        RenameContactTextBox.Text = selectedContactCard?.Contact.Petname ?? string.Empty;
+        RenameContactTextBox.Text = selectedContactCard is { } card ? MainWindowPresentation.LocalName(card.Contact) ?? string.Empty : string.Empty;
         // The tile says «Написать»; a contact not linked yet is said in its tooltip.
         ToolTipService.SetToolTip(
             OpenContactChatButton,
@@ -774,8 +774,8 @@ public sealed partial class MainWindow
             string.Equals(selectedContactCard.Contact.RelationshipState, "approved", StringComparison.OrdinalIgnoreCase) &&
             string.IsNullOrWhiteSpace(selectedContactCard.Contact.RemoteInstanceId) &&
             !string.IsNullOrWhiteSpace(selectedContactCard.Contact.RemoteAccountId)
-                ? "Ждём первого подключения — сообщения уйдут, когда собеседник появится в сети"
-                : "Открыть чат");
+                ? Loc.T("Ждём первого подключения — сообщения уйдут, когда собеседник появится в сети")
+                : Loc.T("Открыть чат"));
     }
 
 }

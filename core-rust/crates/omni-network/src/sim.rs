@@ -35,6 +35,9 @@ pub(crate) enum NatModel {
     /// Endpoint-independent mapping (cone): one external address for every
     /// destination — stable, announceable, directly punchable.
     Cone { external: SocketAddr },
+    /// A cone whose filter checks only the source IP: once it sent to an address, any port of that
+    /// address gets in. Lets a symmetric peer, whose port towards us nobody knows, punch through.
+    AddressRestrictedCone { external: SocketAddr },
     /// Address/port-dependent mapping (symmetric): a distinct external port per
     /// destination — no single stable external address.
     Symmetric { external_ip: IpAddr, base_port: u16 },
@@ -51,8 +54,14 @@ impl NatModel {
 
 #[derive(Default, Debug)]
 struct FabricState {
+    next_connection: u64,
+    closed_connections: std::collections::HashSet<u64>,
     /// Registered nodes: internal address → (inbox, NAT model).
     nodes: HashMap<SocketAddr, (Inbox, NatModel)>,
+    /// Registered nodes' connection-close planes: internal address → sender that makes the node's
+    /// `recv_closed` yield the closed neighbour. `close_neighbor` delivers here, the way a real
+    /// transport's CONNECTION_CLOSE reaches the peer.
+    closes: HashMap<SocketAddr, mpsc::Sender<NeighborId>>,
     /// Per-node set of addresses it has sent to — the NAT pinholes. A filtering
     /// node accepts inbound only from a source already in its set.
     sent_to: HashMap<SocketAddr, std::collections::HashSet<SocketAddr>>,
@@ -76,6 +85,36 @@ pub(crate) struct SimFabric {
     state: Arc<SyncMutex<FabricState>>,
 }
 
+impl FabricState {
+    /// The external address `dst` sees when internal node `src` sends to it, recording the NAT
+    /// binding for the reply. `None` when `src` is not a registered node.
+    fn map_source(&mut self, src: SocketAddr, dst: SocketAddr) -> Option<SocketAddr> {
+        let nat = self.nodes.get(&src)?.1.clone();
+        let mapped = match &nat {
+            NatModel::Public => src,
+            NatModel::Cone { external } | NatModel::AddressRestrictedCone { external } => *external,
+            NatModel::Symmetric {
+                external_ip,
+                base_port,
+            } => {
+                // Stable per-(src, dst) external port: assign once (a NAT binding),
+                // reuse thereafter. The allocation index (global map size) is
+                // monotone, so distinct destinations get distinct ports.
+                if let Some(&m) = self.sym_ports.get(&(src, dst)) {
+                    m
+                } else {
+                    let idx = self.sym_ports.len() as u16;
+                    let m = SocketAddr::new(*external_ip, base_port.wrapping_add(idx));
+                    self.sym_ports.insert((src, dst), m);
+                    m
+                }
+            }
+        };
+        self.bindings.insert(mapped, src);
+        Some(mapped)
+    }
+}
+
 impl SimFabric {
     pub(crate) fn new() -> Self {
         Self {
@@ -89,8 +128,8 @@ impl SimFabric {
         self.interface_with_kind(addr, nat, InterfaceKind::QuicOverUdp)
     }
 
-    /// Like [`interface`](Self::interface) but with an explicit carrier `kind`, so a test can model
-    /// the TCP-relay carrier (`QuicOverTcp`) for connection-quality-ladder path ranking.
+    /// Like [`interface`](Self::interface) but with an explicit transport `kind`, so a test can model
+    /// the TCP hop (`Tcp`) alongside UDP for connection-quality-ladder path ranking.
     pub(crate) fn interface_with_kind(
         &self,
         addr: SocketAddr,
@@ -100,6 +139,7 @@ impl SimFabric {
         let (tx, rx) = mpsc::channel(1024);
         let (close_tx, close_rx) = mpsc::channel(64);
         self.state.lock().nodes.insert(addr, (tx, nat));
+        self.state.lock().closes.insert(addr, close_tx.clone());
         Arc::new(SimInterface {
             id: InterfaceId(format!("sim-{addr}")),
             kind,
@@ -121,8 +161,11 @@ impl SimFabric {
     /// sees the sender's mapped (external) address; a binding for that mapped
     /// address is recorded so replies route back. Best-effort (dropped if the
     /// destination resolves to no live node).
-    fn deliver(&self, src: SocketAddr, dst: SocketAddr, frame: Vec<u8>) {
+    fn deliver(&self, src: SocketAddr, dst: SocketAddr, connection: Option<u64>, frame: Vec<u8>) {
         let mut st = self.state.lock();
+        if connection.is_some_and(|id| st.closed_connections.contains(&id)) {
+            return;
+        }
         // Directed loss injection (armed via `drop_next_challenge_responses`).
         if let Some(remaining) = st.drop_challenge_responses.get_mut(&(src, dst)) {
             if *remaining > 0
@@ -135,31 +178,9 @@ impl SimFabric {
                 return;
             }
         }
-        let nat = match st.nodes.get(&src) {
-            Some((_, nat)) => nat.clone(),
-            None => return, // unknown sender
+        let Some(mapped) = st.map_source(src, dst) else {
+            return; // unknown sender
         };
-        let mapped = match &nat {
-            NatModel::Public => src,
-            NatModel::Cone { external } => *external,
-            NatModel::Symmetric {
-                external_ip,
-                base_port,
-            } => {
-                // Stable per-(src, dst) external port: assign once (a NAT binding),
-                // reuse thereafter. The allocation index (global map size) is
-                // monotone, so distinct destinations get distinct ports.
-                if let Some(&m) = st.sym_ports.get(&(src, dst)) {
-                    m
-                } else {
-                    let idx = st.sym_ports.len() as u16;
-                    let m = SocketAddr::new(*external_ip, base_port.wrapping_add(idx));
-                    st.sym_ports.insert((src, dst), m);
-                    m
-                }
-            }
-        };
-        st.bindings.insert(mapped, src);
         // Record the outbound pinhole: src has now sent to dst.
         st.sent_to.entry(src).or_default().insert(dst);
         // Resolve destination: a registered node directly, or via an existing
@@ -171,6 +192,14 @@ impl SimFabric {
         } else {
             return; // no node, no binding → unreachable
         };
+        // A symmetric NAT's port was opened towards one address: only that address gets in by it.
+        let symmetric = st
+            .nodes
+            .get(&internal_dst)
+            .is_some_and(|(_, nat)| matches!(nat, NatModel::Symmetric { .. }));
+        if symmetric && dst != internal_dst && st.sym_ports.get(&(internal_dst, mapped)) != Some(&dst) {
+            return;
+        }
         // NAT filtering: a filtering destination drops inbound from a source it
         // has never sent to (unsolicited). The pinhole is keyed by the source as
         // the destination ADDRESSES it — i.e. the sender's `mapped` (external)
@@ -178,20 +207,50 @@ impl SimFabric {
         // peer by sending to that peer's reflexive endpoint (its mapped address) —
         // exactly what hole-punching arranges. (For a public sender mapped ==
         // internal, so this is identical for every non-punch path.)
+        let by_address_only = st
+            .nodes
+            .get(&internal_dst)
+            .is_some_and(|(_, nat)| matches!(nat, NatModel::AddressRestrictedCone { .. }));
         let filtered = st
             .nodes
             .get(&internal_dst)
             .map(|(_, nat)| nat.filters())
             .unwrap_or(false)
-            && !st
-                .sent_to
-                .get(&internal_dst)
-                .is_some_and(|pinholes| pinholes.contains(&mapped));
+            && !st.sent_to.get(&internal_dst).is_some_and(|pinholes| {
+                if by_address_only {
+                    pinholes.iter().any(|hole| hole.ip() == mapped.ip())
+                } else {
+                    pinholes.contains(&mapped)
+                }
+            });
         if filtered {
             return;
         }
         if let Some((inbox, _)) = st.nodes.get(&internal_dst) {
-            let _ = inbox.try_send((NeighborId(mapped.to_string()), frame));
+            let _ = inbox.try_send((sim_neighbor(mapped, connection), frame));
+        }
+    }
+
+    /// Deliver the connection close of internal node `src` to `dst` (the peer as `src`'s interface
+    /// addresses it): the destination's `recv_closed` yields the source's mapped address, the way a
+    /// real transport's CONNECTION_CLOSE reaches the peer's close plane. Best-effort.
+    fn deliver_close(&self, src: SocketAddr, dst: SocketAddr, connection: Option<u64>) {
+        let mut st = self.state.lock();
+        if let Some(id) = connection {
+            st.closed_connections.insert(id);
+        }
+        let Some(mapped) = st.map_source(src, dst) else {
+            return;
+        };
+        let internal_dst = if st.nodes.contains_key(&dst) {
+            dst
+        } else if let Some(&internal) = st.bindings.get(&dst) {
+            internal
+        } else {
+            return;
+        };
+        if let Some(close_tx) = st.closes.get(&internal_dst) {
+            let _ = close_tx.try_send(sim_neighbor(mapped, connection));
         }
     }
 
@@ -206,27 +265,46 @@ impl SimFabric {
     }
 }
 
-/// An [`Interface`] over a [`SimFabric`]. A `NeighborId` is the peer's address
-/// string as this node sees it — which, under NAT, is the peer's mapped external
-/// address. `remote_addr` parses it back (the reflexive-discovery seam).
+fn sim_neighbor(addr: SocketAddr, connection: Option<u64>) -> NeighborId {
+    NeighborId(match connection {
+        Some(id) => format!("{addr}/{id}"),
+        None => addr.to_string(),
+    })
+}
+
+fn sim_endpoint(neighbor: &NeighborId) -> io::Result<(SocketAddr, Option<u64>)> {
+    let mut parts = neighbor.0.splitn(2, '/');
+    let addr = parts.next().unwrap_or_default().parse().map_err(io::Error::other)?;
+    let connection = parts.next().map(str::parse).transpose().map_err(io::Error::other)?;
+    Ok((addr, connection))
+}
+
+/// An [`Interface`] over a [`SimFabric`]. A dial allocates a connection ID shared by
+/// both ends. Connectionless traffic keeps using the mapped address alone.
 #[derive(Debug)]
 pub(crate) struct SimInterface {
     id: InterfaceId,
-    /// Carrier kind reported by `kind()` — configurable so a test can model the TCP-relay carrier
+    /// transport kind reported by `kind()` — configurable so a test can model the TCP hop
     /// (rung 0) alongside UDP (rungs 1–2) for connection-quality-ladder path ranking.
     kind: InterfaceKind,
     addr: SocketAddr,
     fabric: SimFabric,
     inbox: AsyncMutex<mpsc::Receiver<(NeighborId, Vec<u8>)>>,
-    // Connection-close plane (test injection): `inject_close` pushes a neighbour
-    // here and `recv_closed` yields it, so cleanup-on-close can be driven
-    // deterministically without modelling real QUIC teardown.
+    // Connection-close plane. `close_neighbor` delivers a peer's close through the fabric
+    // (like a real CONNECTION_CLOSE); `inject_close` pushes a neighbour directly, so cleanup-
+    // on-close can also be driven locally without a peer.
     close_tx: mpsc::Sender<NeighborId>,
     close_rx: AsyncMutex<mpsc::Receiver<NeighborId>>,
 }
 
 impl SimInterface {
-    /// Simulate the connection to `neighbor` closing — drives recv_closed.
+    /// Hold queued close notifications until the guard is dropped. Acquire before starting the
+    /// close dispatcher so a test can order the notification relative to another interface.
+    pub(crate) async fn pause_close_events(&self) -> tokio::sync::MutexGuard<'_, mpsc::Receiver<NeighborId>> {
+        self.close_rx.lock().await
+    }
+
+    /// Simulate the connection to `neighbor` closing on THIS side — drives recv_closed.
     pub(crate) fn inject_close(&self, neighbor: NeighborId) {
         let _ = self.close_tx.try_send(neighbor);
     }
@@ -269,16 +347,18 @@ impl Interface for SimInterface {
         // A real QUIC Initial toward `addr` opens our NAT pinhole (records our mapping). Model that
         // outbound so the net-sim doesn't mask a prod no-op: the hole-punch probe relies on connect
         // opening the pinhole. The frame is empty — it decodes to no FrameKind, so the peer drops it.
-        self.fabric.deliver(self.addr, addr, Vec::new());
-        Ok(NeighborId(addr.to_string()))
+        let connection = {
+            let mut state = self.fabric.state.lock();
+            state.next_connection += 1;
+            Some(state.next_connection)
+        };
+        self.fabric.deliver(self.addr, addr, connection, Vec::new());
+        Ok(sim_neighbor(addr, connection))
     }
 
     async fn send_frame(&self, neighbor: &NeighborId, frame: &[u8]) -> io::Result<()> {
-        let dst: SocketAddr = neighbor
-            .0
-            .parse()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bad neighbor: {e}")))?;
-        self.fabric.deliver(self.addr, dst, frame.to_vec());
+        let (dst, connection) = sim_endpoint(neighbor)?;
+        self.fabric.deliver(self.addr, dst, connection, frame.to_vec());
         Ok(())
     }
 
@@ -291,18 +371,31 @@ impl Interface for SimInterface {
 
     async fn broadcast_frame(&self, frame: &[u8]) -> io::Result<()> {
         for dst in self.fabric.other_addrs(self.addr) {
-            self.fabric.deliver(self.addr, dst, frame.to_vec());
+            self.fabric.deliver(self.addr, dst, None, frame.to_vec());
         }
         Ok(())
     }
 
-    /// The fabric has no TLS, and no man in the middle: every pair of ends shares one binding.
-    fn channel_binding(&self, _neighbor: &NeighborId) -> Option<[u8; crate::cert::CHANNEL_BINDING_BYTES]> {
-        Some([0x51u8; crate::cert::CHANNEL_BINDING_BYTES])
+    fn channel_binding(&self, neighbor: &NeighborId) -> Option<[u8; crate::cert::CHANNEL_BINDING_BYTES]> {
+        let (_, connection) = sim_endpoint(neighbor).ok()?;
+        let mut binding = [0x51u8; crate::cert::CHANNEL_BINDING_BYTES];
+        if let Some(id) = connection {
+            binding[..8].copy_from_slice(&id.to_le_bytes());
+        }
+        Some(binding)
     }
 
     fn remote_addr(&self, neighbor: &NeighborId) -> Option<SocketAddr> {
-        neighbor.0.parse().ok()
+        sim_endpoint(neighbor).ok().map(|(addr, _)| addr)
+    }
+
+    fn close_neighbor(&self, neighbor: &NeighborId) {
+        if let Ok((dst, connection)) = sim_endpoint(neighbor) {
+            self.fabric.deliver_close(self.addr, dst, connection);
+        }
+        // A real transport reports its own close too (quinn: the connection's accept loop ends
+        // with LocallyClosed and the neighbour goes out on recv_closed), so model that as well.
+        self.inject_close(neighbor.clone());
     }
 
     async fn recv_closed(&self) -> io::Result<NeighborId> {
@@ -310,5 +403,27 @@ impl Interface for SimInterface {
         rx.recv()
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "sim close channel closed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn close_neighbor_delivers_the_close_to_the_peer() {
+        let fabric = SimFabric::new();
+        let a: SocketAddr = "10.0.0.1:9".parse().unwrap();
+        let b: SocketAddr = "10.0.0.2:9".parse().unwrap();
+        let a_iface = fabric.interface(a, NatModel::Public);
+        let b_iface = fabric.interface(b, NatModel::Public);
+
+        a_iface.close_neighbor(&NeighborId(b.to_string()));
+
+        let closed = tokio::time::timeout(Duration::from_secs(1), b_iface.recv_closed())
+            .await
+            .expect("close within time")
+            .expect("recv close");
+        assert_eq!(closed, NeighborId(a.to_string()));
     }
 }

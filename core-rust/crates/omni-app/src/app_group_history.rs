@@ -231,10 +231,15 @@ pub(crate) fn receive_history(storage: &Storage, group_id: &str, group: &GroupRe
         .map(|member| (member.member_pub, member.display_name))
         .collect();
     let latest = crate::current_unix_ms() + HISTORY_CLOCK_SKEW_MS;
+    // The packet reaches every member, not the newcomer alone: what was cleared here stays cleared.
+    let cleared_up_to = storage.chat_cleared_up_to(&group.dialog_key)?;
     let mut added = 0;
     let mut refused = 0;
     for line in &packet.lines {
-        if line.sender_pub == group.my_member_pub || storage.message_exists(&line.message_id)? {
+        if line.sender_pub == group.my_member_pub
+            || line.authored_at_unix_ms <= cleared_up_to
+            || storage.message_exists(&line.message_id)?
+        {
             continue;
         }
         let Some(member_name) = members.get(&line.sender_pub) else {

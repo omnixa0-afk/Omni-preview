@@ -10,8 +10,12 @@ public sealed partial class MainWindow
 {
     private void ShowOnboardingStep(OnboardingStep step, string statusText)
     {
+        bool newStep = windowState.Onboarding.ShellMode != AppShellMode.Onboarding || windowState.Onboarding.Step != step;
         windowState.Onboarding.ShellMode = AppShellMode.Onboarding;
         windowState.Onboarding.Step = step;
+        // Leaving the signed-in shell (sign-out, lock, profile switch) is "not connected": the system
+        // proxy must stop pointing at a port that is about to close.
+        SyncSystemProxyState(null);
 
         SetShellMode(AppShellMode.Onboarding);
         OnboardingStatusTextBlock.Text = statusText;
@@ -29,19 +33,34 @@ public sealed partial class MainWindow
         {
             // Said as a person would (owner, 2026-10-13: UI/UX pass) — the restore line used to read
             // «…только если Rust разрешит restore».
-            OnboardingStep.BootRecovery => ("Omni не запустился", "Данные этого окна не открываются. Можно стереть их и начать заново."),
-            OnboardingStep.ProfileChooser => ("Кто вы?", "Выберите профиль, чтобы войти."),
-            OnboardingStep.UnlockSavedProfile => ("Вход", "Введите пароль — или фразу восстановления, если пароль забыт."),
-            OnboardingStep.CreateAccount => ("Новый профиль", "Как вас зовут и как назвать этот компьютер."),
-            OnboardingStep.RecoveryPhrase => ("Сохраните фразу", "24 слова — единственный способ вернуть аккаунт, если компьютер пропадёт."),
-            OnboardingStep.ImportAccount => ("Восстановление из копии", "Файл резервной копии и фраза восстановления вернут переписку и контакты."),
-            OnboardingStep.RestoreAccount => ("Восстановление по фразе", "Введите 24 слова — аккаунт вернётся на этот компьютер, а контакты и переписка подтянутся с ваших устройств и от собеседников."),
-            _ => ("Добро пожаловать", "Создайте профиль — или верните свой на этот компьютер."),
+            OnboardingStep.BootRecovery => (Loc.T("Omni не запустился"), Loc.T("Данные этого окна не открываются. Можно стереть их и начать заново.")),
+            OnboardingStep.ProfileChooser => (Loc.T("Кто вы?"), Loc.T("Выберите профиль, чтобы войти.")),
+            OnboardingStep.UnlockSavedProfile => (Loc.T("Вход"), Loc.T("Введите пароль — или фразу восстановления, если пароль забыт.")),
+            OnboardingStep.CreateAccount => (Loc.T("Новый профиль"), Loc.T("Как вас зовут и как назвать этот компьютер.")),
+            OnboardingStep.RecoveryPhrase => (Loc.T("Сохраните фразу"), Loc.T("24 слова — единственный способ вернуть аккаунт, если компьютер пропадёт.")),
+            OnboardingStep.ImportAccount => (Loc.T("Восстановление из копии"), Loc.T("Файл резервной копии и фраза восстановления вернут переписку и контакты.")),
+            OnboardingStep.RestoreAccount => (Loc.T("Восстановление по фразе"), Loc.T("Введите 24 слова — аккаунт вернётся на этот компьютер, а контакты и переписка подтянутся с ваших устройств и от собеседников.")),
+            _ => (Loc.T("Добро пожаловать"), Loc.T("Создайте профиль — или верните свой на этот компьютер.")),
         };
 
         OnboardingTitleTextBlock.Text = title;
         OnboardingSubtitleTextBlock.Text = subtitle;
         UpdateControlStates();
+        if (newStep)
+        {
+            // The whole first run from the keyboard: each step starts with the focus on it.
+            OnboardingSectionHost.FocusStep(step switch
+            {
+                OnboardingStep.BootRecovery => BootRecoveryPanel,
+                OnboardingStep.ProfileChooser => ProfileChooserPanel,
+                OnboardingStep.UnlockSavedProfile => UnlockSavedProfilePanel,
+                OnboardingStep.CreateAccount => CreateAccountPanel,
+                OnboardingStep.RecoveryPhrase => RecoveryPanel,
+                OnboardingStep.ImportAccount => ImportAccountPanel,
+                OnboardingStep.RestoreAccount => RestoreAccountPanel,
+                _ => WelcomePanel,
+            });
+        }
     }
 
     private void LoadUiState()
@@ -162,6 +181,7 @@ public sealed partial class MainWindow
         {
             "Contacts" => AuthenticatedShellSection.Contacts,
             "Workspaces" => AuthenticatedShellSection.Workspaces,
+            "Proxy" => AuthenticatedShellSection.Proxy,
             "Settings" => AuthenticatedShellSection.Settings,
             "Diagnostics" => AuthenticatedShellSection.Diagnostics,
             _ => AuthenticatedShellSection.Chats,
@@ -184,6 +204,14 @@ public sealed partial class MainWindow
         else
         {
             WorkspacesSectionHost.Deactivate();
+        }
+        if (windowState.CurrentSection == AuthenticatedShellSection.Proxy)
+        {
+            ProxySectionHost.Activate();
+        }
+        else
+        {
+            ProxySectionHost.Deactivate();
         }
         // The badge on the gear is a new device of the account: that is where the click goes.
         if (windowState.CurrentSection is AuthenticatedShellSection.Settings && HasNewDevicesBadge)
@@ -320,13 +348,13 @@ public sealed partial class MainWindow
         try
         {
             TransportMode currentMode = GetCurrentTransportMode();
-            SetLaunchWindowStatus("Создаём изолированное окно для второго пира...");
+            SetLaunchWindowStatus(Loc.T("Создаём изолированное окно для второго пира..."));
             string workspaceDirectory = await Task.Run(
                 () => rustBridge.CreateSameHostCompanionWorkspaceDirectory(Guid.NewGuid().ToString("N")));
             string? processPath = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(processPath))
             {
-                throw new InvalidOperationException("Не удалось определить путь к приложению.");
+                throw new InvalidOperationException(Loc.T("Не удалось определить путь к приложению."));
             }
 
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -341,11 +369,11 @@ public sealed partial class MainWindow
             UpdateControlStates();
 
             SetLaunchWindowStatus(
-                $"Открыто новое окно {Path.GetFileName(workspaceDirectory)} в режиме {currentMode.ToDisplayName()}.");
+                Loc.F("Открыто новое окно {0} в режиме {1}.", Path.GetFileName(workspaceDirectory), currentMode.ToDisplayName()));
         }
         catch (Exception ex)
         {
-            SetLaunchWindowStatus($"Не удалось открыть новое окно: {NormalizeUserError(ex)}");
+            SetLaunchWindowStatus(Loc.F("Не удалось открыть новое окно: {0}", NormalizeUserError(ex)));
         }
     }
 

@@ -177,7 +177,7 @@ fn workspace_agent_is_its_owners_never_an_admin_stops_on_the_admins_word_and_wai
     robo.agent_send(&gid, "Готов к работе.").unwrap();
     deliver();
     let line = bob.list_group_messages(&gid).unwrap().into_iter().find(|m| m.body == "Готов к работе.").unwrap();
-    assert_eq!(line.sender_name, "Robo · агент Alice");
+    assert_eq!(omni_types::ui_text_russian(&line.sender_name), "Robo · агент Alice");
     let seen = bob.workspace_agents(&gid).unwrap();
     assert_eq!(seen.agents.iter().map(|a| (a.name.as_str(), a.owner_name.as_str(), a.mine)).collect::<Vec<_>>(), vec![("Robo", "Alice", false)]);
     assert!(alice.workspace_agents(&gid).unwrap().agents[0].mine);
@@ -291,7 +291,7 @@ fn workspace_agent_is_its_owners_never_an_admin_stops_on_the_admins_word_and_wai
     let work = std::env::temp_dir().join("omni-workspace-agents").join(format!("work-{}", unique_suffix()));
     fs::create_dir_all(&work).unwrap();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(&work).args(args).output().expect("git is installed");
+        let out = crate::app_git_bridge::git_in(&work).args(args).output().expect("git is installed");
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };

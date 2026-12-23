@@ -168,6 +168,17 @@ internal sealed partial class RustBridge
             OmniJsonSerializerContext.Default.ContactRemoteAccessRecord,
             "contacts_set_remote_access_granted");
 
+    /// What a granted contact may do here: "limited" or "full".
+    public ContactRemoteAccessRecord SetContactRemoteAccessLevel(string contactId, string level)
+        => CallJson(
+            () => NativeMethods.omni_contacts_set_remote_access_level(
+                handle,
+                JsonSerializer.Serialize(
+                    new SetContactRemoteAccessLevelRequest(contactId, level),
+                    OmniJsonSerializerContext.Default.SetContactRemoteAccessLevelRequest)),
+            OmniJsonSerializerContext.Default.ContactRemoteAccessRecord,
+            "contacts_set_remote_access_level");
+
     /// Our own account's devices, this one first (Settings «Устройства»).
     public IReadOnlyList<OwnDeviceView> ListOwnDevices()
         => CallJson(

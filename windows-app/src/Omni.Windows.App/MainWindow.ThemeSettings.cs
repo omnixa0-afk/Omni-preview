@@ -8,30 +8,6 @@ namespace Omni.Windows.App;
 
 public sealed partial class MainWindow
 {
-    private const string RecordsVideoPreferenceKey = "recordsVideo";
-
-    /// What the composer's record button makes: kept on this device, like the theme.
-    private void WireRecordKindPreference()
-    {
-        try
-        {
-            Features.Shared.MessageComposer.RecordsVideo =
-                ReadDevicePreferencesDocument()[RecordsVideoPreferenceKey]?.GetValue<bool>() == true;
-        }
-        catch (Exception ex) when (ex is InvalidOperationException or FormatException)
-        {
-            // A value someone else wrote there: start with the microphone.
-            Features.Shared.MessageComposer.RecordsVideo = false;
-        }
-
-        Features.Shared.MessageComposer.SaveRecordsVideo = value =>
-        {
-            JsonObject document = ReadDevicePreferencesDocument();
-            document[RecordsVideoPreferenceKey] = value;
-            WriteDevicePreferencesDocument(document);
-        };
-    }
-
     private bool suppressThemeSelection;
 
     // Appearance theme is a per-device UI preference persisted in device-preferences.json (key "theme"),
@@ -43,6 +19,8 @@ public sealed partial class MainWindow
     {
         InitializeListColumnWidth();
         InitializeEmojiStylePicker();
+        InitializeLanguagePicker();
+        InitializeLanguageSwitch();
         string stored = LoadPersistedThemeKey();
         ApplyElementTheme(ThemeKeyToElementTheme(stored));
 
@@ -59,6 +37,31 @@ public sealed partial class MainWindow
         {
             suppressThemeSelection = false;
         }
+    }
+
+    /// The interface language (docs/decisions/languages.md): stored and shown at once.
+    private void InitializeLanguagePicker()
+    {
+        foreach ((string code, string name) in Loc.Languages)
+        {
+            SettingsLanguageComboBox.Items.Add(new ComboBoxItem { Content = name, Tag = code });
+        }
+
+        SettingsLanguageComboBox.SelectedItem = SettingsLanguageComboBox.Items
+            .OfType<ComboBoxItem>()
+            .FirstOrDefault(i => (string)i.Tag == Loc.ReadChoice(appDirectory));
+        SettingsLanguageComboBox.SelectionChanged += (_, _) =>
+        {
+            if (SettingsLanguageComboBox.SelectedItem is not ComboBoxItem { Tag: string code })
+            {
+                return;
+            }
+
+            JsonObject document = ReadDevicePreferencesDocument();
+            document[Loc.PreferenceKey] = code;
+            WriteDevicePreferencesDocument(document);
+            Loc.Switch(code);
+        };
     }
 
     private void InitializeEmojiStylePicker()

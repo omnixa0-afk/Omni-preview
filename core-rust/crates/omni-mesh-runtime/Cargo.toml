@@ -9,6 +9,10 @@ publish = false
 # otherwise-sync omni-app can drive the mesh the same way it drives
 # omni-transport. См. docs/decisions/mesh-transport-integration-seam.md.
 
+[features]
+# Test-only hooks (budget overrides) for other crates' tests. Never part of the product build.
+test-hooks = []
+
 [dependencies]
 ed25519-dalek = { workspace = true }
 # UPnP-IGD: ask the local router to forward the mesh QUIC UDP port → a node behind a
@@ -17,7 +21,7 @@ ed25519-dalek = { workspace = true }
 igd-next = { version = "0.16.2", features = ["aio_tokio"] }
 omni-net-primitives = { path = "../omni-net-primitives" }
 omni-network = { path = "../omni-network" }
-# CarrierPolicy (R1a connection-quality ladder): the app's persisted carrier choice that
+# TransportPolicy (R1a connection-quality ladder): the app's persisted carrier choice that
 # drives which carrier(s) start() binds. omni-types is a pure leaf crate (no dep cycle).
 omni-types = { path = "../omni-types" }
 parking_lot = { workspace = true }
@@ -25,8 +29,11 @@ parking_lot = { workspace = true }
 rand_core = { workspace = true }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
+omni-net-primitives = { path = "../omni-net-primitives", features = ["test-hooks"] }
+omni-network = { path = "../omni-network", features = ["test-hooks"] }
 rand_core = { workspace = true }
 tokio = { version = "1", features = ["rt", "time", "macros", "io-util", "test-util"] }
 

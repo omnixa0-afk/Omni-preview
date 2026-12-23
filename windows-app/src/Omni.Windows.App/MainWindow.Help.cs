@@ -15,11 +15,11 @@ public sealed partial class MainWindow
     {
         (string title, string detail, bool problem) = mesh?.Node.Kind switch
         {
-            "online_reachable" => ("Связь есть", "Контакты могут подключиться к вам напрямую.", false),
-            "online_behind_nat" => ("Связь есть", "Напрямую к вам не попасть, контакты дойдут через других.", false),
-            "connecting" => ("Подключаюсь к сети…", "Если это затянулось, проверьте интернет.", false),
-            "isolated" => ("Нет связи", "Нет ни локальной сети, ни внешнего адреса. Проверьте интернет. Сообщения уйдут, когда связь появится.", true),
-            _ => ("Сеть не запущена", "Если это не проходит, перезапустите Omni.", true),
+            "online_reachable" => (Loc.T("Связь есть"), Loc.T("Контакты могут подключиться к вам напрямую."), false),
+            "online_behind_nat" => (Loc.T("Связь есть"), Loc.T("Напрямую к вам не попасть, контакты дойдут через других."), false),
+            "connecting" => (Loc.T("Подключаюсь к сети…"), Loc.T("Если это затянулось, проверьте интернет."), false),
+            "isolated" => (Loc.T("Нет связи"), Loc.T("Нет ни локальной сети, ни внешнего адреса. Проверьте интернет. Сообщения уйдут, когда связь появится."), true),
+            _ => (Loc.T("Сеть не запущена"), Loc.T("Если это не проходит, перезапустите Omni."), true),
         };
         DiagnosticsSectionHost.ShowHelpStatus(title, detail, DescribeHelpPeople(mesh), problem);
         DiagnosticsSectionHost.ShowHelpWaiting(HelpWaitingConversations());
@@ -40,7 +40,7 @@ public sealed partial class MainWindow
                 continue;
             }
 
-            string text = dialog.FailedCount > 0 ? $"Ждут отправки: {waiting}. Не отправилось: {dialog.FailedCount}." : $"Ждут отправки: {waiting}.";
+            string text = dialog.FailedCount > 0 ? Loc.F("Ждут отправки: {0}. Не отправилось: {1}.", waiting, dialog.FailedCount) : Loc.F("Ждут отправки: {0}.", waiting);
             rows.Add((dialog.DialogKey, chat.Title, text));
         }
 
@@ -55,7 +55,7 @@ public sealed partial class MainWindow
             int total = mesh.Contacts.Count;
             int linked = mesh.Contacts.Count(contact => contact.Link is "online_direct" or "online_via_relay");
             bool one = total % 10 == 1 && total % 100 != 11;
-            lines.Add(total == 0 ? "Контактов пока нет." : $"На связи {linked} из {total} {(one ? "контакта" : "контактов")}.");
+            lines.Add(total == 0 ? Loc.T("Контактов пока нет.") : Loc.F("На связи {0} из {1} {2}.", linked, total, (one ? Loc.T("контакта") : Loc.T("контактов"))));
         }
 
         if (lastQueueDiagnosticsSnapshot is { } queue)
@@ -63,12 +63,12 @@ public sealed partial class MainWindow
             int waiting = queue.QueuedCount + queue.RetryingCount;
             if (waiting > 0)
             {
-                lines.Add($"Ждут отправки: {waiting}.");
+                lines.Add(Loc.F("Ждут отправки: {0}.", waiting));
             }
 
             if (queue.FailedCount > 0)
             {
-                lines.Add($"Не отправилось: {queue.FailedCount}.");
+                lines.Add(Loc.F("Не отправилось: {0}.", queue.FailedCount));
             }
         }
 

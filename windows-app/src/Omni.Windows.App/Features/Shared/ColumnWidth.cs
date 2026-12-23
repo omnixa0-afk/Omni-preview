@@ -19,7 +19,7 @@ internal sealed class ColumnWidth(string preferenceKey, double min, double max, 
 
     internal string PreferenceKey => preferenceKey;
 
-    internal double DefaultWidth => defaultWidth;
+    internal double DefaultWidth { get; } = defaultWidth;
 
     internal double Width => chosen;
 

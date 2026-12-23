@@ -95,7 +95,8 @@ fn the_stand_runs_av1_from_the_laptop_and_hevc_from_the_pc() {
     assert_eq!(chosen(&laptop(), &pc(), camera_720p()), RealtimeVideoCodec::Av1);
     let back = choose_video_codec(&pc(), &laptop(), &camera_720p()).unwrap();
     assert_eq!(back.codec, RealtimeVideoCodec::H265);
-    assert!(back.reason.contains("есть аппаратный кодер"), "{}", back.reason);
+    assert!(back.reason.is_empty(), "the best this pair has is no shortfall to show: {}", back.reason);
+    assert!(back.why.contains("hardware encoder"), "{}", back.why);
 }
 
 /// Live 2026-10-18: the PC (hardware HEVC/H.264, AV1 only in software, "idle") took software AV1
@@ -125,7 +126,8 @@ fn everyone_decodes_av1_so_a_bare_receiver_still_gets_the_best_codec() {
     // ...and from the PC (no AV1 encoder, the receiver has no HEVC decoder) the floor: H.264.
     let floor = choose_video_codec(&pc(), &bare(), &camera_720p()).unwrap();
     assert_eq!(floor.codec, RealtimeVideoCodec::H264);
-    assert!(floor.reason.contains("AV1"), "{}", floor.reason);
+    assert!(floor.reason.is_empty(), "{}", floor.reason);
+    assert!(floor.why.contains("AV1"), "{}", floor.why);
 }
 
 #[test]
@@ -153,7 +155,7 @@ fn a_ceiling_on_either_side_crosses_out_the_codecs_above_it() {
     receiver.codec_ceiling = Some(RealtimeVideoCodec::H264);
     let choice = choose_video_codec(&laptop(), &receiver, &camera_720p()).unwrap();
     assert_eq!(choice.codec, RealtimeVideoCodec::H264);
-    assert!(choice.reason.contains("потолк"), "{}", choice.reason);
+    assert!(choice.reason.contains("«Кодек» у получателя"), "a setting decided it: say so: {}", choice.reason);
     let mut sender = laptop();
     sender.codec_ceiling = Some(RealtimeVideoCodec::H265);
     assert_eq!(chosen(&sender, &laptop(), camera_720p()), RealtimeVideoCodec::H265);
@@ -334,4 +336,18 @@ fn a_group_sender_picks_the_one_codec_every_watcher_decodes() {
     assert_eq!(choose_group_video_codec(&pc(), &watchers, &shape), RealtimeVideoCodec::H265);
     // Nobody watching yet: the floor.
     assert_eq!(choose_group_video_codec(&laptop(), &[], &shape), RealtimeVideoCodec::H264);
+}
+
+#[test]
+fn a_groups_codec_is_explained_by_the_watcher_it_was_picked_for() {
+    let shape = camera_720p();
+    let (laptop_two, bare) = (laptop(), bare());
+    let to_laptop = vec![("l".to_string(), &laptop_two)];
+    let alone = choose_video_codec(&pc(), &laptop_two, &shape).unwrap();
+    assert_eq!(group_video_codec_reason(&pc(), &to_laptop, alone.codec, &shape).why, alone.why);
+    let both = vec![("l".to_string(), &laptop_two), ("bare".to_string(), &bare)];
+    let to_bare = choose_video_codec(&pc(), &bare, &shape).unwrap();
+    assert_eq!(to_bare.codec, RealtimeVideoCodec::H264);
+    assert_eq!(group_video_codec_reason(&pc(), &both, RealtimeVideoCodec::H264, &shape).why, to_bare.why);
+    assert_eq!(group_video_codec_reason(&pc(), &[], RealtimeVideoCodec::H264, &shape), CodecShortfall::default());
 }

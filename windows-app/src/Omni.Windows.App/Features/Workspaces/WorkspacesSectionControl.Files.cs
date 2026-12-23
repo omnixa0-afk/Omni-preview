@@ -22,25 +22,25 @@ public sealed partial class WorkspacesSectionControl
         if (ask)
         {
             StackPanel body = new() { Spacing = 10, MaxWidth = 520 };
-            body.Children.Add(Body($"Папка {folder} и её файлы останутся на диске как есть, но перестанут обновляться. Проект останется в списке: файлы можно скачать по одному или снова забрать в папку."));
+            body.Children.Add(Body(Loc.F("Папка {0} и её файлы останутся на диске как есть, но перестанут обновляться. Проект останется в списке: файлы можно скачать по одному или снова забрать в папку.", folder)));
             if (repo.ChangedCount > 0)
-                body.Children.Add(Body($"В папке есть несохранённые изменения ({repo.ChangedCount}) — в проект они не попадут, пока папка не вернётся и вы их не сохраните."));
+                body.Children.Add(Body(Loc.F("В папке есть несохранённые изменения ({0}) — в проект они не попадут, пока папка не вернётся и вы их не сохраните.", repo.ChangedCount)));
             if (repo.Own is { State: not "rejected" })
-                body.Children.Add(Body("Ваша версия ждёт принятия — она уже сохранена и останется в проекте."));
+                body.Children.Add(Body(Loc.T("Ваша версия ждёт принятия — она уже сохранена и останется в проекте.")));
             ContentDialog confirm = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = $"Убрать папку «{repo.Repo}» с этого компьютера?", Content = body,
-                PrimaryButtonText = "Убрать", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Close,
+                Title = Loc.F("Убрать папку «{0}» с этого компьютера?", repo.Repo), Content = body,
+                PrimaryButtonText = Loc.T("Убрать"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Close,
             };
             if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
         }
         try
         {
             await Task.Run(() => core.WorkspaceFiles(new("unbind", id, repo.Repo)));
-            SetStatus($"Папка убрана: файлы остались в {folder}.");
+            SetStatus(Loc.F("Папка убрана: файлы остались в {0}.", folder));
         }
-        catch (Exception ex) { SetStatus($"Не удалось убрать папку: {ex.Message}", StatusKind.Failed); }
+        catch (Exception ex) { SetStatus(Loc.F("Не удалось убрать папку: {0}", ex.Message), StatusKind.Failed); }
         signature = ""; await LoadAsync();
     }
 
@@ -52,26 +52,26 @@ public sealed partial class WorkspacesSectionControl
         RustBridge core = bridge; string id = groupId;
         if (ask)
         {
-            string versions = own.Count > 1 ? $"Ваши версии ({own.Count}), последняя «{Shorten(own.Commit.Subject, 60)}»," : $"Ваша версия «{Shorten(own.Commit.Subject, 60)}»";
+            string versions = own.Count > 1 ? Loc.F("Ваши версии ({0}), последняя «{1}»,", own.Count, Shorten(own.Commit.Subject, 60)) : Loc.F("Ваша версия «{0}»", Shorten(own.Commit.Subject, 60));
             StackPanel body = new() { Spacing = 10, MaxWidth = 520 };
-            body.Children.Add(Body($"{versions} уйдут из проекта{(own.State == "waiting" ? " и не попадут на принятие" : "")}. Файлы в папке станут как в общей версии {repo.Version}."));
+            body.Children.Add(Body(Loc.F("{0} уйдут из проекта{1}. Файлы в папке станут как в общей версии {2}.", versions, (own.State == "waiting" ? Loc.T(" и не попадут на принятие") : ""), repo.Version)));
             body.Children.Add(Body(repo.ChangedCount > 0
-                ? $"Несохранённые изменения в папке ({repo.ChangedCount}) не трогаю: пока они есть, эти файлы останутся как есть."
-                : "Нужный файл можно заранее скопировать из папки или открыть его версию в «Файлах»."));
+                ? Loc.F("Несохранённые изменения в папке ({0}) не трогаю: пока они есть, эти файлы останутся как есть.", repo.ChangedCount)
+                : Loc.T("Нужный файл можно заранее скопировать из папки или открыть его версию в «Файлах».")));
             ContentDialog confirm = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = $"Вернуть «{repo.Repo}» к общей версии?", Content = body,
-                PrimaryButtonText = "Вернуть", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Close,
+                Title = Loc.F("Вернуть «{0}» к общей версии?", repo.Repo), Content = body,
+                PrimaryButtonText = Loc.T("Вернуть"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Close,
             };
             if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
         }
         try
         {
             await Task.Run(() => core.WorkspaceFiles(new("back_to_shared", id, repo.Repo)));
-            SetStatus($"«{repo.Repo}» возвращается к общей версии {repo.Version}.");
+            SetStatus(Loc.F("«{0}» возвращается к общей версии {1}.", repo.Repo, repo.Version));
         }
-        catch (Exception ex) { SetStatus($"Не удалось вернуть к общей: {WorkspaceErrorText.ForCoreMessage(ex.Message)}", StatusKind.Failed); }
+        catch (Exception ex) { SetStatus(Loc.F("Не удалось вернуть к общей: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
         signature = ""; await LoadAsync();
     }
 
@@ -98,7 +98,7 @@ public sealed partial class WorkspacesSectionControl
         Features.Shared.ColumnWidth.PageList.Changed += FollowWidth;
         host.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ListView list = new() { SelectionMode = ListViewSelectionMode.Single };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(list, $"Версии проекта {repo}");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(list, Loc.F("Версии проекта {0}", repo));
         host.Children.Add(list);
         host.Children.Add(new Features.Shared.RailSplitter { Source = Features.Shared.ColumnWidth.PageList });
         StackPanel actions = new() { Spacing = 10, MaxWidth = 640, HorizontalAlignment = HorizontalAlignment.Left };
@@ -135,45 +135,45 @@ public sealed partial class WorkspacesSectionControl
         {
             actions.Children.Clear();
             if (view is null || (list.SelectedItem as ListViewItem)?.Tag is not WorkspaceHistoryEntry entry) return;
-            actions.Children.Add(new TextBlock { Text = $"в.{entry.Number} · «{entry.Subject}»", Style = CardTitle, TextWrapping = TextWrapping.Wrap });
-            actions.Children.Add(Caption($"{entry.Author} · {MainWindowPresentation.FormatMessageTime(entry.AtUnixMs)} · изменено файлов: {entry.Changed}"));
+            actions.Children.Add(new TextBlock { Text = Loc.F("в.{0} · «{1}»", entry.Number, entry.Subject), Style = CardTitle, TextWrapping = TextWrapping.Wrap });
+            actions.Children.Add(Caption(Loc.F("{0} · {1} · изменено файлов: {2}", entry.Author, MainWindowPresentation.FormatMessageTime(entry.AtUnixMs), entry.Changed)));
             if (entry.Revision is { } released && !string.IsNullOrEmpty(entry.RevisionNote))
-                actions.Children.Add(Body($"Ревизия {released}: {entry.RevisionNote}"));
+                actions.Children.Add(Body(Loc.F("Ревизия {0}: {1}", released, entry.RevisionNote)));
             // What the version holds, before deciding on it.
-            Button files = PlainButton($"Файлы в.{entry.Number}", false, () => showFiles(entry.Oid, $"в.{entry.Number} · «{entry.Subject}» · {entry.Author}"));
+            Button files = PlainButton(Loc.F("Файлы в.{0}", entry.Number), false, () => showFiles(entry.Oid, Loc.F("в.{0} · «{1}» · {2}", entry.Number, entry.Subject, entry.Author)));
             files.HorizontalAlignment = HorizontalAlignment.Left;
             actions.Children.Add(files);
             // Нормоконтроль: someone other than who released it approves it — first, above the rest.
             if (entry is { Revision: { } onCheck, RevisionPending: true })
             {
                 if (!view.CanReview || entry.RevisionMine)
-                    actions.Children.Add(StateLine("На нормоконтроле", "Caution", $"Одобрит {(entry.RevisionMine ? "другой хранитель или админ — не вы" : "хранитель или админ")}."));
+                    actions.Children.Add(StateLine(Loc.T("На нормоконтроле"), "Caution", Loc.F("Одобрит {0}.", (entry.RevisionMine ? Loc.T("другой хранитель или админ — не вы") : Loc.T("хранитель или админ")))));
                 else
                 {
-                    Button approve = PlainButton($"Одобрить ревизию {onCheck}", true, () => _ = Act(new("approve_revision", id, repo, Oid: entry.Oid),
-                        $"Ревизия {onCheck} одобрена — выпущена для всех."));
+                    Button approve = PlainButton(Loc.F("Одобрить ревизию {0}", onCheck), true, () => _ = Act(new("approve_revision", id, repo, Oid: entry.Oid),
+                        Loc.F("Ревизия {0} одобрена — выпущена для всех.", onCheck)));
                     approve.HorizontalAlignment = HorizontalAlignment.Left;
                     actions.Children.Add(approve);
                 }
             }
             if (entry.Thinned)
-                actions.Children.Add(Body("Содержимое этой версии не сохранено (прорежено правилом хранения) — восстановить её нельзя."));
+                actions.Children.Add(Body(Loc.T("Содержимое этой версии не сохранено (прорежено правилом хранения) — восстановить её нельзя.")));
             else if (entry.Partial)
-                actions.Children.Add(Body($"Файлы {MasksText(view.OnlyCurrent)} этой версии не сохранены: новая версия получит остальные файлы в.{entry.Number}."));
+                actions.Children.Add(Body(Loc.F("Файлы {0} этой версии не сохранены: новая версия получит остальные файлы в.{1}.", MasksText(view.OnlyCurrent), entry.Number)));
             if (view.CanReview && entry.Revision is null)
             {
-                actions.Children.Add(SectionLabel("Ревизия"));
+                actions.Children.Add(SectionLabel(Loc.T("Ревизия")));
                 Grid release = new() { ColumnSpacing = 8 };
                 release.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
                 release.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 release.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 TextBox label = new() { Text = view.NextRevision, PlaceholderText = "A", MaxLength = 16 };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(label, "Обозначение ревизии");
-                TextBox note = new() { PlaceholderText = "Комментарий к ревизии", MinWidth = 280 };
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(note, "Комментарий к ревизии");
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(label, Loc.T("Обозначение ревизии"));
+                TextBox note = new() { PlaceholderText = Loc.T("Комментарий к ревизии"), MinWidth = 280 };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(note, Loc.T("Комментарий к ревизии"));
                 Grid.SetColumn(note, 1);
-                Button go = PlainButton("Выпустить ревизию", false, () => _ = Act(new("release", id, repo, Oid: entry.Oid, Label: label.Text, Note: note.Text),
-                    $"в.{entry.Number} выпущена как ревизия {label.Text.Trim()}."));
+                Button go = PlainButton(Loc.T("Выпустить ревизию"), false, () => _ = Act(new("release", id, repo, Oid: entry.Oid, Label: label.Text, Note: note.Text),
+                    Loc.F("в.{0} выпущена как ревизия {1}.", entry.Number, label.Text.Trim())));
                 Grid.SetColumn(go, 2);
                 release.Children.Add(label); release.Children.Add(note); release.Children.Add(go);
                 actions.Children.Add(release);
@@ -181,11 +181,11 @@ public sealed partial class WorkspacesSectionControl
             // Bringing a version back and keeping it stand apart from the decision above.
             StackPanel row = new() { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
             if (!entry.Current && !entry.Thinned)
-                row.Children.Add(PlainButton(entry.Partial ? "Создать версию из сохранившихся файлов" : "Восстановить как новую версию", false, () => _ = Act(new("restore", id, repo, Oid: entry.Oid),
-                    $"Сохранена новая версия с файлами в.{entry.Number}. Её примут, как любую вашу версию.")));
+                row.Children.Add(PlainButton(entry.Partial ? Loc.T("Создать версию из сохранившихся файлов") : Loc.T("Восстановить как новую версию"), false, () => _ = Act(new("restore", id, repo, Oid: entry.Oid),
+                    Loc.F("Сохранена новая версия с файлами в.{0}. Её примут, как любую вашу версию.", entry.Number))));
             if (view.CanReview)
-                row.Children.Add(PlainButton(entry.Kept ? "Не хранить навсегда" : "Хранить навсегда", false, () => _ = Act(new("keep", id, repo, Oid: entry.Oid, Keep: !entry.Kept),
-                    entry.Kept ? $"в.{entry.Number} больше не хранится навсегда." : $"в.{entry.Number} хранится навсегда.")));
+                row.Children.Add(PlainButton(entry.Kept ? Loc.T("Не хранить навсегда") : Loc.T("Хранить навсегда"), false, () => _ = Act(new("keep", id, repo, Oid: entry.Oid, Keep: !entry.Kept),
+                    entry.Kept ? Loc.F("в.{0} больше не хранится навсегда.", entry.Number) : Loc.F("в.{0} хранится навсегда.", entry.Number))));
             if (row.Children.Count > 0) actions.Children.Add(row);
         }
         list.SelectionChanged += (_, _) =>
@@ -197,7 +197,7 @@ public sealed partial class WorkspacesSectionControl
             view = await Task.Run(() => core.WorkspaceFiles(new("history", id, repo)));
             if (live()) Draw();
         }
-        catch (Exception ex) { if (live()) SetStatus($"Не удалось прочитать историю: {WorkspaceErrorText.ForCoreMessage(ex.Message)}", StatusKind.Failed); }
+        catch (Exception ex) { if (live()) SetStatus(Loc.F("Не удалось прочитать историю: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
     }
 
     // What everyone keeps of the history, in one sentence.
@@ -205,16 +205,16 @@ public sealed partial class WorkspacesSectionControl
     {
         int thinned = view.History?.Count(h => h.Thinned) ?? 0;
         return view.RetentionConfirmed
-            ? $"Хранится содержимое {RetentionText(view.KeepLast, view.KeepDays)}; ревизий, «навсегда» и текущей — всегда."
-              + (view.OnlyCurrent is { Count: > 0 } masks ? $" Файлы {MasksText(masks)} — только в текущей, ревизиях и «навсегда»." : "")
-              + " Описание версий остаётся у всех."
-              + (thinned > 0 ? $" Прорежено версий: {thinned}." : "")
-            : "Хранится вся история: правило хранения ещё не подтверждено админом.";
+            ? Loc.F("Хранится содержимое {0}; ревизий, «навсегда» и текущей — всегда.", RetentionText(view.KeepLast, view.KeepDays))
+              + (view.OnlyCurrent is { Count: > 0 } masks ? Loc.F(" Файлы {0} — только в текущей, ревизиях и «навсегда».", MasksText(masks)) : "")
+              + Loc.T(" Описание версий остаётся у всех.")
+              + (thinned > 0 ? Loc.F(" Прорежено версий: {0}.", thinned) : "")
+            : Loc.T("Хранится вся история: правило хранения ещё не подтверждено админом.");
     }
 
     // «последних 10 версий и версий за 30 дней»; days 0 count for nothing.
     private static string RetentionText(uint last, uint days) =>
-        (last == 1 ? "последней версии" : $"последних {last} версий") + (days > 0 ? $" и версий за {days} дн." : "");
+        (last == 1 ? Loc.T("последней версии") : Loc.F("последних {0} версий", last)) + (days > 0 ? Loc.F(" и версий за {0} дн.", days) : "");
 
     // «*.stl, *.pdf»
     private static string MasksText(IEnumerable<string>? masks) => string.Join(", ", masks ?? []);
@@ -224,15 +224,15 @@ public sealed partial class WorkspacesSectionControl
     {
         // The chips under the lines: beside them they squeezed the comment into a column.
         StackPanel row = new() { Spacing = 2, Padding = new Thickness(0, 4, 0, 4) };
-        row.Children.Add(new TextBlock { Text = $"в.{entry.Number} · «{entry.Subject}»", TextTrimming = TextTrimming.CharacterEllipsis });
-        row.Children.Add(Caption($"{entry.Author} · {MainWindowPresentation.FormatMessageTime(entry.AtUnixMs)} · изменено файлов: {entry.Changed}"));
+        row.Children.Add(new TextBlock { Text = Loc.F("в.{0} · «{1}»", entry.Number, entry.Subject), TextTrimming = TextTrimming.CharacterEllipsis });
+        row.Children.Add(Caption(Loc.F("{0} · {1} · изменено файлов: {2}", entry.Author, MainWindowPresentation.FormatMessageTime(entry.AtUnixMs), entry.Changed)));
         StackPanel chips = new() { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 0, 0) };
         if (entry.Revision is { } label)
-            chips.Children.Add(entry.RevisionPending ? Chip($"Ревизия {label} · на нормоконтроле", "Caution") : Chip($"Ревизия {label}", "Success"));
-        if (entry.Kept) chips.Children.Add(Chip("Навсегда", "Accent"));
-        if (entry.Thinned) chips.Children.Add(Chip("Прорежена", "Caution"));
-        else if (entry.Partial) chips.Children.Add(Chip("Частично", "Caution"));
-        if (entry.Current) chips.Children.Add(Chip("Сейчас", "Accent"));
+            chips.Children.Add(entry.RevisionPending ? Chip(Loc.F("Ревизия {0} · на нормоконтроле", label), "Caution") : Chip(Loc.F("Ревизия {0}", label), "Success"));
+        if (entry.Kept) chips.Children.Add(Chip(Loc.T("Навсегда"), "Accent"));
+        if (entry.Thinned) chips.Children.Add(Chip(Loc.T("Прорежена"), "Caution"));
+        else if (entry.Partial) chips.Children.Add(Chip(Loc.T("Частично"), "Caution"));
+        if (entry.Current) chips.Children.Add(Chip(Loc.T("Сейчас"), "Accent"));
         if (chips.Children.Count > 0) row.Children.Add(chips);
         return row;
     }
@@ -260,30 +260,30 @@ public sealed partial class WorkspacesSectionControl
             WorkspaceCustodian? me = view.Members.FirstOrDefault(m => m.IsMe && m.Nominated && m.Nomination is not null);
             if (me is { Nomination: { } nomination })
             {
-                body.Children.Add(SectionTitle("Вам предлагают хранить проект", first: true));
+                body.Children.Add(SectionTitle(Loc.T("Вам предлагают хранить проект"), first: true));
                 if (!me.StoringHere)
                 {
-                    body.Children.Add(Body($"Соглашаясь, вы берёте хранение всей истории проекта «{repo}» и право принимать в нём версии участников. Другие проекты workspace это не затрагивает."));
-                    body.Children.Add(Body(view.SizeKnown ? $"Нужно места: история {Megabytes(view.HistoryBytes)}, текущие файлы {Megabytes(view.CurrentBytes)}." : "Размер ещё уточняется: дождитесь получения дерева файлов."));
-                    TextBox folder = new() { Header = "Папка для хранения истории", Text = view.Folder ?? view.SuggestedFolder ?? view.Root ?? "" };
+                    body.Children.Add(Body(Loc.F("Соглашаясь, вы берёте хранение всей истории проекта «{0}» и право принимать в нём версии участников. Другие проекты workspace это не затрагивает.", repo)));
+                    body.Children.Add(Body(view.SizeKnown ? Loc.F("Нужно места: история {0}, текущие файлы {1}.", Megabytes(view.HistoryBytes), Megabytes(view.CurrentBytes)) : Loc.T("Размер ещё уточняется: дождитесь получения дерева файлов.")));
+                    TextBox folder = new() { Header = Loc.T("Папка для хранения истории"), Text = view.Folder ?? view.SuggestedFolder ?? view.Root ?? "" };
                     body.Children.Add(folder);
                     StackPanel answer = new() { Spacing = 8 };
-                    answer.Children.Add(PlainButton("Выбрать папку…", false, () => _ = ChooseFolder()));
+                    answer.Children.Add(PlainButton(Loc.T("Выбрать папку…"), false, () => _ = ChooseFolder()));
                     async Task ChooseFolder() { if (PickFolder is not null && await PickFolder() is { } path) folder.Text = path; }
-                    Button consent = PlainButton("Согласиться и хранить здесь", true,
-                        () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: true, Folder: folder.Text), "Вы храните проект: история загружается в выбранную папку."));
+                    Button consent = PlainButton(Loc.T("Согласиться и хранить здесь"), true,
+                        () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: true, Folder: folder.Text), Loc.T("Вы храните проект: история загружается в выбранную папку.")));
                     consent.IsEnabled = view.SizeKnown;
                     answer.Children.Add(consent);
-                    answer.Children.Add(PlainButton("Отказаться", false,
-                        () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: false), "Вы отказались хранить проект.")));
+                    answer.Children.Add(PlainButton(Loc.T("Отказаться"), false,
+                        () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: false), Loc.T("Вы отказались хранить проект."))));
                     body.Children.Add(answer);
                 }
-                else body.Children.Add(PlainButton("Сложить обязанности на этом устройстве", false,
-                    () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: false), "Обязанности хранителя сложены. Участие и скачанные файлы остались.")));
+                else body.Children.Add(PlainButton(Loc.T("Сложить обязанности на этом устройстве"), false,
+                    () => _ = Act(new("consent", id, repo, Nomination: nomination, Accepted: false), Loc.T("Обязанности хранителя сложены. Участие и скачанные файлы остались."))));
             }
 
             // A rule per row, its switch on the right — as the app's settings are.
-            body.Children.Add(SectionTitle("Согласование", first: body.Children.Count == 0));
+            body.Children.Add(SectionTitle(Loc.T("Согласование"), first: body.Children.Count == 0));
             ToggleSwitch Rule(string header, bool on)
             {
                 ToggleSwitch toggle = new() { OnContent = "", OffContent = "", MinWidth = 0, IsOn = on, IsEnabled = view.IAmAdmin };
@@ -291,10 +291,10 @@ public sealed partial class WorkspacesSectionControl
                 body.Children.Add(new Shared.SettingRow { Header = header, Control = toggle });
                 return toggle;
             }
-            ToggleSwitch review = Rule("Правки участников — после принятия", view.Policy.ParticipantsNeedApproval);
-            ToggleSwitch download = Rule("Новичкам — вся текущая версия", view.Policy.NewcomersDownloadCurrent);
-            ToggleSwitch onlyTaken = Rule("Править файлы — только взяв в работу", view.Policy.EditOnlyTaken);
-            ToggleSwitch checkedRevisions = Rule("Ревизия — после нормоконтроля", view.Policy.RevisionsChecked);
+            ToggleSwitch review = Rule(Loc.T("Правки участников — после принятия"), view.Policy.ParticipantsNeedApproval);
+            ToggleSwitch download = Rule(Loc.T("Новичкам — вся текущая версия"), view.Policy.NewcomersDownloadCurrent);
+            ToggleSwitch onlyTaken = Rule(Loc.T("Править файлы — только взяв в работу"), view.Policy.EditOnlyTaken);
+            ToggleSwitch checkedRevisions = Rule(Loc.T("Ревизия — после нормоконтроля"), view.Policy.RevisionsChecked);
             // A switch shows what the project holds: locked while the change goes, back where it was
             // when the core refused, the dialog re-read (its captions too) when it took.
             bool reverting = false;
@@ -315,16 +315,16 @@ public sealed partial class WorkspacesSectionControl
                     changed.IsOn = !changed.IsOn;
                     reverting = false;
                     foreach (ToggleSwitch s in switches) s.IsEnabled = view?.IAmAdmin == true;
-                    SetStatus($"Правило не изменено: {ex.Message}", StatusKind.Failed);
+                    SetStatus(Loc.F("Правило не изменено: {0}", ex.Message), StatusKind.Failed);
                     return;
                 }
                 finally { busy = false; }
                 try
                 {
                     await Reload();
-                    SetStatus("Правило сохранено.");
+                    SetStatus(Loc.T("Правило сохранено."));
                 }
-                catch (Exception ex) { SetStatus($"Правило сохранено, но состояние не удалось обновить: {ex.Message}", StatusKind.Warning); }
+                catch (Exception ex) { SetStatus(Loc.F("Правило сохранено, но состояние не удалось обновить: {0}", ex.Message), StatusKind.Warning); }
             }
             review.Toggled += async (_, _) => await PolicyChanged(review);
             download.Toggled += async (_, _) => await PolicyChanged(download);
@@ -332,29 +332,29 @@ public sealed partial class WorkspacesSectionControl
             checkedRevisions.Toggled += async (_, _) => await PolicyChanged(checkedRevisions);
             if (busy) foreach (ToggleSwitch s in new[] { review, download, onlyTaken, checkedRevisions }) s.IsEnabled = false;
 
-            body.Children.Add(SectionTitle("Хранение"));
+            body.Children.Add(SectionTitle(Loc.T("Хранение")));
             body.Children.Add(view.SingleCopy
-                ? StateLine("Одна копия", "Caution", "Полная история подтверждена только на одном устройстве. Назначьте ещё хранителя.")
+                ? StateLine(Loc.T("Одна копия"), "Caution", Loc.T("Полная история подтверждена только на одном устройстве. Назначьте ещё хранителя."))
                 : view.CompleteCopies == 0
-                    ? Body("Полнота копий ещё не подтверждена: хранители загружают историю или ещё не сообщили состояние.")
-                    : Body($"Полную историю подтвердили устройств: {view.CompleteCopies}."));
-            body.Children.Add(Caption(view.SizeKnown ? $"Текущие файлы {Megabytes(view.CurrentBytes)}, содержимое истории {Megabytes(view.HistoryBytes)}. {(view.HistoryMissingBytes > 0 ? $"Недостаёт здесь: {Megabytes(view.HistoryMissingBytes)}." : "Здесь есть всё.")} Рабочая папка занимает дополнительное место." : "Размер ещё уточняется: дождитесь получения дерева файлов."));
-            if (view.HistoryPath is { } archive) body.Children.Add(Caption($"История этого проекта: {archive}"));
+                    ? Body(Loc.T("Полнота копий ещё не подтверждена: хранители загружают историю или ещё не сообщили состояние."))
+                    : Body(Loc.F("Полную историю подтвердили устройств: {0}.", view.CompleteCopies)));
+            body.Children.Add(Caption(view.SizeKnown ? Loc.F("Текущие файлы {0}, содержимое истории {1}. {2} Рабочая папка занимает дополнительное место.", Megabytes(view.CurrentBytes), Megabytes(view.HistoryBytes), (view.HistoryMissingBytes > 0 ? Loc.F("Недостаёт здесь: {0}.", Megabytes(view.HistoryMissingBytes)) : Loc.T("Здесь есть всё."))) : Loc.T("Размер ещё уточняется: дождитесь получения дерева файлов.")));
+            if (view.HistoryPath is { } archive) body.Children.Add(Caption(Loc.F("История этого проекта: {0}", archive)));
             foreach (WorkspaceCustodian member in view.Members)
             {
-                string role = member.Admin ? "админ" : member.Keeper ? "хранитель" : member.Nominated ? "ждёт согласия" : "участник";
+                string role = member.Admin ? Loc.T("админ") : member.Keeper ? Loc.T("хранитель") : member.Nominated ? Loc.T("ждёт согласия") : Loc.T("участник");
                 Shared.SettingRow line = new()
                 {
                     Header = $"{member.Name} · {role}",
                     Description = member.Admin || member.Keeper
-                        ? member.CopyComplete ? "Полная копия подтверждена" : member.CopyMissingBytes is { } missing ? $"История загружается: недостаёт {Megabytes(missing)}" : "Состояние копии ещё не получено"
+                        ? member.CopyComplete ? Loc.T("Полная копия подтверждена") : member.CopyMissingBytes is { } missing ? Loc.F("История загружается: недостаёт {0}", Megabytes(missing)) : Loc.T("Состояние копии ещё не получено")
                         : "",
                 };
                 if (view.IAmAdmin && !member.Admin)
                 {
                     string action = member.Nominated ? "dismiss" : "nominate";
-                    line.Control = PlainButton(member.Nominated ? "Снять назначение" : "Предложить хранить", false,
-                        () => _ = Act(new(action, id, repo, AccountId: member.AccountId), member.Nominated ? $"{member.Name} больше не хранитель." : $"{member.Name} получит предложение хранить проект."));
+                    line.Control = PlainButton(member.Nominated ? Loc.T("Снять назначение") : Loc.T("Предложить хранить"), false,
+                        () => _ = Act(new(action, id, repo, AccountId: member.AccountId), member.Nominated ? Loc.F("{0} больше не хранитель.", member.Name) : Loc.F("{0} получит предложение хранить проект.", member.Name)));
                 }
                 body.Children.Add(line);
             }
@@ -366,26 +366,26 @@ public sealed partial class WorkspacesSectionControl
         void DrawRetention()
         {
             if (view is null) return;
-            body.Children.Add(SectionTitle("Сколько хранить"));
+            body.Children.Add(SectionTitle(Loc.T("Сколько хранить")));
             body.Children.Add(Body(RetentionSummary(view)));
             if (!view.IAmAdmin) return;
             WorkspaceThinningReport? report = view.Thinning;
-            NumberBox last = new() { Header = "Последних версий", Minimum = 1, Maximum = 100000, Value = report?.KeepLast ?? view.KeepLast, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 170 };
-            NumberBox days = new() { Header = "За дней", Minimum = 0, Maximum = 100000, Value = report?.KeepDays ?? view.KeepDays, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 170 };
+            NumberBox last = new() { Header = Loc.T("Последних версий"), Minimum = 1, Maximum = 100000, Value = report?.KeepLast ?? view.KeepLast, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 170 };
+            NumberBox days = new() { Header = Loc.T("За дней"), Minimum = 0, Maximum = 100000, Value = report?.KeepDays ?? view.KeepDays, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 170 };
             (uint, uint) Rule() => ((uint)Math.Clamp(double.IsNaN(last.Value) ? 1 : last.Value, 1, 100000), (uint)Math.Clamp(double.IsNaN(days.Value) ? 0 : days.Value, 0, 100000));
             StackPanel inputs = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
             inputs.Children.Add(last); inputs.Children.Add(days);
             body.Children.Add(inputs);
             TextBox onlyCurrent = new()
             {
-                Header = "Только в текущей версии",
+                Header = Loc.T("Только в текущей версии"),
                 PlaceholderText = "*.stl, *.step, *.pdf",
                 Text = string.Join(", ", report?.OnlyCurrent ?? view.OnlyCurrent ?? []),
             };
             body.Children.Add(onlyCurrent);
             List<string> Masks() => onlyCurrent.Text.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
             StackPanel buttons = new() { Orientation = Orientation.Horizontal, Spacing = 8 };
-            Button Count() => PlainButton("Что будет удалено", true, () =>
+            Button Count() => PlainButton(Loc.T("Что будет удалено"), true, () =>
             {
                 (uint n, uint d) = Rule();
                 _ = Kept(new("thinning", id, repo, KeepLast: n, KeepDays: d, OnlyCurrent: Masks()), "");
@@ -407,20 +407,20 @@ public sealed partial class WorkspacesSectionControl
                 days.ValueChanged += (_, _) => Stale();
                 onlyCurrent.TextChanged += (_, _) => Stale();
                 counted.Children.Add(Body(report.Versions.Count == 0
-                    ? "По этому правилу ни одна версия не потеряет содержимое."
-                    : $"Потеряют содержимое ({report.Versions.Count}), освободится {Megabytes(report.FreedBytes)}:"));
+                    ? Loc.T("По этому правилу ни одна версия не потеряет содержимое.")
+                    : Loc.F("Потеряют содержимое ({0}), освободится {1}:", report.Versions.Count, Megabytes(report.FreedBytes))));
                 foreach (WorkspaceHistoryEntry entry in report.Versions.Take(8))
-                    counted.Children.Add(Caption($"  в.{entry.Number} · «{entry.Subject}» · {MainWindowPresentation.FormatMessageTime(entry.AtUnixMs)}"));
-                if (report.Versions.Count > 8) counted.Children.Add(Caption($"  и ещё {report.Versions.Count - 8}"));
+                    counted.Children.Add(Caption(Loc.F("  в.{0} · «{1}» · {2}", entry.Number, entry.Subject, MainWindowPresentation.FormatMessageTime(entry.AtUnixMs))));
+                if (report.Versions.Count > 8) counted.Children.Add(Caption(Loc.F("  и ещё {0}", report.Versions.Count - 8)));
                 if (report.PartialVersions > 0)
-                    counted.Children.Add(Body($"Без файлов {MasksText(report.OnlyCurrent)} останутся версий: {report.PartialVersions}."));
+                    counted.Children.Add(Body(Loc.F("Без файлов {0} останутся версий: {1}.", MasksText(report.OnlyCurrent), report.PartialVersions)));
                 if (report.RestoredVersions > 0)
-                    counted.Children.Add(Body($"Снова под хранением: {report.RestoredVersions} (содержимое вернётся от тех, у кого оно ещё есть)."));
-                counted.Children.Add(Body("После подтверждения каждый участник удаляет это у себя сам, и дальше правило работает само."));
+                    counted.Children.Add(Body(Loc.F("Снова под хранением: {0} (содержимое вернётся от тех, у кого оно ещё есть).", report.RestoredVersions)));
+                counted.Children.Add(Body(Loc.T("После подтверждения каждый участник удаляет это у себя сам, и дальше правило работает само.")));
                 body.Children.Add(counted);
-                buttons.Children.Add(PlainButton("Подтвердить правило", true, () =>
+                buttons.Children.Add(PlainButton(Loc.T("Подтвердить правило"), true, () =>
                     _ = Kept(new("retain", id, repo, KeepLast: report.KeepLast, KeepDays: report.KeepDays, OnlyCurrent: report.OnlyCurrent),
-                        $"Правило подтверждено: хранится содержимое {RetentionText(report.KeepLast, report.KeepDays)}.")));
+                        Loc.F("Правило подтверждено: хранится содержимое {0}.", RetentionText(report.KeepLast, report.KeepDays)))));
             }
             body.Children.Add(buttons);
         }
@@ -433,7 +433,7 @@ public sealed partial class WorkspacesSectionControl
             catch (Exception ex) { SetStatus(ex.Message, StatusKind.Failed); return; }
             finally { busy = false; }
             try { await Reload(); SetStatus(done); }
-            catch (Exception ex) { SetStatus($"{done} Состояние не удалось обновить: {ex.Message}", StatusKind.Warning); }
+            catch (Exception ex) { SetStatus(Loc.F("{0} Состояние не удалось обновить: {1}", done, ex.Message), StatusKind.Warning); }
         }
         // The retention commands answer with the history and the report themselves: drawn as they come.
         async Task Kept(WorkspaceFilesRequest request, string done)
@@ -445,7 +445,7 @@ public sealed partial class WorkspacesSectionControl
             finally { busy = false; }
         }
         try { await Reload(); }
-        catch (Exception ex) { if (live()) SetStatus($"Не удалось прочитать настройки: {WorkspaceErrorText.ForCoreMessage(ex.Message)}", StatusKind.Failed); }
+        catch (Exception ex) { if (live()) SetStatus(Loc.F("Не удалось прочитать настройки: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
     }
 
     private static readonly string[] PictureTypes = [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".webp"];
@@ -478,7 +478,7 @@ public sealed partial class WorkspacesSectionControl
                 await page.RenderToStreamAsync(rendered, new global::Windows.Data.Pdf.PdfPageRenderOptions { DestinationWidth = 600 });
                 rendered.Seek(0);
                 await picture.SetSourceAsync(rendered);
-                caption = document.PageCount > 1 ? $"стр. 1 из {document.PageCount}" : "";
+                caption = document.PageCount > 1 ? Loc.F("стр. 1 из {0}", document.PageCount) : "";
             }
             else await picture.SetSourceAsync(source);
             StackPanel shown = new() { Spacing = 2 };
@@ -493,6 +493,6 @@ public sealed partial class WorkspacesSectionControl
             if (caption.Length > 0) shown.Children.Add(Caption(caption));
             return shown;
         }
-        catch (Exception) { return Caption("Не удалось показать файл: формат не читается."); }
+        catch (Exception) { return Caption(Loc.T("Не удалось показать файл: формат не читается.")); }
     }
 }

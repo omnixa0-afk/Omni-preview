@@ -57,9 +57,9 @@ public sealed partial class GroupPeoplePicker : UserControl
     private void UpdateEmptyText()
     {
         string? text = !Model.HasAnyCandidate
-            ? "Контактов пока нет. Добавьте человека в «Контактах» — после этого его можно будет пригласить."
+            ? Loc.T("Контактов пока нет. Добавьте человека в «Контактах» — после этого его можно будет пригласить.")
             : Model.Visible.Count == 0
-                ? "Никого не нашлось."
+                ? Loc.T("Никого не нашлось.")
                 : null;
         EmptyText.Text = text ?? string.Empty;
         EmptyText.Visibility = text is null ? Visibility.Collapsed : Visibility.Visible;

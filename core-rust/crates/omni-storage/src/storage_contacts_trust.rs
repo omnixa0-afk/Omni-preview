@@ -1,5 +1,5 @@
-/// Profile meta: the time a chat with an account was forgotten up to.
-const CHAT_HISTORY_FLOOR_PREFIX: &str = "chat_history_floor:";
+/// Profile meta: a chat's history horizon (`Storage::chat_history_horizon`).
+const CHAT_HISTORY_HORIZON_PREFIX: &str = "chat_history_horizon:";
 
 impl Storage {
     pub fn add_contact(
@@ -98,7 +98,7 @@ impl Storage {
             let mut petname = existing.petname.clone();
             let incoming_petname = input.petname.trim();
             if !incoming_petname.is_empty()
-                && name_looks_like_account_placeholder(&existing.petname, remote_account_id_hint)
+                && omni_identity::name_is_placeholder(&existing.petname, remote_account_id_hint)
             {
                 petname = incoming_petname.to_string();
                 should_refresh_contact = true;
@@ -117,7 +117,7 @@ impl Storage {
                 let trimmed_value = value.trim();
                 if !trimmed_value.is_empty()
                     && (public_display_name.is_none()
-                        || name_looks_like_account_placeholder(
+                        || omni_identity::name_is_placeholder(
                             public_display_name.as_deref().unwrap_or_default(),
                             remote_account_id_hint,
                         ))
@@ -621,14 +621,32 @@ impl Storage {
         }
     }
 
-    /// The time up to which a chat with `account_id` was forgotten ([`Self::forget_contact`]): no copy
-    /// of the chat brings back a line dated before it. Forgotten lines came back with the contact's
-    /// history sync once the account was a contact again (blind audit 2026-11-13, pass 22).
-    pub fn chat_history_floor(&self, account_id: &AccountId) -> OmniResult<i64> {
+    /// The history horizon of the chat with `account_id` (docs/decisions/storage-growth.md §3.3): this
+    /// device holds no line of it dated at or before this time, on purpose — the contact was forgotten,
+    /// or the history cleared. No copy brings such a line back, and history sync neither counts nor
+    /// sends it. `i64::MIN`: no horizon. (Forgotten lines came back with the contact's history sync
+    /// once the account was a contact again — blind audit 2026-11-13, pass 22.)
+    pub fn chat_history_horizon(&self, account_id: &AccountId) -> OmniResult<i64> {
         Ok(self
-            .get_profile_meta(&format!("{CHAT_HISTORY_FLOOR_PREFIX}{}", account_id.0))?
+            .get_profile_meta(&format!("{CHAT_HISTORY_HORIZON_PREFIX}{}", account_id.0))?
             .and_then(|value| value.parse().ok())
             .unwrap_or(i64::MIN))
+    }
+
+    /// Every 1:1 chat's horizon, forgotten contacts' included: what the account passport carries.
+    pub fn list_chat_history_horizons(&self) -> OmniResult<Vec<(String, i64)>> {
+        Ok(self
+            .list_profile_meta(CHAT_HISTORY_HORIZON_PREFIX)?
+            .into_iter()
+            .filter_map(|(account, horizon)| Some((account, horizon.parse().ok()?)))
+            .collect())
+    }
+
+    /// Move the chat's history horizon up to `at_unix_ms`; it never moves down. Returns the horizon.
+    pub fn raise_chat_history_horizon(&self, account_id: &AccountId, at_unix_ms: i64) -> OmniResult<i64> {
+        let horizon = self.chat_history_horizon(account_id)?.max(at_unix_ms);
+        self.upsert_profile_meta(&format!("{CHAT_HISTORY_HORIZON_PREFIX}{}", account_id.0), &horizon.to_string())?;
+        Ok(horizon)
     }
 
     pub fn forget_contact(
@@ -667,13 +685,24 @@ impl Storage {
                 dialog_keys_to_delete.push(instance_dialog_key);
             }
         }
-        for dialog_key in dialog_keys_to_delete {
-            self.delete_dialog_history(&dialog_key)?;
+        for dialog_key in &dialog_keys_to_delete {
+            self.delete_dialog_history(dialog_key)?;
         }
         if let Some(account_id) = existing.remote_account_id.as_ref() {
             // The talk so far is gone for good: a history sync does not bring it back, should the
-            // account be a contact again ([`Self::chat_history_floor`]).
-            self.upsert_profile_meta(&format!("{CHAT_HISTORY_FLOOR_PREFIX}{}", account_id.0), &now_unix_ms.to_string())?;
+            // account be a contact again ([`Self::chat_history_horizon`]).
+            let horizon = self.raise_chat_history_horizon(account_id, now_unix_ms)?;
+            self.settle_history_check_after_clear(account_id, "")?;
+            // And a deleted line's tombstone, which only kept a sync from bringing that line back, has
+            // nothing to keep below the horizon (docs/decisions/storage-growth.md §3.6).
+            for dialog_key in &dialog_keys_to_delete {
+                self.connection
+                    .execute(
+                        "DELETE FROM message_deletions WHERE profile_id = ?1 AND dialog_key = ?2 AND at_unix_ms <= ?3",
+                        params![profile_id.0, dialog_key, horizon],
+                    )
+                    .map_err(map_sqlite_error)?;
+            }
             // Where its devices post and look is nothing to us any more.
             self.connection
                 .execute(
@@ -1087,6 +1116,7 @@ impl Storage {
 
         Ok(ContactCardSnapshot {
             contact,
+            omni_id: None,
             trust_state,
             verification: verification_summary,
         })

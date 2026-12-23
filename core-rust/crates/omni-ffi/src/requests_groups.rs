@@ -38,6 +38,17 @@ pub(crate) struct SendGroupAttachmentRequest {
     pub(crate) reply_to: Option<String>,
 }
 
+/// Several files into a group at once (docs/decisions/multi-file-messages.md).
+#[derive(Debug, Deserialize)]
+pub(crate) struct SendGroupAttachmentsRequest {
+    pub(crate) group_id: String,
+    #[serde(default)]
+    pub(crate) body: String,
+    pub(crate) files: Vec<omni_types::OutgoingFile>,
+    #[serde(default)]
+    pub(crate) reply_to: Option<String>,
+}
+
 /// Invite contacts by their 1:1 dialog: `dialog_keys`, or the single `dialog_key`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct InviteToGroupRequest {
@@ -78,13 +89,6 @@ pub(crate) struct SetGroupAdminRequest {
     pub(crate) group_id: String,
     pub(crate) member_pub: String,
     pub(crate) admin: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct SetGroupCallAudioLevelRequest {
-    pub(crate) group_id: String,
-    /// The capture's smoothed RMS, 0..1.
-    pub(crate) level: f32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

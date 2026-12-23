@@ -34,6 +34,7 @@ impl TransportRequestEnvelopeV1 {
                 device_name: device_name.into(),
                 account_id,
                 prekey_bundle_json,
+                reply: false,
             }),
         }
     }
@@ -86,6 +87,7 @@ impl TransportResponseEnvelopeV1 {
                 device_name: device_name.into(),
                 account_id,
                 prekey_bundle_json,
+                reply: false,
             }),
         }
     }

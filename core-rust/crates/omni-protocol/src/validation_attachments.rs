@@ -1,5 +1,5 @@
 use omni_types::{
-    AttachmentAccessRevokedV1, AttachmentDownloadRequestV1,
+    AttachmentAccessRevokedV1, AttachmentAlbumV1, ATTACHMENT_ALBUM_MAX_FILES, AttachmentDownloadRequestV1,
     AttachmentDownloadedV1, AttachmentOfferV1,
     AttachmentTransferFailedV1, OmniError, OmniResult,
 };
@@ -35,6 +35,9 @@ pub fn validate_attachment_offer_v1(offer: &AttachmentOfferV1) -> OmniResult<()>
         "attachment offer created_at_unix_ms",
         offer.created_at_unix_ms,
     )?;
+    if let Some(album) = &offer.album {
+        validate_attachment_album_v1(album)?;
+    }
     match (
         offer.content_encryption.as_deref(),
         offer.content_key_hex.as_deref(),
@@ -67,6 +70,24 @@ pub fn validate_attachment_offer_v1(offer: &AttachmentOfferV1) -> OmniResult<()>
     Ok(())
 }
 
+/// An album: a 32-hex-digit id, 2..=12 files, the file's place inside it.
+pub fn validate_attachment_album_v1(album: &AttachmentAlbumV1) -> OmniResult<()> {
+    if album.id.len() != 32 {
+        return Err(OmniError::InvalidInput("attachment album id must be 32 hex digits".to_string()));
+    }
+    validate_ascii_hexdigits_only("attachment album id", &album.id)?;
+    let count = usize::from(album.count);
+    if !(2..=ATTACHMENT_ALBUM_MAX_FILES).contains(&count) {
+        return Err(OmniError::InvalidInput(format!(
+            "attachment album must have 2 to {ATTACHMENT_ALBUM_MAX_FILES} files"
+        )));
+    }
+    if album.index >= album.count {
+        return Err(OmniError::InvalidInput("attachment album index is past its count".to_string()));
+    }
+    Ok(())
+}
+
 pub fn validate_attachment_download_request_v1(
     request: &AttachmentDownloadRequestV1,
 ) -> OmniResult<()> {
@@ -86,6 +107,14 @@ pub fn validate_attachment_download_request_v1(
         "attachment download request requested_at_unix_ms",
         request.requested_at_unix_ms,
     )?;
+    validate_non_negative_i64(
+        "attachment download request play_from_bytes",
+        request.play_from_bytes.unwrap_or(0),
+    )?;
+    // The map of the largest file: a bit a block, two hex digits a byte.
+    if request.have_blocks_hex.as_ref().is_some_and(|bits| bits.len() as u64 > crate::GROUP_ATTACHMENT_PULL_BLOCKS_MAX / 4) {
+        return Err(OmniError::InvalidInput("attachment download request map is too long".to_string()));
+    }
 
     Ok(())
 }

@@ -15,6 +15,6 @@ internal static partial class MainWindowPresentation
         // label + details live in Settings) — like the account row other messengers put at the
         // bottom of their navigation, not a full-width app-name banner.
         _ = device;
-        return account is null ? "Профиль не загружен" : account.Descriptor.DisplayName;
+        return account is null ? Loc.T("Профиль не загружен") : account.Descriptor.DisplayName;
     }
 }

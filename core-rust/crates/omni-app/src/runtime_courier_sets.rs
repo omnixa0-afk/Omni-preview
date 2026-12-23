@@ -18,10 +18,10 @@ fn note_courier_set_changed() {
 /// What the courier pass depends on besides storage: which links are live, and the set generation.
 fn courier_pass_key(transport: &TransportManager) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut peers = transport.live_peer_ids();
-    peers.sort();
+    let mut links = transport.live_links();
+    links.sort_unstable();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    peers.hash(&mut hasher);
+    links.hash(&mut hasher);
     COURIER_SET_GENERATION.load(std::sync::atomic::Ordering::Relaxed).hash(&mut hasher);
     hasher.finish()
 }
@@ -53,12 +53,12 @@ fn courier_set_fingerprint(set: &omni_types::CourierSetV1) -> u64 {
 }
 
 /// Tell every device we have a live link with our courier set, unless it already heard this one on
-/// this link. `told`: dialog → fingerprint of the set told there. `true` when a device on a live link
+/// this link. `told`: dialog → the link and the fingerprint of the set told there. `true` when a device on a live link
 /// is still owed it (its session was not ready yet) — the caller tries again soon.
 fn tell_devices_our_couriers(
     storage: &Storage,
     transport: &TransportManager,
-    told: &mut std::collections::HashMap<String, u64>,
+    told: &mut std::collections::HashMap<String, (u64, u64)>,
 ) -> bool {
     let mut owed = false;
     let set = our_courier_set(storage);
@@ -81,11 +81,11 @@ fn tell_devices_our_couriers(
         }
     }
     for (account_id, dialog_key) in dialogs {
-        if transport.connection_snapshot_for_dialog(&dialog_key).is_none() {
+        let Some(link) = transport.connection_snapshot_for_dialog(&dialog_key).map(|connection| connection.link) else {
             told.remove(&dialog_key);
             continue;
-        }
-        if told.get(&dialog_key) == Some(&fingerprint) {
+        };
+        if told.get(&dialog_key) == Some(&(link, fingerprint)) {
             continue;
         }
         match send_account_event_to_dialog(
@@ -98,7 +98,7 @@ fn tell_devices_our_couriers(
             "our courier set waits",
         ) {
             Ok(()) => {
-                told.insert(dialog_key, fingerprint);
+                told.insert(dialog_key, (link, fingerprint));
             }
             Err(error) => {
                 owed = true;

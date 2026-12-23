@@ -93,6 +93,47 @@ impl Storage {
         Ok(bytes)
     }
 
+    /// Take in a file that has no path to send it from (a phone hands over a descriptor): encrypted, in
+    /// our store. Sent as a file or a video it stays where it lies, as the message's own copy; one never
+    /// sent goes with the orphans.
+    pub fn stage_outgoing_file(&self, mut input: impl std::io::Read) -> OmniResult<(PathBuf, u64)> {
+        let folder = self.outgoing_folder()?;
+        fs::create_dir_all(&folder)
+            .map_err(|error| OmniError::Storage(format!("failed to create '{}': {error}", folder.display())))?;
+        let name: String = omni_crypto::random_bytes(8)?.iter().map(|byte| format!("{byte:02x}")).collect();
+        let path = folder.join(name);
+        let taken = (|| {
+            let mut writer = omni_crypto::FileAtRestWriter::create(&path, &self.file_at_rest_key()?)?;
+            let size = std::io::copy(&mut input, &mut writer)
+                .map_err(|error| OmniError::Storage(format!("failed to take the file in: {error}")))?;
+            writer.finish()?;
+            Ok(size)
+        })();
+        match taken {
+            Ok(size) => Ok((path, size)),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                Err(error)
+            }
+        }
+    }
+
+    fn outgoing_folder(&self) -> OmniResult<PathBuf> {
+        Ok(self.attachments_root_dir()?.join(OUTGOING_FOLDER).join(self.attachment_profile_folder()?))
+    }
+
+    /// Whether `path` is a file [`Self::stage_outgoing_file`] took in.
+    fn is_staged_outgoing_file(&self, path: &Path) -> OmniResult<bool> {
+        Ok(path.parent() == Some(self.outgoing_folder()?.as_path()))
+    }
+
+    /// A staged picture or recording was re-made for sending: what it was made of goes.
+    fn drop_staged_outgoing_file(&self, path: &Path) {
+        if self.is_staged_outgoing_file(path).unwrap_or(false) {
+            let _ = self.remove_unnamed_attachment_file(path);
+        }
+    }
+
     /// Write `bytes` as the file at `path`: encrypted inside Omni's storage, plain elsewhere.
     pub fn write_media_file(&self, path: &Path, bytes: &[u8]) -> OmniResult<()> {
         if !self.is_internal_media_path(path) {
@@ -181,7 +222,8 @@ impl Storage {
         omni_crypto::FileAtRestWriter::resume_file(file.into_std(), &key)
     }
 
-    /// Migrate legacy attachments using operations relative to opened storage directories.
+    /// Seal what lies open in our store: files of older builds. Large sent files stay as they are
+    /// (`storage_linked_files`). Works relative to opened storage directories.
     pub fn seal_plain_attachment_files(&self) -> OmniResult<usize> {
         use cap_fs_ext::MetadataExt as _;
         let mut sealed = 0;
@@ -190,12 +232,13 @@ impl Storage {
             .internal_media_roots()
             .iter()
             .filter_map(|root| open_media_root(root).ok())
+            .map(|dir| (dir, false))
             .collect();
         if pending.is_empty() {
             return Ok(0);
         }
         let key = self.file_at_rest_key()?;
-        while let Some(dir) = pending.pop() {
+        while let Some((dir, sent_files)) = pending.pop() {
             let meta = dir.dir_metadata().map_err(media_io)?;
             if !visited.insert((meta.dev(), meta.ino())) {
                 continue;
@@ -211,7 +254,7 @@ impl Storage {
                 }
                 if meta.is_dir() {
                     if let Ok(child) = open_media_child(&dir, &name) {
-                        pending.push(child);
+                        pending.push((child, name == "blobs"));
                     }
                 } else if meta.is_file() {
                     files.push(PathBuf::from(name));
@@ -228,6 +271,9 @@ impl Storage {
                     .iter()
                     .any(|suffix| text.ends_with(suffix))
                 {
+                    continue;
+                }
+                if sent_files && dir.symlink_metadata(&name).is_ok_and(|meta| meta.len() as i64 > LINKED_FILE_MIN_BYTES) {
                     continue;
                 }
                 if seal_media_entry(&dir, Path::new(&name), &key).unwrap_or(false) {
@@ -411,7 +457,7 @@ fn recover_media_entry(dir: &cap_std::fs::Dir, name: &Path, key: &[u8; 32]) {
 /// Mark-of-the-Web, the `Zone.Identifier` stream with zone 3, so SmartScreen and Office's protected
 /// view treat it as they treat a browser download. Best effort — a disk without alternate streams
 /// (FAT, a network share) keeps the file unmarked; the shell's own warning for programs still holds.
-pub(crate) fn mark_as_downloaded(path: &Path) {
+pub fn mark_as_downloaded(path: &Path) {
     #[cfg(windows)]
     {
         let mut stream = path.as_os_str().to_owned();

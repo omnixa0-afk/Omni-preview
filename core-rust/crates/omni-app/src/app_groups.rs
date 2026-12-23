@@ -50,7 +50,7 @@ pub struct GroupSummary {
     pub member_count: usize,
     pub active_member_count: usize,
     pub epoch: u64,
-    /// "Автор: текст" of the latest message, for the chat list.
+    /// "Автор: текст" of the latest message, for the chat list: an [`omni_types::ui_text`].
     #[serde(default)]
     pub last_message_preview: String,
     #[serde(default)]
@@ -67,6 +67,9 @@ pub struct GroupSummary {
     /// The group has git repositories (docs/decisions/omni-workspace-git.md): the chat list marks it.
     #[serde(default)]
     pub is_workspace: bool,
+    /// Its notifications are muted now (docs/decisions/notifications.md).
+    #[serde(default)]
+    pub muted: bool,
 }
 
 fn newcomer_history_default() -> bool {
@@ -633,7 +636,7 @@ impl OmniApp {
             })?;
             let view = with_engine(storage, |engine| engine.view(&gid))?;
             apply_view(storage, &group_id, &view, now)?;
-            insert_system_line(storage, &group_id, &format!("Группа «{name}» создана"), now)
+            insert_system_line(storage, &group_id, &omni_types::ui_text("Группа «{0}» создана", &[name]), now)
         })?;
         self.resubscribe_group(&group_id);
         self.group_summary(&group_id)?
@@ -678,9 +681,10 @@ impl OmniApp {
             } else {
                 self.storage.get_group_member_profile(&m.account_id).ok().flatten()
             };
-            let (display_name, avatar_path) = match (&contact, &card) {
-                (Some(contact), _) if !contact.petname.trim().is_empty() => {
-                    (contact.petname.clone(), contact.public_avatar_image_path.clone().or_else(|| card.as_ref().and_then(|c| c.avatar_path.clone())))
+            let contact_name = contact.as_ref().and_then(|contact| Some((contact, contact.shown_name()?)));
+            let (display_name, avatar_path) = match (contact_name, &card) {
+                (Some((contact, name)), _) => {
+                    (name.to_string(), contact.public_avatar_image_path.clone().or_else(|| card.as_ref().and_then(|c| c.avatar_path.clone())))
                 }
                 (_, Some(card)) => (card.display_name.clone(), card.avatar_path.clone()),
                 _ => (m.display_name.clone(), None),
@@ -775,8 +779,11 @@ impl OmniApp {
                     sender_pub: m.and_then(|m| m.sender_pub.clone()),
                     sender_name: m
                         .map(|m| {
-                            let label = m.sender_pub.as_ref().and_then(|p| agent_labels.get(p)).map(String::as_str).unwrap_or("");
-                            format!("{}{label}", m.sender_name)
+                            // The label is an [`omni_types::ui_text`] : the name with it is one too.
+                            match m.sender_pub.as_ref().and_then(|p| agent_labels.get(p)) {
+                                Some(label) => omni_types::ui_text("{0}{1}", &[&m.sender_name, label]),
+                                None => m.sender_name.clone(),
+                            }
                         })
                         .unwrap_or_default(),
                     kind: m.map(|m| m.kind.clone()).unwrap_or_else(|| "text".into()),
@@ -876,6 +883,66 @@ impl OmniApp {
         recording: Option<omni_types::AttachmentPresentationKindV1>,
         reply_to: Option<&str>,
     ) -> OmniResult<()> {
+        self.send_group_attachment_in_album(
+            group_id,
+            body,
+            source_file_path,
+            display_file_name,
+            as_photo,
+            recording,
+            reply_to,
+            None,
+            None,
+        )
+    }
+
+    /// Several files into the group at once, as `send_attachments` does for a 1:1 chat.
+    pub fn send_group_attachments(
+        &self,
+        group_id: &str,
+        body: &str,
+        files: &[omni_types::OutgoingFile],
+        reply_to: Option<&str>,
+    ) -> OmniResult<()> {
+        let _ = self.ensure_runtime_profile_active("send_group_attachments")?;
+        let paths: Vec<&str> = files.iter().map(|file| file.source_file_path.as_str()).collect();
+        crate::app_attachment_albums::check_files_to_send(&paths)?;
+        let shown: Vec<bool> = files.iter().map(omni_types::OutgoingFile::is_shown).collect();
+        let mut first = true;
+        for planned in crate::app_attachment_albums::plan_albums(&shown) {
+            let marks = crate::app_attachment_albums::album_marks(planned.len());
+            for (index, album) in planned.into_iter().zip(marks) {
+                let file = &files[index];
+                self.send_group_attachment_in_album(
+                    group_id,
+                    if first { body } else { "" },
+                    &file.source_file_path,
+                    file.display_file_name.as_deref(),
+                    file.as_photo,
+                    None,
+                    if first { reply_to } else { None },
+                    album.as_ref(),
+                    file.video.as_ref(),
+                )?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_group_attachment_in_album(
+        &self,
+        group_id: &str,
+        body: &str,
+        source_file_path: &str,
+        display_file_name: Option<&str>,
+        as_photo: bool,
+        recording: Option<omni_types::AttachmentPresentationKindV1>,
+        reply_to: Option<&str>,
+        album: Option<&omni_types::AttachmentAlbumV1>,
+        video: Option<&omni_types::AttachmentPresentationV1>,
+    ) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("send_group_attachment")?;
         let source_file_path = source_file_path.trim();
         if source_file_path.is_empty() {
@@ -901,6 +968,8 @@ impl OmniApp {
             staged,
             omni_types::AttachmentMediaProtectionMode::E2eeMedia,
             now,
+            album,
+            video,
         )?;
         // A big file is still being read: the line shows now, the preparation sends its offer
         // (`send_prepared_group_attachment_offer`).
@@ -952,7 +1021,7 @@ impl OmniApp {
             self.storage.record_group_sent_invite(group_id, dialog_key, now)?;
             // Only we see this line: the invitation goes over 1:1, not through the group.
             let name = contact_name_for_dialog(&self.storage, dialog_key);
-            insert_system_line(&self.storage, group_id, &format!("Вы пригласили: {name}"), now)?;
+            insert_system_line(&self.storage, group_id, &omni_types::ui_text("Вы пригласили: {0}", &[&name]), now)?;
         }
         Ok(())
     }
@@ -999,7 +1068,7 @@ impl OmniApp {
         let _session_guard = crate::lock_app_session_guard(&self.session_lock)?;
         let _ = send_control_1to1(&self.storage, &self.transport, dialog_key, GroupControlKind::InviteDecline, &withdraw);
         let name = contact_name_for_dialog(&self.storage, dialog_key);
-        insert_system_line(&self.storage, group_id, &format!("Приглашение отменено: {name}"), current_unix_ms())?;
+        insert_system_line(&self.storage, group_id, &omni_types::ui_text("Приглашение отменено: {0}", &[&name]), current_unix_ms())?;
         Ok(())
     }
 
@@ -1259,19 +1328,20 @@ impl OmniApp {
                 // A file without a caption reads as the 1:1 list does: «Фото», «Файл: name».
                 let text = match &m.attachment {
                     Some(file) if m.body.trim().is_empty() => match file.presentation.as_ref().map(|shown| shown.kind) {
-                        Some(omni_types::AttachmentPresentationKindV1::Photo) => "Фото".to_string(),
-                        Some(omni_types::AttachmentPresentationKindV1::Voice) => "Голосовое сообщение".to_string(),
-                        Some(omni_types::AttachmentPresentationKindV1::VideoNote) => "Видеосообщение".to_string(),
-                        None => format!("Файл: {}", file.file_name),
+                        Some(omni_types::AttachmentPresentationKindV1::Photo) => omni_types::ui_text("Фото", &[]),
+                        Some(omni_types::AttachmentPresentationKindV1::Voice) => omni_types::ui_text("Голосовое сообщение", &[]),
+                        Some(omni_types::AttachmentPresentationKindV1::VideoNote) => omni_types::ui_text("Видеосообщение", &[]),
+                        Some(omni_types::AttachmentPresentationKindV1::Video) => omni_types::ui_text("Видео", &[]),
+                        None => omni_types::ui_text("Файл: {0}", &[&file.file_name]),
                     },
                     _ => m.body.clone(),
                 };
                 let preview = match latest_meta.as_ref() {
                     // Own lines read "Вы: …" in the list, like the 1:1 preview, not our own name.
                     Some(meta) if meta.kind != "system" && matches!(m.direction, omni_types::ChatDirection::Outgoing) => {
-                        format!("Вы: {text}")
+                        omni_types::ui_text("Вы: {0}", &[&text])
                     }
-                    Some(meta) if meta.kind != "system" => format!("{}: {text}", meta.sender_name),
+                    Some(meta) if meta.kind != "system" => omni_types::ui_text("{0}: {1}", &[&meta.sender_name, &text]),
                     _ => text,
                 };
                 (preview, m.created_at_unix_ms)
@@ -1281,7 +1351,9 @@ impl OmniApp {
             Some(_) => self.storage.count_unread_in_dialog(&group.dialog_key)?,
             None => 0,
         };
+        let muted = self.storage.chat_notification_settings(&group.dialog_key)?.muted_at(crate::current_unix_ms());
         Ok(Some(GroupSummary {
+            muted,
             group_id: group.group_id,
             name: group.name,
             dialog_key: group.dialog_key,
@@ -1657,7 +1729,7 @@ pub(crate) fn apply_view(storage: &Storage, group_id: &str, view: &GroupView, no
                     continue;
                 }
                 announced.push(&m.account_id);
-                insert_system_line(storage, group_id, &format!("{} в группе", m.display_name), now)?;
+                insert_system_line(storage, group_id, &omni_types::ui_text("{0} в группе", &[&m.display_name]), now)?;
             }
             let mut gone: Vec<&str> = Vec::new();
             for b in before.iter().filter(|b| !members.iter().any(|m| m.account_id == b.account_id)) {
@@ -1668,9 +1740,9 @@ pub(crate) fn apply_view(storage: &Storage, group_id: &str, view: &GroupView, no
                 // Without «(а)»: the line does not know the member's gender, and the brackets read as a
                 // form to fill (owner, 2026-10-13: UI/UX pass).
                 let line = if b.status == "left" {
-                    format!("{} покидает группу", b.display_name)
+                    omni_types::ui_text("{0} покидает группу", &[&b.display_name])
                 } else {
-                    format!("{} исключили из группы", b.display_name)
+                    omni_types::ui_text("{0} исключили из группы", &[&b.display_name])
                 };
                 insert_system_line(storage, group_id, &line, now)?;
             }
@@ -1690,27 +1762,27 @@ pub(crate) fn apply_view(storage: &Storage, group_id: &str, view: &GroupView, no
                 }
             }
             if group.name != view.name {
-                insert_system_line(storage, group_id, &format!("Новое название: «{}»", view.name), now)?;
+                insert_system_line(storage, group_id, &omni_types::ui_text("Новое название: «{0}»", &[&view.name]), now)?;
             }
             let had_avatar = storage.get_group_avatar_hash(group_id)?;
             let avatar_changed = sync_group_avatar(storage, group_id, view.avatar.as_deref())?;
             if avatar_changed {
                 let line = if view.avatar.is_none() {
-                    "Аватарка группы убрана"
+                    omni_types::ui_text("Аватарка группы убрана", &[])
                 } else if had_avatar.is_none() {
-                    "У группы появилась аватарка"
+                    omni_types::ui_text("У группы появилась аватарка", &[])
                 } else {
-                    "Новая аватарка группы"
+                    omni_types::ui_text("Новая аватарка группы", &[])
                 };
-                insert_system_line(storage, group_id, line, now)?;
+                insert_system_line(storage, group_id, &line, now)?;
             }
             // Role changes are as visible as joins: everyone should know who can remove people now.
             for m in &members {
                 let Some(b) = before.iter().find(|b| b.member_pub == m.member_pub) else { continue };
                 if b.role != "admin" && m.role == "admin" {
-                    insert_system_line(storage, group_id, &format!("{} — теперь админ", m.display_name), now)?;
+                    insert_system_line(storage, group_id, &omni_types::ui_text("{0} — теперь админ", &[&m.display_name]), now)?;
                 } else if b.role == "admin" && m.role != "admin" {
-                    insert_system_line(storage, group_id, &format!("{} больше не админ", m.display_name), now)?;
+                    insert_system_line(storage, group_id, &omni_types::ui_text("{0} больше не админ", &[&m.display_name]), now)?;
                 }
             }
         }
@@ -1723,7 +1795,7 @@ pub(crate) fn apply_view(storage: &Storage, group_id: &str, view: &GroupView, no
             crate::app_group_calls::end_group_call_here(&storage.db_path().to_string_lossy(), group_id);
         }
         if !view.active && group.my_status == "member" {
-            insert_system_line(storage, group_id, "Вас удалили из группы", now)?;
+            insert_system_line(storage, group_id, &omni_types::ui_text("Вас удалили из группы", &[]), now)?;
         }
         storage.upsert_group(&GroupRecord {
             name: view.name.clone(),
@@ -1751,14 +1823,18 @@ fn sync_group_avatar(storage: &Storage, group_id: &str, avatar_b64: Option<&str>
     Ok(true)
 }
 
+/// A line of the group's own, with its mark as one: a reader between the two would take it for a
+/// member's line with no name, and keep it so (the chat's revision does not move with the mark).
 pub(crate) fn insert_system_line(storage: &Storage, group_id: &str, text: &str, now: i64) -> OmniResult<()> {
     let id = random_id("gs-");
     let dialog_key = group_dialog_key(group_id);
-    storage.insert_incoming_message(&id, &dialog_key, text, now)?;
-    storage.insert_group_message_meta(
-        group_id,
-        &GroupMessageMeta { message_id: id, sender_pub: None, sender_name: String::new(), kind: "system".into() },
-    )
+    storage.with_immediate_transaction("insert_group_system_line", |storage| {
+        storage.insert_incoming_message(&id, &dialog_key, text, now)?;
+        storage.insert_group_message_meta(
+            group_id,
+            &GroupMessageMeta { message_id: id.clone(), sender_pub: None, sender_name: String::new(), kind: "system".into() },
+        )
+    })
 }
 
 fn accept_invite_via(
@@ -2006,7 +2082,7 @@ pub(crate) fn receive_mls(
                             updated_at_unix_ms: now,
                             ..group
                         })?;
-                        insert_system_line(storage, group_id, &format!("Группа удалена ({})", sender.display_name), now)
+                        insert_system_line(storage, group_id, &omni_types::ui_text("Группа удалена ({0})", &[&sender.display_name]), now)
                     })?;
                     crate::app_group_calls::end_group_call_here(&db_path, group_id);
                     crate::record_group_changed_event(&db_path, group_id);
@@ -2286,7 +2362,7 @@ pub(crate) fn handle_incoming_group_control(
             if storage.take_group_sent_invite(&decline.group_id, &receive_context.dialog_key)? {
                 // The invitee said no.
                 let name = contact_name_for_dialog(storage, &receive_context.dialog_key);
-                insert_system_line(storage, &decline.group_id, &format!("Приглашение отклонено: {name}"), current_unix_ms())?;
+                insert_system_line(storage, &decline.group_id, &omni_types::ui_text("Приглашение отклонено: {0}", &[&name]), current_unix_ms())?;
                 crate::record_group_changed_event(&db_path, &decline.group_id);
             } else if let Some(invite) = storage.get_group_invite(&decline.group_id)? {
                 // The inviter withdrew it — only theirs to withdraw, and not once we are in.
@@ -2310,14 +2386,7 @@ fn contact_name_for_dialog(storage: &Storage, dialog_key: &str) -> String {
         .resolve_contact_for_dialog(dialog_key)
         .ok()
         .flatten()
-        .map(|c| {
-            if !c.petname.trim().is_empty() {
-                c.petname
-            } else {
-                c.public_display_name.unwrap_or_default()
-            }
-        })
-        .filter(|n| !n.trim().is_empty())
+        .and_then(|contact| contact.shown_name().map(str::to_string))
         .unwrap_or_else(|| "контакт".to_string())
 }
 
@@ -2455,7 +2524,7 @@ pub(crate) fn join_from_welcome(
             updated_at_unix_ms: now,
         })?;
         apply_view(storage, &welcome.group_id, &view, now)?;
-        insert_system_line(storage, &welcome.group_id, "Вы вступили в группу", now)
+        insert_system_line(storage, &welcome.group_id, &omni_types::ui_text("Вы вступили в группу", &[]), now)
     })?;
     crate::app_group_member_profiles::introduce_after_join(storage, &welcome.group_id);
     open_pending_inbound(storage, transport, &welcome.group_id)

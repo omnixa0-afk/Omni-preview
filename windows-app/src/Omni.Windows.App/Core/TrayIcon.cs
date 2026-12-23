@@ -148,9 +148,9 @@ internal sealed class TrayIcon : IDisposable
 
         try
         {
-            AppendMenuW(menu, MfString, MenuOpen, "Открыть Omni");
+            AppendMenuW(menu, MfString, MenuOpen, Loc.T("Открыть Omni"));
             AppendMenuW(menu, MfSeparator, 0, null);
-            AppendMenuW(menu, MfString, MenuExit, "Выход");
+            AppendMenuW(menu, MfString, MenuExit, Loc.T("Выход"));
             GetCursorPos(out Point cursor);
             // Without this the menu does not close when the user clicks elsewhere (documented
             // TrackPopupMenu behaviour for notification-area menus).

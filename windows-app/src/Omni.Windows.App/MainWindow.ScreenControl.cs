@@ -1,3 +1,5 @@
+﻿using System;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -15,13 +17,63 @@ public sealed partial class MainWindow
 {
     private ScreenControlInjector? screenControlInjector;
     private ScreenControlViewer? screenControlViewer;
+    private SessionClipboard? sessionClipboard;
+    // The cursor apart from the picture while control is granted 1:1 (docs/decisions/remote-cursor.md):
+    // the sharer's sender, the controller's view.
+    private ScreenCursorSender? screenCursorSender;
+    private RemoteCursorView? remoteCursorView;
+
+    /// The shared clipboard of a 1:1 session with control granted either way (remote-control-v2.md §3).
+    private SessionClipboard SessionClipboard
+    {
+        get
+        {
+            if (sessionClipboard is null)
+            {
+                sessionClipboard = new SessionClipboard(rustBridge, DispatcherQueue, () => callVideoService.SharedMonitor);
+                sessionClipboard.Notice += ShowSessionClipboardNotice;
+            }
+
+            return sessionClipboard;
+        }
+    }
+
+    private DispatcherQueueTimer? sessionFilesNoticeTimer;
+
+    /// A word of the session's clipboard: in the status line, and over the peer's screen — while
+    /// we control, the status line is not on screen (stand 2026-12-10: the progress of a folder
+    /// going out was never seen). The pill goes 6 s after the last word; progress keeps it up.
+    private void ShowSessionClipboardNotice(string text)
+    {
+        SetActionStatus(text);
+        SessionFilesNoticeText.Text = text;
+        SessionFilesNoticeBorder.Visibility = Visibility.Visible;
+        if (sessionFilesNoticeTimer is null)
+        {
+            sessionFilesNoticeTimer = DispatcherQueue.CreateTimer();
+            sessionFilesNoticeTimer.Interval = TimeSpan.FromSeconds(6);
+            sessionFilesNoticeTimer.IsRepeating = false;
+            sessionFilesNoticeTimer.Tick += (_, _) => SessionFilesNoticeBorder.Visibility = Visibility.Collapsed;
+        }
+
+        sessionFilesNoticeTimer.Stop();
+        sessionFilesNoticeTimer.Start();
+    }
+
     /// The element whose area IS the sharer's screen while we control (pointer → 0..1 across it).
     private FrameworkElement? screenControlSurface;
     private bool screenControlKeyboardHooked;
+    private ControlKeyboardCapture? screenControlKeyboard;
     private CallScreenControlState callScreenControlState = new(false, false);
 
     private ScreenControlInjector ScreenControlInjector =>
-        screenControlInjector ??= new ScreenControlInjector(() => callVideoService.SharedMonitor);
+        screenControlInjector ??= new ScreenControlInjector(() => callVideoService.SharedMonitor, RemoteInputIsLimited);
+
+    /// Remote input here is limited unless this is a session the owner raised to full: control
+    /// granted in a call, 1:1 or group, is always limited (docs/decisions/remote-control-v2.md §1).
+    /// Read on the core's mesh thread: the call snapshot is a plain reference.
+    private bool RemoteInputIsLimited() =>
+        currentCallInboxSnapshot?.CurrentCall?.RemoteControl is not { IsOwner: true, IsFull: true };
 
     /// The core hands verified input to our injector; installed before anything is granted.
     private void InstallScreenControlSink() =>
@@ -40,12 +92,12 @@ public sealed partial class MainWindow
         CallSummary? call = forCall ?? currentChatCallSummary;
         if (call is null || call.State != "active")
         {
-            return "Управление экраном доступно только во время звонка.";
+            return Loc.T("Управление экраном доступно только во время звонка.");
         }
 
         if (grant && callVideoService.SharedMonitor is null)
         {
-            return "Управлять можно только всем экраном: покажите экран целиком, а не окно.";
+            return Loc.T("Управлять можно только всем экраном: покажите экран целиком, а не окно.");
         }
 
         try
@@ -62,11 +114,11 @@ public sealed partial class MainWindow
             }
 
             RefreshCallScreenControlState();
-            return grant ? "Собеседник может управлять вашим экраном." : "Управление экраном отключено.";
+            return grant ? Loc.T("Собеседник может управлять вашим экраном.") : Loc.T("Управление экраном отключено.");
         }
         catch (Exception ex)
         {
-            return $"Не удалось изменить управление экраном: {NormalizeUserError(ex)}";
+            return Loc.F("Не удалось изменить управление экраном: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -74,8 +126,13 @@ public sealed partial class MainWindow
     /// stopped sharing the monitor (or switched to a window), it is withdrawn here.
     private void RefreshCallScreenControlState()
     {
-        CallSummary? call = currentChatCallSummary;
+        // The grant belongs to the profile's one live call, not to the chat that happens to be open:
+        // an unattended session runs with no chat open on the owner's side, and reading the open
+        // chat's call there turned the shared clipboard and file drops off while input still worked.
+        // Only the buttons below live in the call's own chat.
+        CallSummary? call = currentCallInboxSnapshot?.CurrentCall;
         bool live = call is not null && call.State == "active" && callVideoService.IsActiveForDialog(call.DialogKey);
+        bool shownHere = live && string.Equals(currentChatCallSummary?.CallId, call!.CallId, StringComparison.Ordinal);
         try
         {
             callScreenControlState = live ? rustBridge.GetCallScreenControlState() : new(false, false);
@@ -101,13 +158,13 @@ public sealed partial class MainWindow
         }
 
         ToggleCurrentCallScreenControlButton.Visibility =
-            live && callVideoService.SharedMonitor is not null ? Visibility.Visible : Visibility.Collapsed;
+            shownHere && callVideoService.SharedMonitor is not null ? Visibility.Visible : Visibility.Collapsed;
         ToggleCurrentCallScreenControlButton.IsOn = callScreenControlState.IGrant;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
             ToggleCurrentCallScreenControlButton,
-            callScreenControlState.IGrant ? "Запретить управление экраном" : "Разрешить управление экраном");
+            callScreenControlState.IGrant ? Loc.T("Запретить управление экраном") : Loc.T("Разрешить управление экраном"));
 
-        bool mayControl = live && callScreenControlState.PeerGrantsMe && callVideoService.HasRemoteVideo;
+        bool mayControl = shownHere && callScreenControlState.PeerGrantsMe && callVideoService.HasRemoteVideo;
         ToggleRemoteScreenControlButton.Visibility = mayControl ? Visibility.Visible : Visibility.Collapsed;
         if (!mayControl && screenControlViewer is { Sharer: null })
         {
@@ -115,14 +172,79 @@ public sealed partial class MainWindow
         }
 
         AutoStartRemoteControl(mayControl);
-        RenderRemoteControlNotice(call);
+        RenderRemoteControlNotice(currentChatCallSummary);
         bool controlling1to1 = screenControlViewer is { Sharer: null };
-        bool inSession = call?.RemoteControl is { IsController: true };
+        bool inSession = currentChatCallSummary?.RemoteControl is { IsController: true };
         ToggleRemoteScreenControlText.Text = controlling1to1
-            ? (inSession ? "Только смотреть" : "Перестать управлять")
-            : "Управлять";
+            ? (inSession ? Loc.T("Только смотреть") : Loc.T("Перестать управлять"))
+            : Loc.T("Управлять");
+        RemoteSessionControlText.Text = controlling1to1 ? Loc.T("Только смотреть") : Loc.T("Управлять");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RemoteSessionControlButton, RemoteSessionControlText.Text);
+        RemoteSessionControlButton.Visibility = ToggleRemoteScreenControlButton.Visibility;
         RemoteScreenControlSurface.Visibility = controlling1to1 ? Visibility.Visible : Visibility.Collapsed;
+        SessionClipboard.SetActive(live && (callScreenControlState.IGrant || callScreenControlState.PeerGrantsMe));
+        SyncScreenCursor(live && callScreenControlState.IGrant && callVideoService.SharedMonitor is not null,
+            live && callScreenControlState.PeerGrantsMe);
     }
+
+    /// Sharer: while we let the peer control our monitor, the cursor leaves the picture and goes to the
+    /// core apart. Controller: while the peer lets us, its cursor comes from the core and is drawn here.
+    private void SyncScreenCursor(bool sharing, bool controlled)
+    {
+        if (sharing && screenCursorSender is null)
+        {
+            var sender = new ScreenCursorSender(rustBridge, () => callVideoService.SharedMonitor);
+            screenCursorSender = sender;
+            bool apart = callVideoService.SetCursorApart(sender.OnShape, sender.OnPosition);
+            AppTrace.Write("screen-control/cursor", $"sharer: cursor apart={apart}");
+        }
+        else if (!sharing && screenCursorSender is { } sender)
+        {
+            screenCursorSender = null;
+            callVideoService.SetCursorApart(null, null); // the cursor is drawn into the picture again
+            sender.Stop();
+        }
+
+        if (controlled && remoteCursorView is null)
+        {
+            try
+            {
+                var view = new RemoteCursorView(
+                    WinRT.Interop.WindowNative.GetWindowHandle(this),
+                    DispatcherQueue,
+                    RemoteScreenControlSurface,
+                    RemoteOwnerCursorImage,
+                    RemotePictureSize);
+                rustBridge.SetScreenCursorSink(view.SinkPointer, IntPtr.Zero);
+                remoteCursorView = view;
+            }
+            catch (Exception ex)
+            {
+                AppTrace.Write("screen-control/cursor", $"controller: cursor view not started: {ex.Message}");
+            }
+        }
+        else if (!controlled && remoteCursorView is { } view)
+        {
+            remoteCursorView = null;
+            try
+            {
+                rustBridge.SetScreenCursorSink(IntPtr.Zero, IntPtr.Zero);
+            }
+            catch (Exception ex)
+            {
+                AppTrace.Write("screen-control/cursor", $"controller: cursor sink not removed: {ex.Message}");
+            }
+
+            view.Dispose();
+        }
+    }
+
+    /// The size of the peer's picture as shown: what the GPU renderer last presented, or the Image's bitmap.
+    private (int Width, int Height)? RemotePictureSize() =>
+        callVideoService.RemotePresentedSize
+        ?? (RemoteCallVideoImage.Source is Microsoft.UI.Xaml.Media.Imaging.BitmapSource { PixelWidth: > 0, PixelHeight: > 0 } bitmap
+            ? (bitmap.PixelWidth, bitmap.PixelHeight)
+            : null);
 
     // --- viewer ----------------------------------------------------------------------------------
 
@@ -146,13 +268,20 @@ public sealed partial class MainWindow
     {
         StopRemoteScreenControl();
         screenControlViewer = new ScreenControlViewer(rustBridge, dialogKey, sharer);
+        if (sharer is null)
+        {
+            screenControlViewer.PasteMustWait = SessionClipboard.PasteMustWait;
+        }
         screenControlSurface = surface;
         HookScreenControlKeyboard();
-        SetActionStatus("Вы управляете экраном собеседника. Клавиатура и мышь над видео уходят ему.");
+        screenControlKeyboard = ControlKeyboardCapture.Start(WinRT.Interop.WindowNative.GetWindowHandle(this), screenControlViewer);
+        SetActionStatus(Loc.T("Вы управляете экраном собеседника. Клавиатура и мышь над видео уходят ему."));
     }
 
     private void StopRemoteScreenControl()
     {
+        screenControlKeyboard?.Dispose(); // first: its held keys' releases go through the viewer
+        screenControlKeyboard = null;
         screenControlViewer?.Dispose();
         screenControlViewer = null;
         screenControlSurface = null;
@@ -174,6 +303,68 @@ public sealed partial class MainWindow
         surface.PointerWheelChanged += OnScreenControlWheel;
     }
 
+    /// Files dragged over the peer's screen while we control it 1:1: they go to the folder under the
+    /// drop point on the peer's side (docs/decisions/session-files.md).
+    private void WireRemoteScreenDrop(FrameworkElement surface)
+    {
+        surface.AllowDrop = true;
+        string? lastRefusal = null; // DragOver fires many times a second: trace a refusal once
+        surface.DragOver += (_, e) =>
+        {
+            bool controlling = screenControlViewer is { Sharer: null };
+            bool clipboardOn = SessionClipboard.Active;
+            bool files = e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems);
+            bool takes = controlling && clipboardOn && files;
+            string? refusal = takes ? null : $"controlling={controlling} clipboard={clipboardOn} files={files}";
+            if (refusal is not null && refusal != lastRefusal)
+            {
+                Core.AppTrace.Write("session-clipboard", $"drop/refused {refusal}");
+            }
+            lastRefusal = refusal;
+            e.AcceptedOperation = takes
+                ? global::Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy
+                : global::Windows.ApplicationModel.DataTransfer.DataPackageOperation.None;
+            if (takes)
+            {
+                // Only the copy glyph and the caption: the file's own thumbnail, which Windows draws
+                // at its full size, covered the peer's screen exactly where the file is aimed.
+                e.DragUIOverride.IsContentVisible = false;
+                e.DragUIOverride.Caption = Loc.T("Положить собеседнику");
+            }
+        };
+        surface.Drop += async (_, e) =>
+        {
+            if (screenControlViewer is not { Sharer: null }
+                || !e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+            {
+                return;
+            }
+
+            global::Windows.Foundation.Point position = e.GetPosition(surface);
+            (int Width, int Height)? picture = callVideoService.RemotePresentedSize;
+            if (MapToSharedScreen(surface, position, picture) is not { } at)
+            {
+                return;
+            }
+
+            var deferral = e.GetDeferral();
+            try
+            {
+                IReadOnlyList<global::Windows.Storage.IStorageItem> items = await e.DataView.GetStorageItemsAsync();
+                string[] paths = [.. items.Select(item => item.Path).Where(path => !string.IsNullOrEmpty(path))];
+                ushort[] point = [ToUnit(at.X), ToUnit(at.Y)];
+                SessionClipboard.SendDrop(paths, point);
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+    }
+
+    /// 0..1 across the shared screen → 0..65535, clamped.
+    internal static ushort ToUnit(double value) => (ushort)Math.Round(Math.Clamp(value, 0, 1) * 65535);
+
     private void OnScreenControlPointer(object sender, PointerRoutedEventArgs e)
     {
         if (screenControlViewer is not { } viewer || !ReferenceEquals(sender, screenControlSurface) || sender is not FrameworkElement surface)
@@ -183,10 +374,7 @@ public sealed partial class MainWindow
 
         PointerPoint point = e.GetCurrentPoint(surface);
         // 1:1: what the GPU renderer last presented, or — on the software fallback — the Image's bitmap.
-        (int Width, int Height)? picture = callVideoService.RemotePresentedSize
-            ?? (RemoteCallVideoImage.Source is Microsoft.UI.Xaml.Media.Imaging.BitmapSource { PixelWidth: > 0, PixelHeight: > 0 } bitmap
-                ? (bitmap.PixelWidth, bitmap.PixelHeight)
-                : null);
+        (int Width, int Height)? picture = RemotePictureSize();
         if (MapToSharedScreen(surface, point.Position, picture) is { } at)
         {
             viewer.PointerAt(at.X, at.Y);
@@ -272,9 +460,10 @@ public sealed partial class MainWindow
         _ => null,
     };
 
-    /// While we control, every key goes to the sharer (tunnelling handler on the window root, so no
-    /// focused control eats it first). Keys the system keeps for itself (Win, Alt+Tab, Ctrl+Alt+Del)
-    /// never reach an app and are not sent.
+    /// While we control, every key goes to the sharer: through ControlKeyboardCapture, which takes the
+    /// system's own keys too (Win, Alt+Tab). Only if the system refused its hook do keys come here
+    /// (tunnelling handler on the window root, so no focused control eats them first) — then without
+    /// Win and Alt+Tab, which never reach an app.
     private void HookScreenControlKeyboard()
     {
         if (screenControlKeyboardHooked || Content is not UIElement root)
@@ -289,7 +478,7 @@ public sealed partial class MainWindow
 
     private void ForwardScreenControlKey(KeyRoutedEventArgs e, bool down)
     {
-        if (screenControlViewer is not { } viewer)
+        if (screenControlViewer is not { } viewer || screenControlKeyboard is not null)
         {
             return;
         }

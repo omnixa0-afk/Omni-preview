@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -84,6 +84,7 @@ public sealed partial class GroupConversationControl : UserControl
     // Screen sharing (broadcast screen instead of camera): Start shows the system picker then swaps
     // the video source to the screen; Stop returns to camera.
     public Func<bool>? IsGroupScreenSharing { get; set; }
+    internal Calls.ShareSoundButtons ShareSound => GroupShareSoundButtons;
     public Func<System.Threading.Tasks.Task>? StartGroupScreenShare { get; set; }
     public Func<System.Threading.Tasks.Task>? StopGroupScreenShare { get; set; }
 
@@ -98,8 +99,9 @@ public sealed partial class GroupConversationControl : UserControl
     public Func<string?>? ControlledGroupSharer { get; set; }
     public Action<Image>? RebindGroupScreenControlSurface { get; set; }
 
-    // Local mic mute for the group call (CallVideoService.SetLocalAudioMuted / IsLocalAudioMuted).
-    public Action<bool>? SetGroupMuted { get; set; }
+    // Local mic mute for the group call (CallVideoService.SetLocalAudioMutedAsync / IsLocalAudioMuted): the task
+    // ends once IsGroupMuted shows it.
+    public Func<bool, System.Threading.Tasks.Task>? SetGroupMuted { get; set; }
     public Func<bool>? IsGroupMuted { get; set; }
 
     // Given a tile's demux key, returns that endpoint's smoothed audio RMS (0..1) — lights the
@@ -198,20 +200,40 @@ public sealed partial class GroupConversationControl : UserControl
             }
         };
         GroupHeader.BackRequested += (_, _) => BackRequested?.Invoke();
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(GroupHeader.IdentityButton, "Сведения о группе");
+        Loc.Bind(GroupHeader, () => Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(GroupHeader.IdentityButton, Loc.T("Сведения о группе")));
+        // The thread's lines (system lines, day headers, «Вы») are words of the language shown: built
+        // again on a switch (the fingerprint carries the language).
+        Loc.Bind(this, () =>
+        {
+            if (group is not null)
+            {
+                RefreshHeader();
+                RefreshMessages();
+            }
+        });
         GroupComposer.SendRequested += (_, _) => SendMessage();
         GroupComposer.AttachRequested += (_, _) =>
         {
-            if (PickAnyFile?.Invoke() is { Length: > 0 } path)
+            if (PickFiles?.Invoke() is { Count: > 0 } paths)
             {
-                SetDraft(path);
+                AddToDraft(paths);
             }
         };
+        GroupComposer.DraftFileRemoveRequested += (_, index) =>
+        {
+            draft.RemoveAt(index);
+            ShowDraftState();
+        };
+        GroupComposer.FilesPasted += OnComposerFilesPasted;
         GroupComposer.DraftRemoveRequested += (_, _) => ClearDraft();
         GroupComposer.VoiceRecorded += OnVoiceRecorded;
         GroupComposer.VideoNoteRecorded += OnVideoNoteRecorded;
         GroupComposer.VoiceFailed += (_, why) => SetStatus(why);
-        GroupComposer.DraftAsPhotoChanged += (_, asPhoto) => draftAsPhoto = asPhoto;
+        GroupComposer.DraftAsMediaChanged += (_, asMedia) =>
+        {
+            draft.AsMedia = asMedia;
+            ShowDraftState();
+        };
         GroupMessageInputTextBox.TextChanged += (_, _) => UpdateSendEnabled();
         GroupMessagesList.ItemsSource = messages;
         // The composer takes files as the thread does (its text box takes drags of text itself).
@@ -249,6 +271,17 @@ public sealed partial class GroupConversationControl : UserControl
     /// The group currently shown, or null.
     public string? CurrentGroupId => group?.GroupId;
 
+    /// <summary>The group's notifications menu (MainWindow builds it: mute, sound).</summary>
+    public Action<string, FrameworkElement>? ShowNotificationMenu { get; set; }
+
+    private void OnNotificationsTileClicked(object sender, RoutedEventArgs e)
+    {
+        if (group is not null)
+        {
+            ShowNotificationMenu?.Invoke(group.DialogKey, (FrameworkElement)sender);
+        }
+    }
+
     /// Show one group (from the chat list). Resets per-group view state.
     internal void ShowGroup(string groupId)
     {
@@ -274,7 +307,7 @@ public sealed partial class GroupConversationControl : UserControl
         group = bridge.ListGroups().FirstOrDefault(g => g.GroupId == groupId);
         if (group is null)
         {
-            SetStatus("Группа не найдена.");
+            SetStatus(Loc.T("Группа не найдена."));
             return;
         }
 
@@ -325,7 +358,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось обновить группу: {ex.Message}");
+            SetStatus(Loc.F("Не удалось обновить группу: {0}", ex.Message));
         }
     }
 
@@ -357,7 +390,7 @@ public sealed partial class GroupConversationControl : UserControl
         bool active = group.MyStatus == "member";
         GroupSubtitleTextBlock.Text = active
             ? $"{group.ActiveMemberCount} {MembersWord(group.ActiveMemberCount)}"
-            : group.MyStatus == "dissolved" ? "группа удалена" : "вы больше не участник";
+            : group.MyStatus == "dissolved" ? Loc.T("группа удалена") : Loc.T("вы больше не участник");
         GroupInfoSubtitleTextBlock.Text = GroupSubtitleTextBlock.Text;
         GroupMessageInputTextBox.IsEnabled = active;
         groupActive = active;
@@ -373,7 +406,7 @@ public sealed partial class GroupConversationControl : UserControl
         GroupInfoInviteTile.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         GroupInfoWorkspaceTile.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
         // Out of it (removed, or the group was deleted): what is left to do is delete the chat.
-        LeaveGroupMenuItem.Text = active ? "Выйти из группы" : "Удалить чат";
+        LeaveGroupMenuItem.Text = active ? Loc.T("Выйти из группы") : Loc.T("Удалить чат");
         DeleteGroupMenuItem.Visibility = active && iAmAdmin ? Visibility.Visible : Visibility.Collapsed;
         LayoutActionTiles();
         // Don't overwrite what an admin is typing.
@@ -440,16 +473,16 @@ public sealed partial class GroupConversationControl : UserControl
                 invited.Add(item);
             }
         }
-        GroupInvitedHeaderTextBlock.Text = $"Приглашены · {invited.Count}";
+        GroupInvitedHeaderTextBlock.Text = Loc.F("Приглашены · {0}", invited.Count);
         GroupInvitedHeaderTextBlock.Visibility = invited.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         // Alone in the group: the thread itself says so and offers the invite.
         bool alone = group.MyStatus == "member" && fresh.Count <= 1;
         GroupAloneNudge.Visibility = alone ? Visibility.Visible : Visibility.Collapsed;
         GroupAloneNudgeText.Text = invited.Count == 0
-            ? "В группе пока только вы."
-            : $"Ждём ответа: {string.Join(", ", invited.Select(i => i.Title))}.";
-        GroupAloneNudgeButtonText.Text = invited.Count == 0 ? "Пригласить участников" : "Пригласить ещё";
+            ? Loc.T("В группе пока только вы.")
+            : Loc.F("Ждём ответа: {0}.", string.Join(", ", invited.Select(i => i.Title)));
+        GroupAloneNudgeButtonText.Text = invited.Count == 0 ? Loc.T("Пригласить участников") : Loc.T("Пригласить ещё");
     }
 
     private void RefreshMessages()
@@ -474,7 +507,7 @@ public sealed partial class GroupConversationControl : UserControl
             .Select(m => m.MessageId + string.Concat(m.Reactions!.Select(r => $"{r.Emoji}{r.Count}{r.Mine}"))));
         string fingerprint = list.Count == 0
             ? "0"
-            : $"{list.Count}:{list[^1].MessageId}:{list[^1].Status}:{files}:{reactions}:{actions.Mark}:{members.Count}:{photosVersion}";
+            : $"{list.Count}:{list[^1].MessageId}:{list[^1].Status}:{files}:{reactions}:{actions.Mark}:{members.Count}:{photosVersion}:{Loc.Current}";
         if (fingerprint == threadFingerprint)
         {
             return;
@@ -486,6 +519,7 @@ public sealed partial class GroupConversationControl : UserControl
         GroupPinnedBar.Show(actions.Pinned);
         // The author's colour comes from their account, as in the member list.
         Dictionary<string, string> accountByMember = members.ToDictionary(m => m.MemberPub, m => m.AccountId);
+        List<GroupMessageItem> built = new(list.Count);
         for (int i = 0; i < list.Count; i++)
         {
             GroupMessageView view = list[i];
@@ -500,7 +534,14 @@ public sealed partial class GroupConversationControl : UserControl
             string accountId = view.SenderPub is { } pub && accountByMember.TryGetValue(pub, out string? account)
                 ? account
                 : view.SenderPub ?? string.Empty;
-            GroupMessageItem item = GroupMessageItem.From(view, accountId, runHead, runTail, dayHeader, BubbleMaxWidth(), LookOf(accountId));
+            built.Add(GroupMessageItem.From(view, accountId, runHead, runTail, dayHeader, BubbleMaxWidth(), LookOf(accountId)));
+        }
+        // Albums laid out on the new rows first, so a row's signature (its run tail) compares like
+        // with like; and again on the feed after the patch, which keeps unchanged rows.
+        Shared.MessageRow.ComposeAlbums(built);
+        for (int i = 0; i < built.Count; i++)
+        {
+            GroupMessageItem item = built[i];
             // Only the lines that changed are replaced: clearing the whole list under an open menu
             // or a pressed button took its target away (live 2026-10-11 the window went down).
             if (i < messages.Count)
@@ -519,6 +560,7 @@ public sealed partial class GroupConversationControl : UserControl
         {
             messages.RemoveAt(messages.Count - 1);
         }
+        Shared.MessageRow.ComposeAlbums(messages);
 
         if (firstFill || wasAtBottom)
         {
@@ -635,7 +677,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось поставить реакцию: {ex.Message}");
+            SetStatus(Loc.F("Не удалось поставить реакцию: {0}", ex.Message));
         }
     }
 
@@ -649,7 +691,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         string text = row.Body.Length > 0 ? row.Body : row.AttachmentLabel;
-        GroupComposer.ShowReply(row.IsOutgoing ? "Вы" : row.SenderName, text.Length > 0 ? text : "Сообщение");
+        GroupComposer.ShowReply(row.IsOutgoing ? Loc.T("Вы") : row.SenderName, text.Length > 0 ? text : Loc.T("Сообщение"));
     }
 
     /// A quote goes to its line.
@@ -664,7 +706,8 @@ public sealed partial class GroupConversationControl : UserControl
     // ---- files ---------------------------------------------------------------------------------
 
     /// The window's open-file dialog (set by MainWindow).
-    public Func<string?>? PickAnyFile { get; set; }
+    /// The attach button's file dialog: the files picked, none when cancelled.
+    public Func<IReadOnlyList<string>>? PickFiles { get; set; }
 
     /// A photo to show on the whole window: path, caption, file name.
     public event Action<string, string, string>? PhotoOpenRequested;
@@ -672,15 +715,29 @@ public sealed partial class GroupConversationControl : UserControl
     /// «Сохранить как…» of a photo: path, file name.
     public event Action<string, string>? PhotoSaveRequested;
 
+    /// A video to play on the whole window: message id, the file, caption, the file's record as it is now.
+    internal event Action<string, AttachmentRecord, string, Func<AttachmentRecord?>>? VideoOpenRequested;
+
+    /// «Сохранить как…» of a video: message id, the file.
+    internal event Action<string, AttachmentRecord>? FileSaveRequested;
+
+    /// The download button on a video.
+    internal event Action<Shared.MessageRow>? DownloadToggled;
+
+    internal event Action<Shared.MessageRow>? DownloadCancelled;
+
+    private void OnDownloadToggled(object? sender, Shared.MessageRow row) => DownloadToggled?.Invoke(row);
+
+    private void OnDownloadCancelled(object? sender, Shared.MessageRow row) => DownloadCancelled?.Invoke(row);
+
     /// A file's menu (open, download, revoke) at its plate: anchor, message id, the file.
     internal event Action<FrameworkElement, string, AttachmentRecord>? FileActionsRequested;
 
     private bool groupActive;
     private bool pinnedToBottom = true;
     private bool threadHasFilesInFlight;
-    private string? draftPath;
-    private string? draftName;
-    private bool draftAsPhoto;
+    // The files about to go (docs/decisions/multi-file-messages.md).
+    private readonly Shared.DraftFiles draft = new();
 
     /// A file dragged onto the thread becomes the draft, as with the paperclip (and as in the 1:1 chat).
     private void OnThreadDragOver(object sender, DragEventArgs e)
@@ -689,7 +746,7 @@ public sealed partial class GroupConversationControl : UserControl
         e.AcceptedOperation = canAccept ? DataPackageOperation.Copy : DataPackageOperation.None;
         if (canAccept)
         {
-            e.DragUIOverride.Caption = "Отпустите, чтобы прикрепить файл";
+            e.DragUIOverride.Caption = Loc.T("Отпустите, чтобы прикрепить файл");
         }
     }
 
@@ -706,62 +763,72 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось прикрепить файл: {ex.Message}");
+            SetStatus(Loc.F("Не удалось прикрепить файл: {0}", ex.Message));
         }
     }
 
-    /// Files dropped on the group (its thread, its composer, its row in the chat list): the first
-    /// becomes the draft, as «Прикрепить» makes it.
+    /// Ctrl+V of files or a picture in the group's composer: attached as a drop on the thread is.
+    private async void OnComposerFilesPasted(object? sender, DataPackageView view)
+    {
+        if (!groupActive)
+        {
+            return;
+        }
+
+        try
+        {
+            AttachDropped(await Shared.DroppedFiles.ReadAsync(view));
+        }
+        catch (Exception ex)
+        {
+            SetStatus(Loc.F("Не удалось вставить файл: {0}", ex.Message));
+        }
+    }
+
+    /// Files dropped on (or pasted into) the group — its thread, its composer, its row in the chat
+    /// list: all of them join the draft, as «Прикрепить» adds them.
     internal void AttachDropped(IReadOnlyList<StorageFile> files)
     {
         if (!groupActive)
         {
             return;
         }
-        if (files.FirstOrDefault() is not { Path.Length: > 0 } file)
+        List<string> paths = files.Where(file => file.Path.Length > 0).Select(file => file.Path).ToList();
+        if (paths.Count == 0)
         {
-            SetStatus("Можно перетащить файл или картинку, а не папку.");
+            SetStatus(Loc.T("Прикрепить можно файл или картинку, а не папку."));
             return;
         }
 
-        SetDraft(file.Path);
-        if (Shared.DroppedFiles.MoreThanOneNote(files) is { } note)
+        AddToDraft(paths);
+    }
+
+    private void AddToDraft(IReadOnlyList<string> paths)
+    {
+        int added = draft.Add(paths.Select(path => (path, (string?)null)));
+        ShowDraftState();
+        if (added < paths.Count && draft.Files.Count >= Shared.DraftFiles.Max)
         {
-            SetStatus(note);
+            SetStatus(Loc.F("За раз можно отправить до {0} файлов — остальные добавьте после отправки.", Shared.DraftFiles.Max));
         }
     }
 
-    private void SetDraft(string path)
+    private void ShowDraftState()
     {
-        FileInfo file = new(path);
-        if (!file.Exists)
-        {
-            SetStatus("Файл не найден.");
-            return;
-        }
-
-        draftPath = file.FullName;
-        draftName = file.Name;
-        bool photoCandidate = MainWindowPresentation.CanSendAsPhoto(file.Name, file.Length);
-        // A picture goes as a photo unless unticked (Telegram's «Сжать изображение»).
-        draftAsPhoto = photoCandidate;
-        GroupComposer.ShowDraft(file.FullName, file.Name, MainWindowPresentation.FormatFileSize(file.Length), photoCandidate, draftAsPhoto);
+        GroupComposer.ShowDraft(draft);
         UpdateSendEnabled();
     }
 
     private void ClearDraft()
     {
-        draftPath = null;
-        draftName = null;
-        draftAsPhoto = false;
-        GroupComposer.ClearDraft();
-        UpdateSendEnabled();
+        draft.Clear();
+        ShowDraftState();
     }
 
     /// Send is lit when there is something to send — the same rule as the 1:1 chat's.
     private void UpdateSendEnabled()
         => SendGroupMessageButton.IsEnabled = groupActive &&
-            (draftPath is not null || !string.IsNullOrWhiteSpace(GroupMessageInputTextBox.Text));
+            (!draft.IsEmpty || !string.IsNullOrWhiteSpace(GroupMessageInputTextBox.Text));
 
     private GroupMessageItem? FindMessage(object sender)
         => sender is FrameworkElement { Tag: string messageId }
@@ -775,25 +842,43 @@ public sealed partial class GroupConversationControl : UserControl
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(attachment.LocalCopyPath))
+        string author = item.IsOutgoing ? Loc.T("Вы") : item.SenderName;
+        string caption = $"{author} · {item.TimeText}";
+        if (attachment.Presentation is { IsVideo: true })
         {
-            SetStatus("Фото ещё загружается.");
+            string id = item.MessageId;
+            VideoOpenRequested?.Invoke(id, attachment, caption, () => messages.FirstOrDefault(m => m.MessageId == id)?.Attachment);
             return;
         }
 
-        string author = item.IsOutgoing ? "Вы" : item.SenderName;
-        PhotoOpenRequested?.Invoke(attachment.LocalCopyPath, $"{author} · {item.TimeText}", attachment.FileName);
+        if (MainWindowPresentation.ShownFileAwaitsTap(attachment) && sender is FrameworkElement element)
+        {
+            FileActionsRequested?.Invoke(element, item.MessageId, attachment); // fetches it
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(attachment.LocalCopyPath))
+        {
+            SetStatus(Loc.T("Фото ещё загружается."));
+            return;
+        }
+
+        PhotoOpenRequested?.Invoke(attachment.LocalCopyPath, caption, attachment.FileName);
     }
 
     private void OnPhotoSaveClicked(object sender, RoutedEventArgs e)
     {
-        if (FindMessage(sender) is { Attachment: { LocalCopyPath: { Length: > 0 } path } attachment })
+        if (FindMessage(sender) is { Attachment: { Presentation.IsVideo: true } video } item)
+        {
+            FileSaveRequested?.Invoke(item.MessageId, video);
+        }
+        else if (FindMessage(sender) is { Attachment: { LocalCopyPath: { Length: > 0 } path } attachment })
         {
             PhotoSaveRequested?.Invoke(path, attachment.FileName);
         }
         else
         {
-            SetStatus("Фото ещё загружается.");
+            SetStatus(Loc.T("Фото ещё загружается."));
         }
     }
 
@@ -807,7 +892,7 @@ public sealed partial class GroupConversationControl : UserControl
             {
                 DependencyObject child = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(node, i);
                 if (child is Button { Visibility: Visibility.Visible } button &&
-                    Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button) == "Фото")
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button) is { } name && (name == Loc.T("Фото") || name == Loc.T("Видео")))
                 {
                     last = button;
                 }
@@ -856,7 +941,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Голосовое не отправилось: {WorkspaceErrorText.ForCoreMessage(ex.Message)}");
+            SetStatus(Loc.F("Голосовое не отправилось: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)));
         }
     }
 
@@ -882,11 +967,13 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Видеосообщение не отправилось: {WorkspaceErrorText.ForCoreMessage(ex.Message)}");
+            SetStatus(Loc.F("Видеосообщение не отправилось: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)));
         }
     }
 
-    private void SendMessage()
+    private bool sendingDraft;
+
+    private async void SendMessage()
     {
         if (bridge is null || group is null)
         {
@@ -894,22 +981,34 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         string body = GroupMessageInputTextBox.Text?.Trim() ?? string.Empty;
-        if (body.Length == 0 && draftPath is null)
+        // Looking into a video takes a moment: a second press meanwhile would send everything twice.
+        if ((body.Length == 0 && draft.IsEmpty) || sendingDraft)
         {
             return;
         }
 
+        sendingDraft = true;
+        RustBridge core = bridge;
+        string groupId = group.GroupId;
         try
         {
-            if (draftPath is { } path)
+            if (!draft.IsEmpty)
             {
-                // The text goes as the file's caption, as in the 1:1 chat.
-                bridge.SendGroupAttachment(group.GroupId, body, path, draftName, draftAsPhoto, replyTo?.MessageId);
+                // The text goes as the caption of the first file, as in the 1:1 chat; several files go
+                // as albums of up to 12, photos and videos apart from files.
+                string? answering = replyTo?.MessageId;
+                List<OutgoingFile> files = await draft.ToOutgoingAsync();
+                core.SendGroupAttachments(groupId, body, files, answering);
+                if (group?.GroupId != groupId)
+                {
+                    return; // Another group is open: its composer is its own.
+                }
+
                 ClearDraft();
             }
             else
             {
-                bridge.SendGroupText(group.GroupId, body, replyTo?.MessageId, GroupComposer.TakeMentions());
+                core.SendGroupText(groupId, body, replyTo?.MessageId, GroupComposer.TakeMentions());
             }
             GroupMessageInputTextBox.Text = string.Empty;
             SetReply(null);
@@ -918,7 +1017,11 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось отправить: {WorkspaceErrorText.ForCoreMessage(ex.Message)}");
+            SetStatus(Loc.F("Не удалось отправить: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)));
+        }
+        finally
+        {
+            sendingDraft = false;
         }
     }
 
@@ -958,23 +1061,61 @@ public sealed partial class GroupConversationControl : UserControl
     }
 
     /// The visible action tiles share the width equally (a member sees three, an admin four).
+    // Equal tiles across the width, in as few even rows as their captions allow: six tiles in one row
+    // of a narrow side page cut «Пригласить» down to «ригласи».
     private void LayoutActionTiles()
     {
         List<FrameworkElement> shown = GroupActionTilesGrid.Children
             .OfType<FrameworkElement>()
             .Where(tile => tile.Visibility == Visibility.Visible)
             .ToList();
-        if (GroupActionTilesGrid.ColumnDefinitions.Count != shown.Count)
+        if (shown.Count == 0)
+        {
+            return;
+        }
+
+        const double spacing = 8;
+        double widest = 0;
+        foreach (FrameworkElement tile in shown)
+        {
+            tile.Measure(new global::Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            widest = Math.Max(widest, tile.DesiredSize.Width);
+        }
+
+        double width = GroupActionTilesGrid.ActualWidth;
+        int fit = width > 0 ? Math.Max(1, (int)((width + spacing) / (widest + spacing))) : shown.Count;
+        int rows = (shown.Count + Math.Min(fit, shown.Count) - 1) / Math.Min(fit, shown.Count);
+        int perRow = (shown.Count + rows - 1) / rows;
+        if (GroupActionTilesGrid.ColumnDefinitions.Count != perRow)
         {
             GroupActionTilesGrid.ColumnDefinitions.Clear();
-            foreach (FrameworkElement _ in shown)
+            for (int i = 0; i < perRow; i++)
             {
                 GroupActionTilesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             }
         }
+
+        if (GroupActionTilesGrid.RowDefinitions.Count != rows)
+        {
+            GroupActionTilesGrid.RowDefinitions.Clear();
+            for (int i = 0; i < rows; i++)
+            {
+                GroupActionTilesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            }
+        }
+
         for (int i = 0; i < shown.Count; i++)
         {
-            Grid.SetColumn(shown[i], i);
+            Grid.SetColumn(shown[i], i % perRow);
+            Grid.SetRow(shown[i], i / perRow);
+        }
+    }
+
+    private void OnActionTilesSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.PreviousSize.Width != e.NewSize.Width)
+        {
+            LayoutActionTiles();
         }
     }
 
@@ -1021,7 +1162,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось переименовать: {ex.Message}");
+            SetStatus(Loc.F("Не удалось переименовать: {0}", ex.Message));
         }
     }
 
@@ -1046,7 +1187,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось пригласить: {ex.Message}");
+            SetStatus(Loc.F("Не удалось пригласить: {0}", ex.Message));
         }
     }
 
@@ -1065,7 +1206,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось отменить приглашение: {ex.Message}");
+            SetStatus(Loc.F("Не удалось отменить приглашение: {0}", ex.Message));
         }
     }
 
@@ -1084,11 +1225,11 @@ public sealed partial class GroupConversationControl : UserControl
 
         string groupId = group.GroupId;
         MenuFlyout menu = new();
-        MenuFlyoutItem admin = new() { Text = member.IsAdmin ? "Снять права админа" : "Сделать админом" };
-        admin.Click += (_, _) => RunMemberOp(() => bridge!.SetGroupAdmin(groupId, memberPub, !member.IsAdmin), "изменить роль");
+        MenuFlyoutItem admin = new() { Text = member.IsAdmin ? Loc.T("Снять права админа") : Loc.T("Сделать админом") };
+        admin.Click += (_, _) => RunMemberOp(() => bridge!.SetGroupAdmin(groupId, memberPub, !member.IsAdmin), Loc.T("изменить роль"));
         menu.Items.Add(admin);
-        MenuFlyoutItem remove = new() { Text = "Удалить из группы" };
-        remove.Click += (_, _) => RunMemberOp(() => bridge!.RemoveGroupMember(groupId, memberPub), "удалить участника");
+        MenuFlyoutItem remove = new() { Text = Loc.T("Удалить из группы") };
+        remove.Click += (_, _) => RunMemberOp(() => bridge!.RemoveGroupMember(groupId, memberPub), Loc.T("удалить участника"));
         menu.Items.Add(remove);
         menu.ShowAt(anchor);
     }
@@ -1103,7 +1244,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось {what}: {ex.Message}");
+            SetStatus(Loc.F("Не удалось {0}: {1}", what, ex.Message));
         }
     }
 
@@ -1121,23 +1262,35 @@ public sealed partial class GroupConversationControl : UserControl
             {
                 XamlRoot = XamlRoot,
                 RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
-                Title = "Вы единственный админ",
-                Content = "Чтобы выйти, сначала сделайте админом кого-то из участников (меню у его имени). Или удалите группу для всех.",
-                CloseButtonText = "Понятно",
+                Title = Loc.T("Вы единственный админ"),
+                Content = Loc.T("Чтобы выйти, сначала сделайте админом кого-то из участников (меню у его имени). Или удалите группу для всех."),
+                CloseButtonText = Loc.T("Понятно"),
             }.ShowAsync();
             return;
         }
 
         string name = group.Name;
         bool confirmed = await ConfirmAsync(
-            active ? "Выйти из группы?" : "Удалить чат?",
+            active ? Loc.T("Выйти из группы?") : Loc.T("Удалить чат?"),
             active
-                ? $"Вы выйдете из «{name}», и её переписка удалится с этого устройства. Вернуться можно только по новому приглашению.{ProjectsLeaveText(group.GroupId, forEveryone: false)}"
-                : $"Переписка «{name}» удалится с этого устройства.",
-            active ? "Выйти и удалить чат" : "Удалить");
+                ? Loc.F("Вы выйдете из «{0}», и её переписка удалится с этого устройства. Вернуться можно только по новому приглашению.{1}", name, ProjectsLeaveText(group.GroupId, forEveryone: false))
+                : Loc.F("Переписка «{0}» удалится с этого устройства.", name),
+            active ? Loc.T("Выйти и удалить чат") : Loc.T("Удалить"));
         if (confirmed)
         {
-            await RunAndCloseAsync(id => bridge.LeaveGroup(id), active ? "выйти из группы" : "удалить чат");
+            await RunAndCloseAsync(id => bridge.LeaveGroup(id), active ? Loc.T("выйти из группы") : Loc.T("удалить чат"));
+        }
+    }
+
+    private void OnDeleteGroupFilesClicked(object sender, RoutedEventArgs e) => CleanUp(Shared.ChatCleanupDialogs.DeleteFilesAsync);
+
+    private void OnClearGroupHistoryClicked(object sender, RoutedEventArgs e) => CleanUp(Shared.ChatCleanupDialogs.ClearHistoryAsync);
+
+    private async void CleanUp(Func<RustBridge, string, string, XamlRoot, Task<bool>> ask)
+    {
+        if (bridge is not null && group is not null && await ask(bridge, group.DialogKey, group.Name, XamlRoot))
+        {
+            RefreshMessages();
         }
     }
 
@@ -1149,12 +1302,12 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         bool confirmed = await ConfirmAsync(
-            "Удалить группу для всех?",
-            $"«{group.Name}» перестанет работать у всех участников: писать и звонить в неё больше нельзя. У вас чат удалится сразу, у остальных останется до тех пор, пока они его не удалят.{ProjectsLeaveText(group.GroupId, forEveryone: true)}",
-            "Удалить для всех");
+            Loc.T("Удалить группу для всех?"),
+            Loc.F("«{0}» перестанет работать у всех участников: писать и звонить в неё больше нельзя. У вас чат удалится сразу, у остальных останется до тех пор, пока они его не удалят.{1}", group.Name, ProjectsLeaveText(group.GroupId, forEveryone: true)),
+            Loc.T("Удалить для всех"));
         if (confirmed)
         {
-            await RunAndCloseAsync(id => bridge.DeleteGroupForEveryone(id), "удалить группу");
+            await RunAndCloseAsync(id => bridge.DeleteGroupForEveryone(id), Loc.T("удалить группу"));
         }
     }
 
@@ -1172,8 +1325,8 @@ public sealed partial class GroupConversationControl : UserControl
         {
             System.Diagnostics.Debug.WriteLine($"GetGroupLeaveNotice failed: {ex.Message}");
             return forEveryone
-                ? "\n\nИстория версий проектов группы, если они есть, удалится у всех участников. Файлы в рабочих папках останутся."
-                : "\n\nИстория версий проектов группы, если они есть, удалится с этого компьютера. Файлы в рабочих папках останутся.";
+                ? Loc.T("\n\nИстория версий проектов группы, если они есть, удалится у всех участников. Файлы в рабочих папках останутся.")
+                : Loc.T("\n\nИстория версий проектов группы, если они есть, удалится с этого компьютера. Файлы в рабочих папках останутся.");
         }
 
         if (notice.Projects.Count == 0)
@@ -1182,13 +1335,13 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         static string Names(List<string> names) => string.Join(", ", names.ConvertAll(n => $"«{n}»"));
-        string where = forEveryone ? "у всех участников, в том числе у вас" : "с этого компьютера";
-        string text = $"\n\nИстория версий {(notice.Projects.Count == 1 ? "проекта" : "проектов")} {Names(notice.Projects)} удалится {where}. Файлы в рабочих папках останутся.";
+        string where = forEveryone ? Loc.T("у всех участников, в том числе у вас") : Loc.T("с этого компьютера");
+        string text = Loc.F("\n\nИстория версий {0} {1} удалится {2}. Файлы в рабочих папках останутся.", (notice.Projects.Count == 1 ? Loc.T("проекта") : Loc.T("проектов")), Names(notice.Projects), where);
         if (!forEveryone && notice.OnlyCustodianOf.Count > 0)
         {
             text += notice.OnlyCustodianOf.Count == 1
-                ? $"\n\nПолная история проекта {Names(notice.OnlyCustodianOf)} хранится только у вас: после выхода её не будет и у группы."
-                : $"\n\nПолная история проектов {Names(notice.OnlyCustodianOf)} хранится только у вас: после выхода её не будет и у группы.";
+                ? Loc.F("\n\nПолная история проекта {0} хранится только у вас: после выхода её не будет и у группы.", Names(notice.OnlyCustodianOf))
+                : Loc.F("\n\nПолная история проектов {0} хранится только у вас: после выхода её не будет и у группы.", Names(notice.OnlyCustodianOf));
         }
 
         return text;
@@ -1203,7 +1356,7 @@ public sealed partial class GroupConversationControl : UserControl
             Title = title,
             Content = text,
             PrimaryButtonText = primary,
-            CloseButtonText = "Отмена",
+            CloseButtonText = Loc.T("Отмена"),
             DefaultButton = ContentDialogButton.Close,
         };
         return await confirm.ShowAsync() == ContentDialogResult.Primary;
@@ -1231,7 +1384,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось {what}: {ex.Message}");
+            SetStatus(Loc.F("Не удалось {0}: {1}", what, ex.Message));
         }
     }
 
@@ -1247,10 +1400,10 @@ public sealed partial class GroupConversationControl : UserControl
         callActive = TryGetCallActive(group.GroupId);
         GroupCallNotice? running = callActive ? null : TryGetRunningCall(group.GroupId);
         // An icon, as in a 1:1 chat; a call going on without us says so next to it.
-        StartGroupCallButtonText.Text = running is not null ? $"Присоединиться · {running.ParticipantCount}" : string.Empty;
+        StartGroupCallButtonText.Text = running is not null ? Loc.F("Присоединиться · {0}", running.ParticipantCount) : string.Empty;
         StartGroupCallButtonText.Visibility = running is not null ? Visibility.Visible : Visibility.Collapsed;
         StartGroupCallButton.Padding = running is not null ? new Thickness(12, 0, 14, 0) : new Thickness(0);
-        GroupInfoCallTileText.Text = running is not null ? "Присоединиться" : "Звонок";
+        GroupInfoCallTileText.Text = running is not null ? Loc.T("Присоединиться") : Loc.T("Звонок");
         // In the call the way back is the strip over the thread; a second button said the same.
         StartGroupCallButton.Visibility = callActive ? Visibility.Collapsed : Visibility.Visible;
         GroupInfoCallTile.Visibility = StartGroupCallButton.Visibility;
@@ -1260,11 +1413,62 @@ public sealed partial class GroupConversationControl : UserControl
             callFolded = false;
         }
 
-        GroupCallStage.Visibility = callActive && !callFolded ? Visibility.Visible : Visibility.Collapsed;
+        ShowCallStage(callActive && !callFolded);
         GroupCallStrip.Visibility = callActive && callFolded ? Visibility.Visible : Visibility.Collapsed;
         GroupCallStageTitle.Text = group.Name;
         RefreshCallTiles();
         RefreshCallStatusText();
+    }
+
+    // The stage covers the thread whole, so the thread goes while it is up: the keyboard must not walk
+    // into a message box nobody sees. The focus follows: from the thread onto the call's microphone,
+    // from the folded stage onto the strip that brings it back — in the way it came (keys or mouse).
+    private void ShowCallStage(bool up)
+    {
+        bool wasUp = GroupCallStage.Visibility == Visibility.Visible;
+        if (up == wasUp)
+        {
+            return;
+        }
+
+        UIElement from = up ? GroupThreadPart : GroupCallStage;
+        Control? focused = XamlRoot is { } root ? FocusManager.GetFocusedElement(root) as Control : null;
+        bool focusInside = focused is not null && IsInside(focused, from);
+        FocusState how = focused?.FocusState is FocusState.Keyboard ? FocusState.Keyboard : FocusState.Programmatic;
+        GroupCallStage.Visibility = up ? Visibility.Visible : Visibility.Collapsed;
+        GroupThreadPart.Visibility = up ? Visibility.Collapsed : Visibility.Visible;
+        if (focusInside)
+        {
+            // Folded or over: the strip when it stands for the call, else the message box.
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (up)
+                {
+                    ToggleGroupMuteButton.Focus(how);
+                }
+                else if (GroupCallStrip.Visibility == Visibility.Visible)
+                {
+                    GroupCallStripReturnButton.Focus(how);
+                }
+                else
+                {
+                    GroupComposer.FocusInput(how);
+                }
+            });
+        }
+    }
+
+    private static bool IsInside(DependencyObject node, UIElement ancestor)
+    {
+        for (DependencyObject? current = node; current is not null; current = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(current))
+        {
+            if (ReferenceEquals(current, ancestor))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// "3 участника · 02:15" on the stage and the strip; the timer counts from the call's start.
@@ -1276,12 +1480,12 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         int count = snapshot.ParticipantCount;
-        string people = count <= 1 ? "ждём участников" : $"{count} {MembersWord(count)}";
+        string people = count <= 1 ? Loc.T("ждём участников") : $"{count} {MembersWord(count)}";
         TimeSpan elapsed = TimeSpan.FromMilliseconds(
             Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - snapshot.StartedAtUnixMs));
         string timer = elapsed.TotalHours >= 1 ? elapsed.ToString(@"h\:mm\:ss") : elapsed.ToString(@"mm\:ss");
         GroupCallBannerText.Text = $"{people} · {timer}{callRelayingNote}";
-        GroupCallStripText.Text = $"Звонок · {people} · {timer}";
+        GroupCallStripText.Text = Loc.F("Звонок · {0} · {1}", people, timer);
     }
 
     private void OnFoldCallClicked(object sender, RoutedEventArgs e)
@@ -1312,7 +1516,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось открыть изображение: {ex.Message}");
+            SetStatus(Loc.F("Не удалось открыть изображение: {0}", ex.Message));
             return;
         }
 
@@ -1349,7 +1553,7 @@ public sealed partial class GroupConversationControl : UserControl
         catch (Exception ex)
         {
             GroupNewcomerHistoryCheckBox.IsChecked = !on;
-            SetStatus($"Не удалось изменить: {ex.Message}");
+            SetStatus(Loc.F("Не удалось изменить: {0}", ex.Message));
         }
     }
 
@@ -1368,7 +1572,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось изменить аватарку: {ex.Message}");
+            SetStatus(Loc.F("Не удалось изменить аватарку: {0}", ex.Message));
         }
     }
 
@@ -1468,9 +1672,9 @@ public sealed partial class GroupConversationControl : UserControl
         GroupScreenControlButton.IsOn = grant is { Everyone: true } or { Members.Count: > 0 };
         GroupScreenControlButton.Caption = grant switch
         {
-            { Everyone: true } => "Управляют все",
-            { Members.Count: > 0 } g => $"Управляют: {g.Members!.Count}",
-            _ => "Управление",
+            { Everyone: true } => Loc.T("Управляют все"),
+            { Members.Count: > 0 } g => Loc.F("Управляют: {0}", g.Members!.Count),
+            _ => Loc.T("Управление"),
         };
     }
 
@@ -1500,7 +1704,7 @@ public sealed partial class GroupConversationControl : UserControl
 
         ScreenControlGrant? grant = snapshot.MyScreenControl;
         HashSet<string> granted = new(grant?.Members ?? Array.Empty<string>(), StringComparer.Ordinal);
-        ToggleMenuFlyoutItem everyone = new() { Text = "Всем", IsChecked = grant?.Everyone ?? false };
+        ToggleMenuFlyoutItem everyone = new() { Text = Loc.T("Всем"), IsChecked = grant?.Everyone ?? false };
         everyone.Click += (_, _) => ApplyScreenControlGrant(everyone.IsChecked, Array.Empty<string>());
         GroupScreenControlFlyout.Items.Add(everyone);
         GroupScreenControlFlyout.Items.Add(new MenuFlyoutSeparator());
@@ -1546,14 +1750,14 @@ public sealed partial class GroupConversationControl : UserControl
             PrepareScreenControlGrant?.Invoke();
             bridge.SetGroupCallScreenControl(group.GroupId, everyone, grantees);
             SetStatus(everyone
-                ? "Управлять вашим экраном могут все участники."
-                : grantees.Count > 0 ? $"Управлять вашим экраном можно: {grantees.Count}." : "Управление экраном отключено.");
+                ? Loc.T("Управлять вашим экраном могут все участники.")
+                : grantees.Count > 0 ? Loc.F("Управлять вашим экраном можно: {0}.", grantees.Count) : Loc.T("Управление экраном отключено."));
             lastCallSnapshot = bridge.GetGroupCallSnapshot(group.GroupId);
             RefreshScreenControl();
         }
         catch (Exception ex)
         {
-            SetStatus($"Управление экраном: {ex.Message}");
+            SetStatus(Loc.F("Управление экраном: {0}", ex.Message));
         }
     }
 
@@ -1623,7 +1827,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось передать состояние микрофона/камеры: {ex.Message}");
+            SetStatus(Loc.F("Не удалось передать состояние микрофона/камеры: {0}", ex.Message));
         }
     }
 
@@ -1662,7 +1866,7 @@ public sealed partial class GroupConversationControl : UserControl
             // дерева" were implementation words on the user's screen). The one topology fact a person
             // can feel — their uplink carries others' video — stays, in plain words.
             callRelayingNote = snapshot.Topology != "full_mesh" && snapshot.IsForwarder
-                ? " · вы пересылаете видео остальным"
+                ? Loc.T(" · вы пересылаете видео остальным")
                 : string.Empty;
             callFolded = false;
             RefreshCallState();
@@ -1671,7 +1875,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось начать звонок: {ex.Message}");
+            SetStatus(Loc.F("Не удалось начать звонок: {0}", ex.Message));
         }
     }
 
@@ -1692,7 +1896,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось выйти из звонка: {ex.Message}");
+            SetStatus(Loc.F("Не удалось выйти из звонка: {0}", ex.Message));
         }
         callActive = false;
         focusedTileKey = null;
@@ -1726,7 +1930,7 @@ public sealed partial class GroupConversationControl : UserControl
         bool active = IsGroupCameraActive?.Invoke() ?? false;
         ToggleGroupCameraButton.IsOn = active;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            ToggleGroupCameraButton, active ? "Выключить камеру" : "Включить камеру");
+            ToggleGroupCameraButton, active ? Loc.T("Выключить камеру") : Loc.T("Включить камеру"));
         RefreshGroupScreenShareButtonState();
     }
 
@@ -1747,7 +1951,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Демонстрация экрана: {ex.Message}");
+            SetStatus(Loc.F("Демонстрация экрана: {0}", ex.Message));
         }
         finally
         {
@@ -1762,10 +1966,10 @@ public sealed partial class GroupConversationControl : UserControl
         bool sharing = IsGroupScreenSharing?.Invoke() ?? false;
         ToggleGroupScreenShareButton.IsOn = sharing;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
-            ToggleGroupScreenShareButton, sharing ? "Остановить демонстрацию экрана" : "Демонстрация экрана");
+            ToggleGroupScreenShareButton, sharing ? Loc.T("Остановить демонстрацию экрана") : Loc.T("Демонстрация экрана"));
     }
 
-    private void OnToggleGroupMuteClicked(object sender, RoutedEventArgs e)
+    private async void OnToggleGroupMuteClicked(object sender, RoutedEventArgs e)
     {
         if (SetGroupMuted is null)
         {
@@ -1773,7 +1977,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         bool nextMuted = !(IsGroupMuted?.Invoke() ?? false);
-        SetGroupMuted(nextMuted);
+        await SetGroupMuted(nextMuted);
         RefreshGroupMuteButtonState();
         // Reflect it on the self tile immediately (the poll also does, but this avoids a ~120ms lag).
         foreach (GroupCallParticipantItem tile in liveTiles.Where(t => t.IsSelf))
@@ -1790,7 +1994,7 @@ public sealed partial class GroupConversationControl : UserControl
     {
         bool muted = IsGroupMuted?.Invoke() ?? false;
         string glyph = ((char)(muted ? 0xEC54 : 0xE720)).ToString();
-        string name = muted ? "Включить микрофон" : "Выключить микрофон";
+        string name = muted ? Loc.T("Включить микрофон") : Loc.T("Выключить микрофон");
         ToggleGroupMuteButton.IsOn = muted;
         ToggleGroupMuteIcon.Glyph = glyph;
         GroupCallStripMuteIcon.Glyph = glyph;
@@ -1910,7 +2114,7 @@ public sealed partial class GroupConversationControl : UserControl
                     return new GroupCallParticipantItem
                     {
                         MemberPub = m.MemberPub,
-                        DisplayName = m.IsSelf ? "Вы" : name,
+                        DisplayName = m.IsSelf ? Loc.T("Вы") : name,
                         Initials = BuildInitials(name),
                         IsSelf = m.IsSelf,
                         AvatarSeed = accounts.TryGetValue(m.MemberPub, out string? account) ? account : m.MemberPub,
@@ -1964,7 +2168,7 @@ public sealed partial class GroupConversationControl : UserControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Звонок: не удалось обновить участников: {ex.Message}");
+            SetStatus(Loc.F("Звонок: не удалось обновить участников: {0}", ex.Message));
             ClearCallTiles();
         }
     }
@@ -2046,13 +2250,13 @@ public sealed partial class GroupConversationControl : UserControl
         int mod10 = n % 10;
         if (mod100 is >= 11 and <= 14)
         {
-            return "участников";
+            return Loc.T("участников");
         }
         return mod10 switch
         {
-            1 => "участник",
-            >= 2 and <= 4 => "участника",
-            _ => "участников",
+            1 => Loc.T("участник"),
+            >= 2 and <= 4 => Loc.T("участника"),
+            _ => Loc.T("участников"),
         };
     }
 }
@@ -2068,25 +2272,25 @@ public sealed class GroupMessageItem : Shared.MessageRow
 {
     private GroupMessageItem(string messageId) : base(messageId) { }
 
-    internal AttachmentRecord? Attachment { get; private init; }
     private string PictureKey { get; init; } = string.Empty;
     private string Seed { get; init; } = string.Empty;
 
     // What the row shows — a row is replaced only when this changes.
     internal string Signature => string.Join('|',
         MessageId, Body, SystemText, TimeText, ReactionsSignature, IsPinned, QuotedMessageId, QuoteText, QuoteAuthor, IsRunTail, ShowSender, DayHeaderText, SenderName, Peer?.AvatarText, PictureKey, Seed,
-        Attachment?.State, Attachment?.BytesTransferred, Attachment?.LocalCopyPath, Attachment?.Presentation is not null);
+        Attachment?.State, Attachment?.BytesTransferred, Attachment?.LocalCopyPath, Attachment?.Presentation is not null, Attachment?.Album?.Id);
 
     internal static GroupMessageItem From(
         GroupMessageView view, string accountId, bool runHead, bool runTail, string? dayHeader, double bubbleMaxWidth,
         MemberLook look)
     {
-        string name = look.Name ?? (string.IsNullOrWhiteSpace(view.SenderName) ? "Участник" : view.SenderName);
+        // An agent's line names its owner: the core says it as a template.
+        string sender = Loc.Core(view.SenderName);
+        string name = look.Name ?? (string.IsNullOrWhiteSpace(sender) ? Loc.T("Участник") : sender);
         Chats.ChatTranscriptPeer peer = new();
-        peer.Set(GroupConversationControl.BuildInitials(look.Name ?? (string.IsNullOrWhiteSpace(view.SenderName) ? "?" : view.SenderName)), look.Image, accountId);
+        peer.Set(GroupConversationControl.BuildInitials(look.Name ?? (string.IsNullOrWhiteSpace(sender) ? "?" : sender)), look.Image, accountId);
         GroupMessageItem item = new(view.MessageId)
         {
-            Attachment = view.Attachment,
             PictureKey = look.Key,
             Seed = accountId,
             Peer = peer,
@@ -2098,7 +2302,7 @@ public sealed class GroupMessageItem : Shared.MessageRow
         };
         if (view.Kind == "system")
         {
-            item.SystemText = view.Body;
+            item.SystemText = Loc.CoreLine(view.Body);
         }
         else
         {
@@ -2106,7 +2310,7 @@ public sealed class GroupMessageItem : Shared.MessageRow
         }
         item.SetDayHeader(dayHeader);
         item.UpdateBubbleMaxWidth(bubbleMaxWidth);
-        item.ApplyReply(view.Reply, "Участник");
+        item.ApplyReply(view.Reply, Loc.T("Участник"));
         item.ApplyReactions(view.Reactions);
         item.IsPinned = view.Pinned;
         item.ApplyAttachment(
@@ -2152,7 +2356,7 @@ public sealed class GroupMemberItem
             Picture = look.Image,
             PictureKey = look.Key,
             DisplayName = name,
-            Title = m.IsMe ? $"{name} (вы)" : name,
+            Title = m.IsMe ? Loc.F("{0} (вы)", name) : name,
             Initials = GroupConversationControl.BuildInitials(name),
             IsAdmin = admin,
             // Only admins act on others; the core enforces it regardless (checked before merge).
@@ -2175,7 +2379,7 @@ public sealed class GroupInvitedItem
     {
         DialogKey = invite.DialogKey,
         Title = invite.DisplayName,
-        Detail = $"ждём ответа · с {Presentation.MainWindowPresentation.FormatMessageTime(invite.SentAtUnixMs)}",
+        Detail = Loc.F("ждём ответа · с {0}", Presentation.MainWindowPresentation.FormatMessageTime(invite.SentAtUnixMs)),
         Initials = GroupConversationControl.BuildInitials(invite.DisplayName),
     };
 }
@@ -2348,7 +2552,7 @@ public sealed class GroupCallParticipantItem : System.ComponentModel.INotifyProp
     }
 
     public Visibility ControlButtonVisibility => letsMeControl ? Visibility.Visible : Visibility.Collapsed;
-    public string ControlButtonText => isControlling ? "Перестать управлять" : "Управлять";
+    public string ControlButtonText => isControlling ? Loc.T("Перестать управлять") : Loc.T("Управлять");
 
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 

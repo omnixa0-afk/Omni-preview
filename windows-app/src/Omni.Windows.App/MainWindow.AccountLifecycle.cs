@@ -42,10 +42,10 @@ public sealed partial class MainWindow
     private static string MapProfileState(string state)
         => state.ToLowerInvariant() switch
         {
-            "signed_in" => "\u0410\u043a\u0442\u0438\u0432\u0435\u043d",
-            "signed_out_locked" => "\u0417\u0430\u0431\u043b\u043e\u043a\u0438\u0440\u043e\u0432\u0430\u043d",
-            "deleting" => "\u0423\u0434\u0430\u043b\u044f\u0435\u0442\u0441\u044f",
-            "deleted" => "\u0423\u0434\u0430\u043b\u0451\u043d",
+            "signed_in" => Loc.T("Активен"),
+            "signed_out_locked" => Loc.T("Заблокирован"),
+            "deleting" => Loc.T("Удаляется"),
+            "deleted" => Loc.T("Удалён"),
             _ => state,
         };
 
@@ -59,7 +59,7 @@ public sealed partial class MainWindow
         // implied by being here signed-in). Footprint counts only.
         return currentProfileFootprintSummary is null
             ? string.Empty
-            : $"Здесь контактов: {currentProfileFootprintSummary.ContactsCount}, сообщений: {currentProfileFootprintSummary.MessagesCount}.";
+            : Loc.F("Здесь контактов: {0}, сообщений: {1}.", currentProfileFootprintSummary.ContactsCount, currentProfileFootprintSummary.MessagesCount);
     }
 
     private void RefreshCurrentLifecycleContracts(bool includeFootprint = false)
@@ -181,7 +181,7 @@ public sealed partial class MainWindow
         {
             currentPasswordProtectionSummary = null;
             currentPasswordProtectionErrorText = null;
-            SettingsPasswordSummaryTextBlock.Text = "Пароль не задан.";
+            SettingsPasswordSummaryTextBlock.Text = Loc.T("Пароль не задан.");
             RenderRecoverySummary();
             return;
         }
@@ -218,19 +218,19 @@ public sealed partial class MainWindow
     private void PopulateImportAccountScreen(string fileName, string? summaryText = null)
     {
         ImportAccountFileNameTextBlock.Text = fileName;
-        ImportAccountFileSummaryTextBlock.Text = summaryText ?? "Резервная копия выбрана. Введите фразу восстановления для проверки.";
+        ImportAccountFileSummaryTextBlock.Text = summaryText ?? Loc.T("Резервная копия выбрана. Введите фразу восстановления для проверки.");
         ImportAccountMnemonicTextBox.Text = string.Empty;
-        ImportAccountStatusTextBlock.Text = "Резервная копия выбрана. Введите фразу восстановления.";
+        ImportAccountStatusTextBlock.Text = Loc.T("Резервная копия выбрана. Введите фразу восстановления.");
     }
 
     private static string BuildDatabaseBackupSummaryText(AccountExportManifestV1 manifest)
     {
         return
-            $"Профиль: {manifest.DisplayName}\n" +
-            $"ID аккаунта: {manifest.AccountId}\n" +
-            $"ID профиля: {manifest.ProfileId}\n" +
-            $"Название устройства: {manifest.DeviceLabel}\n" +
-            $"Дата резервной копии: {DateTimeOffset.FromUnixTimeMilliseconds(manifest.ExportedAtUnixMs):dd.MM.yyyy HH:mm:ss}";
+            Loc.F("Профиль: {0}\n", manifest.DisplayName) +
+            Loc.F("ID аккаунта: {0}\n", manifest.AccountId) +
+            Loc.F("ID профиля: {0}\n", manifest.ProfileId) +
+            Loc.F("Название устройства: {0}\n", manifest.DeviceLabel) +
+            Loc.F("Дата резервной копии: {0:dd.MM.yyyy HH:mm:ss}", DateTimeOffset.FromUnixTimeMilliseconds(manifest.ExportedAtUnixMs));
     }
 
     private static string BuildDatabaseBackupFileName(AccountExportManifestV1 manifest)
@@ -246,12 +246,12 @@ public sealed partial class MainWindow
         windowState.Onboarding.PendingImportFileName = null;
         windowState.Onboarding.PendingImportFilePath = null;
         backupImportSession.Clear();
-        ImportAccountFileNameTextBlock.Text = "Файл не выбран.";
+        ImportAccountFileNameTextBlock.Text = Loc.T("Файл не выбран.");
         ImportAccountFileSummaryTextBlock.Text = string.Empty;
         ImportAccountMnemonicTextBox.Text = string.Empty;
         if (!keepStatus)
         {
-            ImportAccountStatusTextBlock.Text = "Выберите файл копии и введите фразу восстановления.";
+            ImportAccountStatusTextBlock.Text = Loc.T("Выберите файл копии и введите фразу восстановления.");
         }
         UpdateControlStates();
     }
@@ -322,38 +322,32 @@ public sealed partial class MainWindow
         DangerousActionPreview preview,
         string primaryButtonText)
     {
-        if (!preview.SupportedNow)
-        {
-            SettingsStatusTextBlock.Text = preview.UnsupportedReason ?? "Действие сейчас недоступно.";
-            return (false, null);
-        }
-
         string consequenceText = preview.Consequences.Count == 0
             ? string.Empty
-            : "\n\n" + string.Join("\n", preview.Consequences.Select(value => $"• {value}"));
+            : "\n\n" + string.Join("\n", preview.Consequences.Select(value => $"• {Loc.Core(value)}"));
         StackPanel dialogContent = new()
         {
             Spacing = 12,
         };
         dialogContent.Children.Add(new TextBlock
         {
-            Text = $"{preview.Summary}{consequenceText}",
+            Text = $"{Loc.Core(preview.Summary)}{consequenceText}",
             TextWrapping = TextWrapping.WrapWholeWords,
         });
         if (preview.RequiresConfirmation)
         {
             dialogContent.Children.Add(new TextBlock
             {
-                Text = $"Нажатие кнопки «{primaryButtonText}» подтвердит это действие.",
+                Text = Loc.F("Нажатие кнопки «{0}» подтвердит это действие.", primaryButtonText),
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
         }
         ContentDialog dialog = new()
         {
-            Title = preview.Title,
+            Title = Loc.Core(preview.Title),
             Content = dialogContent,
             PrimaryButtonText = primaryButtonText,
-            CloseButtonText = "Отмена",
+            CloseButtonText = Loc.T("Отмена"),
             XamlRoot = Content.XamlRoot,
             RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
         };
@@ -477,7 +471,7 @@ public sealed partial class MainWindow
         string? profileId = GetCurrentProfileId();
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            SettingsStatusTextBlock.Text = "Не удалось определить активный профиль для выхода.";
+            SettingsStatusTextBlock.Text = Loc.T("Не удалось определить активный профиль для выхода.");
             return;
         }
 
@@ -490,21 +484,21 @@ public sealed partial class MainWindow
             DangerousActionPreview? preview = await Task.Run(() => rustBridge.PreviewSignOutProfile(profileId));
             if (preview is null)
             {
-                SettingsStatusTextBlock.Text = "Не удалось подготовить подтверждение выхода.";
+                SettingsStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение выхода.");
                 return;
             }
 
             QueueDangerousActionPreview(preview);
             (bool confirmed, string? confirmationToken) =
-                await ConfirmDangerousActionAsync(preview, "Выйти");
+                await ConfirmDangerousActionAsync(preview, Loc.T("Выйти"));
             if (!confirmed)
             {
-                SettingsStatusTextBlock.Text = "Выход отменён.";
+                SettingsStatusTextBlock.Text = Loc.T("Выход отменён.");
                 return;
             }
             if (preview.RequiresConfirmation && string.IsNullOrWhiteSpace(confirmationToken))
             {
-                SettingsStatusTextBlock.Text = "Не удалось подготовить подтверждение для выхода.";
+                SettingsStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение для выхода.");
                 return;
             }
 
@@ -513,12 +507,12 @@ public sealed partial class MainWindow
                 await Task.Run(() => rustBridge.ConfirmSignOutProfile(profileId, confirmationToken));
                 try
                 {
-                    ReturnToInitialShellAfterProfileExit("Вы вышли из профиля.");
+                    ReturnToInitialShellAfterProfileExit(Loc.T("Вы вышли из профиля."));
                 }
                 catch
                 {
                     await BootAsync();
-                    OnboardingStatusTextBlock.Text = "Вы вышли из профиля.";
+                    OnboardingStatusTextBlock.Text = Loc.T("Вы вышли из профиля.");
                 }
                 completed = true;
             }
@@ -526,19 +520,19 @@ public sealed partial class MainWindow
             {
                 try
                 {
-                    ReturnToInitialShellAfterProfileExit("Вы вышли из профиля.");
+                    ReturnToInitialShellAfterProfileExit(Loc.T("Вы вышли из профиля."));
                 }
                 catch
                 {
                     await BootAsync();
-                    OnboardingStatusTextBlock.Text = "Вы вышли из профиля.";
+                    OnboardingStatusTextBlock.Text = Loc.T("Вы вышли из профиля.");
                 }
                 completed = true;
             }
         }
         catch (Exception ex)
         {
-            SettingsStatusTextBlock.Text = $"Не удалось подготовить выход: {NormalizeUserError(ex)}";
+            SettingsStatusTextBlock.Text = Loc.F("Не удалось подготовить выход: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -552,7 +546,7 @@ public sealed partial class MainWindow
         string? profileId = GetCurrentProfileId();
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            SettingsStatusTextBlock.Text = "Не удалось определить активный профиль для удаления.";
+            SettingsStatusTextBlock.Text = Loc.T("Не удалось определить активный профиль для удаления.");
             return;
         }
 
@@ -567,21 +561,21 @@ public sealed partial class MainWindow
             DangerousActionPreview? preview = await Task.Run(() => rustBridge.PreviewDeleteLocalProfile(profileId));
             if (preview is null)
             {
-                SettingsStatusTextBlock.Text = "Не удалось подготовить подтверждение удаления.";
+                SettingsStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение удаления.");
                 return;
             }
 
             QueueDangerousActionPreview(preview);
             (bool confirmed, string? confirmationToken) =
-                await ConfirmDangerousActionAsync(preview, "Удалить с устройства");
+                await ConfirmDangerousActionAsync(preview, Loc.T("Удалить с устройства"));
             if (!confirmed)
             {
-                SettingsStatusTextBlock.Text = "Удаление отменено.";
+                SettingsStatusTextBlock.Text = Loc.T("Удаление отменено.");
                 return;
             }
             if (preview.RequiresConfirmation && string.IsNullOrWhiteSpace(confirmationToken))
             {
-                SettingsStatusTextBlock.Text = "Не удалось подготовить подтверждение для удаления.";
+                SettingsStatusTextBlock.Text = Loc.T("Не удалось подготовить подтверждение для удаления.");
                 return;
             }
 
@@ -594,12 +588,12 @@ public sealed partial class MainWindow
                 profileDeleted = true;
                 try
                 {
-                    ReturnToInitialShellAfterProfileExit("Профиль удалён с этого компьютера.");
+                    ReturnToInitialShellAfterProfileExit(Loc.T("Профиль удалён с этого компьютера."));
                 }
                 catch
                 {
                     await BootAsync();
-                    OnboardingStatusTextBlock.Text = "Профиль удалён с этого компьютера.";
+                    OnboardingStatusTextBlock.Text = Loc.T("Профиль удалён с этого компьютера.");
                 }
                 completed = true;
             }
@@ -608,12 +602,12 @@ public sealed partial class MainWindow
                 profileDeleted = true;
                 try
                 {
-                    ReturnToInitialShellAfterProfileExit("Профиль удалён с этого компьютера.");
+                    ReturnToInitialShellAfterProfileExit(Loc.T("Профиль удалён с этого компьютера."));
                 }
                 catch
                 {
                     await BootAsync();
-                    OnboardingStatusTextBlock.Text = "Профиль удалён с этого компьютера.";
+                    OnboardingStatusTextBlock.Text = Loc.T("Профиль удалён с этого компьютера.");
                 }
                 completed = true;
             }
@@ -624,7 +618,7 @@ public sealed partial class MainWindow
             {
                 RestoreActiveProfileVisualsAfterDeleteFailure();
             }
-            SettingsStatusTextBlock.Text = $"Не удалось удалить профиль: {NormalizeUserError(ex)}";
+            SettingsStatusTextBlock.Text = Loc.F("Не удалось удалить профиль: {0}", NormalizeUserError(ex));
         }
         finally
         {
@@ -638,14 +632,14 @@ public sealed partial class MainWindow
         string? profileId = GetCurrentProfileId();
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            SettingsStatusTextBlock.Text = "\u041d\u0435\u043b\u044c\u0437\u044f \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c \u0431\u0435\u0437 \u0430\u043a\u0442\u0438\u0432\u043d\u043e\u0433\u043e \u043f\u0440\u043e\u0444\u0438\u043b\u044f.";
+            SettingsStatusTextBlock.Text = Loc.T("Нельзя установить пароль без активного профиля.");
             return;
         }
 
         string password = SettingsNewPasswordBox.Password.Trim();
         if (string.IsNullOrWhiteSpace(password))
         {
-            SettingsStatusTextBlock.Text = "Введите пароль.";
+            SettingsStatusTextBlock.Text = Loc.T("Введите пароль.");
             return;
         }
 
@@ -654,11 +648,11 @@ public sealed partial class MainWindow
             await Task.Run(() => rustBridge.SetLocalProfilePassword(profileId, password));
             SettingsNewPasswordBox.Password = string.Empty;
             RefreshPasswordProtectionSummary();
-            SettingsStatusTextBlock.Text = "Пароль задан.";
+            SettingsStatusTextBlock.Text = Loc.T("Пароль задан.");
         }
         catch (Exception ex)
         {
-            SettingsStatusTextBlock.Text = $"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c: {NormalizeUserError(ex)}";
+            SettingsStatusTextBlock.Text = Loc.F("Не удалось установить пароль: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -667,7 +661,7 @@ public sealed partial class MainWindow
         string? profileId = GetCurrentProfileId();
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            SettingsStatusTextBlock.Text = "\u041d\u0435\u043b\u044c\u0437\u044f \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c \u0431\u0435\u0437 \u0430\u043a\u0442\u0438\u0432\u043d\u043e\u0433\u043e \u043f\u0440\u043e\u0444\u0438\u043b\u044f.";
+            SettingsStatusTextBlock.Text = Loc.T("Нельзя изменить пароль без активного профиля.");
             return;
         }
 
@@ -675,7 +669,7 @@ public sealed partial class MainWindow
         string newPassword = SettingsChangePasswordBox.Password.Trim();
         if (string.IsNullOrWhiteSpace(currentPassword) || string.IsNullOrWhiteSpace(newPassword))
         {
-            SettingsStatusTextBlock.Text = "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0442\u0435\u043a\u0443\u0449\u0438\u0439 \u0438 \u043d\u043e\u0432\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c.";
+            SettingsStatusTextBlock.Text = Loc.T("Введите текущий и новый пароль.");
             return;
         }
 
@@ -685,11 +679,11 @@ public sealed partial class MainWindow
             SettingsCurrentPasswordBox.Password = string.Empty;
             SettingsChangePasswordBox.Password = string.Empty;
             RefreshPasswordProtectionSummary();
-            SettingsStatusTextBlock.Text = "Пароль изменён.";
+            SettingsStatusTextBlock.Text = Loc.T("Пароль изменён.");
         }
         catch (Exception ex)
         {
-            SettingsStatusTextBlock.Text = $"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0438\u0437\u043c\u0435\u043d\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c: {NormalizeUserError(ex)}";
+            SettingsStatusTextBlock.Text = Loc.F("Не удалось изменить пароль: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -698,14 +692,14 @@ public sealed partial class MainWindow
         string? profileId = GetCurrentProfileId();
         if (string.IsNullOrWhiteSpace(profileId))
         {
-            SettingsStatusTextBlock.Text = "\u041d\u0435\u043b\u044c\u0437\u044f \u0443\u0434\u0430\u043b\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c \u0431\u0435\u0437 \u0430\u043a\u0442\u0438\u0432\u043d\u043e\u0433\u043e \u043f\u0440\u043e\u0444\u0438\u043b\u044f.";
+            SettingsStatusTextBlock.Text = Loc.T("Нельзя удалить пароль без активного профиля.");
             return;
         }
 
         string currentPassword = SettingsCurrentPasswordBox.Password.Trim();
         if (string.IsNullOrWhiteSpace(currentPassword))
         {
-            SettingsStatusTextBlock.Text = "\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0442\u0435\u043a\u0443\u0449\u0438\u0439 \u043f\u0430\u0440\u043e\u043b\u044c \u0434\u043b\u044f \u0443\u0434\u0430\u043b\u0435\u043d\u0438\u044f.";
+            SettingsStatusTextBlock.Text = Loc.T("Введите текущий пароль для удаления.");
             return;
         }
 
@@ -714,11 +708,11 @@ public sealed partial class MainWindow
             await Task.Run(() => rustBridge.RemoveLocalProfilePassword(profileId, currentPassword));
             SettingsCurrentPasswordBox.Password = string.Empty;
             RefreshPasswordProtectionSummary();
-            SettingsStatusTextBlock.Text = "Пароль убран.";
+            SettingsStatusTextBlock.Text = Loc.T("Пароль убран.");
         }
         catch (Exception ex)
         {
-            SettingsStatusTextBlock.Text = $"\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0443\u0434\u0430\u043b\u0438\u0442\u044c \u043f\u0430\u0440\u043e\u043b\u044c: {NormalizeUserError(ex)}";
+            SettingsStatusTextBlock.Text = Loc.F("Не удалось удалить пароль: {0}", NormalizeUserError(ex));
         }
     }
 
@@ -727,29 +721,29 @@ public sealed partial class MainWindow
         string message = ex.Message;
         if (message.Contains("connection attempt timed out", StringComparison.OrdinalIgnoreCase))
         {
-            return "Внешний адрес не ответил. Проверьте, что порт открыт через UPnP, проброс порта или firewall.";
+            return Loc.T("Внешний адрес не ответил. Проверьте, что порт открыт через UPnP, проброс порта или firewall.");
         }
 
         if (message.Contains("transport backend did not respond", StringComparison.OrdinalIgnoreCase))
         {
-            return "Транспорт не успел завершить подключение. Проверьте доступность адреса и попробуйте ещё раз.";
+            return Loc.T("Транспорт не успел завершить подключение. Проверьте доступность адреса и попробуйте ещё раз.");
         }
 
         if (message.Contains("invalid", StringComparison.OrdinalIgnoreCase) &&
             message.Contains("password", StringComparison.OrdinalIgnoreCase))
         {
-            return "\u041d\u0435\u0432\u0435\u0440\u043d\u044b\u0439 \u043f\u0430\u0440\u043e\u043b\u044c. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0442\u0435\u043a\u0443\u0449\u0438\u0439 \u043f\u0430\u0440\u043e\u043b\u044c \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437.";
+            return Loc.T("Неверный пароль. Проверьте текущий пароль и попробуйте ещё раз.");
         }
 
         if (message.Contains("mnemonic", StringComparison.OrdinalIgnoreCase))
         {
-            return "\u041d\u0435\u0432\u0435\u0440\u043d\u0430\u044f \u043c\u043d\u0435\u043c\u043e\u043d\u0438\u0447\u0435\u0441\u043a\u0430\u044f \u0444\u0440\u0430\u0437\u0430. \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u0444\u0440\u0430\u0437\u0443 \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u044f \u0438 \u043f\u043e\u043f\u0440\u043e\u0431\u0443\u0439\u0442\u0435 \u0435\u0449\u0451 \u0440\u0430\u0437.";
+            return Loc.T("Неверная мнемоническая фраза. Проверьте фразу восстановления и попробуйте ещё раз.");
         }
 
         if (message.Contains("profile", StringComparison.OrdinalIgnoreCase) &&
             message.Contains("not", StringComparison.OrdinalIgnoreCase))
         {
-            return "\u041f\u0440\u043e\u0444\u0438\u043b\u044c \u043d\u0435 \u043d\u0430\u0439\u0434\u0435\u043d \u0438\u043b\u0438 \u0443\u0436\u0435 \u0443\u0434\u0430\u043b\u0451\u043d.";
+            return Loc.T("Профиль не найден или уже удалён.");
         }
 
         return message;
@@ -768,12 +762,12 @@ public sealed partial class MainWindow
 
     private async Task<bool> OpenDatabaseFromAnotherMachineAsync()
     {
-        const string LockedText = "Данные Omni перенесены с другого компьютера и зашифрованы его ключом.";
+        string LockedText = Loc.T("Данные Omni перенесены с другого компьютера и зашифрованы его ключом.");
         // Boot runs from the first activation, before the window's content is loaded (no XamlRoot
         // yet), or without a window at all (OMNI_START_HIDDEN): the question waits for the window.
         if (Content is FrameworkElement root && root.XamlRoot is null)
         {
-            BootStatusTextBlock.Text = $"{LockedText} Нужна фраза восстановления.";
+            BootStatusTextBlock.Text = Loc.F("{0} Нужна фраза восстановления.", LockedText);
             TaskCompletionSource loaded = new();
             void OnLoaded(object sender, RoutedEventArgs e) => loaded.TrySetResult();
             root.Loaded += OnLoaded;
@@ -790,7 +784,7 @@ public sealed partial class MainWindow
         {
             TextBox phraseBox = new()
             {
-                PlaceholderText = "24 слова через пробел",
+                PlaceholderText = Loc.T("24 слова через пробел"),
                 TextWrapping = TextWrapping.Wrap,
                 IsSpellCheckEnabled = false,
                 MinHeight = 64,
@@ -798,7 +792,7 @@ public sealed partial class MainWindow
             StackPanel body = new() { Spacing = 12 };
             body.Children.Add(new TextBlock
             {
-                Text = $"{LockedText} Введите фразу восстановления любого профиля, который был на том компьютере, — после этого данные будут открываться здесь без фразы.",
+                Text = Loc.F("{0} Введите фразу восстановления любого профиля, который был на том компьютере, — после этого данные будут открываться здесь без фразы.", LockedText),
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
             body.Children.Add(phraseBox);
@@ -820,11 +814,11 @@ public sealed partial class MainWindow
 
             ContentDialog dialog = new()
             {
-                Title = "Открыть данные фразой",
+                Title = Loc.T("Открыть данные фразой"),
                 Content = body,
-                PrimaryButtonText = "Открыть",
-                SecondaryButtonText = "Начать заново",
-                CloseButtonText = "Выйти",
+                PrimaryButtonText = Loc.T("Открыть"),
+                SecondaryButtonText = Loc.T("Начать заново"),
+                CloseButtonText = Loc.T("Выйти"),
                 DefaultButton = ContentDialogButton.Primary,
                 XamlRoot = Content.XamlRoot,
                 RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -842,7 +836,7 @@ public sealed partial class MainWindow
                 string phrase = phraseBox.Text;
                 try
                 {
-                    BootStatusTextBlock.Text = "Открываем данные фразой восстановления...";
+                    BootStatusTextBlock.Text = Loc.T("Открываем данные фразой восстановления...");
                     await Task.Run(() => rustBridge.UnlockDatabaseWithMnemonic(phrase));
                     return true;
                 }
@@ -857,14 +851,14 @@ public sealed partial class MainWindow
             {
                 ContentDialog confirm = new()
                 {
-                    Title = "Начать заново?",
+                    Title = Loc.T("Начать заново?"),
                     Content = new TextBlock
                     {
-                        Text = "Перенесённые данные (профили, переписка, файлы) будут удалены с этого компьютера. Профиль можно будет восстановить по фразе, но переписка из этих данных пропадёт.",
+                        Text = Loc.T("Перенесённые данные (профили, переписка, файлы) будут удалены с этого компьютера. Профиль можно будет восстановить по фразе, но переписка из этих данных пропадёт."),
                         TextWrapping = TextWrapping.WrapWholeWords,
                     },
-                    PrimaryButtonText = "Удалить и начать заново",
-                    CloseButtonText = "Назад",
+                    PrimaryButtonText = Loc.T("Удалить и начать заново"),
+                    CloseButtonText = Loc.T("Назад"),
                     DefaultButton = ContentDialogButton.Close,
                     XamlRoot = Content.XamlRoot,
                     RequestedTheme = Presentation.MainWindowPresentation.ActiveTheme,
@@ -874,7 +868,7 @@ public sealed partial class MainWindow
                     continue;
                 }
 
-                BootStatusTextBlock.Text = "Удаляем перенесённые данные...";
+                BootStatusTextBlock.Text = Loc.T("Удаляем перенесённые данные...");
                 await Task.Run(() => rustBridge.ResetLocalData());
                 return true;
             }

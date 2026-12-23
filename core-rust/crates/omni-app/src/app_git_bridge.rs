@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use omni_mesh_runtime::{BulkStream, MeshNodeAddress};
+use omni_mesh_runtime::{BulkEstablishment, BulkStream, MeshNodeAddress};
 use omni_types::{OmniError, OmniResult};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -47,6 +47,7 @@ fn runtime() -> OmniResult<tokio::runtime::Runtime> {
 
 /// `git` with no console window flashing up under the GUI.
 pub(crate) fn git_command() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new("git");
     #[cfg(windows)]
     {
@@ -57,11 +58,27 @@ pub(crate) fn git_command() -> Command {
     command
 }
 
-/// The request after the magic: one length byte, then `<group_id>:<repo>`.
+/// `git` on the repository at `dir`. A bare repository (our published ones) is named with
+/// `--git-dir`: under `safe.bareRepository=explicit` (a common hardening, the user's to keep) git
+/// will not take a bare repository found from the current folder, only one named outright.
+pub(crate) fn git_in(dir: &Path) -> Command {
+    let mut command = git_command();
+    command.arg("-C").arg(dir);
+    if is_bare_repository(dir) {
+        command.arg("--git-dir=.");
+    }
+    command
+}
+
+/// `dir` is a bare repository: git's own test (`HEAD`, `objects/`, `refs/`) with no `.git` beside them.
+fn is_bare_repository(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir() && !dir.join(".git").exists()
+}
+
+/// The request after the service tag: one length byte, then `<group_id>:<repo>`.
 fn encode_request(group_id: &str, repo: &str) -> Vec<u8> {
     let what = format!("{group_id}:{repo}");
-    let mut request = Vec::with_capacity(5 + what.len());
-    request.extend_from_slice(&GIT_BRIDGE_MAGIC);
+    let mut request = Vec::with_capacity(1 + what.len());
     request.push(what.len() as u8); // a group id (32 hex) and a repository name (≤ 64) fit
     request.extend_from_slice(what.as_bytes());
     request
@@ -71,7 +88,12 @@ fn encode_request(group_id: &str, repo: &str) -> Vec<u8> {
 /// `peer` is a member's node of that workspace group and we publish the repository there, run
 /// `git upload-pack` on the stream. A refusal just closes the stream; the asker's git reports the
 /// early end.
-pub(crate) fn serve_git_stream(db_path: &str, peer: MeshNodeAddress, bulk: BulkStream) {
+pub(crate) fn serve_git_stream(
+    db_path: &str,
+    peer: MeshNodeAddress,
+    bulk: BulkStream,
+    establishment: Option<&BulkEstablishment>,
+) {
     let outcome = (|| -> OmniResult<String> {
         let BulkStream { send, mut recv } = bulk;
         let rt = runtime()?;
@@ -82,6 +104,9 @@ pub(crate) fn serve_git_stream(db_path: &str, peer: MeshNodeAddress, bulk: BulkS
         let what = String::from_utf8(what).map_err(|_| OmniError::InvalidInput("git request is not UTF-8".into()))?;
         let (group_id, repo) = what.split_once(':').ok_or_else(|| OmniError::InvalidInput("git request is malformed".into()))?;
         omni_protocol::validate_workspace_repo_name(repo)?;
+        if let Some(establishment) = establishment {
+            establishment.established();
+        }
         let (path, own_device) = crate::app_workspace::published_repo_for_member_node(db_path, group_id, repo, &peer)?;
         // Asked again at the level it was opened at: a stream that shows our own devices' refs
         // goes on only while the peer is still one of our live devices — membership alone let a
@@ -184,7 +209,7 @@ pub(crate) fn fetch_member_branches(
     repo: &str,
     refspec: &str,
     nodes: &[MeshNodeAddress],
-    open: &dyn Fn(MeshNodeAddress) -> OmniResult<BulkStream>,
+    open: &dyn Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<BulkStream>,
 ) -> OmniResult<u64> {
     let launch = crate::helper_launch("git")?;
     let entry = TcpListener::bind("127.0.0.1:0").map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
@@ -198,11 +223,9 @@ pub(crate) fn fetch_member_branches(
         ext.push_str(&ext_arg(arg));
     }
     ext.push_str(&format!(" --relay {addr} {token} %S"));
-    let mut child = git_command()
+    let mut child = git_in(published)
         .arg("-c")
         .arg("protocol.ext.allow=always")
-        .arg("-C")
-        .arg(published)
         .args(["fetch", "--quiet", "--prune", "--no-tags", "--no-write-fetch-head"])
         .arg(&ext)
         .arg(refspec)
@@ -222,7 +245,7 @@ pub(crate) fn fetch_member_branches(
         check_token(&socket, &token)?;
         let mut last_error = OmniError::Transport("no linked node of the member".into());
         for node in nodes {
-            match open(*node) {
+            match open(*node, GIT_BRIDGE_MAGIC) {
                 Ok(bulk) => return relay_entry(socket, bulk, &encode_request(group_id, repo)),
                 Err(error) => last_error = error,
             }
@@ -311,7 +334,29 @@ fn relay_entry(socket: TcpStream, bulk: BulkStream, request: &[u8]) -> OmniResul
 mod tests {
     use super::*;
 
-    fn bulk_pair() -> (BulkStream, BulkStream) {
+    /// Under `safe.bareRepository=explicit` git refuses a bare repository it finds from the folder
+    /// (`git -C`), and [`git_in`] still reaches it; a working repository is reached as before.
+    #[test]
+    fn git_in_reaches_a_bare_repository_when_git_takes_it_only_named() {
+        let root = std::env::temp_dir().join(format!("omni-git-explicit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare = root.join("api.git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "--initial-branch=main"]);
+        git(&work, &["init", "--quiet", "--initial-branch=main"]);
+        const EXPLICIT: &str = "'safe.bareRepository=explicit'";
+        let found = git_command().arg("-C").arg(&bare).args(["for-each-ref"]).env("GIT_CONFIG_PARAMETERS", EXPLICIT).output().unwrap();
+        assert!(!found.status.success(), "the setting reaches git: a bare repository found from the folder is refused");
+        for dir in [&bare, &work] {
+            let named = git_in(dir).args(["rev-parse", "--git-dir"]).env("GIT_CONFIG_PARAMETERS", EXPLICIT).output().unwrap();
+            assert!(named.status.success(), "{}: {}", dir.display(), String::from_utf8_lossy(&named.stderr));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn bulk_pair()-> (BulkStream, BulkStream) {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (a_recv, a_send) = tokio::io::split(a);
         let (b_recv, b_send) = tokio::io::split(b);
@@ -322,7 +367,7 @@ mod tests {
     }
 
     pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git is installed");
+        let out = git_in(dir).args(args).output().expect("git is installed");
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
@@ -365,17 +410,24 @@ mod tests {
         let served = theirs.clone();
         let hidden = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let hide_switch = std::sync::Arc::clone(&hidden);
-        let open = move |_node: MeshNodeAddress| -> OmniResult<BulkStream> {
+        let open = move |_node: MeshNodeAddress, tag: [u8; 4]| -> OmniResult<BulkStream> {
+            assert_eq!(tag, GIT_BRIDGE_MAGIC, "the opener asks for the git service");
             let hide = hide_switch.load(std::sync::atomic::Ordering::SeqCst);
-            let (asking, serving) = bulk_pair();
+            let (mut asking, serving) = bulk_pair();
             let served = served.clone();
+            // The mesh writes the service tag first; the mock writes it so the server sees it on the
+            // wire too.
+            let rt = runtime().unwrap();
+            rt.block_on(asking.send.write_all(&tag)).unwrap();
             std::thread::spawn(move || {
                 let BulkStream { send, mut recv } = serving;
                 let rt = runtime().unwrap();
-                let mut head = [0_u8; 5];
+                let mut tag = [0_u8; 4];
+                rt.block_on(recv.read_exact(&mut tag)).unwrap();
+                assert_eq!(&tag, &GIT_BRIDGE_MAGIC);
+                let mut head = [0_u8; 1];
                 rt.block_on(recv.read_exact(&mut head)).unwrap();
-                assert_eq!(&head[..4], &GIT_BRIDGE_MAGIC);
-                let mut what = vec![0_u8; usize::from(head[4])];
+                let mut what = vec![0_u8; usize::from(head[0])];
                 rt.block_on(recv.read_exact(&mut what)).unwrap();
                 assert_eq!(what, b"g1:api");
                 serve_upload_pack(&served, BulkStream { send, recv }, hide, &mut crate::app_serve_right::ServeRight::new(|| Ok(()))).unwrap();

@@ -13,6 +13,8 @@ namespace Omni.Windows.App
         {
             InitializeComponent();
             appDirectory = ResolveAppDirectory(Environment.GetCommandLineArgs());
+            // The interface language before any window or text is built (docs/decisions/languages.md).
+            Loc.Initialize(appDirectory);
 
             // The diagnostic trace (OmniData\logs\trace.log) follows the settings switch «Журнал для
             // разработчика»: off by default in a product build — it names peers, addresses and
@@ -86,6 +88,8 @@ namespace Omni.Windows.App
             // written so the follow-up crash is not silent, but we still let the runtime decide.
         }
 
+        private const long CrashLogLimitBytes = 1024 * 1024;
+
         private void AppendCrashLog(string source, Exception? exception, bool terminating)
         {
             try
@@ -113,6 +117,14 @@ namespace Omni.Windows.App
                 }
 
                 lines.Add(string.Empty);
+                // Bounded like trace.log: past the limit the log moves to crash.log.1 (one older file
+                // kept). A fault that repeats without ending the process grew it without end
+                // (docs/decisions/storage-growth.md, §3.6).
+                FileInfo existing = new(logPath);
+                if (existing.Exists && existing.Length > CrashLogLimitBytes)
+                {
+                    File.Move(logPath, logPath + ".1", overwrite: true);
+                }
                 File.AppendAllText(logPath, string.Join(Environment.NewLine, lines) + Environment.NewLine);
             }
             catch

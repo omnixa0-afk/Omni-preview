@@ -10,10 +10,34 @@
 pub struct AttachmentTransferStream {
     send: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
     recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    /// The lane's explicit wait for the receiver's answer to the service tag, if it has one. The
+    /// mesh bulk lane does; a serving-side stream does not.
+    accept: Option<AcceptWait>,
     /// ONE runtime for the life of the stream. The transfer worker is a plain OS thread, so it needs
     /// an executor to drive the async halves — but building one PER FRAME (as this used to) put a
     /// full runtime setup+teardown between every chunk of every file. Per stream it is paid once.
     runtime: tokio::runtime::Runtime,
+}
+
+/// The wait for the receiver's in-band answer to the service tag of an opened stream.
+pub type AcceptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+const ATTACHMENT_RECEIVER_STOPPED: &str = "attachment receiver stopped the stream";
+
+pub fn attachment_receiver_stopped(error: &OmniError) -> bool {
+    matches!(error, OmniError::Transport(message) if message == ATTACHMENT_RECEIVER_STOPPED)
+}
+
+pub fn attachment_receiver_stopped_error() -> OmniError {
+    OmniError::Transport(ATTACHMENT_RECEIVER_STOPPED.into())
+}
+
+pub fn attachment_stream_write_error(context: &str, error: std::io::Error) -> OmniError {
+    if omni_net_primitives::bulk_receiver_stopped(&error) {
+        attachment_receiver_stopped_error()
+    } else {
+        OmniError::Transport(format!("{context}: {error}"))
+    }
 }
 
 impl AttachmentTransferStream {
@@ -21,6 +45,15 @@ impl AttachmentTransferStream {
     pub fn from_halves(
         send: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
         recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    ) -> OmniResult<Self> {
+        Self::from_halves_with_accept(send, recv, None)
+    }
+
+    /// As [`Self::from_halves`], with the lane's explicit wait for the receiver's in-band answer.
+    pub fn from_halves_with_accept(
+        send: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+        recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        accept: Option<AcceptWait>,
     ) -> OmniResult<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -31,6 +64,7 @@ impl AttachmentTransferStream {
         Ok(Self {
             send,
             recv,
+            accept,
             runtime,
         })
     }
@@ -47,9 +81,7 @@ impl AttachmentTransferStream {
         let send = &mut self.send;
         self.runtime
             .block_on(write_attachment_stream_frame(send, frame))
-            .map_err(|error| {
-                OmniError::Transport(format!("failed to write attachment stream frame: {error}"))
-            })
+            .map_err(|error| attachment_stream_write_error("failed to write attachment stream frame", error))
     }
 
     pub fn read_frame(&mut self) -> OmniResult<Option<AttachmentTransferFrameV2>> {
@@ -73,12 +105,65 @@ impl AttachmentTransferStream {
         }
     }
 
+    /// Interrupt a blocked read when the local receiver stops. Dropping the stream then sends
+    /// QUIC STOP_SENDING or TCP BULK_STOP to the peer.
+    pub fn read_frame_until_stopped(
+        &mut self,
+        stop: &mut tokio::sync::watch::Receiver<bool>,
+        wait: Option<std::time::Duration>,
+    ) -> OmniResult<Option<AttachmentTransferFrameV2>> {
+        let recv = &mut self.recv;
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => Ok(None),
+                frame = async {
+                    if let Some(wait) = wait {
+                        tokio::time::timeout(wait, read_attachment_stream_frame(recv)).await
+                            .map_err(|_| OmniError::Transport("no attachment stream frame came in time".into()))?
+                    } else {
+                        read_attachment_stream_frame(recv).await
+                    }.map_err(|error| OmniError::Transport(format!("failed to read attachment stream frame: {error}")))
+                } => frame,
+            }
+        })
+    }
+
     /// Finish the sending half: the peer's reader sees clean end-of-stream rather than a reset.
     pub fn close(&mut self) -> OmniResult<()> {
         use tokio::io::AsyncWriteExt as _;
         let send = &mut self.send;
-        self.runtime.block_on(send.shutdown()).map_err(|error| {
-            OmniError::Transport(format!("failed to close attachment stream: {error}"))
+        self.runtime.block_on(send.shutdown())
+            .map_err(|error| attachment_stream_write_error("failed to close attachment stream", error))
+    }
+
+    /// Check the sending half without writing any bytes or waiting for flow control.
+    pub fn check_send_half(&mut self) -> OmniResult<()> {
+        use std::{pin::Pin, task::Poll};
+        use tokio::io::AsyncWrite as _;
+        let send = &mut self.send;
+        self.runtime.block_on(std::future::poll_fn(|context| {
+            Poll::Ready(match Pin::new(&mut *send).poll_write(context, &[]) {
+                Poll::Ready(Err(error)) => Err(attachment_stream_write_error("attachment stream", error)),
+                _ => Ok(()),
+            })
+        }))
+    }
+
+    /// Wait for the receiver's in-band answer to the service tag. A one-way sender (it writes its
+    /// frames and finishes without reading) must call this after closing, so a refusal reaches it
+    /// before it counts the send as done. The lane supplies the wait: it resolves when the accept
+    /// byte arrives without consuming payload, so the sender never waits for the receiver's handler
+    /// and a slow or long-lived receiver does not hold it. `busy` / unknown-service, a stream closed
+    /// before answering and a receiver that does not answer in time all become errors.
+    pub fn accepted(&mut self) -> OmniResult<()> {
+        let Some(accept) = self.accept.take() else {
+            return Ok(());
+        };
+        self.runtime.block_on(accept).map_err(|error| {
+            OmniError::Transport(format!(
+                "the receiver did not accept the attachment stream: {error}"
+            ))
         })
     }
 }

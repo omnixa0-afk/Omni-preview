@@ -75,7 +75,7 @@ internal sealed class VideoNoteRecorder : IDisposable
             if (group is null)
             {
                 capture.Dispose();
-                return (null, "Камера не найдена.");
+                return (null, Loc.T("Камера не найдена."));
             }
 
             await capture.InitializeAsync(new MediaCaptureInitializationSettings
@@ -112,7 +112,7 @@ internal sealed class VideoNoteRecorder : IDisposable
             surface.SetMediaPlayer(null);
             live?.Dispose();
             capture.Dispose();
-            return (null, "Камера или микрофон недоступны: проверьте, что они подключены, разрешены в Windows и не заняты.");
+            return (null, Loc.T("Камера или микрофон недоступны: проверьте, что они подключены, разрешены в Windows и не заняты."));
         }
     }
 

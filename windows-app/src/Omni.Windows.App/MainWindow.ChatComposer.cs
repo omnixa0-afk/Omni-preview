@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -35,30 +35,17 @@ public sealed partial class MainWindow
 
     private void UpdateDraftAttachmentUi()
     {
-        if (HasPendingAttachmentDraft())
-        {
-            // «Фото»: shown in the chat, re-encoded; unticked, the picture goes byte for byte as a file.
-            ChatComposerBorder.ShowDraft(
-                pendingAttachmentSourcePath!,
-                pendingAttachmentFileName ?? Path.GetFileName(pendingAttachmentSourcePath!),
-                MainWindowPresentation.FormatFileSize(pendingAttachmentFileSize),
-                MainWindowPresentation.CanSendAsPhoto(pendingAttachmentFileName, pendingAttachmentFileSize),
-                pendingAttachmentAsPhoto);
-        }
-        else
-        {
-            ChatComposerBorder.ClearDraft();
-        }
+        // «Фото»: shown in the chat, re-encoded; unticked, the picture goes byte for byte as a file.
+        ChatComposerBorder.ShowDraft(chatDraft);
         ChatDropOverlayBorder.Visibility = Visibility.Collapsed;
     }
 
     private void ClearPendingAttachmentDraft(bool preserveStatusText = false)
     {
-        DeletePendingAttachmentSourceFile();
-        pendingAttachmentSourcePath = null;
-        pendingAttachmentFileName = null;
-        pendingAttachmentFileSize = 0;
-        pendingAttachmentAsPhoto = false;
+        foreach (Features.Shared.DraftFile file in chatDraft.Clear())
+        {
+            DeleteStagedDraftFile(file.Path);
+        }
         UpdateDraftAttachmentUi();
         if (!preserveStatusText)
         {
@@ -67,48 +54,39 @@ public sealed partial class MainWindow
         UpdateControlStates();
     }
 
-    private void ClearPendingAttachmentDraftIfCurrent(string sourcePath, bool preserveStatusText = false)
+    /// The files just sent leave the draft; ones added while they went stay.
+    private void RemoveSentFromAttachmentDraft(IReadOnlyCollection<string> sentPaths)
     {
-        if (string.IsNullOrWhiteSpace(pendingAttachmentSourcePath))
+        for (int index = chatDraft.Files.Count - 1; index >= 0; index--)
         {
-            return;
+            if (sentPaths.Contains(chatDraft.Files[index].Path, StringComparer.OrdinalIgnoreCase) &&
+                chatDraft.RemoveAt(index) is { } sent)
+            {
+                DeleteStagedDraftFile(sent.Path);
+            }
         }
-
-        if (!string.Equals(
-                Path.GetFullPath(pendingAttachmentSourcePath),
-                Path.GetFullPath(sourcePath),
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        ClearPendingAttachmentDraft(preserveStatusText);
+        UpdateDraftAttachmentUi();
+        UpdateControlStates();
     }
 
-    private void SetPendingAttachmentDraft(string sourcePath, string? displayName)
+    private void RemoveOneFromAttachmentDraft(int index)
     {
-        FileInfo fileInfo = new(sourcePath);
-        if (!fileInfo.Exists || (fileInfo.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
+        if (chatDraft.RemoveAt(index) is { } removed)
         {
-            throw new InvalidOperationException("Выберите существующий файл, а не папку.");
+            DeleteStagedDraftFile(removed.Path);
         }
-
-        if (!string.IsNullOrWhiteSpace(pendingAttachmentSourcePath) &&
-            !string.Equals(
-                Path.GetFullPath(pendingAttachmentSourcePath),
-                fileInfo.FullName,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            DeletePendingAttachmentSourceFile();
-        }
-
-        pendingAttachmentSourcePath = fileInfo.FullName;
-        pendingAttachmentFileName = string.IsNullOrWhiteSpace(displayName) ? fileInfo.Name : displayName;
-        pendingAttachmentFileSize = fileInfo.Length;
-        // A picture goes as a photo unless the user unticks it (Telegram's «Сжать изображение»).
-        pendingAttachmentAsPhoto = MainWindowPresentation.CanSendAsPhoto(pendingAttachmentFileName, pendingAttachmentFileSize);
         UpdateDraftAttachmentUi();
-        SetActionStatus(string.Empty);
+        UpdateControlStates();
+    }
+
+    /// Picked, dropped or pasted files join the draft (a folder is not a file).
+    private void AddToAttachmentDraft(IReadOnlyList<(string Path, string? Name)> files)
+    {
+        int added = chatDraft.Add(files);
+        UpdateDraftAttachmentUi();
+        SetActionStatus(added < files.Count && chatDraft.Files.Count >= Features.Shared.DraftFiles.Max
+            ? Loc.F("За раз можно отправить до {0} файлов — остальные добавьте после отправки.", Features.Shared.DraftFiles.Max)
+            : string.Empty);
         UpdateControlStates();
     }
 
@@ -132,15 +110,12 @@ public sealed partial class MainWindow
                 return;
             }
 
-            string? currentDraftPath = string.IsNullOrWhiteSpace(pendingAttachmentSourcePath)
-                ? null
-                : Path.GetFullPath(pendingAttachmentSourcePath);
+            HashSet<string> draftPaths = new(chatDraft.Files.Select(file => Path.GetFullPath(file.Path)), StringComparer.OrdinalIgnoreCase);
             DateTimeOffset cutoff = DateTimeOffset.UtcNow - UiTempFileRetention;
             foreach (string filePath in Directory.EnumerateFiles(tempDirectory, "omni-attachment-*", SearchOption.TopDirectoryOnly))
             {
                 string fullPath = Path.GetFullPath(filePath);
-                if (currentDraftPath is not null &&
-                    string.Equals(fullPath, currentDraftPath, StringComparison.OrdinalIgnoreCase))
+                if (draftPaths.Contains(fullPath))
                 {
                     continue;
                 }
@@ -187,14 +162,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
-            throw new InvalidOperationException("\u041f\u0443\u0442\u044c \u043a \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u043c\u0443 \u0444\u0430\u0439\u043b\u0443 \u043f\u0443\u0441\u0442.");
+            throw new InvalidOperationException(Loc.T("Путь к выбранному файлу пуст."));
         }
 
         FileInfo sourceFileInfo = new(sourcePath);
         if (!sourceFileInfo.Exists ||
             (sourceFileInfo.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
         {
-            throw new InvalidOperationException("\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044e\u0449\u0438\u0439 \u0444\u0430\u0439\u043b, \u0430 \u043d\u0435 \u043f\u0430\u043f\u043a\u0443.");
+            throw new InvalidOperationException(Loc.T("Выберите существующий файл, а не папку."));
         }
 
         return sourceFileInfo.FullName;
@@ -204,14 +179,14 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
-            throw new InvalidOperationException("Путь к выбранному файлу пуст.");
+            throw new InvalidOperationException(Loc.T("Путь к выбранному файлу пуст."));
         }
 
         FileInfo sourceFileInfo = new(sourcePath);
         if (!sourceFileInfo.Exists ||
             (sourceFileInfo.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
         {
-            throw new InvalidOperationException("Выберите существующий файл, а не папку.");
+            throw new InvalidOperationException(Loc.T("Выберите существующий файл, а не папку."));
         }
 
         string stagedPath = GetUiTempFilePath(stagedFileName);
@@ -257,9 +232,10 @@ public sealed partial class MainWindow
         return stagedPath;
     }
 
-    private void DeletePendingAttachmentSourceFile()
+    /// A draft file Omni copied into its temp folder (a picture dragged out of a browser) goes with
+    /// the draft; the person's own files are never touched.
+    private void DeleteStagedDraftFile(string sourcePath)
     {
-        string? sourcePath = pendingAttachmentSourcePath;
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
             return;
@@ -291,32 +267,28 @@ public sealed partial class MainWindow
     {
         if (string.IsNullOrWhiteSpace(GetAttachableCurrentDialogKey()))
         {
-            SetActionStatus("Сначала откройте чат, чтобы прикрепить файл.");
+            SetActionStatus(Loc.T("Сначала откройте чат, чтобы прикрепить файл."));
             return;
         }
 
-        string? sourcePath = ShowDesktopOpenFileDialog(
-            "Выберите файл",
-            [new DesktopFileDialogFilter("Все файлы (*.*)", "*.*")],
+        IReadOnlyList<string> picked = ShowDesktopOpenFilesDialog(
+            Loc.T("Выберите файлы"),
+            [new DesktopFileDialogFilter(Loc.T("Все файлы (*.*)"), "*.*")],
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
-
-        if (string.IsNullOrWhiteSpace(sourcePath))
+        if (picked.Count == 0)
         {
-            SetActionStatus("Выбор файла отменён.");
             return;
         }
 
-        FileInfo file = new(sourcePath);
-        if (!file.Exists || (file.Attributes & System.IO.FileAttributes.Directory) == System.IO.FileAttributes.Directory)
+        List<(string Path, string? Name)> files = new();
+        foreach (string path in picked)
         {
-            throw new InvalidOperationException("Выберите существующий файл, а не папку.");
+            files.Add((await StageAttachmentSourceAsync(path), Path.GetFileName(path)));
         }
-
-        string stagedPath = await StageAttachmentSourceAsync(file.FullName);
-        SetPendingAttachmentDraft(stagedPath, file.Name);
+        AddToAttachmentDraft(files);
         if (GetApprovedCurrentDialogKey() is null)
         {
-            SetActionStatus($"Файл {file.Name} подготовлен как черновик. Отправка станет доступна после открытия проверенного чата.");
+            SetActionStatus(Loc.T("Файлы подготовлены как черновик. Отправка станет доступна после открытия проверенного чата."));
         }
     }
 
@@ -339,14 +311,14 @@ public sealed partial class MainWindow
         }
         string suggestedFileName = $"{Path.GetFileNameWithoutExtension(attachment.FileName)}{extension}";
         string? destinationPath = ShowDesktopSaveFileDialog(
-            "Сохранить файл",
+            Loc.T("Сохранить файл"),
             suggestedFileName,
-            [new DesktopFileDialogFilter($"Файл (*{extension})", $"*{extension}")],
+            [new DesktopFileDialogFilter(Loc.F("Файл (*{0})", extension), $"*{extension}")],
             defaultExtension: extension,
             initialDirectory: Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments));
         if (string.IsNullOrWhiteSpace(destinationPath))
         {
-            SetActionStatus("Сохранение файла отменено.");
+            SetActionStatus(Loc.T("Сохранение файла отменено."));
             return;
         }
 
@@ -356,22 +328,58 @@ public sealed partial class MainWindow
     /// <summary>Скачивание в выбранный путь — общий хвост кнопки и тестового канала.</summary>
     private async Task StartAttachmentDownloadAsync(string messageId, string destinationPath)
     {
-        ChatMessageRecord updated = await Task.Run(() =>
-            rustBridge.RequestAttachmentDownload(messageId, destinationPath));
+        ChatMessageRecord updated;
+        try
+        {
+            updated = await Task.Run(() => rustBridge.RequestAttachmentDownload(messageId, destinationPath));
+        }
+        catch (Exception ex)
+        {
+            // Refused before it started (the name is another message's file, no room, a protected
+            // folder): the core's reason, the same way «Скачать выбранное» shows it.
+            SetActionStatus(Loc.F("Не удалось скачать: {0}", NormalizeUserError(ex)));
+            return;
+        }
         SetActionStatus(updated.Attachment is null
-            ? "Копия файла сохранена."
+            ? Loc.T("Копия файла сохранена.")
             : updated.Attachment.LocalBlobAvailable &&
               !updated.Attachment.State.Equals("requested", StringComparison.OrdinalIgnoreCase) &&
               !updated.Attachment.State.Equals("downloading", StringComparison.OrdinalIgnoreCase) &&
               !updated.Attachment.State.Equals("waiting_for_reconnect", StringComparison.OrdinalIgnoreCase) &&
               !updated.Attachment.State.Equals("verifying", StringComparison.OrdinalIgnoreCase)
-                ? "Копия файла сохранена."
+                ? Loc.T("Копия файла сохранена.")
             : updated.Attachment.State.Equals("requested", StringComparison.OrdinalIgnoreCase)
-                ? "Запрос на загрузку отправлен."
-                : "Загрузка файла началась.");
-        RefreshMessages();
+                ? Loc.T("Запрос на загрузку отправлен.")
+                : Loc.T("Загрузка файла началась."));
+        ShowFilesMoved();
         RefreshQueueDiagnostics();
+        UpdateControlStates();
+    }
+
+    /// A file of the open conversation, 1:1 or group, changed its state here: show it now. A group reads its
+    /// thread only when something moved in it, and a download that starts moves nothing there.
+    private void ShowFilesMoved()
+    {
+        RefreshMessages();
+        GroupConversation.RefreshAfterDownload();
         WakeChatRefresh();
+    }
+
+    /// Pause, resume or cancel of a download, from the file's menu.
+    private async Task ChangeAttachmentDownloadAsync(string messageId, Func<string, ChatMessageRecord> change, string doneText)
+    {
+        try
+        {
+            await Task.Run(() => change(messageId));
+            SetActionStatus(doneText);
+        }
+        catch (InvalidOperationException)
+        {
+            // The download moved on meanwhile (finished, failed); the refresh below shows where.
+            SetActionStatus(Loc.T("Не получилось — загрузка уже в другом состоянии."));
+        }
+        ShowFilesMoved();
+        RefreshQueueDiagnostics();
         UpdateControlStates();
     }
 
@@ -380,9 +388,9 @@ public sealed partial class MainWindow
         ChatMessageRecord updated = await Task.Run(() => rustBridge.RevokeAttachmentAccess(messageId));
         SetActionStatus(updated.Attachment?.State.ToLowerInvariant() switch
         {
-            "revoked" => "Доступ к файлу отозван.",
-            "failed" when updated.Attachment.LastError == "cancelled" => "Подготовка файла отменена.",
-            _ => "Доступ к файлу изменён.",
+            "revoked" => Loc.T("Доступ к файлу отозван."),
+            "failed" when updated.Attachment.LastError == "cancelled" => Loc.T("Подготовка файла отменена."),
+            _ => Loc.T("Доступ к файлу изменён."),
         });
         RefreshMessages();
         RefreshQueueDiagnostics();

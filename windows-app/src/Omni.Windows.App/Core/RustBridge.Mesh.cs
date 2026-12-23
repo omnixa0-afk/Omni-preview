@@ -5,6 +5,42 @@ using System.Text.Json.Serialization;
 
 namespace Omni.Windows.App.Core;
 
+[JsonConverter(typeof(JsonStringEnumConverter<TcpListenerState>))]
+internal enum TcpListenerState
+{
+    Off,
+    Checking,
+    Closed,
+    Open
+}
+
+internal sealed record TcpListenerStatus(
+    [property: JsonPropertyName("state")] TcpListenerState State,
+    [property: JsonPropertyName("address")] string? Address);
+
+[JsonSerializable(typeof(TcpListenerStatus))]
+internal sealed partial class TcpListenerJsonContext : JsonSerializerContext { }
+
+/// The «Сетевой адаптер» picker as the core gives it (omni_mesh_network_adapters_get).
+internal sealed record NetworkAdaptersView(
+    [property: JsonPropertyName("choice")] string Choice,
+    [property: JsonPropertyName("choice_id")] string ChoiceId,
+    [property: JsonPropertyName("choice_name")] string ChoiceName,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("status_name")] string StatusName,
+    [property: JsonPropertyName("status_ipv4")] string StatusIpv4,
+    [property: JsonPropertyName("adapters")] IReadOnlyList<NetworkAdapterView> Adapters);
+
+internal sealed record NetworkAdapterView(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("description")] string Description,
+    [property: JsonPropertyName("up")] bool Up,
+    [property: JsonPropertyName("ipv4")] string Ipv4);
+
+[JsonSerializable(typeof(NetworkAdaptersView))]
+internal sealed partial class NetworkAdaptersJsonContext : JsonSerializerContext { }
+
 // Managed wrappers for the mesh overlay FFI domain. Each native export returns
 // null on success / an error-envelope C string on failure, so we surface
 // failures as exceptions (callers treat mesh as best-effort and log).
@@ -111,7 +147,7 @@ internal sealed partial class RustBridge
     }
 
     /// <summary>
-    /// Generate a copy-pasteable mesh pairing invite (`om3mesh:` token) for the
+    /// Generate a copy-pasteable mesh pairing invite (`om4:` token) for the
     /// active profile, so a friend can dial + verify us over the mesh and pair
     /// without any legacy connection. See docs/decisions/pairing-over-mesh-adoption.md.
     /// </summary>
@@ -134,7 +170,7 @@ internal sealed partial class RustBridge
             "mesh_connection_state");
 
     /// <summary>
-    /// Import a friend's mesh pairing invite (`om3mesh:` token): registers their
+    /// Import a friend's mesh pairing invite (`om4:` token): registers their
     /// mesh node as a pairing target so the auto-connect worker dials and pairs
     /// over the mesh. The existing contact-approval UI then drives the rest.
     /// </summary>
@@ -172,23 +208,23 @@ internal sealed partial class RustBridge
     }
 
     /// <summary>
-    /// Read the active profile's carrier policy (<c>tcp</c> | <c>auto</c> |
+    /// Read the active profile's transport policy (<c>tcp</c> | <c>auto</c> |
     /// <c>quic</c>) — the R1a connection-quality ladder, axis A. See
     /// docs/decisions/connection-quality-ladder.md.
     /// </summary>
-    public string GetCarrierPolicy()
+    public string GetTransportPolicy()
         => CallJson(
-            () => NativeMethods.omni_mesh_carrier_policy_get(handle),
+            () => NativeMethods.omni_mesh_transport_policy_get(handle),
             OmniJsonSerializerContext.Default.String,
-            "mesh_carrier_policy_get");
+            "mesh_transport_policy_get");
 
     /// <summary>
-    /// Set the active profile's carrier policy (<c>tcp</c> | <c>auto</c> |
+    /// Set the active profile's transport policy (<c>tcp</c> | <c>auto</c> |
     /// <c>quic</c>). Persisted; takes effect on the next mesh start.
     /// </summary>
-    public void SetCarrierPolicy(string policy)
+    public void SetTransportPolicy(string policy)
     {
-        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_carrier_policy_set(coreHandle, policy));
+        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_transport_policy_set(coreHandle, policy));
         if (error != IntPtr.Zero)
         {
             throw new InvalidOperationException(NativeErrorReader.ReadAndFree(error));
@@ -196,24 +232,77 @@ internal sealed partial class RustBridge
     }
 
     /// <summary>
-    /// Get the active profile's fixed direct-TCP front-door port as a decimal string ("0" =
+    /// Get the active profile's TLS server name: <c>standard</c> | <c>random</c> |
+    /// <c>custom:&lt;host&gt;</c>. See docs/decisions/tls-server-name.md.
+    /// </summary>
+    public string GetTlsServerName()
+        => CallJson(
+            () => NativeMethods.omni_mesh_tls_server_name_get(handle),
+            OmniJsonSerializerContext.Default.String,
+            "mesh_tls_server_name_get");
+
+    /// <summary>
+    /// Set the active profile's TLS server name (<c>standard</c> | <c>random</c> |
+    /// <c>custom:&lt;host&gt;</c>). Persisted; takes effect on the next mesh start. Safe to change
+    /// unilaterally — the far end ignores the name.
+    /// </summary>
+    public void SetTlsServerName(string name)
+    {
+        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_tls_server_name_set(coreHandle, name));
+        if (error != IntPtr.Zero)
+        {
+            throw new InvalidOperationException(NativeErrorReader.ReadAndFree(error));
+        }
+    }
+
+    /// <summary>
+    /// Get the active profile's fixed TCP listen port as a decimal string ("0" =
     /// ephemeral / UPnP). When non-zero, the user port-forwards this TCP port on their router so a
     /// peer on a UDP-hostile network (mobile) can reach us relay-less over TCP.
     /// See docs/decisions/tcp-direct-peer-fallback.md.
     /// </summary>
-    public string GetDirectTcpPort()
+    public string GetTcpListenPort()
         => CallJson(
-            () => NativeMethods.omni_mesh_direct_tcp_port_get(handle),
+            () => NativeMethods.omni_mesh_tcp_listen_port_get(handle),
             OmniJsonSerializerContext.Default.String,
-            "mesh_direct_tcp_port_get");
+            "mesh_tcp_listen_port_get");
 
     /// <summary>
-    /// Set the active profile's fixed direct-TCP front-door port ("0" / blank clears it back to
+    /// The network-adapter choice, where it stands and the system's adapters now.
+    /// See docs/bugs/quic-stays-bound-to-the-old-interface.md.
+    /// </summary>
+    public NetworkAdaptersView GetNetworkAdapters()
+        => CallJson(
+            () => NativeMethods.omni_mesh_network_adapters_get(handle),
+            NetworkAdaptersJsonContext.Default.NetworkAdaptersView,
+            "mesh_network_adapters_get");
+
+    /// <summary>
+    /// Set the network-adapter choice: an empty id is «Авто», otherwise only that adapter. The
+    /// running mesh takes it at once.
+    /// </summary>
+    public void SetNetworkAdapter(string id, string name)
+    {
+        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_network_adapter_set(coreHandle, id, name));
+        if (error != IntPtr.Zero)
+        {
+            throw new InvalidOperationException(NativeErrorReader.ReadAndFree(error));
+        }
+    }
+
+    public TcpListenerStatus GetTcpListenerStatus()
+        => CallJson(
+            () => NativeMethods.omni_mesh_tcp_listener_status_get(handle),
+            TcpListenerJsonContext.Default.TcpListenerStatus,
+            "mesh_tcp_listener_status_get");
+
+    /// <summary>
+    /// Set the active profile's fixed TCP listen port ("0" / blank clears it back to
     /// ephemeral). Persisted; takes effect on the next mesh start.
     /// </summary>
-    public void SetDirectTcpPort(string port)
+    public void SetTcpListenPort(string port)
     {
-        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_direct_tcp_port_set(coreHandle, port));
+        IntPtr error = WithCoreHandle(coreHandle => NativeMethods.omni_mesh_tcp_listen_port_set(coreHandle, port));
         if (error != IntPtr.Zero)
         {
             throw new InvalidOperationException(NativeErrorReader.ReadAndFree(error));

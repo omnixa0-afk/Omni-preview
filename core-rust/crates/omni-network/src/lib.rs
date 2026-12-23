@@ -17,17 +17,22 @@
 pub mod address;
 pub mod announce;
 pub mod cert;
-mod tcp_probe;
 pub mod interface;
+pub mod link_tunnel;
 pub mod media_datagram;
+pub mod media_order;
 pub mod multicast_interface;
 pub mod network;
-pub mod tcp_transport;
-pub mod mux_socket;
+pub mod tcp_trace;
+pub(crate) mod tcp_hop;
+pub mod tcp_hop_interface;
+pub(crate) mod tcp_hop_socket;
+pub mod path_liveness;
 pub mod path_table;
 pub mod durable;
 pub mod protocol;
 pub mod quic_interface;
+pub mod relayed_tls;
 pub mod stun_socket;
 
 /// Deterministic in-process network simulator (test harness). Lets real
@@ -59,8 +64,8 @@ pub use multicast_interface::{
     MulticastConfig, MulticastInterface, OMNI_MULTICAST_GROUP, OMNI_MULTICAST_PORT,
 };
 pub use network::{
-    CarrierPreference, DurableInFlight, Link, LinkQuality, Network, NetworkError, PeerLinkFacts, ReachabilityState,
-    DEFAULT_ANNOUNCE_TTL_SECONDS,
+    FriendExitAdmission, TransportPreference, DurableInFlight, Link, LinkQuality, NatFacts, NatMapping, Network, NetworkError, PeerLinkFacts, PunchNat, ReachabilityState,
+    TcpListenerStatus, is_local_dial_address, DEFAULT_ANNOUNCE_TTL_SECONDS,
 };
 pub use path_table::{PathEntry, PathTable};
 pub use protocol::{
@@ -69,5 +74,6 @@ pub use protocol::{
     NetworkFrame, NetworkFrameError, RelayCardReqFrame, pack_ipv4_peers, unpack_ipv4_peers, RelayCardRespFrame, DHT_BOOT_MAX_NODES,
     MAX_DATA_PAYLOAD, RELAY_CARD_MAX,
 };
-pub use quic_interface::QuicOverUdpInterface;
-pub use tcp_transport::tcp_trace as diag_trace;
+pub use quic_interface::{QuicOverUdpInterface, ServerNamePolicy};
+pub use tcp_hop_interface::TcpHopInterface;
+pub use tcp_trace::tcp_trace as diag_trace;

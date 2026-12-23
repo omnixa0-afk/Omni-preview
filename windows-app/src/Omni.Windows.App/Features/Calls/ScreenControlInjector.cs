@@ -28,6 +28,11 @@ internal sealed class ScreenControlInjector : IDisposable
 
     private readonly NativeSink sink;
     private readonly Func<SharedMonitor?> sharedMonitor;
+    // Limited access (docs/decisions/remote-control-v2.md §1): presses, wheel and keys that would
+    // reach Omni on this computer are dropped (OmniWindowGuard); the pointer still moves.
+    private readonly Func<bool> limitedAccess;
+    private long protectedAtMs = long.MinValue / 2;
+    private long protectedEvents;
     private readonly object sync = new();
     private readonly Dictionary<string, Held> held = new(StringComparer.Ordinal);
     private readonly Timer silenceTimer;
@@ -43,9 +48,10 @@ internal sealed class ScreenControlInjector : IDisposable
     private int monitorCount;
     private long desktopReadMs;
 
-    internal ScreenControlInjector(Func<SharedMonitor?> sharedMonitor)
+    internal ScreenControlInjector(Func<SharedMonitor?> sharedMonitor, Func<bool> limitedAccess)
     {
         this.sharedMonitor = sharedMonitor;
+        this.limitedAccess = limitedAccess;
         sink = OnDelivery;
         silenceTimer = new Timer(_ => ReleaseSilentViewers(), null, 250, 250);
     }
@@ -67,13 +73,16 @@ internal sealed class ScreenControlInjector : IDisposable
                 static string Rect(SharedMonitor? r) => r is { } m ? $"{m.Left},{m.Top} {m.Width}x{m.Height}" : "none";
                 string metrics = $"{GetSystemMetrics(SmXVirtualScreen)},{GetSystemMetrics(SmYVirtualScreen)} " +
                                  $"{GetSystemMetrics(SmCxVirtualScreen)}x{GetSystemMetrics(SmCyVirtualScreen)}";
-                return $"injected={injectedBatches} refused={refusedBatches} yielded={yieldedBatches} releases={releases} " +
+                return $"injected={injectedBatches} refused={refusedBatches} yielded={yieldedBatches} releases={releases} kept_from_omni={protectedEvents} " +
                        $"guard={(localInput.IsArmed ? "armed" : "off")} pointer={pointer} monitor={Rect(lastMonitor)} " +
                        $"desktop={Rect(desktop)} monitors={monitorCount} metrics={metrics} " +
                        $"lookalikes={ScreenShareCaptureSource.LastMatches}";
             }
         }
     }
+
+    /// Remote input was kept from Omni's own windows a moment ago: the controller is told why.
+    internal bool RecentlyKeptFromOmni => Environment.TickCount64 - protectedAtMs < 4_000; // long enough to read the notice
 
     /// The person at this computer is using it right now (their hand wins; remote input waits).
     internal bool OwnerHandActive => localInput.IsArmed && localInput.ShouldYield(Environment.TickCount64);
@@ -190,6 +199,23 @@ internal sealed class ScreenControlInjector : IDisposable
     internal static int ToAbsolute(int offset, int span) =>
         span <= 0 ? 0 : (int)Math.Clamp(((long)offset * 65536 + span - 1) / span, 0, 65535);
 
+    /// Limited access and the event would reach Omni: dropped, and remembered for the notice. A
+    /// release is never dropped when its press went through — nothing may stay held.
+    private bool KeptFromOmni(bool reachesOmni)
+    {
+        if (!reachesOmni || !limitedAccess())
+        {
+            return false;
+        }
+
+        protectedAtMs = Environment.TickCount64;
+        protectedEvents++;
+        return true;
+    }
+
+    private bool PointerOverOmni() =>
+        lastPointer is { } at ? OmniWindowGuard.IsOmniAt(at.X, at.Y) : false;
+
     private void Inject(Held state, ScreenInputEventDto input)
     {
         switch (input.Kind)
@@ -198,6 +224,11 @@ internal sealed class ScreenControlInjector : IDisposable
                 if (ButtonFlags(button, down) is not { } flags)
                 {
                     return;
+                }
+
+                if (down ? KeptFromOmni(PointerOverOmni()) : !state.Buttons.Contains(button))
+                {
+                    return; // a press on Omni, or the release of one that was dropped
                 }
 
                 Send(Mouse(0, 0, ButtonData(button), flags));
@@ -212,6 +243,11 @@ internal sealed class ScreenControlInjector : IDisposable
 
                 break;
             case "wheel":
+                if (KeptFromOmni(PointerOverOmni()))
+                {
+                    return;
+                }
+
                 if (input.Dy is { } dy && dy != 0)
                 {
                     Send(Mouse(0, 0, unchecked((uint)(int)dy), MouseWheel));
@@ -225,6 +261,11 @@ internal sealed class ScreenControlInjector : IDisposable
                 break;
             case "key" when input.Vk is { } vk && input.Down is { } keyDown:
                 var key = new HeldKey(vk, input.Scan ?? 0, input.Extended ?? false);
+                if (keyDown ? KeptFromOmni(OmniWindowGuard.IsOmniInFront()) : !state.Keys.Contains(key))
+                {
+                    return; // a key to Omni in front, or the release of one that was dropped
+                }
+
                 Send(Key(key, keyDown));
                 if (keyDown)
                 {
@@ -321,19 +362,27 @@ internal sealed class ScreenControlInjector : IDisposable
 
     private static Input Key(HeldKey key, bool down)
     {
-        uint flags = (key.Extended ? KeyExtended : 0) | (down ? 0 : KeyUp);
-        // By scan code when there is one (the physical key; the sharer's layout picks the character),
-        // by virtual key otherwise.
-        if (key.Scan != 0)
-        {
-            flags |= KeyScanCode;
-        }
-
+        (ushort vk, ushort scan, uint flags) = KeyInput(key.Vk, key.Scan, key.Extended, down);
         return new Input
         {
             Type = InputKeyboard,
-            Union = new InputUnion { Keyboard = new KeybdInput { Vk = key.Scan != 0 ? (ushort)0 : key.Vk, Scan = key.Scan, Flags = flags } },
+            Union = new InputUnion { Keyboard = new KeybdInput { Vk = vk, Scan = scan, Flags = flags } },
         };
+    }
+
+    /// A key as SendInput takes it: a character of its own (VK_PACKET, the UTF-16 unit in the scan code —
+    /// how a phone types, whatever layout is on here); by scan code when there is one (the physical key;
+    /// our layout picks the character); by virtual key otherwise.
+    internal static (ushort Vk, ushort Scan, uint Flags) KeyInput(ushort vk, ushort scan, bool extended, bool down)
+    {
+        uint up = down ? 0 : KeyUp;
+        if (vk == VkPacket)
+        {
+            return (0, scan, KeyUnicode | up);
+        }
+
+        uint flags = (extended ? KeyExtended : 0) | up;
+        return scan != 0 ? ((ushort)0, scan, flags | KeyScanCode) : (vk, (ushort)0, flags);
     }
 
     private static void Send(Input input)
@@ -351,7 +400,9 @@ internal sealed class ScreenControlInjector : IDisposable
     private const uint MouseAbsolute = 0x8000;
     private const uint KeyExtended = 0x0001;
     private const uint KeyUp = 0x0002;
+    private const uint KeyUnicode = 0x0004;
     private const uint KeyScanCode = 0x0008;
+    private const ushort VkPacket = 0xE7;
     private const int SmXVirtualScreen = 76;
     private const int SmYVirtualScreen = 77;
     private const int SmCxVirtualScreen = 78;

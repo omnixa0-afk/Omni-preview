@@ -154,7 +154,6 @@ mod tests {
             packet_count: None,
             octet_count: None,
             jitter: None,
-            rtt_ms: None,
             target_bitrate_bps: None,
             target_fps: None,
             target_width: None,
@@ -317,6 +316,7 @@ mod tests {
             device_name: "Node".to_string(),
             account_id: Some("acct-1".to_string()),
             prekey_bundle_json: Some("x".repeat(SESSION_HELLO_PREKEY_BUNDLE_JSON_MAX_BYTES + 1)),
+            reply: false,
         };
 
         let error = validate_session_hello_v1(&hello).unwrap_err();
@@ -395,6 +395,7 @@ mod tests {
             content_chunk_size_bytes: None,
             created_at_unix_ms: 1_000,
             presentation: None,
+            album: None,
         };
         let error = validate_attachment_offer_v1(&oversized_name).unwrap_err();
         assert!(error.to_string().contains("file_name"));
@@ -406,6 +407,40 @@ mod tests {
         };
         let error = validate_attachment_offer_v1(&oversized_file).unwrap_err();
         assert!(error.to_string().contains("file_size_bytes"));
+    }
+
+    #[test]
+    fn an_album_offer_needs_a_hex_id_two_to_twelve_files_and_a_place_inside() {
+        let offer = |id: &str, index: u8, count: u8| AttachmentOfferV1 {
+            reply_to: None,
+            message_id: "msg-1".to_string(),
+            body: String::new(),
+            file_name: "a.txt".to_string(),
+            file_size_bytes: 10,
+            mime_type: None,
+            content_id_hex: "11".repeat(32),
+            content_encryption: None,
+            content_key_hex: None,
+            content_nonce_seed_hex: None,
+            content_chunk_size_bytes: None,
+            created_at_unix_ms: 1_000,
+            presentation: None,
+            album: Some(omni_types::AttachmentAlbumV1 { id: id.to_string(), index, count }),
+        };
+        let id = "ab".repeat(16);
+        assert!(validate_attachment_offer_v1(&offer(&id, 0, 2)).is_ok());
+        assert!(validate_attachment_offer_v1(&offer(&id, 11, 12)).is_ok());
+
+        for (bad, why) in [
+            (offer(&id, 0, 1), "files"),
+            (offer(&id, 0, 13), "files"),
+            (offer(&id, 2, 2), "index"),
+            (offer("ab", 0, 2), "32 hex"),
+            (offer(&"zz".repeat(16), 0, 2), "album id"),
+        ] {
+            let error = validate_attachment_offer_v1(&bad).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
     }
 
     #[test]
@@ -427,6 +462,7 @@ mod tests {
                     content_chunk_size_bytes: None,
                     created_at_unix_ms: 1_000,
                     presentation: None,
+                    album: None,
                 },
             )),
         };

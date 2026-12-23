@@ -9,29 +9,29 @@ internal static partial class MainWindowPresentation
     {
         if (snapshot is null)
         {
-            return "Ожидание подключения";
+            return Loc.T("Ожидание подключения");
         }
 
         if (snapshot.State == "connected")
         {
             return string.IsNullOrWhiteSpace(snapshot.PeerId)
-                ? "Подключено"
-                : $"Подключено: {snapshot.PeerId}";
+                ? Loc.T("Подключено")
+                : Loc.F("Подключено: {0}", snapshot.PeerId);
         }
 
         if (!string.IsNullOrWhiteSpace(snapshot.LastError))
         {
-            return $"Не удалось подключиться: {snapshot.LastError}";
+            return Loc.F("Не удалось подключиться: {0}", snapshot.LastError);
         }
 
-        return "Ожидание подключения";
+        return Loc.T("Ожидание подключения");
     }
 
     public static string BuildPeerSubtitle(string? peerKey)
     {
         if (string.IsNullOrWhiteSpace(peerKey))
         {
-            return "Диалог пока не выбран";
+            return Loc.T("Диалог пока не выбран");
         }
 
         // Раньше здесь стояло «Активный чат подключён» — при том, что функция не знает о связи
@@ -54,41 +54,41 @@ internal static partial class MainWindowPresentation
     {
         if (snapshot is null && mesh is null)
         {
-            return "Транспорт не инициализирован.";
+            return Loc.T("Транспорт не инициализирован.");
         }
 
         List<string> lines = [];
         if (mesh is not null)
         {
-            lines.Add($"Узел в сети: {FormatNodeKind(mesh.Node.Kind)}");
+            lines.Add(Loc.F("Узел в сети: {0}", FormatNodeKind(mesh.Node.Kind)));
             if (mesh.Node.Endpoints is { Count: > 0 } endpoints)
             {
-                lines.Add($"Внешние адреса: {string.Join(", ", endpoints)}");
+                lines.Add(Loc.F("Внешние адреса: {0}", string.Join(", ", endpoints)));
             }
 
             int direct = mesh.Contacts.Count(contact => contact.Link == "online_direct");
             int relayed = mesh.Contacts.Count(contact => contact.Link == "online_via_relay");
             int searching = mesh.Contacts.Count(contact => contact.Link == "searching");
-            lines.Add($"Контакты на связи: напрямую {direct}, через сеть {relayed}, ищем {searching} (из {mesh.Contacts.Count})");
-            var carriers = mesh.Contacts
-                .Where(contact => !string.IsNullOrEmpty(contact.Carrier))
-                .GroupBy(contact => contact.Carrier!)
-                .Select(group => $"{FormatCarrierName(group.Key)} {group.Count()}")
+            lines.Add(Loc.F("Контакты на связи: напрямую {0}, через релей {1}, ищем {2} (из {3})", direct, relayed, searching, mesh.Contacts.Count));
+            var transports = mesh.Contacts
+                .Where(contact => !string.IsNullOrEmpty(contact.Transport))
+                .GroupBy(contact => contact.Transport!)
+                .Select(group => $"{FormatTransportName(group.Key)} {group.Count()}")
                 .ToList();
-            if (carriers.Count > 0)
+            if (transports.Count > 0)
             {
-                lines.Add($"Несущие: {string.Join(", ", carriers)}");
+                lines.Add(Loc.F("Транспорт: {0}", string.Join(", ", transports)));
             }
         }
 
         if (snapshot is not null)
         {
             lines.Add(snapshot.State == "connected"
-                ? $"Активная сессия: {snapshot.RemoteDeviceName ?? snapshot.PeerKey ?? "есть"}{(string.IsNullOrWhiteSpace(snapshot.PeerId) ? string.Empty : $" ({snapshot.PeerId})")}{DescribeActiveSessionPeer(snapshot, mesh)}"
-                : "Активная сессия: нет");
+                ? Loc.F("Активная сессия: {0}{1}{2}", snapshot.RemoteDeviceName ?? snapshot.PeerKey ?? Loc.T("есть"), (string.IsNullOrWhiteSpace(snapshot.PeerId) ? string.Empty : $" ({snapshot.PeerId})"), DescribeActiveSessionPeer(snapshot, mesh))
+                : Loc.T("Активная сессия: нет"));
             if (!string.IsNullOrWhiteSpace(snapshot.LastError))
             {
-                lines.Add($"Последняя ошибка: {snapshot.LastError}");
+                lines.Add(Loc.F("Последняя ошибка: {0}", snapshot.LastError));
             }
         }
 
@@ -111,29 +111,28 @@ internal static partial class MainWindowPresentation
             c => string.Equals(c.AccountId, snapshot.RemoteAccountId, StringComparison.Ordinal));
         return contact switch
         {
-            null => " — не из ваших контактов (участник группы, ваше устройство или чужая заявка)",
-            { Link: "online_direct" or "online_via_relay" } => " — контакт на связи",
-            _ => " — контакт, сейчас без связи",
+            null => Loc.T(" — не из ваших контактов (участник группы, ваше устройство или чужая заявка)"),
+            { Link: "online_direct" or "online_via_relay" } => Loc.T(" — контакт на связи"),
+            _ => Loc.T(" — контакт, сейчас без связи"),
         };
     }
 
     private static string FormatNodeKind(string kind) => kind switch
     {
-        "not_started" => "не запущен",
-        "isolated" => "без сети (только локальная)",
-        "connecting" => "подключается",
-        "online_behind_nat" => "в сети, за NAT",
-        "online_reachable" => "в сети, достижим напрямую",
+        "not_started" => Loc.T("не запущен"),
+        "isolated" => Loc.T("без сети (только локальная)"),
+        "connecting" => Loc.T("подключается"),
+        "online_behind_nat" => Loc.T("в сети, за NAT"),
+        "online_reachable" => Loc.T("в сети, достижим напрямую"),
         _ => kind,
     };
 
-    private static string FormatCarrierName(string carrier) => carrier switch
+    private static string FormatTransportName(string transport) => transport switch
     {
         "quic" => "QUIC",
-        "tcp_door" => "TCP-дверь",
-        "tcp_fallback" => "TCP-фолбэк",
-        "lan" => "LAN",
-        _ => carrier,
+        "tcp" => "TCP",
+        "lan" => Loc.T("QUIC в локальной сети"),
+        _ => transport,
     };
 
     public static string BuildNetworkInterfaceLabel(NetworkInterfaceSnapshot snapshot)
@@ -153,7 +152,7 @@ internal static partial class MainWindowPresentation
 
         if (!snapshot.IsUp)
         {
-            parts.Add("• недоступен");
+            parts.Add(Loc.T("• недоступен"));
         }
 
         return string.Join(" ", parts);
@@ -163,23 +162,23 @@ internal static partial class MainWindowPresentation
     {
         if (ageMs < 1_000)
         {
-            return "только что";
+            return Loc.T("только что");
         }
 
         long seconds = ageMs / 1_000;
         if (seconds < 60)
         {
-            return $"{seconds} сек назад";
+            return Loc.F("{0} сек назад", seconds);
         }
 
         long minutes = seconds / 60;
         if (minutes < 60)
         {
-            return $"{minutes} мин назад";
+            return Loc.F("{0} мин назад", minutes);
         }
 
         long hours = minutes / 60;
-        return $"{hours} ч назад";
+        return Loc.F("{0} ч назад", hours);
     }
 
     private static string FormatDuration(TimeSpan duration)
@@ -429,10 +428,10 @@ internal static partial class MainWindowPresentation
     private static string MapTransportState(string state)
         => state switch
         {
-            "idle" => "ожидание",
-            "listening" => "слушает входящие подключения",
-            "connected" => "подключено",
-            "listening_and_connected" => "слушает и подключено",
+            "idle" => Loc.T("ожидание"),
+            "listening" => Loc.T("слушает входящие подключения"),
+            "connected" => Loc.T("подключено"),
+            "listening_and_connected" => Loc.T("слушает и подключено"),
             _ => state,
         };
 
@@ -440,12 +439,12 @@ internal static partial class MainWindowPresentation
     {
         if (string.IsNullOrWhiteSpace(kind) && string.IsNullOrWhiteSpace(message))
         {
-            return "нет";
+            return Loc.T("нет");
         }
 
         if (string.IsNullOrWhiteSpace(kind))
         {
-            return message ?? "нет";
+            return message ?? Loc.T("нет");
         }
 
         if (string.IsNullOrWhiteSpace(message))
@@ -459,55 +458,55 @@ internal static partial class MainWindowPresentation
     private static string MapSecurityWarning(string? warning)
         => (warning ?? string.Empty).ToLowerInvariant() switch
         {
-            "none" => "Нет активных предупреждений",
-            "unlinkeddialog" or "unlinked_dialog" => "Диалог ещё не привязан к контакту",
-            "missingsession" or "missing_session" => "Защищённая сессия ещё не установлена",
-            "missingremotebundle" or "missing_remote_bundle" => "Идёт автоматический обмен ключами",
-            "unverified" => "Контакт ещё не подтверждён вручную",
-            "reverifyneeded" or "reverify_needed" => "Нужно заново проверить контакт",
-            "identitychanged" or "identity_changed" => "Обнаружено изменение идентичности",
-            "blockedcontact" or "blocked_contact" => "Контакт отклонён",
-            _ => "Нет активных предупреждений",
+            "none" => Loc.T("Нет активных предупреждений"),
+            "unlinkeddialog" or "unlinked_dialog" => Loc.T("Диалог ещё не привязан к контакту"),
+            "missingsession" or "missing_session" => Loc.T("Защищённая сессия ещё не установлена"),
+            "missingremotebundle" or "missing_remote_bundle" => Loc.T("Идёт автоматический обмен ключами"),
+            "unverified" => Loc.T("Контакт ещё не подтверждён вручную"),
+            "reverifyneeded" or "reverify_needed" => Loc.T("Нужно заново проверить контакт"),
+            "identitychanged" or "identity_changed" => Loc.T("Обнаружено изменение идентичности"),
+            "blockedcontact" or "blocked_contact" => Loc.T("Контакт отклонён"),
+            _ => Loc.T("Нет активных предупреждений"),
         };
 
     private static string MapSessionState(string? state)
         => (state ?? string.Empty).ToLowerInvariant() switch
         {
-            "initiatorbootstrapcreated" or "initiator_bootstrap_created" => "bootstrap создан, ждём принятия",
-            "responderbootstrapaccepted" or "responder_bootstrap_accepted" => "bootstrap принят удалённой стороной",
-            "established" => "сессия установлена",
-            _ => "нет активной сессии",
+            "initiatorbootstrapcreated" or "initiator_bootstrap_created" => Loc.T("bootstrap создан, ждём принятия"),
+            "responderbootstrapaccepted" or "responder_bootstrap_accepted" => Loc.T("bootstrap принят удалённой стороной"),
+            "established" => Loc.T("сессия установлена"),
+            _ => Loc.T("нет активной сессии"),
         };
 
     private static string MapPayloadKind(string? payloadKind)
         => (payloadKind ?? string.Empty).ToLowerInvariant() switch
         {
-            "sessionbootstrap" or "session_bootstrap" => "bootstrap сессии",
-            "text" => "зашифрованный текст",
-            "deliveryreceipt" or "delivery_receipt" => "зашифрованное подтверждение доставки",
-            _ => "неизвестно",
+            "sessionbootstrap" or "session_bootstrap" => Loc.T("bootstrap сессии"),
+            "text" => Loc.T("зашифрованный текст"),
+            "deliveryreceipt" or "delivery_receipt" => Loc.T("зашифрованное подтверждение доставки"),
+            _ => Loc.T("неизвестно"),
         };
 
     private static string MapEncryptionState(string state)
         => state.ToLowerInvariant() switch
         {
-            "legacyplaintext" or "legacy_plaintext" => "старый незашифрованный формат",
-            "bootstrapsent" or "bootstrap_sent" => "bootstrap отправлен",
-            "encryptedpending" or "encrypted_pending" => "ожидает защищённой доставки",
-            "encrypteddelivered" or "encrypted_delivered" => "зашифрованная доставка подтверждена",
-            "encryptedreceived" or "encrypted_received" => "получено в зашифрованном виде",
-            _ => "неизвестно",
+            "legacyplaintext" or "legacy_plaintext" => Loc.T("старый незашифрованный формат"),
+            "bootstrapsent" or "bootstrap_sent" => Loc.T("bootstrap отправлен"),
+            "encryptedpending" or "encrypted_pending" => Loc.T("ожидает защищённой доставки"),
+            "encrypteddelivered" or "encrypted_delivered" => Loc.T("зашифрованная доставка подтверждена"),
+            "encryptedreceived" or "encrypted_received" => Loc.T("получено в зашифрованном виде"),
+            _ => Loc.T("неизвестно"),
         };
 
     private static string FormatOptional(string? value)
-        => string.IsNullOrWhiteSpace(value) ? "нет" : value;
+        => string.IsNullOrWhiteSpace(value) ? Loc.T("нет") : value;
 
     private static string FormatTransportMode(string? transportModeValue)
     {
         return transportModeValue?.Trim().ToLowerInvariant() switch
         {
             "quic" => "QUIC",
-            null or "" => "не задан",
+            null or "" => Loc.T("не задан"),
             _ => transportModeValue,
         };
     }

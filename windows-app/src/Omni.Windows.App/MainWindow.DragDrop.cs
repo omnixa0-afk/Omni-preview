@@ -49,7 +49,7 @@ public sealed partial class MainWindow
         e.AcceptedOperation = row is null ? DataPackageOperation.None : DataPackageOperation.Copy;
         if (row is not null)
         {
-            e.DragUIOverride.Caption = $"Отправить в «{row.Title}»";
+            e.DragUIOverride.Caption = Loc.F("Отправить в «{0}»", row.Title);
         }
     }
 
@@ -76,7 +76,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось обработать перетаскивание: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось обработать перетаскивание: {0}", NormalizeUserError(ex)));
         }
     }
 }

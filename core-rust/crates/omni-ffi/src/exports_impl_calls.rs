@@ -74,23 +74,6 @@ fn calls_get_inbox_snapshot_impl(handle: *mut OmniAppHandle) -> *mut c_char {
     )
 }
 
-fn calls_publish_realtime_media_capabilities_impl(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    let result = (|| -> OmniResult<_> {
-        let request: PublishRealtimeMediaCapabilitiesRequest = parse_json_request(
-            request_json,
-            "publish_realtime_media_capabilities request",
-        )?;
-        require_handle(handle)?
-            .inner
-            .publish_realtime_media_capabilities(request.capabilities)
-    })();
-
-    to_result_payload(result)
-}
-
 fn calls_get_realtime_media_negotiation_impl(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
@@ -106,31 +89,16 @@ fn calls_get_realtime_media_negotiation_impl(
     to_result_payload(result)
 }
 
-fn calls_clear_realtime_media_negotiation_impl(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    let result = (|| -> OmniResult<()> {
-        let request: RealtimeMediaDialogRequest =
-            parse_json_request(request_json, "clear_realtime_media_negotiation request")?;
-        require_handle(handle)?
-            .inner
-            .clear_realtime_media_negotiation(request.dialog_key)
-    })();
-
-    to_result_payload(result)
-}
-
 fn calls_request_remote_control_impl(
     handle: *mut OmniAppHandle,
     request_json: *const c_char,
 ) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
-        let request: ContactIdRequest =
+        let request: RequestRemoteControlRequest =
             parse_json_request(request_json, "request_remote_control request")?;
         require_handle(handle)?
             .inner
-            .request_remote_control(&request.contact_id)
+            .request_remote_control(&request.contact_id, request.device_id.as_ref())
     })();
 
     to_result_payload(result)

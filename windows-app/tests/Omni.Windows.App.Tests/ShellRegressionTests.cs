@@ -54,6 +54,17 @@ public sealed class ShellRegressionTests
         Assert.DoesNotContain("RefreshChatsList(true, GetResolvedCurrentDialogKey())", composerSource, StringComparison.Ordinal);
     }
 
+    // Opening or closing a chat must not stop a running call's media: live 2026-12-14 a second
+    // chat opened during remote control stopped the picture while the call went on.
+    [Fact]
+    public void ChatNavigation_LeavesCallMediaAlone()
+    {
+        string chatsSource = File.ReadAllText(ResolveRepoPath("src", "Omni.Windows.App", "MainWindow.Chats.cs"));
+
+        // Nothing in the chat list starts, stops or watches media: only a call does.
+        Assert.DoesNotContain("callVideoService.", chatsSource, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ChatForgetContactAction_UsesHardResetBridge()
     {
@@ -137,7 +148,7 @@ public sealed class ShellRegressionTests
             ResolveRepoPath("src", "Omni.Windows.App", "Features", "Diagnostics", "DiagnosticsSectionControl.xaml"));
         Assert.DoesNotContain("Открыть отдельное тестовое окно", diagnosticsSource, StringComparison.Ordinal);
         Assert.Contains("DiagnosticsOpenIsolatedWindowButton", diagnosticsSource, StringComparison.Ordinal);
-        Assert.Contains("Header=\"Второе окно\"", diagnosticsSource, StringComparison.Ordinal);
+        Assert.Contains("Header=\"{l:Tr Text='Второе окно'}\"", diagnosticsSource, StringComparison.Ordinal);
         Assert.DoesNotContain("DiagnosticsOpenIsolatedWindowButton\" Visibility=\"Collapsed\"", diagnosticsSource, StringComparison.Ordinal);
     }
 
@@ -233,7 +244,7 @@ public sealed class ShellRegressionTests
         string eventsSource = File.ReadAllText(
             ResolveRepoPath("src", "Omni.Windows.App", "MainWindow.SectionEvents.cs"));
 
-        // The om3mesh pairing UI replaced the legacy om3 signaling block; guard
+        // The mesh pairing UI replaced the legacy om3 signaling block; guard
         // that it stays declared + wired (see docs/decisions/signaling-target-model-adoption.md).
         foreach (string id in new[]
         {

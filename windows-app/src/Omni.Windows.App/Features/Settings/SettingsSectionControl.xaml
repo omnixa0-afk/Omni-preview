@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<UserControl x:Class="Omni.Windows.App.Features.Settings.SettingsSectionControl" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:shared="using:Omni.Windows.App.Features.Shared" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="d">
+<UserControl x:Class="Omni.Windows.App.Features.Settings.SettingsSectionControl" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:l="using:Omni.Windows.App" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:shared="using:Omni.Windows.App.Features.Shared" xmlns:d="http://schemas.microsoft.com/expression/blend/2008" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="d">
   <!-- Sections on the left, one section at a time on the right (owner, 2026-10-10). The right side was
        remade 2026-10-13 (owner: «скомкать пластилин и слепить новую фигурку»): groups of flat rows —
        name and one line on the left, the control on the right (Shared.SettingRow) — instead of walls of
@@ -42,16 +42,18 @@
     <Border Padding="8,3,8,12" Background="{ThemeResource OmniBgPanelBrush}" BorderBrush="{ThemeResource OmniStrokeBrush}" BorderThickness="0,0,1,0">
       <StackPanel Spacing="12">
         <Grid MinHeight="40">
-          <TextBlock VerticalAlignment="Center" Style="{StaticResource CardTitleTextStyle}" Text="Настройки" />
+          <TextBlock VerticalAlignment="Center" Style="{StaticResource CardTitleTextStyle}" Text="{l:Tr Text='Настройки'}" />
         </Grid>
         <ListView x:Name="SettingsNavList" SelectionMode="Single" AutomationProperties.AutomationId="SettingsNavList">
-          <ListViewItem Content="Профиль" Tag="profile" />
-          <ListViewItem Content="Устройства" Tag="devices" />
-          <ListViewItem Content="Приватность" Tag="privacy" />
-          <ListViewItem Content="Связь" Tag="network" />
-          <ListViewItem Content="Звонки" Tag="calls" />
-          <ListViewItem Content="Общие" Tag="general" />
-          <ListViewItem Content="Для опытных" Tag="advanced" />
+          <ListViewItem Content="{l:Tr Text='Профиль'}" Tag="profile" />
+          <ListViewItem Content="{l:Tr Text='Устройства'}" Tag="devices" />
+          <ListViewItem Content="{l:Tr Text='Приватность'}" Tag="privacy" />
+          <ListViewItem Content="{l:Tr Text='Связь'}" Tag="network" />
+          <ListViewItem Content="{l:Tr Text='Уведомления'}" Tag="notifications" />
+          <ListViewItem Content="{l:Tr Text='Звонки'}" Tag="calls" />
+          <ListViewItem Content="{l:Tr Text='Хранилище'}" Tag="storage" />
+          <ListViewItem Content="{l:Tr Text='Общие'}" Tag="general" />
+          <ListViewItem Content="{l:Tr Text='Для опытных'}" Tag="advanced" />
         </ListView>
       </StackPanel>
     </Border>
@@ -61,7 +63,7 @@
         <Grid>
           <!-- ═══ Профиль ═══ -->
           <shared:PageColumns x:Name="SettingsSection_profile" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Профиль" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Профиль'}" />
             <!-- Who the contacts see: the photo, the name, and one save. -->
             <Grid Margin="0,20,0,0" ColumnSpacing="20">
               <Grid.ColumnDefinitions>
@@ -70,68 +72,68 @@
               </Grid.ColumnDefinitions>
               <shared:AvatarView x:Name="SettingsProfileAvatar" VerticalAlignment="Top" PictureTitle="{x:Bind SettingsPublicDisplayNameTextBox.Text, Mode=OneWay}" Size="80" />
               <StackPanel Grid.Column="1" Spacing="6">
-                <TextBlock Text="Имя, которое видят контакты" />
+                <TextBlock Text="{l:Tr Text='Имя, которое видят контакты'}" />
                 <!-- The name and its actions on one line, one height; what does not fit goes below. -->
                 <shared:WrapRow>
-                  <TextBox x:Name="SettingsPublicDisplayNameTextBox" Width="260" Height="36" MaxLength="64" VerticalContentAlignment="Center" AutomationProperties.Name="Имя, которое видят контакты" PlaceholderText="Например, Алексей" />
-                  <Button x:Name="SettingsSavePublicProfileButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Style="{StaticResource AccentPrimaryButtonStyle}" Content="Сохранить" />
-                  <Button x:Name="SettingsChooseAvatarButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Content="Сменить фото…" />
-                  <Button x:Name="SettingsClearAvatarButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Content="Убрать фото" />
+                  <TextBox x:Name="SettingsPublicDisplayNameTextBox" Width="260" Height="36" MaxLength="64" VerticalContentAlignment="Center" AutomationProperties.Name="{l:Tr Text='Имя, которое видят контакты'}" PlaceholderText="{l:Tr Text='Например, Алексей'}" />
+                  <Button x:Name="SettingsSavePublicProfileButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Style="{StaticResource AccentPrimaryButtonStyle}" Content="{l:Tr Text='Сохранить'}" />
+                  <Button x:Name="SettingsChooseAvatarButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Content="{l:Tr Text='Сменить фото…'}" />
+                  <Button x:Name="SettingsClearAvatarButton" Height="36" MinHeight="0" MinWidth="0" Padding="14,0" Content="{l:Tr Text='Убрать фото'}" />
                 </shared:WrapRow>
-                <TextBlock x:Name="SettingsProfileEditorStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Text="Публичный профиль ещё не настроен." />
+                <TextBlock x:Name="SettingsProfileEditorStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Публичный профиль ещё не настроен.'}" />
               </StackPanel>
             </Grid>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Вход на этом компьютере" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Вход на этом компьютере'}" />
             <!-- One form or the other, by whether a password is set (owner, 2026-10-11). -->
-            <shared:SettingRow Header="Пароль">
+            <shared:SettingRow Header="{l:Tr Text='Пароль'}">
               <shared:SettingRow.Details>
                 <StackPanel Spacing="10">
                   <TextBlock x:Name="SettingsPasswordSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                   <StackPanel x:Name="SettingsSetPasswordPanel" Orientation="Horizontal" Spacing="8">
-                    <PasswordBox x:Name="SettingsNewPasswordBox" Width="260" PlaceholderText="Новый пароль" />
-                    <Button x:Name="SettingsSetPasswordButton" Content="Установить" />
+                    <PasswordBox x:Name="SettingsNewPasswordBox" Width="260" PlaceholderText="{l:Tr Text='Новый пароль'}" />
+                    <Button x:Name="SettingsSetPasswordButton" Content="{l:Tr Text='Установить'}" />
                   </StackPanel>
                   <StackPanel x:Name="SettingsChangePasswordPanel" Spacing="8" Visibility="Collapsed">
-                    <PasswordBox x:Name="SettingsCurrentPasswordBox" Width="260" HorizontalAlignment="Left" PlaceholderText="Текущий пароль" />
+                    <PasswordBox x:Name="SettingsCurrentPasswordBox" Width="260" HorizontalAlignment="Left" PlaceholderText="{l:Tr Text='Текущий пароль'}" />
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                      <PasswordBox x:Name="SettingsChangePasswordBox" Width="260" PlaceholderText="Новый пароль" />
-                      <Button x:Name="SettingsChangePasswordButton" Content="Сменить" />
-                      <Button x:Name="SettingsRemovePasswordButton" Style="{StaticResource DangerButtonStyle}" Content="Убрать пароль" />
+                      <PasswordBox x:Name="SettingsChangePasswordBox" Width="260" PlaceholderText="{l:Tr Text='Новый пароль'}" />
+                      <Button x:Name="SettingsChangePasswordButton" Content="{l:Tr Text='Сменить'}" />
+                      <Button x:Name="SettingsRemovePasswordButton" Style="{StaticResource DangerButtonStyle}" Content="{l:Tr Text='Убрать пароль'}" />
                     </StackPanel>
                   </StackPanel>
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Если устройство потеряется" />
-            <shared:SettingRow Header="Фраза восстановления" Description="Возвращает аккаунт на новом устройстве. Храните её отдельно от компьютера.">
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Если устройство потеряется'}" />
+            <shared:SettingRow Header="{l:Tr Text='Фраза восстановления'}" Description="{l:Tr Text='Возвращает аккаунт на новом устройстве. Храните её отдельно от компьютера.'}">
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="SettingsRevealRecoveryButton" Content="Показать" />
-                <Button x:Name="SettingsSaveRecoveryButton" Content="В файл…" />
+                <Button x:Name="SettingsRevealRecoveryButton" Content="{l:Tr Text='Показать'}" />
+                <Button x:Name="SettingsSaveRecoveryButton" Content="{l:Tr Text='В файл…'}" />
               </StackPanel>
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsRecoverySummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" IsTextSelectionEnabled="True" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Резервная копия" Description="Переписка, файлы и контакты этого устройства в зашифрованном файле. Открывается вместе с фразой.">
-              <Button x:Name="SettingsExportAccountButton" Content="Сохранить копию…" />
+            <shared:SettingRow Header="{l:Tr Text='Резервная копия'}" Description="{l:Tr Text='Переписка, файлы и контакты этого устройства в зашифрованном файле. Открывается вместе с фразой.'}">
+              <Button x:Name="SettingsExportAccountButton" Content="{l:Tr Text='Сохранить копию…'}" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsExportStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Этот компьютер" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Этот компьютер'}" />
             <!-- What lives here, one quiet line: when the profile was made, how much it holds. -->
             <StackPanel Orientation="Horizontal" Spacing="6">
               <TextBlock x:Name="SettingsAccountSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               <TextBlock x:Name="SettingsProfileSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
             </StackPanel>
-            <shared:SettingRow Header="Выйти из профиля" Description="Данные останутся на этом компьютере.">
-              <Button x:Name="SettingsSignOutButton" Content="Выйти" />
+            <shared:SettingRow Header="{l:Tr Text='Выйти из профиля'}" Description="{l:Tr Text='Данные останутся на этом компьютере.'}">
+              <Button x:Name="SettingsSignOutButton" Content="{l:Tr Text='Выйти'}" />
             </shared:SettingRow>
-            <shared:SettingRow Header="Удалить профиль с компьютера" Description="Переписка на этом компьютере удалится. Аккаунт останется на других ваших устройствах.">
-              <Button x:Name="SettingsDeleteLocalProfileButton" Style="{StaticResource DangerButtonStyle}" Content="Удалить…" />
+            <shared:SettingRow Header="{l:Tr Text='Удалить профиль с компьютера'}" Description="{l:Tr Text='Переписка на этом компьютере удалится. Аккаунт останется на других ваших устройствах.'}">
+              <Button x:Name="SettingsDeleteLocalProfileButton" Style="{StaticResource DangerButtonStyle}" Content="{l:Tr Text='Удалить…'}" />
             </shared:SettingRow>
             <!-- What the profile actions above (and the password / recovery rows) answered. -->
             <TextBlock x:Name="SettingsStatusTextBlock" Margin="0,12,0,0" TextWrapping="WrapWholeWords" />
@@ -139,15 +141,15 @@
 
           <!-- ═══ Устройства ═══ -->
           <shared:PageColumns x:Name="SettingsSection_devices" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Устройства" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Устройства'}" />
             <!-- One row per device — an icon, the name, its state, «Отозвать» at the right of its own row
                  (owner, 2026-10-11). -->
             <Border x:Name="SettingsDevicesCard" Margin="0,16,0,0">
               <StackPanel Spacing="8">
                 <!-- A device the owner has not seen yet: the question and both answers at once. -->
-                <InfoBar x:Name="SettingsNewDeviceInfoBar" IsClosable="False" IsOpen="False" Severity="Warning" Title="Новое устройство в аккаунте">
+                <InfoBar x:Name="SettingsNewDeviceInfoBar" IsClosable="False" IsOpen="False" Severity="Warning" Title="{l:Tr Text='Новое устройство в аккаунте'}">
                   <InfoBar.ActionButton>
-                    <Button x:Name="SettingsAcknowledgeDevicesButton" Content="Да, это мои устройства" />
+                    <Button x:Name="SettingsAcknowledgeDevicesButton" Content="{l:Tr Text='Да, это мои устройства'}" />
                   </InfoBar.ActionButton>
                 </InfoBar>
                 <TextBlock x:Name="SettingsDevicesSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
@@ -164,11 +166,11 @@
                         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
                           <StackPanel Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis" />
-                            <TextBlock FontSize="12" Foreground="{ThemeResource SystemFillColorCautionBrush}" Text="новое" Visibility="{Binding NewVisibility}" />
+                            <TextBlock FontSize="12" Foreground="{ThemeResource SystemFillColorCautionBrush}" Text="{l:Tr Text='новое'}" Visibility="{Binding NewVisibility}" />
                           </StackPanel>
                           <TextBlock FontSize="12" Opacity="0.6" Text="{Binding StateText}" />
                         </StackPanel>
-                        <Button Grid.Column="2" MinWidth="0" VerticalAlignment="Center" Click="OnRevokeDeviceRowClicked" Content="Отозвать" Style="{StaticResource DangerButtonStyle}" Tag="{Binding DeviceId}" Visibility="{Binding RevokeVisibility}" />
+                        <Button Grid.Column="2" MinWidth="0" VerticalAlignment="Center" Click="OnRevokeDeviceRowClicked" Content="{l:Tr Text='Отозвать'}" Style="{StaticResource DangerButtonStyle}" Tag="{Binding DeviceId}" Visibility="{Binding RevokeVisibility}" />
                       </Grid>
                     </DataTemplate>
                   </ItemsControl.ItemTemplate>
@@ -176,7 +178,7 @@
                 <!-- Revoked devices, folded (owner, 2026-10-10): the history is kept but not in the way. -->
                 <Expander x:Name="SettingsRevokedDevicesExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
                   <Expander.Header>
-                    <TextBlock x:Name="SettingsRevokedDevicesHeaderTextBlock" Text="Отозванные" />
+                    <TextBlock x:Name="SettingsRevokedDevicesHeaderTextBlock" Text="{l:Tr Text='Отозванные'}" />
                   </Expander.Header>
                   <StackPanel Spacing="8">
                     <ItemsControl x:Name="SettingsRevokedDevicesList">
@@ -188,46 +190,46 @@
                               <TextBlock Text="{Binding Label}" TextWrapping="WrapWholeWords" />
                               <TextBlock Style="{StaticResource CaptionTextStyle}" Text="{Binding WhenText}" />
                             </StackPanel>
-                            <Button Grid.Column="1" Click="OnHideRevokedDeviceClicked" Content="Убрать из списка" Tag="{Binding DeviceId}" />
+                            <Button Grid.Column="1" Click="OnHideRevokedDeviceClicked" Content="{l:Tr Text='Убрать из списка'}" Tag="{Binding DeviceId}" />
                           </Grid>
                         </DataTemplate>
                       </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                    <Button x:Name="SettingsHideAllRevokedDevicesButton" Content="Очистить историю отозванных" />
+                    <Button x:Name="SettingsHideAllRevokedDevicesButton" Content="{l:Tr Text='Очистить историю отозванных'}" />
                   </StackPanel>
                 </Expander>
                 <TextBlock x:Name="SettingsDevicesStatusTextBlock" TextWrapping="WrapWholeWords" />
               </StackPanel>
             </Border>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="На крайний случай" />
-            <shared:SettingRow Header="Ключ аккаунта украден" Description="Перенести аккаунт на новый ключ и оставить в нём только свои устройства.">
-              <Button x:Name="SettingsMoveAccountKeyButton" Style="{StaticResource DangerButtonStyle}" Content="Сменить ключ…" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='На крайний случай'}" />
+            <shared:SettingRow Header="{l:Tr Text='Ключ аккаунта украден'}" Description="{l:Tr Text='Перенести аккаунт на новый ключ и оставить в нём только свои устройства.'}">
+              <Button x:Name="SettingsMoveAccountKeyButton" Style="{StaticResource DangerButtonStyle}" Content="{l:Tr Text='Сменить ключ…'}" />
             </shared:SettingRow>
           </shared:PageColumns>
 
           <!-- ═══ Приватность ═══ -->
           <shared:PageColumns x:Name="SettingsSection_privacy" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Приватность" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Приватность'}" />
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Кто может вас найти" />
-            <shared:SettingRow Header="Ваш Omni-ID" Description="По нему вам присылают заявки.">
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Кто может вас найти'}" />
+            <shared:SettingRow Header="{l:Tr Text='Ваш Omni-ID'}" Description="{l:Tr Text='По нему вам присылают заявки.'}">
               <shared:SettingRow.Details>
                 <Grid ColumnSpacing="8">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                   <!-- Read-only and selectable, but drawn as text: a box looked like something to type in. -->
                   <TextBox x:Name="SettingsMyOmniIdTextBox" Padding="0,5,0,5" VerticalAlignment="Center" Background="Transparent" BorderThickness="0" FontFamily="Consolas" IsReadOnly="True" IsSpellCheckEnabled="False" />
-                  <Button x:Name="SettingsCopyOmniIdButton" Grid.Column="1" Content="Копировать" />
+                  <Button x:Name="SettingsCopyOmniIdButton" Grid.Column="1" Content="{l:Tr Text='Копировать'}" />
                 </Grid>
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Находить меня по Omni-ID" Description="Кто знает ваш ID, сможет прислать заявку и увидит ваш адрес в сети. Выключено — только по приглашению.">
-              <ToggleSwitch x:Name="SettingsDiscoverabilityToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <shared:SettingRow Header="{l:Tr Text='Находить меня по Omni-ID'}" Description="{l:Tr Text='Кто знает ваш ID, сможет прислать заявку и увидит ваш адрес в сети. Выключено — только по приглашению.'}">
+              <ToggleSwitch x:Name="SettingsDiscoverabilityToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="4">
                   <TextBlock x:Name="SettingsDiscoverabilityStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                   <!-- Where the Omni-ID beacon goes and how often (built in MainWindow.PublishPlans.cs). -->
-                  <Expander x:Name="SettingsOmniIdPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="Где объявлять">
+                  <Expander x:Name="SettingsOmniIdPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
                     <Border x:Name="SettingsOmniIdPlanHost" />
                   </Expander>
                 </StackPanel>
@@ -235,30 +237,30 @@
             </shared:SettingRow>
             <!-- Find by name (docs/decisions/find-by-name.md): off by default, and only together with the row
                  above — a name leads to the Omni-ID, which must be findable for the request to reach you. -->
-            <shared:SettingRow x:Name="SettingsNameFindableRow" Header="Находить меня по имени" Description="Вас найдут по имени и фото из профиля. Заявку подтверждаете вы.">
-              <ToggleSwitch x:Name="SettingsNameFindableToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <shared:SettingRow x:Name="SettingsNameFindableRow" Header="{l:Tr Text='Находить меня по имени'}" Description="{l:Tr Text='Вас найдут по имени и фото из профиля. Заявку подтверждаете вы.'}">
+              <ToggleSwitch x:Name="SettingsNameFindableToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="4">
                   <TextBlock x:Name="SettingsNameFindableStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
-                  <Expander x:Name="SettingsNamePlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="Где объявлять">
+                  <Expander x:Name="SettingsNamePlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
                     <Border x:Name="SettingsNamePlanHost" />
                   </Expander>
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Соединение" />
-            <shared:SettingRow Header="Как соединяться с контактами">
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Соединение'}" />
+            <shared:SettingRow Header="{l:Tr Text='Как соединяться с контактами'}">
               <ComboBox x:Name="SettingsConnectionPrivacyComboBox" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsConnectionPrivacySummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Доступ к этому компьютеру" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Доступ к этому компьютеру'}" />
             <Border x:Name="SettingsRemoteAccessCard">
-              <shared:SettingRow Header="Кто может управлять экраном">
-                <Button x:Name="SettingsRevokeAllRemoteAccessButton" Style="{StaticResource DangerButtonStyle}" Content="Отозвать у всех" />
+              <shared:SettingRow Header="{l:Tr Text='Кто может управлять экраном'}">
+                <Button x:Name="SettingsRevokeAllRemoteAccessButton" Style="{StaticResource DangerButtonStyle}" Content="{l:Tr Text='Отозвать у всех'}" />
                 <shared:SettingRow.Details>
                   <StackPanel Spacing="4">
                     <TextBlock x:Name="SettingsRemoteAccessSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
@@ -278,24 +280,26 @@
 
           <!-- ═══ Связь ═══ -->
           <shared:PageColumns x:Name="SettingsSection_network" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Связь" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" Text="Когда прямой связи нет, устройства находят друг друга через «почтовые ящики»: оставляют зашифрованную записку. Сам ящик видит только ваш IP и время, когда вы на связи." />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Связь'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" Text="{l:Tr Text='Без прямой связи устройства находят друг друга через почтовые ящики. Ящик видит ваш IP, но не переписку.'}" />
+            <!-- Shown while the network adapter chosen in «Для опытных» is gone (MainWindow.NetworkAdapter.cs). -->
+            <InfoBar x:Name="SettingsNetworkAdapterMissingInfoBar" Margin="0,8,0,0" Severity="Warning" IsClosable="False" IsOpen="False" />
 
             <Border x:Name="SettingsRendezvousProvidersCard" Tag="page-group">
               <StackPanel>
-                <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Почтовые ящики" />
+                <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Почтовые ящики'}" />
                 <!-- Where the contacts' beacons go and how often: the step editor (MainWindow.PublishPlans.cs). -->
-                <Expander x:Name="SettingsContactsPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="Где объявлять">
+                <Expander x:Name="SettingsContactsPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
                     <Border x:Name="SettingsContactsPlanHost" />
                   </Expander>
                 <!-- One row per courier, built in code (MainWindow.RendezvousProviders.cs). -->
                 <StackPanel x:Name="SettingsProvidersListPanel" />
-                <shared:SettingRow Header="Свой ящик" Description="Свой ntfy или реле Nostr.">
+                <shared:SettingRow Header="{l:Tr Text='Свой ящик'}" Description="{l:Tr Text='Свой ntfy или реле Nostr.'}">
                   <shared:SettingRow.Details>
                     <Grid ColumnSpacing="8">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                       <TextBox x:Name="SettingsProviderUrlTextBox" PlaceholderText="https://ntfy.example  ·  wss://relay.example  ·  http://192.168.1.5:8080" />
-                      <Button x:Name="SettingsAddProviderButton" Grid.Column="1" Content="Добавить" />
+                      <Button x:Name="SettingsAddProviderButton" Grid.Column="1" Content="{l:Tr Text='Добавить'}" />
                     </Grid>
                   </shared:SettingRow.Details>
                 </shared:SettingRow>
@@ -304,25 +308,25 @@
             </Border>
 
             <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Mainline (BitTorrent DHT)" />
-            <shared:SettingRow Header="Состояние">
+            <shared:SettingRow Header="{l:Tr Text='Состояние'}">
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsDhtRendezvousStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Узлы сети и релеи" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="Точки входа в сеть. Без них работают приглашения и локальная сеть." />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Узлы сети и релеи'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Точки входа в сеть. Без них работают приглашения и локальная сеть.'}" />
             <!-- One row per node, built in code (MainWindow.NetworkNodes.cs). -->
             <StackPanel x:Name="SettingsRelaysListPanel" Margin="0,4,0,0" />
-            <shared:SettingRow Header="Добавить релей">
+            <shared:SettingRow Header="{l:Tr Text='Добавить релей'}">
               <shared:SettingRow.Details>
                 <StackPanel Spacing="8">
                   <TextBox x:Name="SettingsRelayEndpointTextBox" PlaceholderText="203.0.113.7:443  ·  192.168.1.5:443  ·  om3relay:…" />
                   <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SettingsRelayTcpEndpointTextBox" PlaceholderText="TCP-мост, если есть: IP:порт" />
-                    <TextBox x:Name="SettingsRelayLabelTextBox" Grid.Column="1" PlaceholderText="Название (необязательно)" />
-                    <Button x:Name="SettingsAddRelayButton" Grid.Column="2" Content="Добавить" />
+                    <TextBox x:Name="SettingsRelayTcpEndpointTextBox" PlaceholderText="{l:Tr Text='TCP-вход релея, если есть: IP:порт'}" />
+                    <TextBox x:Name="SettingsRelayLabelTextBox" Grid.Column="1" PlaceholderText="{l:Tr Text='Название (необязательно)'}" />
+                    <Button x:Name="SettingsAddRelayButton" Grid.Column="2" Content="{l:Tr Text='Добавить'}" />
                   </Grid>
                   <TextBlock x:Name="SettingsRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                 </StackPanel>
@@ -331,29 +335,29 @@
 
             <!-- Public relay directory (docs/decisions/public-relay-directory.md): relays their owners
                  opened to everyone, found on the couriers only when asked. Built in MainWindow.PublicRelays.cs. -->
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Публичные релеи" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="Переписку релей не прочтёт, но увидит, с какими узлами вы соединяетесь." />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Публичные релеи'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Переписку релей не прочтёт, но увидит, с какими узлами вы соединяетесь.'}" />
             <!-- «Сидеть через него» (stage 3): the relay this profile goes through, if any. -->
             <InfoBar x:Name="SettingsPinnedRelayInfoBar" IsOpen="False" IsClosable="False" Margin="0,8,0,0" AutomationProperties.AutomationId="SettingsPinnedRelayInfoBar">
               <InfoBar.ActionButton>
-                <Button x:Name="SettingsUnpinRelayButton" Content="Перестать" AutomationProperties.AutomationId="SettingsUnpinRelayButton" />
+                <Button x:Name="SettingsUnpinRelayButton" Content="{l:Tr Text='Перестать'}" AutomationProperties.AutomationId="SettingsUnpinRelayButton" />
               </InfoBar.ActionButton>
               <InfoBar.Content>
-                <CheckBox x:Name="SettingsPinnedRelayHiddenCheckBox" Margin="0,0,0,8" Content="Если релей пропадёт — всё равно не открывать мой адрес (сообщения подождут, звонков не будет)" AutomationProperties.AutomationId="SettingsPinnedRelayHiddenCheckBox" />
+                <CheckBox x:Name="SettingsPinnedRelayHiddenCheckBox" Margin="0,0,0,8" Content="{l:Tr Text='Если релей пропадёт — всё равно не открывать мой адрес (сообщения подождут, звонков не будет)'}" AutomationProperties.AutomationId="SettingsPinnedRelayHiddenCheckBox" />
               </InfoBar.Content>
             </InfoBar>
-            <shared:SettingRow Header="Найти релей">
-              <Button x:Name="SettingsFindRelaysButton" Content="Найти" AutomationProperties.AutomationId="SettingsFindRelaysButton" />
+            <shared:SettingRow Header="{l:Tr Text='Найти релей'}">
+              <Button x:Name="SettingsFindRelaysButton" Content="{l:Tr Text='Найти'}" AutomationProperties.AutomationId="SettingsFindRelaysButton" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="8">
                   <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SettingsRelayFilterTextBox" PlaceholderText="Имя или id релея" />
+                    <TextBox x:Name="SettingsRelayFilterTextBox" PlaceholderText="{l:Tr Text='Имя или id релея'}" />
                     <ComboBox x:Name="SettingsRelaySortComboBox" Grid.Column="1" MinWidth="160">
-                      <ComboBoxItem Content="По рейтингу" Tag="score" IsSelected="True" />
-                      <ComboBoxItem Content="По стажу" Tag="seniority" />
-                      <ComboBoxItem Content="По имени" Tag="name" />
-                      <ComboBoxItem Content="По id" Tag="id" />
+                      <ComboBoxItem Content="{l:Tr Text='По рейтингу'}" Tag="score" IsSelected="True" />
+                      <ComboBoxItem Content="{l:Tr Text='По стажу'}" Tag="seniority" />
+                      <ComboBoxItem Content="{l:Tr Text='По имени'}" Tag="name" />
+                      <ComboBoxItem Content="{l:Tr Text='По id'}" Tag="id" />
                     </ComboBox>
                   </Grid>
                   <TextBlock x:Name="SettingsFindRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
@@ -361,13 +365,13 @@
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Быть релеем для всех" Description="Ваш адрес попадёт в открытый список, контакты смогут узнать вас в нём, а через компьютер пойдёт чужой трафик.">
-              <ToggleSwitch x:Name="SettingsPublicRelayToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <shared:SettingRow Header="{l:Tr Text='Быть релеем для всех'}" Description="{l:Tr Text='Компьютер попадёт в открытый список, и через него пойдёт чужой трафик.'}">
+              <ToggleSwitch x:Name="SettingsPublicRelayToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="6">
-                  <TextBox x:Name="SettingsPublicRelayNameTextBox" Width="360" HorizontalAlignment="Left" MaxLength="32" PlaceholderText="Название в списке (необязательно)" />
+                  <TextBox x:Name="SettingsPublicRelayNameTextBox" Width="360" HorizontalAlignment="Left" MaxLength="32" PlaceholderText="{l:Tr Text='Название в списке (необязательно)'}" />
                   <TextBlock x:Name="SettingsPublicRelayStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
-                  <Expander x:Name="SettingsRelayPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="Где объявлять">
+                  <Expander x:Name="SettingsRelayPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
                     <Border x:Name="SettingsRelayPlanHost" />
                   </Expander>
                 </StackPanel>
@@ -377,101 +381,137 @@
 
           <!-- ═══ Звонки ═══ -->
           <shared:PageColumns x:Name="SettingsSection_calls" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Звонки" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Звонки'}" />
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Устройства" />
-            <shared:SettingRow Header="Микрофон">
-              <ComboBox x:Name="SettingsMicrophoneComboBox" AutomationProperties.AutomationId="SettingsMicrophoneComboBox" AutomationProperties.Name="Микрофон" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Устройства'}" />
+            <shared:SettingRow Header="{l:Tr Text='Микрофон'}">
+              <ComboBox x:Name="SettingsMicrophoneComboBox" AutomationProperties.AutomationId="SettingsMicrophoneComboBox" AutomationProperties.Name="{l:Tr Text='Микрофон'}" />
             </shared:SettingRow>
-            <shared:SettingRow Header="Динамики">
-              <ComboBox x:Name="SettingsSpeakerComboBox" AutomationProperties.AutomationId="SettingsSpeakerComboBox" AutomationProperties.Name="Динамики" />
+            <shared:SettingRow Header="{l:Tr Text='Динамики'}">
+              <ComboBox x:Name="SettingsSpeakerComboBox" AutomationProperties.AutomationId="SettingsSpeakerComboBox" AutomationProperties.Name="{l:Tr Text='Динамики'}" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsAudioDevicesSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Камера">
+            <shared:SettingRow Header="{l:Tr Text='Камера'}">
               <ComboBox x:Name="SettingsCameraComboBox" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsCameraSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Видео" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="Обычно всё на «Авто». Разрешение — на кнопке камеры или демонстрации экрана." />
-            <shared:SettingRow Header="Кадров в секунду">
-              <ComboBox x:Name="CallVideoFrameRateComboBox" AutomationProperties.AutomationId="CallVideoFrameRateComboBox" AutomationProperties.Name="FPS видео" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Видео'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Разрешение выбирается в звонке, на кнопке камеры или экрана.'}" />
+            <shared:SettingRow Header="{l:Tr Text='Кадров в секунду'}" Description="{l:Tr Text='Для вашей камеры и экрана. Чтобы плавнее управлять чужим компьютером, включите 60 на нём.'}">
+              <ComboBox x:Name="CallVideoFrameRateComboBox" AutomationProperties.AutomationId="CallVideoFrameRateComboBox" AutomationProperties.Name="{l:Tr Text='Кадров в секунду'}" />
             </shared:SettingRow>
-            <shared:SettingRow Header="Кодек">
-              <ComboBox x:Name="CallVideoCodecComboBox" AutomationProperties.AutomationId="CallVideoCodecComboBox" AutomationProperties.Name="Кодек видео" />
+            <shared:SettingRow Header="{l:Tr Text='Трафик видео'}" Description="{l:Tr Text='Действует на видео в обе стороны. «Экономно» — для мобильного интернета.'}">
+              <ComboBox x:Name="CallVideoBitrateComboBox" AutomationProperties.AutomationId="CallVideoBitrateComboBox" AutomationProperties.Name="{l:Tr Text='Трафик видео'}" />
             </shared:SettingRow>
-            <shared:SettingRow Header="Битрейт" Description="Потолок трафика видео в обе стороны. «Экономно» — для мобильного интернета.">
-              <ComboBox x:Name="CallVideoBitrateComboBox" AutomationProperties.AutomationId="CallVideoBitrateComboBox" AutomationProperties.Name="Битрейт видео" />
-            </shared:SettingRow>
-            <shared:SettingRow Header="Кодирование (отправка)" Description="Чем сжимать своё видео.">
-              <ComboBox x:Name="CallVideoEncodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoEncodeDeviceComboBox" AutomationProperties.Name="Устройство энкода видео" />
-            </shared:SettingRow>
-            <shared:SettingRow Header="Декодирование (приём)" Description="Чем разворачивать видео собеседника.">
-              <ComboBox x:Name="CallVideoDecodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoDecodeDeviceComboBox" AutomationProperties.Name="Устройство декода видео" />
-            </shared:SettingRow>
+            <Expander x:Name="CallVideoMoreExpander" Margin="0,12,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Дополнительно'}">
+              <StackPanel>
+                <shared:SettingRow Header="{l:Tr Text='Кодек'}" Description="{l:Tr Text='Новые дают картинку чётче при том же трафике.'}">
+                  <ComboBox x:Name="CallVideoCodecComboBox" AutomationProperties.AutomationId="CallVideoCodecComboBox" AutomationProperties.Name="{l:Tr Text='Кодек'}" />
+                </shared:SettingRow>
+                <shared:SettingRow Header="{l:Tr Text='Сжимать своё видео'}" Description="{l:Tr Text='Какая видеокарта готовит его к отправке.'}">
+                  <ComboBox x:Name="CallVideoEncodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoEncodeDeviceComboBox" AutomationProperties.Name="{l:Tr Text='Сжимать своё видео'}" />
+                </shared:SettingRow>
+                <shared:SettingRow Header="{l:Tr Text='Показывать чужое видео'}" Description="{l:Tr Text='Какая видеокарта его распаковывает.'}">
+                  <ComboBox x:Name="CallVideoDecodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoDecodeDeviceComboBox" AutomationProperties.Name="{l:Tr Text='Показывать чужое видео'}" />
+                </shared:SettingRow>
+              </StackPanel>
+            </Expander>
+          </shared:PageColumns>
+
+          <!-- ═══ Уведомления ═══ (filled from the core: Features/Notifications/NotificationSettingsPage.cs) -->
+          <shared:PageColumns x:Name="SettingsSection_notifications" Visibility="Collapsed">
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Уведомления'}" />
+          </shared:PageColumns>
+
+          <!-- ═══ Хранилище ═══ (filled from the core: Features/Settings/StoragePage.cs) -->
+          <shared:PageColumns x:Name="SettingsSection_storage" Visibility="Collapsed">
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Хранилище'}" />
           </shared:PageColumns>
 
           <!-- ═══ Общие ═══ -->
           <shared:PageColumns x:Name="SettingsSection_general" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Общие" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Общие'}" />
             <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Workspaces" />
-            <shared:SettingRow Header="Папка проектов" Description="Здесь создаются папки новых проектов.">
-              <Button Content="Выбрать…" Click="OnWorkspaceRootClicked" />
+            <shared:SettingRow Header="{l:Tr Text='Папка проектов'}" Description="{l:Tr Text='Здесь создаются папки новых проектов.'}">
+              <Button Content="{l:Tr Text='Выбрать…'}" Click="OnWorkspaceRootClicked" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsWorkspaceRootText" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Оформление" />
-            <shared:SettingRow Header="Тема">
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Оформление'}" />
+            <!-- Each language under its own name (docs/decisions/languages.md); applied at once. -->
+            <shared:SettingRow Header="{l:Tr Text='Язык'}">
+              <ComboBox x:Name="SettingsLanguageComboBox" />
+            </shared:SettingRow>
+            <shared:SettingRow Header="{l:Tr Text='Тема'}">
               <ComboBox x:Name="SettingsThemeComboBox">
-                <ComboBoxItem Content="Системная (как в Windows)" Tag="system" />
-                <ComboBoxItem Content="Светлая" Tag="light" />
-                <ComboBoxItem Content="Тёмная" Tag="dark" />
+                <ComboBoxItem Content="{l:Tr Text='Системная (как в Windows)'}" Tag="system" />
+                <ComboBoxItem Content="{l:Tr Text='Светлая'}" Tag="light" />
+                <ComboBoxItem Content="{l:Tr Text='Тёмная'}" Tag="dark" />
               </ComboBox>
             </shared:SettingRow>
-            <shared:SettingRow Header="Стиль эмодзи" Description="Noto Color Emoji (OFL), Twemoji (CC BY 4.0).">
+            <shared:SettingRow Header="{l:Tr Text='Стиль эмодзи'}" Description="Noto Color Emoji (OFL), Twemoji (CC BY 4.0).">
               <ComboBox x:Name="SettingsEmojiStyleComboBox">
                 <ComboBoxItem Content="Noto" Tag="noto" />
                 <ComboBoxItem Content="Twemoji" Tag="twemoji" />
-                <ComboBoxItem Content="Системный" Tag="system" />
+                <ComboBoxItem Content="{l:Tr Text='Системный'}" Tag="system" />
               </ComboBox>
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsEmojiPreviewTextBlock" FontSize="22" Text="👍 ❤️ 😂 😮 😢 🙏 🔥 🎉" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Когда окно закрыто" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Когда окно закрыто'}" />
             <!-- Background mode (MainWindow.Background.cs): without it a closed window means no Omni, and
                  nobody can connect. No autostart by design (maintainers' decision 2026-10-05). -->
-            <shared:SettingRow Header="Работать в фоне" Description="Omni остаётся у часов, и с вами можно связаться. После перезагрузки его нужно запустить самому.">
-              <ToggleSwitch x:Name="SettingsRunInBackgroundToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <shared:SettingRow Header="{l:Tr Text='Работать в фоне'}" Description="{l:Tr Text='Omni остаётся у часов, и с вами можно связаться. После перезагрузки его нужно запустить самому.'}">
+              <ToggleSwitch x:Name="SettingsRunInBackgroundToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
             </shared:SettingRow>
           </shared:PageColumns>
 
           <!-- ═══ Для опытных ═══ -->
           <shared:PageColumns x:Name="SettingsSection_advanced" Visibility="Collapsed">
-            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="Для опытных" />
+            <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Для опытных'}" />
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Нетипичные сети" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="Нужны, только если с сетью что-то не так." />
-            <shared:SettingRow Header="Несущая соединения">
-              <ComboBox x:Name="SettingsCarrierPolicyComboBox" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Нетипичные сети'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Нужны, только если с сетью что-то не так.'}" />
+            <shared:SettingRow Header="{l:Tr Text='Транспорт'}">
+              <ComboBox x:Name="SettingsTransportPolicyComboBox" />
               <shared:SettingRow.Details>
-                <TextBlock x:Name="SettingsCarrierPolicySummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                <TextBlock x:Name="SettingsTransportPolicySummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Порт TCP-двери">
-              <TextBox x:Name="SettingsDirectTcpPortTextBox" Width="120" InputScope="Number" PlaceholderText="0" />
+            <shared:SettingRow Header="{l:Tr Text='Сетевой адаптер'}">
+              <ComboBox x:Name="SettingsNetworkAdapterComboBox" MaxWidth="340" />
               <shared:SettingRow.Details>
-                <TextBlock x:Name="SettingsDirectTcpPortSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                <TextBlock x:Name="SettingsNetworkAdapterSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Контроллер перегрузки" Description="Как подбирать скорость отправки. При смене связь переподключается.">
+            <shared:SettingRow Header="{l:Tr Text='Имя сервера (SNI)'}">
+              <ComboBox x:Name="SettingsServerNameComboBox" />
+              <shared:SettingRow.Details>
+                <StackPanel Spacing="8">
+                  <TextBox x:Name="SettingsServerNameCustomTextBox" MaxWidth="340" HorizontalAlignment="Right" PlaceholderText="{l:Tr Text='например, www.example.com'}" Visibility="Collapsed" />
+                  <TextBlock x:Name="SettingsServerNameSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                </StackPanel>
+              </shared:SettingRow.Details>
+            </shared:SettingRow>
+            <shared:SettingRow Header="{l:Tr Text='TCP-вход'}">
+              <TextBox x:Name="SettingsTcpListenPortTextBox" Width="120" InputScope="Number" PlaceholderText="{l:Tr Text='авто'}" />
+              <shared:SettingRow.Details>
+                <StackPanel Spacing="4">
+                  <TextBlock x:Name="SettingsTcpListenerStateTextBlock" Style="{StaticResource SettingCaptionTextStyle}" TextWrapping="Wrap" Visibility="Collapsed" />
+                  <TextBlock x:Name="SettingsTcpListenPortSummaryTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                </StackPanel>
+              </shared:SettingRow.Details>
+            </shared:SettingRow>
+            <shared:SettingRow Header="{l:Tr Text='Контроллер перегрузки'}" Description="{l:Tr Text='Как подбирать скорость отправки. При смене связь переподключается.'}">
               <ComboBox x:Name="SettingsCongestionComboBox">
-                <ComboBoxItem Content="Автоматически (по стоимости канала)" Tag="auto" />
+                <ComboBoxItem Content="{l:Tr Text='Автоматически (по стоимости канала)'}" Tag="auto" />
                 <ComboBoxItem Content="BBR" Tag="bbr" />
                 <ComboBoxItem Content="CUBIC" Tag="cubic" />
               </ComboBox>
@@ -480,57 +520,64 @@
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Разбор проблем" />
-            <shared:SettingRow Header="Журнал для разработчика" Description="Записывает в один файл адреса, собеседников, группы и проекты всех профилей этого устройства. Не пересылайте его посторонним.">
-              <ToggleSwitch x:Name="SettingsTraceLogToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Прокси'}" />
+            <!-- The proxy through a contact's device (docs/decisions/proxy-full.md): off by default; off —
+                 the «Прокси» section is hidden, every session both ways ends and none is opened. -->
+            <shared:SettingRow Header="{l:Tr Text='Прокси через устройства друзей'}" Description="{l:Tr Text='Раздел «Прокси»: выходить в интернет через устройство друга и пускать друзей через своё. Выключение закрывает все такие соединения.'}">
+              <ToggleSwitch x:Name="SettingsProxyFeatureToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" AutomationProperties.AutomationId="SettingsProxyFeatureToggle" />
+            </shared:SettingRow>
+
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Разбор проблем'}" />
+            <shared:SettingRow Header="{l:Tr Text='Журнал для разработчика'}" Description="{l:Tr Text='Файл для разбора проблем. В нём ваши адреса и собеседники — не пересылайте его посторонним.'}">
+              <ToggleSwitch x:Name="SettingsTraceLogToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsTraceLogStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Отрезанный сегмент" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="Внешний интернет отрезан, локальная сеть жива. Своя подсеть находится сама, другие — через локальный релей, новые собеседники — через свой ящик по IP." />
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Отрезанный сегмент'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Когда интернета нет, а локальная сеть работает. Своя подсеть находится сама, другие — через локальный релей.'}" />
             <TextBlock x:Name="SettingsSegmentLocalStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Margin="0,6,0,0" />
             <TextBlock x:Name="SettingsRendezvousSegmentStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Margin="0,2,0,0" />
-            <shared:SettingRow Header="Адрес этого узла для других подсетей" Description="Друг добавит его как релей, и его подсеть свяжется через вас. Меняется при перезапуске.">
-              <Button x:Name="SettingsCopySelfSeedButton" Content="Копировать" />
+            <shared:SettingRow Header="{l:Tr Text='Адрес этого узла для других подсетей'}" Description="{l:Tr Text='Друг добавит его как релей, и его подсеть свяжется через вас. Меняется при перезапуске.'}">
+              <Button x:Name="SettingsCopySelfSeedButton" Content="{l:Tr Text='Копировать'}" />
               <shared:SettingRow.Details>
                 <TextBlock x:Name="SettingsSelfSeedAddressTextBlock" Style="{StaticResource SettingCaptionTextStyle}" IsTextSelectionEnabled="True" />
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Точка входа в рой Mainline" Description="Другие в сегменте входят в рой через вас. Нужен белый IP или рабочий UPnP.">
-              <ToggleSwitch x:Name="SettingsDhtEntryNodeToggle" MinWidth="0" OffContent="Выкл" OnContent="Вкл" />
+            <shared:SettingRow Header="{l:Tr Text='Точка входа в рой Mainline'}" Description="{l:Tr Text='Другие в сегменте входят в рой через вас. Нужен белый IP или рабочий UPnP.'}">
+              <ToggleSwitch x:Name="SettingsDhtEntryNodeToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="6">
                   <TextBlock x:Name="SettingsDhtEntryNodeStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                   <StackPanel x:Name="SettingsDhtEntryNodeAddressPanel" Orientation="Horizontal" Spacing="8" Visibility="Collapsed">
                     <TextBlock x:Name="SettingsDhtEntryNodeAddressTextBlock" VerticalAlignment="Center" IsTextSelectionEnabled="True" FontFamily="Consolas" Foreground="{ThemeResource OmniAccentBrush}" />
-                    <Button x:Name="SettingsCopyDhtEntryNodeButton" Content="Копировать" />
+                    <Button x:Name="SettingsCopyDhtEntryNodeButton" Content="{l:Tr Text='Копировать'}" />
                   </StackPanel>
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Узлы входа в рой" Description="В отрезанном сегменте впишите узлы внутри него. Они разойдутся по сети сами.">
+            <shared:SettingRow Header="{l:Tr Text='Узлы входа в рой'}" Description="{l:Tr Text='В отрезанном сегменте впишите узлы внутри него. Они разойдутся по сети сами.'}">
               <shared:SettingRow.Details>
                 <StackPanel Spacing="8">
                   <StackPanel x:Name="SettingsDhtBootstrapListPanel" />
                   <Grid ColumnSpacing="8">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SettingsDhtBootstrapAddressTextBox" PlaceholderText="ip:порт, например 10.20.30.40:6881" />
-                    <Button x:Name="SettingsAddDhtBootstrapButton" Grid.Column="1" Content="Добавить" />
+                    <TextBox x:Name="SettingsDhtBootstrapAddressTextBox" PlaceholderText="{l:Tr Text='ip:порт, например 10.20.30.40:6881'}" />
+                    <Button x:Name="SettingsAddDhtBootstrapButton" Grid.Column="1" Content="{l:Tr Text='Добавить'}" />
                   </Grid>
                   <TextBlock x:Name="SettingsDhtBootstrapStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
-            <shared:SettingRow Header="Поделиться узлами входа" Description="Токен для тех, с кем нет общих знакомых.">
+            <shared:SettingRow Header="{l:Tr Text='Поделиться узлами входа'}" Description="{l:Tr Text='Токен для тех, с кем нет общих знакомых.'}">
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <Button x:Name="SettingsExportDhtBootstrapBundleButton" Content="Копировать токен" />
-                <Button x:Name="SettingsImportDhtBootstrapBundleButton" Content="Импортировать" />
+                <Button x:Name="SettingsExportDhtBootstrapBundleButton" Content="{l:Tr Text='Копировать токен'}" />
+                <Button x:Name="SettingsImportDhtBootstrapBundleButton" Content="{l:Tr Text='Импортировать'}" />
               </StackPanel>
               <shared:SettingRow.Details>
                 <StackPanel Spacing="6">
-                  <TextBox x:Name="SettingsDhtBootstrapBundleTextBox" AcceptsReturn="False" PlaceholderText="Вставьте om3dhtboot:… и нажмите «Импортировать»" TextWrapping="Wrap" />
+                  <TextBox x:Name="SettingsDhtBootstrapBundleTextBox" AcceptsReturn="False" PlaceholderText="{l:Tr Text='Вставьте om3dhtboot:… и нажмите «Импортировать»'}" TextWrapping="Wrap" />
                   <TextBlock x:Name="SettingsDhtBootstrapBundleStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                 </StackPanel>
               </shared:SettingRow.Details>

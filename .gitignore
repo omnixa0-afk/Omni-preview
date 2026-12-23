@@ -62,6 +62,10 @@ playwright-report/
 /android-app/.idea/
 /android-app/**/build/
 /android-app/app/.cxx/
+/android-app/app/src/main/jniLibs/
+/android-app/app/src/release/jniLibs/
+/android-app/app/src/release/assets/
+/android-app/.kotlin/
 /android-app/local.properties
 /android-app/captures/
 /android-app/**/*.apk

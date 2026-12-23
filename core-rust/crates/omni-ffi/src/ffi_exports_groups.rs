@@ -74,6 +74,23 @@ pub extern "C" fn omni_groups_send_attachment(
     }
 }
 
+/// Several files into a group at once: albums of up to 12, photos apart from files.
+#[no_mangle]
+pub extern "C" fn omni_groups_send_attachments(
+    handle: *mut OmniAppHandle,
+    request_json: *const c_char,
+) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(|| {
+        groups_send_attachments_impl(handle, request_json)
+    })) {
+        Ok(payload) => payload,
+        Err(_) => to_c_string_payload(&ErrorEnvelope {
+            ok: false,
+            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
+        }),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn omni_groups_send_text(
     handle: *mut OmniAppHandle,
@@ -153,39 +170,6 @@ pub extern "C" fn omni_groups_set_call_media_state(
 ) -> *mut c_char {
     match catch_unwind(AssertUnwindSafe(|| {
         groups_set_call_media_state_impl(handle, request_json)
-    })) {
-        Ok(payload) => payload,
-        Err(_) => to_c_string_payload(&ErrorEnvelope {
-            ok: false,
-            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
-        }),
-    }
-}
-
-/// Our microphone level for active-speaker gating, on the shell's call tick (C1c).
-#[no_mangle]
-pub extern "C" fn omni_groups_set_call_audio_level(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        groups_set_call_audio_level_impl(handle, request_json)
-    })) {
-        Ok(payload) => payload,
-        Err(_) => to_c_string_payload(&ErrorEnvelope {
-            ok: false,
-            error: OmniError::Internal("panic crossed FFI boundary".to_string()),
-        }),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn omni_groups_publish_media_capabilities(
-    handle: *mut OmniAppHandle,
-    request_json: *const c_char,
-) -> *mut c_char {
-    match catch_unwind(AssertUnwindSafe(|| {
-        groups_publish_media_capabilities_impl(handle, request_json)
     })) {
         Ok(payload) => payload,
         Err(_) => to_c_string_payload(&ErrorEnvelope {

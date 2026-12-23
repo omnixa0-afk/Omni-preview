@@ -93,7 +93,19 @@ pub const ALL_VIDEO_CODECS: [RealtimeVideoCodec; 3] = [
 pub struct VideoCodecChoice {
     pub codec: RealtimeVideoCodec,
     pub score: i32,
+    /// For the call's diagnostics: why not a better codec, only when a setting decides it — the one
+    /// thing a person can change. Empty otherwise: the codec chosen is then the best this pair has,
+    /// not a shortfall to explain (owner 2026-12-21).
     pub reason: String,
+    /// For the developer's trace: why not a better codec, always, naming the side.
+    pub why: String,
+}
+
+/// Why the best codec was not chosen: [`VideoCodecChoice::reason`] and [`VideoCodecChoice::why`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodecShortfall {
+    pub note: String,
+    pub why: String,
 }
 
 fn codec_entry(
@@ -280,41 +292,51 @@ fn codec_label(codec: RealtimeVideoCodec) -> &'static str {
     }
 }
 
-/// Why the best codec (AV1) was not chosen, in words for Diagnostics → Media.
+/// Why the best codec (AV1) was not chosen (see [`CodecShortfall`]).
 fn why_not_better(
     sender: &RealtimeMediaCapabilitiesV1,
     receiver: &RealtimeMediaCapabilitiesV1,
     chosen: RealtimeVideoCodec,
     shape: &VideoStreamShape,
-) -> String {
+) -> CodecShortfall {
+    let traced = |why: String| CodecShortfall { note: String::new(), why };
     for better in ALL_VIDEO_CODECS
         .iter()
         .copied()
         .filter(|codec| video_codec_rank(*codec) > video_codec_rank(chosen))
     {
         let label = codec_label(better);
-        if above_ceiling(sender, better) || above_ceiling(receiver, better) {
-            return format!("{label} выше потолка в настройках");
+        if above_ceiling(receiver, better) {
+            return CodecShortfall {
+                note: crate::ui_text("{0} отключён настройкой «Кодек» у получателя", &[label]),
+                why: format!("{label}: above the receiver's codec setting"),
+            };
+        }
+        if above_ceiling(sender, better) {
+            return CodecShortfall {
+                note: crate::ui_text("{0} отключён настройкой «Кодек» у отправителя", &[label]),
+                why: format!("{label}: above the sender's codec setting"),
+            };
         }
         let encodes = codec_entry(sender, better).and_then(|entry| entry.encode.as_ref());
         let Some(encode) = encodes else {
-            return format!("отправитель не кодирует {label}");
+            return traced(format!("{label}: the sender does not encode it"));
         };
         let decodes = codec_entry(receiver, better).and_then(|entry| entry.decode.as_ref());
         if decodes.is_none() {
-            return format!("получатель не декодирует {label}");
+            return traced(format!("{label}: the receiver does not decode it"));
         }
         if !encode.hardware && has_hardware_path(sender, receiver, shape) {
-            return format!("{label} только программно, а у отправителя есть аппаратный кодер");
+            return traced(format!("{label}: the sender encodes it in software only, and has a hardware encoder for another"));
         }
         if !encode.hardware && encode_cost(sender, better, false, shape).is_none() {
-            return format!("{label} только программно, а процессор занят или картинка велика");
+            return traced(format!("{label}: the sender encodes it in software only, and its processor is busy or the picture large"));
         }
         if score_video_codec(sender, receiver, better, shape).is_some() {
-            return format!("{label} дороже для этой пары");
+            return traced(format!("{label}: costlier for this pair"));
         }
     }
-    "лучший из возможных".to_string()
+    traced("the best possible".to_string())
 }
 
 /// The codec for one direction S → R (1:1, or one pair of a group before the budget).
@@ -324,15 +346,16 @@ pub fn choose_video_codec(
     shape: &VideoStreamShape,
 ) -> Option<VideoCodecChoice> {
     let (codec, score) = rank_video_codecs(sender, receiver, shape).into_iter().next()?;
-    let reason = if codec == RealtimeVideoCodec::Av1 {
-        "лучший из возможных".to_string()
+    let shortfall = if codec == RealtimeVideoCodec::Av1 {
+        CodecShortfall { note: String::new(), why: "the best possible".to_string() }
     } else {
         why_not_better(sender, receiver, codec, shape)
     };
     Some(VideoCodecChoice {
         codec,
         score,
-        reason,
+        reason: shortfall.note,
+        why: shortfall.why,
     })
 }
 
@@ -547,6 +570,25 @@ pub fn choose_group_video_codec(
         }
     }
     RealtimeVideoCodec::H264
+}
+
+/// Why a group sender's one codec is this one, in words for Diagnostics → Media: from the watcher it
+/// was picked for. Empty while nobody known watches.
+pub fn group_video_codec_reason(
+    sender: &RealtimeMediaCapabilitiesV1,
+    watchers: &[(String, &RealtimeMediaCapabilitiesV1)],
+    chosen: RealtimeVideoCodec,
+    shape: &VideoStreamShape,
+) -> CodecShortfall {
+    let Some((_, first)) = watchers.first() else {
+        return CodecShortfall::default();
+    };
+    let picked_for = watchers.iter().map(|(_, watcher)| *watcher).find(|watcher| {
+        rank_video_codecs(sender, watcher, shape)
+            .first()
+            .is_some_and(|(best, _)| *best == chosen)
+    });
+    why_not_better(sender, picked_for.unwrap_or(first), chosen, shape)
 }
 
 #[cfg(test)]

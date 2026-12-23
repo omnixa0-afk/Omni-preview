@@ -89,13 +89,13 @@ public sealed partial class GroupInviteCard : UserControl
         NameText.Text = name;
         bool gone = status == "gone";
         bool joining = status == "accepted";
-        InviterText.Text = gone ? "Приглашение больше не действует." : $"Приглашение от {inviter}";
+        InviterText.Text = gone ? Loc.T("Приглашение больше не действует.") : Loc.F("Приглашение от {0}", inviter);
         NoteText.Text = gone
-            ? "Его отменили или группа больше недоступна."
-            : "Вступив, вы увидите сообщения с момента входа. Участники группы увидят ваше имя.";
+            ? Loc.T("Его отменили или группа больше недоступна.")
+            : Loc.T("Вступив, вы увидите сообщения с момента входа. Участники группы увидят ваше имя.");
         AnswerButtons.Visibility = gone || joining ? Visibility.Collapsed : Visibility.Visible;
         JoiningPanel.Visibility = joining ? Visibility.Visible : Visibility.Collapsed;
-        JoiningText.Text = $"Вступаем — ждём подтверждения от {inviter}…";
+        JoiningText.Text = Loc.F("Вступаем — ждём подтверждения от {0}…", inviter);
         // Gone keeps polling: the same group can be offered again, and then the answers come back.
     }
 

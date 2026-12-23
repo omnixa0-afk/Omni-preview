@@ -17,7 +17,7 @@ fn sync_profile_with_own_devices(storage: &Storage, transport: &TransportManager
         }
         // No session yet (two devices linked that never talked): this starts one, the profile goes
         // on a later pass.
-        let Ok(Some(session)) = established_session_with_own_device(
+        let Ok(Some(session)) = established_session_with_device(
             storage,
             transport,
             &own_account_id,

@@ -1,4 +1,4 @@
-//! A congestion-controller wrapper that stops us from filling the carrier's queue.
+//! A congestion-controller wrapper that stops us from filling the transport's queue.
 //!
 //! Measured on the live mobile stand: sending one 20 MB file takes the path RTT from 44 ms idle to
 //! 609-706 ms under load and loses 1904 packets, because the sender keeps ~2.1 MB in flight on a
@@ -112,7 +112,7 @@ const RATE_WINDOW_MIN: Duration = Duration::from_millis(50);
 ///
 /// Without it a transfer bounded by flow control was never measured at all: quinn calls that
 /// app-limited (the window was not full), every interval was thrown away, the cap stayed off and
-/// BBR's window grew to 274 MB on a door doing 20 MB/s, RTT 365 ms (live 2026-10-17). The size floor
+/// BBR's window grew to 274 MB on a TCP listener doing 20 MB/s, RTT 365 ms (live 2026-10-17). The size floor
 /// is what keeps the messaging warm-up out — kilobytes, the trap pinned by
 /// `an_interval_touched_by_app_limiting_is_discarded_not_recorded_low`.
 const APP_LIMITED_SAMPLE_MIN_BYTES: u64 = 512 * 1024;
@@ -173,6 +173,10 @@ pub struct BdpCappedController {
 }
 
 impl BdpCappedController {
+    pub(crate) fn into_inner(self) -> Box<dyn Controller> {
+        self.inner
+    }
+
     fn new(
         inner: Box<dyn Controller>,
         queue_budget: Duration,
@@ -338,6 +342,13 @@ impl Controller for BdpCappedController {
             Some(cap) => window.min(cap),
             None => window,
         }
+    }
+
+    // The pace is the wrapped controller's: this wrapper only lowers the window. Without this a
+    // wrapped BBR is paced from its window again, at twice the bottleneck rate
+    // (docs/bugs/quic-sender-twice-the-receiver.md).
+    fn pacing_rate(&self) -> Option<u64> {
+        self.inner.pacing_rate()
     }
 
     fn metrics(&self) -> ControllerMetrics {

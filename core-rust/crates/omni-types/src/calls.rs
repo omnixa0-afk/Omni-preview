@@ -241,6 +241,10 @@ pub struct RemoteControlSession {
     /// Owner side, `AwaitingOwner`: when an unanswered request counts as declined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_deadline_unix_ms: Option<i64>,
+    /// Owner side: what this session may do, fixed by the owner's grant when it starts (and lowered
+    /// with it mid-session). Controller side: not known here — the contact's grant word says it.
+    #[serde(default)]
+    pub level: RemoteAccessLevel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +376,36 @@ impl RemoteAccessMode {
     }
 }
 
+/// What a contact with standing remote access may do here (docs/decisions/remote-control-v2.md §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteAccessLevel {
+    /// No windows run as administrator (Windows keeps them from injected input anyway), and not
+    /// Omni itself on this computer: nobody can widen their own access through it.
+    #[default]
+    Limited,
+    /// As if the owner sat at the computer: with an elevated helper, windows run as administrator
+    /// too. Set only through the system's elevation prompt on this computer.
+    Full,
+}
+
+impl RemoteAccessLevel {
+    pub fn as_db_value(self) -> &'static str {
+        match self {
+            Self::Limited => "limited",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn from_db_value(value: &str) -> Option<Self> {
+        match value {
+            "limited" => Some(Self::Limited),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
 /// The sender lets (`mode` = Some) or no longer lets (`None`) the receiver control the sender's
 /// computer. Informational for the receiver — it shows the "Управлять" button; every session is still
 /// decided by the owner's core. Sent on change and again whenever a session with the contact comes up,
@@ -381,6 +415,9 @@ pub struct RemoteAccessGrantV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<RemoteAccessMode>,
     pub sent_at_unix_ms: i64,
+    /// What the receiver may do there (shown to it; the sender's core decides).
+    #[serde(default)]
+    pub level: RemoteAccessLevel,
 }
 
 /// What the sharer's side can honestly tell the controller about why input may not land
@@ -396,6 +433,16 @@ pub enum ScreenControlSharerState {
     OwnerActive,
     /// The screen gives capture no frames (the monitor is off or asleep): nothing to show.
     NoPicture,
+    /// Limited access: the input would have reached Omni on that computer and was dropped
+    /// (docs/decisions/remote-control-v2.md §1).
+    OmniProtected,
+    /// The window in front runs as administrator: Windows (UIPI) drops injected input aimed at it, so
+    /// the controller's input is dead until someone at the computer closes it.
+    AdminWindow,
+    /// Windows' secure desktop is up while the session is not locked: a UAC prompt («allow this app to
+    /// make changes»). Neither capture nor injected input reaches it; only someone at the computer can
+    /// answer it. Told apart from `Locked`, which it used to be shown as (live 2026-12-21).
+    SecurePrompt,
 }
 
 /// The sharer allows (`granted`) or stops allowing the peer to control the screen they share.
@@ -410,6 +457,89 @@ pub struct CallScreenControlV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sharer_state: Option<ScreenControlSharerState>,
 }
+
+/// The sharer's cursor shape while the peer controls its screen in a 1:1 call
+/// (docs/decisions/remote-cursor.md): the cursor is kept out of the picture then, and its shape travels
+/// here once per call, numbered; positions name the number in the cursor datagram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallCursorShapeV1 {
+    pub call_id: String,
+    /// From 1 in the call; the same shape keeps its number.
+    pub shape_id: u32,
+    pub sent_at_unix_ms: i64,
+    /// PNG, base64.
+    pub png: String,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+}
+
+/// A cursor PNG larger than this is not sent: large accessibility cursors at 300 % stay well under it.
+/// What one event can carry (`omni_protocol::EVENT_BINARY_MAX_BYTES`): a bigger one never left.
+pub const CALL_CURSOR_PNG_MAX_BYTES: usize = 22 * 1024;
+
+/// One clipboard change during remote control of a 1:1 call (docs/decisions/remote-control-v2.md §3,
+/// docs/decisions/session-files.md), either way. A short text rides in the event itself; a picture,
+/// a long text or files are only offered here — their bytes go over the session-file stream (`OSCF`)
+/// when the other side reads them, so nothing big is copied ahead and nothing big rides the session.
+/// Only changes made during the session travel — never what lay in the clipboard before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallClipboardV1 {
+    pub call_id: String,
+    /// The sender's change number in this call, from 1; a newer change replaces an older one.
+    pub seq: u64,
+    pub sent_at_unix_ms: i64,
+    pub body: CallClipboardBodyV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallClipboardBodyV1 {
+    /// A short text, whole.
+    Text { text: String },
+    /// Content to read over the session-file stream by `offer_id` (32 hex): its kind, its size in
+    /// bytes (files: all of them together) and, for files, how many entries the listing has.
+    Offer {
+        offer_id: String,
+        content: CallClipboardContentKind,
+        size: u64,
+        entries: u32,
+        /// Files dropped on the shared screen at this point (each 0..=65535 across it) rather than
+        /// copied: they go into the folder under the point, not into the clipboard.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drop_at: Option<[u16; 2]>,
+    },
+    /// Change `seq` of the other side is in our clipboard now.
+    Received,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallClipboardContentKind {
+    /// UTF-8 text.
+    Text,
+    /// A picture as PNG.
+    Png,
+    /// Files and folders (a listing, then each file's bytes).
+    Files,
+}
+
+/// One entry of an offered files listing: a path relative to what was copied, `/`-separated (a copied
+/// folder `A` gives `A`, `A/b.txt`, …), never the sender's full path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallClipboardFileV1 {
+    pub path: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// A text up to this rides in the event; a longer one is offered. JSON may escape a byte to six and
+/// the ciphertext goes as hex: 4 KiB stays well inside one 64 KiB mesh frame.
+pub const CALL_CLIPBOARD_INLINE_TEXT_MAX_BYTES: usize = 4 * 1024;
+/// The largest text and picture the clipboard shares (both are held in memory while offered).
+pub const CALL_CLIPBOARD_TEXT_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const CALL_CLIPBOARD_PNG_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The most entries one files offer lists (files and folders together); their sizes are not capped.
+pub const CALL_CLIPBOARD_FILES_MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallTimeoutV1 {
@@ -468,7 +598,7 @@ pub enum RealtimePowerSource {
     Battery,
 }
 
-/// Settings → Calls → «Битрейт»: a multiplier on the bitrate CEILING of a direction, not a rate —
+/// Settings → Calls → «Трафик видео»: a multiplier on the bitrate CEILING of a direction, not a rate —
 /// the congestion controller still sets the rate below it, and an easy picture takes less.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -659,8 +789,6 @@ pub struct RealtimeMediaControlV1 {
     pub octet_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_bitrate_bps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

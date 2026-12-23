@@ -42,8 +42,8 @@ public sealed class GroupPickCandidate : INotifyPropertyChanged
 
     public string StateText => State switch
     {
-        GroupPickState.Member => "уже в группе",
-        GroupPickState.Invited => "приглашение отправлено · ждём ответа",
+        GroupPickState.Member => Loc.T("уже в группе"),
+        GroupPickState.Invited => Loc.T("приглашение отправлено · ждём ответа"),
         _ => string.Empty,
     };
 
@@ -152,8 +152,8 @@ public sealed class GroupPeoplePickerModel
         return invitedDialogKeys.Contains(dialogKey) ? GroupPickState.Invited : GroupPickState.Available;
     }
 
-    public static string InviteButtonText(int count) => count == 0 ? "Пригласить" : $"Пригласить ({count})";
+    public static string InviteButtonText(int count) => count == 0 ? Loc.T("Пригласить") : Loc.F("Пригласить ({0})", count);
 
     // Step 1 of "new group": people are optional — a group can start with just you.
-    public static string NextButtonText(int count) => count == 0 ? "Пропустить" : $"Далее ({count})";
+    public static string NextButtonText(int count) => count == 0 ? Loc.T("Пропустить") : Loc.F("Далее ({0})", count);
 }

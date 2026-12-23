@@ -33,30 +33,6 @@ internal sealed partial class CallVideoService
         IEnumerable<MediaFrameFormat> candidates = rawFormats.Count > 0
             ? rawFormats
             : source.SupportedFormats;
-        CaptureProfileCap profileCap = CurrentCaptureProfileCap();
-        if (profileCap.IsActive)
-        {
-            // ПОЛИТИКА (2026-08-15): в пределах потолка побеждает БОЛЬШЕЕ разрешение, а тип формата
-            // решает лишь при равном размере (сырой дешевле — не надо распаковывать JPEG).
-            // Раньше тип шёл ПЕРВЫМ ключом, и сырой 960x540 обходил MJPG 1280x720 — то есть даже
-            // после добавления MJPG в кандидаты выбор бы не изменился.
-            MediaFrameFormat[] cappedFormats = candidates
-                .Where(format => FormatMatchesSelectedPixelFormat(format.Subtype))
-                .Where(format => CaptureProfileMeetsActiveCap(format, profileCap))
-                .OrderBy(format => AspectBucket(format, profileCap.Aspect))
-                .ThenByDescending(format => format.VideoFormat.Width * format.VideoFormat.Height)
-                .ThenByDescending(format => GetCaptureSubtypePriority(format.Subtype))
-                .ThenBy(format => AspectDistance(format, profileCap.Aspect))
-                .ThenBy(format => Math.Abs(GetFrameRate(format) - targetFps))
-                .ToArray();
-            if (cappedFormats.Length > 0)
-            {
-                return cappedFormats;
-            }
-
-            throw new InvalidOperationException(
-                $"capture_unavailable: selected camera source does not expose fallback <= {profileCap.MaxWidth}x{profileCap.MaxHeight}@{targetFps} {selectedCapturePixelFormat} profile.");
-        }
 
         if (RequiresExplicitCaptureProfile())
         {
@@ -95,7 +71,7 @@ internal sealed partial class CallVideoService
             return false;
         }
 
-        return CaptureProfileMeetsActiveSelection(
+        return CaptureProfileMeetsNegotiatedSelection(
             checked((int)format.VideoFormat.Width),
             checked((int)format.VideoFormat.Height),
             GetFrameRate(format),
@@ -104,28 +80,6 @@ internal sealed partial class CallVideoService
 
     private static string FormatMediaFrameFormat(MediaFrameFormat format)
         => $"{format.VideoFormat.Width}x{format.VideoFormat.Height}@{GetFrameRate(format):0.#} {format.Subtype}";
-
-    private CaptureProfileCap CurrentCaptureProfileCap()
-    {
-        int maxWidth = Volatile.Read(ref captureProfileMaxWidth);
-        int maxHeight = Volatile.Read(ref captureProfileMaxHeight);
-        return maxWidth > 0 && maxHeight > 0
-            ? new CaptureProfileCap(maxWidth, maxHeight, maxWidth / (double)maxHeight)
-            : default;
-    }
-
-    private bool CaptureProfileMeetsActiveCap(MediaFrameFormat format, CaptureProfileCap cap)
-        => format.VideoFormat.Width <= cap.MaxWidth &&
-           format.VideoFormat.Height <= cap.MaxHeight &&
-           GetFrameRate(format) + 0.5 >= targetFps;
-
-    private static int AspectBucket(MediaFrameFormat format, double targetAspect)
-        => AspectDistance(format, targetAspect) <= 0.08 ? 0 : 1;
-
-    private static double AspectDistance(MediaFrameFormat format, double targetAspect)
-        => format.VideoFormat.Height == 0
-            ? double.MaxValue
-            : Math.Abs(format.VideoFormat.Width / (double)format.VideoFormat.Height - targetAspect);
 
     private bool FormatMeetsExplicitCaptureProfile(MediaFrameFormat format)
         => CaptureProfileMeetsExplicitPreferences(
@@ -141,34 +95,6 @@ internal sealed partial class CallVideoService
                checked((int)format.VideoFormat.Height),
                GetFrameRate(format),
                out _);
-
-    private bool CaptureProfileMeetsActiveSelection(
-        int width,
-        int height,
-        double fps,
-        out string failure)
-    {
-        CaptureProfileCap cap = CurrentCaptureProfileCap();
-        if (!cap.IsActive)
-        {
-            return CaptureProfileMeetsNegotiatedSelection(width, height, fps, out failure);
-        }
-
-        failure = string.Empty;
-        if (width > cap.MaxWidth || height > cap.MaxHeight)
-        {
-            failure = $"does not satisfy fallback cap <= {cap.MaxWidth}x{cap.MaxHeight}; got {width}x{height}.";
-            return false;
-        }
-
-        if (fps + 0.5 < targetFps)
-        {
-            failure = $"does not satisfy target frame rate {targetFps} fps; got {fps:0.#} fps.";
-            return false;
-        }
-
-        return true;
-    }
 
     /// Годится ли формат источника под выбранный пиксельный формат.
     ///
@@ -215,12 +141,6 @@ internal sealed partial class CallVideoService
         out string failure)
     {
         failure = string.Empty;
-        bool requireFrameRate;
-        lock (lifecycleSync)
-        {
-            requireFrameRate = frameRatePreference != CallVideoFrameRatePreference.Auto;
-        }
-
         // Разрешение спрашивается ВСЕГДА: «Auto» больше нет, отправитель всегда выбрал конкретный
         // размер (по умолчанию 720p или максимум источника, если он меньше).
         if (width < targetCaptureWidth || height < targetCaptureHeight)
@@ -229,7 +149,7 @@ internal sealed partial class CallVideoService
             return false;
         }
 
-        if (requireFrameRate && fps + 0.5 < targetFps)
+        if (fps + 0.5 < targetFps)
         {
             failure = $"does not satisfy requested frame rate {targetFps} fps; got {fps:0.#} fps.";
             return false;

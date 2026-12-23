@@ -1,4 +1,6 @@
-using System;
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -29,6 +31,7 @@ public sealed partial class MainWindow
     private RemoteControlBar? remoteControlBar;
     private bool callFullScreen;
     /// Owner: the session holds the display on; released when it ends.
+    private OwnerDisplayMode? ownerDisplayMode;
     private bool ownerKeepsDisplayOn;
     private string? lastReportedSharerState;
 
@@ -36,28 +39,68 @@ public sealed partial class MainWindow
 
     private void OnStartCurrentChatRemoteControlClicked(object sender, RoutedEventArgs e)
     {
-        ContactSnapshot? contact = currentChatHeaderSummary?.ContactCard?.Contact;
-        StartRemoteControlWith(contact);
+        ChooseRemoteComputer((Button)sender, currentChatHeaderSummary?.ContactCard?.Contact);
     }
 
     private void OnStartSelectedContactRemoteControlClicked(object sender, RoutedEventArgs e) =>
-        StartRemoteControlWith(selectedContactCard?.Contact);
+        ChooseRemoteComputer((Button)sender, selectedContactCard?.Contact);
 
-    private void StartRemoteControlWith(ContactSnapshot? contact)
+    /// One computer lets us in: straight to it. Several: the button asks which.
+    private void ChooseRemoteComputer(Button button, ContactSnapshot? contact)
     {
         if (contact is null)
         {
             return;
         }
 
-        string name = DisplayNameOf(contact);
+        List<RemoteComputer> computers;
         try
         {
-            CallSummary call = rustBridge.RequestRemoteControl(contact.ContactId);
+            computers = rustBridge.GetContactRemoteAccess(contact.ContactId).Received ?? [];
+        }
+        catch (Exception ex)
+        {
+            SetActionStatus(DescribeRemoteControlFailure(NormalizeUserError(ex), MainWindowPresentation.ContactTitle(contact)));
+            return;
+        }
+
+        if (computers.Count < 2)
+        {
+            StartRemoteControlWith(contact, computers.FirstOrDefault()?.DeviceId);
+            return;
+        }
+
+        var menu = new MenuFlyout();
+        foreach (RemoteComputer computer in computers)
+        {
+            var item = new MenuFlyoutItem
+            {
+                Text = computer.Reachable ? computer.Name : Loc.F("{0} — не в сети", computer.Name),
+                IsEnabled = computer.Reachable,
+                Icon = new FontIcon { Glyph = "\uE7F4" },
+            };
+            item.Click += (_, _) => StartRemoteControlWith(contact, computer.DeviceId);
+            menu.Items.Add(item);
+        }
+
+        menu.ShowAt(button);
+    }
+
+    private void StartRemoteControlWith(ContactSnapshot? contact, string? deviceId = null)
+    {
+        if (contact is null)
+        {
+            return;
+        }
+
+        string name = MainWindowPresentation.ContactTitle(contact);
+        try
+        {
+            CallSummary call = rustBridge.RequestRemoteControl(contact.ContactId, deviceId);
             remoteControlViewOnly = false;
             ShowChatsSectionForDialog(call.DialogKey, contact.ContactId);
             RefreshCallInbox();
-            SetActionStatus($"Подключаемся к компьютеру «{name}»…");
+            SetActionStatus(Loc.F("Подключаемся к компьютеру «{0}»…", name));
         }
         catch (Exception ex)
         {
@@ -73,25 +116,25 @@ public sealed partial class MainWindow
             text.Contains("stopped answering", StringComparison.OrdinalIgnoreCase) ||
             text.Contains("no established session", StringComparison.OrdinalIgnoreCase))
         {
-            return $"Компьютер «{name}» сейчас не в сети. Попробуйте, когда он появится.";
+            return Loc.F("Компьютер «{0}» сейчас не в сети. Попробуйте, когда он появится.", name);
         }
 
         if (text.Contains("already running", StringComparison.OrdinalIgnoreCase))
         {
-            return $"С «{name}» уже идёт звонок: попросите показать экран и разрешить управление прямо в звонке.";
+            return Loc.F("С «{0}» уже идёт звонок: попросите показать экран и разрешить управление прямо в звонке.", name);
         }
 
         if (text.Contains("has not allowed", StringComparison.OrdinalIgnoreCase))
         {
-            return $"«{name}» не разрешал управлять своим компьютером.";
+            return Loc.F("«{0}» не разрешал управлять своим компьютером.", name);
         }
 
         if (text.Contains("another call", StringComparison.OrdinalIgnoreCase))
         {
-            return "Сначала завершите текущий звонок.";
+            return Loc.T("Сначала завершите текущий звонок.");
         }
 
-        return $"Не удалось подключиться к компьютеру «{name}»: {text}";
+        return Loc.F("Не удалось подключиться к компьютеру «{0}»: {1}", name, text);
     }
 
     private readonly Dictionary<Button, int> remoteControlAffordanceRenders = [];
@@ -105,21 +148,12 @@ public sealed partial class MainWindow
         int render = remoteControlAffordanceRenders.GetValueOrDefault(button) + 1;
         remoteControlAffordanceRenders[button] = render;
 
-        string? received = null;
+        List<RemoteComputer>? received = null;
         if (contact is not null)
         {
             try
             {
-                received = await Task.Run(() =>
-                {
-                    string? mode = rustBridge.GetContactRemoteAccess(contact.ContactId).ReceivedMode;
-                    if (mode is not null)
-                    {
-                        MeshStateForScreen();
-                    }
-
-                    return mode;
-                });
+                received = await Task.Run(() => rustBridge.GetContactRemoteAccess(contact.ContactId).Received);
             }
             catch (Exception)
             {
@@ -132,26 +166,23 @@ public sealed partial class MainWindow
             return;
         }
 
-        if (contact is null || received is null)
+        if (contact is null || received is not { Count: > 0 })
         {
             button.Visibility = Visibility.Collapsed;
             return;
         }
 
-        bool online = contact.RemoteAccountId is { } account && CurrentlyLinkedAccountIds().Contains(account);
-        string name = DisplayNameOf(contact);
+        bool online = received.Any(computer => computer.Reachable);
+        string name = MainWindowPresentation.ContactTitle(contact);
         button.Visibility = Visibility.Visible;
         button.IsEnabled = online;
         ToolTipService.SetToolTip(button, online
-            ? $"Управлять компьютером «{name}»"
-            : $"Компьютер «{name}» не в сети");
+            ? Loc.F("Управлять компьютером «{0}»", name)
+            : Loc.F("Компьютер «{0}» не в сети", name));
     }
 
     private void RenderChatRemoteControlAffordance() =>
         RenderRemoteControlAffordance(StartCurrentChatRemoteControlButton, currentChatHeaderSummary?.ContactCard?.Contact);
-
-    private static string DisplayNameOf(ContactSnapshot contact) =>
-        !string.IsNullOrWhiteSpace(contact.Petname) ? contact.Petname : contact.PublicDisplayName ?? "контакт";
 
     // --- both sides: follow the session state -------------------------------------------------------
 
@@ -162,7 +193,7 @@ public sealed partial class MainWindow
         CallSummary? call = currentCallInboxSnapshot?.CurrentCall;
         RemoteControlSession? session = call is not null && CallOverlayPresenter.IsLiveCallState(call) ? call.RemoteControl : null;
 
-        if (session is null || call is null)
+        if (session is null || call is null || call.CallId == hungUpCallId)
         {
             EndRemoteControlSessionUi();
             return;
@@ -170,6 +201,7 @@ public sealed partial class MainWindow
 
         if (!string.Equals(remoteControlSessionCallId, call.CallId, StringComparison.Ordinal))
         {
+            StopOwnerCapture();
             remoteControlSessionCallId = call.CallId;
             remoteControlViewOnly = false;
         }
@@ -194,10 +226,18 @@ public sealed partial class MainWindow
         }
     }
 
+    private void StopOwnerCapture()
+    {
+        if (ownerShareStartedForCallId is null) return;
+        ownerShareStartedForCallId = null;
+        callVideoService.EndOwnerCapture();
+        ReleaseOwnerDisplayMode();
+    }
+
     private void EndRemoteControlSessionUi()
     {
         remoteControlSessionCallId = null;
-        ownerShareStartedForCallId = null;
+        StopOwnerCapture();
         lastReportedSharerState = null;
         HideRemoteControlBar();
         if (ownerKeepsDisplayOn)
@@ -238,6 +278,7 @@ public sealed partial class MainWindow
         {
             if (!callVideoService.IsScreenSharing)
             {
+                ownerDisplayMode ??= OwnerDisplayMode.TryAcquire(appDirectory);
                 await callVideoService.StartScreenShareAsync(ScreenShareCaptureSource.CreateForPrimaryMonitor());
             }
         }
@@ -246,15 +287,25 @@ public sealed partial class MainWindow
             failure = NormalizeUserError(ex);
         }
 
+        if (ownerShareStartedForCallId != call.CallId) return;
         if (failure is not null || callVideoService.SharedMonitor is null)
         {
+            callVideoService.EndOwnerCapture();
+            ReleaseOwnerDisplayMode();
             AppTrace.Write("remote-control/owner", $"screen share failed: {failure ?? "no monitor"}");
-            SetActionStatus($"Не удалось показать экран для удалённого управления: {failure ?? "монитор недоступен"}");
+            SetActionStatus(Loc.F("Не удалось показать экран для удалённого управления: {0}", failure ?? Loc.T("монитор недоступен")));
             return;
         }
 
         SetActionStatus(SetCallScreenControlGrant(true, call));
         RenderCurrentChatCallSummary();
+    }
+
+    private void ReleaseOwnerDisplayMode()
+    {
+        var mode = ownerDisplayMode;
+        ownerDisplayMode = null;
+        mode?.Dispose();
     }
 
     /// Tell the controller, on change only, what stands in the way of its input on this side.
@@ -277,10 +328,14 @@ public sealed partial class MainWindow
             return;
         }
 
-        string state = OwnerSessionPower.IsWorkstationLocked()
+        OwnerSessionPower.InputDesktopHolder desktop = OwnerSessionPower.InputDesktop();
+        string state = desktop == OwnerSessionPower.InputDesktopHolder.LockScreen
             ? "locked"
+            : desktop == OwnerSessionPower.InputDesktopHolder.SecurePrompt ? "secure_prompt"
             : callVideoService.ScreenShareHasNoPicture ? "no_picture"
-            : screenControlInjector?.OwnerHandActive == true ? "owner_active" : "ready";
+            : OwnerSessionPower.ForegroundIsAboveUs() ? "admin_window"
+            : screenControlInjector?.OwnerHandActive == true ? "owner_active"
+            : screenControlInjector?.RecentlyKeptFromOmni == true ? "omni_protected" : "ready";
         if (string.Equals(state, lastReportedSharerState, StringComparison.Ordinal) ||
             callVideoService.SharedMonitor is null)
         {
@@ -312,8 +367,9 @@ public sealed partial class MainWindow
         {
             ChatCallStateTextBlock.Text = callScreenControlState.PeerState switch
             {
-                "no_picture" => "Нет картинки",
-                "locked" => "Компьютер заблокирован",
+                "no_picture" => Loc.T("Нет картинки"),
+                "locked" => Loc.T("Компьютер заблокирован"),
+                "secure_prompt" => Loc.T("Ждёт подтверждения"),
                 _ => ChatCallStateTextBlock.Text,
             };
             ChatCallDetailsTextBlock.Text = text;
@@ -327,9 +383,12 @@ public sealed partial class MainWindow
 
     internal static string? DescribeSharerState(string? sharerState, string name) => sharerState switch
     {
-        "locked" => $"Компьютер «{name}» заблокирован — управлять можно после разблокировки.",
-        "owner_active" => $"«{name}» сам пользуется мышью — ваш ввод подождёт, пока он не остановится.",
-        "no_picture" => $"Экран компьютера «{name}» не отдаёт картинку — похоже, монитор выключен. Управлять вслепую нельзя.",
+        "locked" => Loc.F("Компьютер «{0}» заблокирован — управлять можно после разблокировки.", name),
+        "secure_prompt" => Loc.F("На компьютере «{0}» Windows спрашивает разрешение администратора — это окно видно и доступно только тому, кто рядом. Чтобы не застревать, запускайте нужное из Omni, открытого там от администратора.", name),
+        "owner_active" => Loc.F("«{0}» сам пользуется мышью — ваш ввод подождёт, пока он не остановится.", name),
+        "no_picture" => Loc.F("Экран компьютера «{0}» не отдаёт картинку — похоже, монитор выключен. Управлять вслепую нельзя.", name),
+        "omni_protected" => Loc.F("Omni на компьютере «{0}» недоступен: у вас ограниченный доступ.", name),
+        "admin_window" => Loc.F("На компьютере «{0}» впереди окно администратора — Windows не пропускает к нему ваш ввод. Закрыть его может только тот, кто рядом; чтобы не застревать, запускайте там Omni от администратора.", name),
         _ => null,
     };
 
@@ -342,7 +401,10 @@ public sealed partial class MainWindow
             remoteControlBar.StopRequested += OnRemoteControlBarStop;
         }
 
-        remoteControlBar.Show($"«{name}» управляет этим компьютером", call.CallId);
+        remoteControlBar.Show(
+            Loc.F("{0} управляет этим компьютером", name),
+            Loc.T("Видит экран, слышит звук, буфер обмена общий"),
+            call.CallId);
     }
 
     private void HideRemoteControlBar()
@@ -355,11 +417,13 @@ public sealed partial class MainWindow
         try
         {
             rustBridge.HangUpCall(callId);
-            SetActionStatus("Удалённое управление остановлено.");
+            hungUpCallId = callId;
+            if (ownerShareStartedForCallId == callId) StopOwnerCapture();
+            SetActionStatus(Loc.T("Удалённое управление остановлено."));
         }
         catch (Exception ex)
         {
-            SetActionStatus($"Не удалось остановить управление: {NormalizeUserError(ex)}");
+            SetActionStatus(Loc.F("Не удалось остановить управление: {0}", NormalizeUserError(ex)));
         }
 
         RefreshCallInbox();
@@ -373,9 +437,11 @@ public sealed partial class MainWindow
 
     /// A call (or a remote-control request) rings while the window is hidden in the background: bring
     /// it up once, so the owner can answer. Not on every refresh — that would steal focus forever.
+    /// A remote-control request brings Omni's window itself: what is asked needs the whole banner. A
+    /// ringing call has its own small window instead (MainWindow.Notifications.cs, UpdateCallSurfaces).
     private void SurfaceWindowForIncomingCall(CallSummary? incoming)
     {
-        if (incoming is null)
+        if (incoming?.RemoteControl is null)
         {
             surfacedIncomingCallId = null;
             return;
@@ -406,7 +472,7 @@ public sealed partial class MainWindow
         }
 
         StartRemoteScreenControl(currentChatCallSummary.DialogKey, sharer: null, RemoteScreenControlSurface);
-        SetActionStatus("Вы управляете компьютером. Мышь и клавиатура над экраном уходят ему; «Только смотреть» — пауза.");
+        SetActionStatus(Loc.T("Вы управляете компьютером. Мышь и клавиатура над экраном уходят ему; «Только смотреть» — пауза."));
     }
 
     private void OnToggleCallFullScreenClicked(object sender, RoutedEventArgs e) => SetCallFullScreen(!callFullScreen);
@@ -425,6 +491,10 @@ public sealed partial class MainWindow
         }
 
         ToggleCallFullScreenIcon.Glyph = ((char)(callFullScreen ? 0xE73F : 0xE740)).ToString();
-        ToggleCallFullScreenText.Text = callFullScreen ? "Выйти из полноэкранного" : "Во весь экран";
+        ToggleCallFullScreenText.Text = callFullScreen ? Loc.T("Выйти из полноэкранного") : Loc.T("Во весь экран");
+        RemoteSessionFullScreenIcon.Glyph = ToggleCallFullScreenIcon.Glyph;
+        string fullScreenName = callFullScreen ? Loc.T("Выйти из полноэкранного") : Loc.T("Во весь экран");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RemoteSessionFullScreenButton, fullScreenName);
+        ToolTipService.SetToolTip(RemoteSessionFullScreenButton, fullScreenName);
     }
 }

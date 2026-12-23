@@ -55,7 +55,7 @@ pub(crate) struct HelperLaunch {
 }
 
 impl HelperLaunch {
-    fn binary(program: impl Into<std::path::PathBuf>) -> Self {
+    pub(crate) fn binary(program: impl Into<std::path::PathBuf>) -> Self {
         Self {
             program: program.into(),
             prefix_args: Vec::new(),
@@ -96,17 +96,10 @@ fn dht_helper_launch() -> OmniResult<HelperLaunch> {
     helper_launch("dht")
 }
 
-/// Spawn a listener-mode helper child (`--listen 127.0.0.1:0`), windowless on Windows, and read the
-/// resolved ephemeral endpoint from its first stderr line (`<listening_prefix><addr>`). Shared by the
-/// rendezvous and DHT helpers — identical lifecycle (only the binary name, env, and the line prefix
-/// differ). `envs` are extra child env vars (e.g. provider set, DHT endpoint). On a non-listening
-/// early line (`cannot listen …`) or EOF before binding, the child is killed and an error returned.
-fn spawn_listener_child(
-    launch: &HelperLaunch,
-    envs: &[(&str, String)],
-    listening_prefix: &str,
-    what: &str,
-) -> OmniResult<(std::process::Child, String, Vec<String>)> {
+/// The listener-mode helper command: `--listen 127.0.0.1:0`, the extra `envs`, the helper token, no
+/// window on Windows. `OMNI_RENDEZVOUS_PROXY` is never inherited from the parent: the couriers go out
+/// through the friend exit only when `envs` says so (the user's opt-in, `rendezvous_helper_envs`).
+pub(crate) fn helper_command(launch: &HelperLaunch, envs: &[(&str, String)]) -> std::process::Command {
     let mut command = std::process::Command::new(&launch.program);
     command
         .args(&launch.prefix_args)
@@ -115,6 +108,7 @@ fn spawn_listener_child(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    command.env_remove(RENDEZVOUS_PROXY_ENV);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -130,6 +124,40 @@ fn spawn_listener_child(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    command
+}
+
+/// The environment variable that points the rendezvous helper's web couriers at a proxy.
+const RENDEZVOUS_PROXY_ENV: &str = "OMNI_RENDEZVOUS_PROXY";
+
+/// The extra environment of the rendezvous helper: its provider set, its DHT helper's endpoint, and —
+/// only when `proxy` is given, i.e. the user opted in and the exit is connected — the proxy.
+pub(crate) fn rendezvous_helper_envs(providers: &[String], dht_endpoint: Option<&str>, proxy: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut envs: Vec<(&'static str, String)> = Vec::new();
+    if !providers.is_empty() {
+        envs.push(("OMNI_RENDEZVOUS_PROVIDERS", providers.join(",")));
+    }
+    if let Some(endpoint) = dht_endpoint {
+        envs.push(("OMNI_DHT_HELPER_ENDPOINT", endpoint.to_string()));
+    }
+    if let Some(proxy) = proxy {
+        envs.push((RENDEZVOUS_PROXY_ENV, proxy.to_string()));
+    }
+    envs
+}
+
+/// Spawn a listener-mode helper child (`--listen 127.0.0.1:0`), windowless on Windows, and read the
+/// resolved ephemeral endpoint from its first stderr line (`<listening_prefix><addr>`). Shared by the
+/// rendezvous and DHT helpers — identical lifecycle (only the binary name, env, and the line prefix
+/// differ). `envs` are extra child env vars (e.g. provider set, DHT endpoint). On a non-listening
+/// early line (`cannot listen …`) or EOF before binding, the child is killed and an error returned.
+fn spawn_listener_child(
+    launch: &HelperLaunch,
+    envs: &[(&str, String)],
+    listening_prefix: &str,
+    what: &str,
+) -> OmniResult<(std::process::Child, String, Vec<String>)> {
+    let mut command = helper_command(launch, envs);
     let mut child = command
         .spawn()
         .map_err(|error| OmniError::Internal(format!("spawn {what}: {error}")))?;
@@ -143,6 +171,23 @@ fn spawn_listener_child(
         .stderr
         .take()
         .ok_or_else(|| OmniError::Internal(format!("{what} stderr not captured")))?;
+    match read_listener_banner(stderr, listening_prefix, what) {
+        Ok((endpoint, preamble)) => Ok((child, endpoint, preamble)),
+        Err(error) => {
+            match child.kill().and_then(|()| child.wait()) {
+                Ok(_) => {}
+                Err(cleanup) => eprintln!("rendezvous: stop {what} after startup failure: {cleanup}"),
+            }
+            Err(error)
+        }
+    }
+}
+
+fn read_listener_banner(
+    stderr: std::process::ChildStderr,
+    listening_prefix: &str,
+    what: &str,
+) -> OmniResult<(String, Vec<String>)> {
     let mut reader = std::io::BufReader::new(stderr);
     // Pre-listen lines (e.g. the DHT helper's "UPnP public endpoint …") are handed back so the caller
     // can parse them; the loop ends at the listening line.
@@ -154,17 +199,15 @@ fn spawn_listener_child(
         )
         .map_err(|error| OmniError::Internal(format!("read {what} stderr: {error}")))?;
         if line.is_empty() {
-            let _ = child.kill();
             return Err(OmniError::Internal(format!(
                 "{what} exited before it bound a port"
             )));
         }
         if let Some(addr) = line.trim().strip_prefix(listening_prefix) {
-            return Ok((child, addr.to_string(), preamble));
+            return Ok((addr.to_string(), preamble));
         }
         // Any other early line (e.g. "cannot listen on …") means it failed to start.
         if line.contains("cannot listen") {
-            let _ = child.kill();
             return Err(OmniError::Internal(format!(
                 "{what} failed to bind: {}",
                 line.trim()
@@ -188,7 +231,7 @@ const HELPER_PREAMBLE_MAX_LINES: usize = 64;
 /// orphaned couriers were found this way). The guarantee comes from the job object in
 /// `app_helper_job.rs`; `Drop` handles the ordinary cases. См. docs/bugs/rendezvous-helper-outlives-the-app.md.
 pub struct RendezvousHelper {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     endpoint: String,
     /// What this profile last posted under each pair topic — see [`publish_own_beacon_via`].
     beacon_publishes: BeaconPublishLog,
@@ -240,10 +283,60 @@ fn courier_statuses(attribution: &str, now_ms: u64) -> Vec<(String, CourierStatu
         .collect()
 }
 
+// Android binds a private Service in another process. Its loopback port changes if
+// Android reclaims that process. Don't keep using an old port after disconnect.
+#[cfg(target_os = "android")]
+static ANDROID_COURIER_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The profile's courier set as the Android courier must serve it (what a desktop helper is started
+/// with), and the set and port it was last given. One per process — the app runs one profile — so a
+/// runtime being replaced cannot give the courier its old set after the new one went.
+#[cfg(target_os = "android")]
+struct AndroidCouriers {
+    wanted: String,
+    given: Option<(u16, String)>,
+}
+
+#[cfg(target_os = "android")]
+const ANDROID_COURIERS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(target_os = "android")]
+static ANDROID_COURIERS: Mutex<AndroidCouriers> = Mutex::new(AndroidCouriers { wanted: String::new(), given: None });
+
+/// The courier is a service in another process: it outlives the app process and may come back on a new
+/// port. Before anything else on a port, it gets the current set.
+#[cfg(target_os = "android")]
+fn give_android_courier_its_set(endpoint: &str, port: u16, timeout: std::time::Duration) -> OmniResult<()> {
+    let mut couriers = ANDROID_COURIERS.lock().unwrap_or_else(|poison| poison.into_inner());
+    if couriers.wanted.is_empty() || couriers.given.as_ref().is_some_and(|(at, set)| *at == port && *set == couriers.wanted) {
+        return Ok(());
+    }
+    // Under the lock, so an older set can never land after a newer one; bounded by a short wait of its
+    // own (the courier answers it at once), so a stuck courier holds the others back seconds, not the
+    // caller's whole timeout.
+    let reply = helper_request_within(endpoint, &format!("couriers {}", couriers.wanted), timeout.min(ANDROID_COURIERS_WAIT))
+        .map_err(|error| OmniError::Transport(format!("helper request: {error}")))?;
+    if !reply.starts_with("OK") {
+        omni_app_trace_log("rendezvous/couriers", &format!("refused: {reply}"));
+    }
+    couriers.given = Some((port, couriers.wanted.clone()));
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub fn android_courier_port(port: u16) {
+    ANDROID_COURIER_PORT.store(port, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "android")]
+pub fn android_courier_token() -> &'static str {
+    omni_rendezvous::helper_ipc::process_helper_token()
+}
+
 impl RendezvousHelper {
     /// Spawn the helper bound to an ephemeral loopback port, windowless on Windows.
     pub fn spawn() -> OmniResult<Self> {
-        Self::spawn_launch(rendezvous_helper_launch()?, &[], None)
+        Self::spawn_launch(rendezvous_helper_launch()?, &[], None, None)
     }
 
     /// Spawn the helper with an explicit rendezvous-provider set (the app's resolved
@@ -253,11 +346,15 @@ impl RendezvousHelper {
     /// default). `dht_endpoint` (R7 Phase 2) is the loopback address of this profile's `omni-dht-helper`,
     /// handed to the child via `OMNI_DHT_HELPER_ENDPOINT` so its BT-DHT courier delegates raw put/get
     /// there instead of running the Mainline engine in-process; `None` leaves the env untouched.
+    /// `proxy` (friend-exit) is this profile's loopback entry to a friend's connection, handed over as
+    /// `OMNI_RENDEZVOUS_PROXY`: the web couriers then go out through the friend. `None` (the default,
+    /// and whenever the user has not opted in) — the couriers go out directly.
     pub fn spawn_with_providers(
         providers: &[String],
         dht_endpoint: Option<&str>,
+        proxy: Option<&str>,
     ) -> OmniResult<Self> {
-        Self::spawn_launch(rendezvous_helper_launch()?, providers, dht_endpoint)
+        Self::spawn_launch(rendezvous_helper_launch()?, providers, dht_endpoint, proxy)
     }
 
     /// Spawn a specific helper binary (used by tests that locate the cargo-built bin). No provider
@@ -275,7 +372,7 @@ impl RendezvousHelper {
         providers: &[String],
         dht_endpoint: Option<&str>,
     ) -> OmniResult<Self> {
-        Self::spawn_launch(HelperLaunch::binary(binary), providers, dht_endpoint)
+        Self::spawn_launch(HelperLaunch::binary(binary), providers, dht_endpoint, None)
     }
 
     /// The one spawn body: `launch` says WHICH process shape starts the courier (sibling binary or
@@ -284,21 +381,20 @@ impl RendezvousHelper {
         launch: HelperLaunch,
         providers: &[String],
         dht_endpoint: Option<&str>,
+        proxy: Option<&str>,
     ) -> OmniResult<Self> {
-        let mut envs: Vec<(&str, String)> = Vec::new();
-        if !providers.is_empty() {
-            envs.push(("OMNI_RENDEZVOUS_PROVIDERS", providers.join(",")));
-        }
-        if let Some(endpoint) = dht_endpoint {
-            envs.push(("OMNI_DHT_HELPER_ENDPOINT", endpoint.to_string()));
-        }
+        let envs = rendezvous_helper_envs(providers, dht_endpoint, proxy);
         let (child, endpoint, _preamble) = spawn_listener_child(
             &launch,
             &envs,
             "omni-rendezvous-helper listening on ",
             "rendezvous helper",
         )?;
-        Ok(Self {
+        Ok(Self::connected(Some(child), endpoint))
+    }
+
+    fn connected(child: Option<std::process::Child>, endpoint: String) -> Self {
+        Self {
             child,
             endpoint,
             beacon_publishes: BeaconPublishLog::default(),
@@ -306,7 +402,7 @@ impl RendezvousHelper {
             courier_status: Mutex::new(HashMap::new()),
             plans: Mutex::new(crate::PublishPlansV1::default()),
             taken: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// The loopback endpoint the helper is listening on (host:port).
@@ -466,7 +562,11 @@ impl RendezvousHelper {
     /// courier asked once for all of its topics (see the helper's `fetch-many`), plus whether any
     /// courier answered.
     pub fn fetch_many_with_reach(&self, topic_hexes: &[String], legs: CourierLegs) -> OmniResult<(Vec<String>, bool)> {
-        let reply = self.command(&format!("fetch-many {} {}", legs.as_str(), topic_hexes.join(",")))?;
+        self.fetch_many_with_reach_within(topic_hexes, legs, std::time::Duration::from_secs(30))
+    }
+
+    fn fetch_many_with_reach_within(&self, topic_hexes: &[String], legs: CourierLegs, timeout: std::time::Duration) -> OmniResult<(Vec<String>, bool)> {
+        let reply = self.command_within(&format!("fetch-many {} {}", legs.as_str(), topic_hexes.join(",")), timeout)?;
         let (head, attr) = split_courier_attribution(&reply);
         let mut parts = head.split_whitespace();
         match parts.next() {
@@ -585,23 +685,24 @@ impl RendezvousHelper {
     }
 
     fn command_within(&self, line: &str, timeout: std::time::Duration) -> OmniResult<String> {
-        let mut stream = std::net::TcpStream::connect(&self.endpoint)
-            .map_err(|error| OmniError::Transport(format!("connect helper: {error}")))?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
-        omni_rendezvous::helper_ipc::write_request(
-            &mut stream,
-            omni_rendezvous::helper_ipc::process_helper_token(),
-            line,
-        )
-        .map_err(|error| OmniError::Transport(format!("write helper: {error}")))?;
-        let mut reader = std::io::BufReader::new(stream);
-        let reply = omni_rendezvous::helper_ipc::read_line_capped(
-            &mut reader,
-            omni_rendezvous::helper_ipc::HELPER_REPLY_MAX,
-        )
-        .map_err(|error| OmniError::Transport(format!("read helper: {error}")))?;
-        let reply = reply.trim().to_string();
+        #[cfg(not(target_os = "android"))]
+        let endpoint = &self.endpoint;
+        #[cfg(target_os = "android")]
+        let android_endpoint = if self.child.is_none() {
+            let port = ANDROID_COURIER_PORT.load(std::sync::atomic::Ordering::Acquire);
+            if port == 0 {
+                return Err(OmniError::Transport("Android courier disconnected".into()));
+            }
+            let endpoint = format!("127.0.0.1:{port}");
+            give_android_courier_its_set(&endpoint, port, timeout)?;
+            Some(endpoint)
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let endpoint = android_endpoint.as_deref().unwrap_or(&self.endpoint);
+        let reply = helper_request_within(endpoint, line, timeout)
+            .map_err(|error| OmniError::Transport(format!("helper request: {error}")))?;
         if let (_, Some(attribution)) = split_courier_attribution(&reply) {
             let mut status = self.courier_status.lock().unwrap_or_else(|poison| poison.into_inner());
             for (label, latest) in courier_statuses(attribution, current_unix_ms() as u64) {
@@ -666,8 +767,10 @@ fn topic_prefix(topic_hex: &str) -> &str {
 impl Drop for RendezvousHelper {
     fn drop(&mut self) {
         // The helper must never outlive the app.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -777,17 +880,61 @@ fn dht_helper_request_timeout(
     line: &str,
     timeout: std::time::Duration,
 ) -> Option<String> {
-    let mut stream = std::net::TcpStream::connect(endpoint).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    omni_rendezvous::helper_ipc::write_request(&mut stream, omni_rendezvous::helper_ipc::process_helper_token(), line)
-        .ok()?;
+    helper_request_within(endpoint, line, timeout).ok()
+}
+
+fn helper_request_within(
+    endpoint: &str,
+    line: &str,
+    timeout: std::time::Duration,
+) -> std::io::Result<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let addr = endpoint.parse::<std::net::SocketAddr>()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let stream = std::net::TcpStream::connect_timeout(&addr, deadline_remaining(deadline)?)?;
+    let mut stream = DeadlineHelperStream { stream, deadline };
+    omni_rendezvous::helper_ipc::write_request(
+        &mut stream,
+        omni_rendezvous::helper_ipc::process_helper_token(),
+        line,
+    )?;
     let reply = omni_rendezvous::helper_ipc::read_line_capped(
         &mut std::io::BufReader::new(stream),
         omni_rendezvous::helper_ipc::HELPER_REPLY_MAX,
-    )
-    .ok()?;
-    Some(reply.trim().to_string())
+    )?;
+    Ok(reply.trim().to_string())
+}
+
+fn deadline_remaining(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "helper request deadline elapsed"));
+    }
+    Ok(remaining)
+}
+
+// One budget covers connect, write and every partial read of the reply.
+struct DeadlineHelperStream {
+    stream: std::net::TcpStream,
+    deadline: std::time::Instant,
+}
+
+impl std::io::Read for DeadlineHelperStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(deadline_remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for DeadlineHelperStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(deadline_remaining(self.deadline)?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// Size of the DHT helper's live Mainline routing table (`nodes` → comma-list of `ip:port`). `Some(0)`
@@ -816,7 +963,11 @@ pub(crate) fn dht_helper_announce(endpoint: &str, info_hash: &[u8; 20], port: u1
 
 /// `peers <info_hash>` on the helper (BEP 5): the addresses announced under it; `None` — IPC failure.
 pub(crate) fn dht_helper_peers(endpoint: &str, info_hash: &[u8; 20]) -> Option<Vec<std::net::SocketAddr>> {
-    let reply = dht_helper_request(endpoint, &format!("peers {}", to_hex(info_hash)))?;
+    dht_helper_peers_within(endpoint, info_hash, std::time::Duration::from_secs(30))
+}
+
+pub(crate) fn dht_helper_peers_within(endpoint: &str, info_hash: &[u8; 20], timeout: std::time::Duration) -> Option<Vec<std::net::SocketAddr>> {
+    let reply = dht_helper_request_timeout(endpoint, &format!("peers {}", to_hex(info_hash)), timeout)?;
     let rest = reply.strip_prefix("OK")?.trim();
     Some(rest.split(',').filter_map(|peer| peer.trim().parse().ok()).collect())
 }
@@ -1030,6 +1181,11 @@ pub trait RendezvousCourier: Sync {
         Ok((blobs, reached))
     }
 
+    /// Fetch shelves within the caller's remaining search budget.
+    fn fetch_many_with_reach_before(&self, topic_hexes: &[String], legs: CourierLegs, _deadline: std::time::Instant) -> OmniResult<(Vec<String>, bool)> {
+        self.fetch_many_with_reach(topic_hexes, legs)
+    }
+
     /// When this courier last asked the DHT under each pair topic (see [`dht_read_due`]). Default:
     /// nowhere — a test double asks every time it is asked.
     fn dht_read_log(&self) -> Option<&DhtReadLog> {
@@ -1105,6 +1261,13 @@ impl RendezvousCourier for RendezvousHelper {
     fn fetch_many_with_reach(&self, topic_hexes: &[String], legs: CourierLegs) -> OmniResult<(Vec<String>, bool)> {
         RendezvousHelper::fetch_many_with_reach(self, topic_hexes, legs)
     }
+    fn fetch_many_with_reach_before(&self, topic_hexes: &[String], legs: CourierLegs, deadline: std::time::Instant) -> OmniResult<(Vec<String>, bool)> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(OmniError::Transport("relay directory deadline elapsed".into()));
+        }
+        self.fetch_many_with_reach_within(topic_hexes, legs, remaining)
+    }
     fn dht_read_log(&self) -> Option<&DhtReadLog> {
         Some(&self.dht_reads)
     }
@@ -1124,13 +1287,10 @@ impl RendezvousCourier for RendezvousHelper {
 /// `Arc`s so a caller clones the handle out under a brief registry lock and then runs the
 /// SLOW network I/O (STUN consensus, provider fetch, dial) WITHOUT holding the global lock.
 #[derive(Clone)]
-struct RendezvousRuntime {
+pub(crate) struct RendezvousRuntime {
     helper: std::sync::Arc<RendezvousHelper>,
-    /// The owned `omni-dht-helper` process (R7 Phase 2). Held only for its lifecycle: the rendezvous
-    /// child talks to it directly (via `OMNI_DHT_HELPER_ENDPOINT`), so the core never reads this field
-    /// — keeping the `Arc` alive keeps the DHT engine alive, and dropping the runtime kills it. `None`
-    /// in unit tests that don't exercise the DHT leg.
-    #[allow(dead_code)]
+    /// The owned `omni-dht-helper`. The rendezvous child and Mainline directory use its endpoint,
+    /// and dropping the last owner kills the DHT engine. `None` when the DHT leg is unavailable.
     dht_helper: Option<std::sync::Arc<DhtHelper>>,
 }
 
@@ -1166,15 +1326,7 @@ fn ensure_rendezvous_runtime_with(
 /// ([`clear_rendezvous_runtime_for_profile`]), and every user takes up the new one on its next call.
 pub(crate) fn profile_rendezvous_runtime(db_path: &str) -> OmniResult<RendezvousRuntime> {
     ensure_rendezvous_runtime_with(db_path, || {
-        let couriers = resolve_rendezvous_providers_for_db(db_path);
-        let dht = couriers_include_dht(&couriers);
-        let runtime = spawn_rendezvous_runtime(
-            &couriers,
-            dht,
-            &dht_startup_bootstrap_set(db_path),
-            &dht_startup_extra_nodes(db_path),
-            load_dht_entry_node_enabled(db_path),
-        )?;
+        let runtime = spawn_rendezvous_runtime(db_path)?;
         runtime.helper.set_publish_plans(crate::app_publish_plans::load_publish_plans(db_path));
         // The empty-table clock starts with the engine, not with the first look at it (a status poll
         // or a sweep): else a profile whose settings nobody opens found its Mainline dead minutes late.
@@ -1186,26 +1338,55 @@ pub(crate) fn profile_rendezvous_runtime(db_path: &str) -> OmniResult<Rendezvous
     })
 }
 
+/// A directory lookup uses the profile's running helpers. If contact rendezvous is starting
+/// them or the profile has no runtime, the lookup can skip this round.
+fn relay_directory_runtime(db_path: &str) -> OmniResult<RendezvousRuntime> {
+    let registry = rendezvous_runtime_registry()
+        .try_lock()
+        .map_err(|_| OmniError::Transport("shared rendezvous runtime busy".into()))?;
+    registry
+        .get(db_path)
+        .cloned()
+        .ok_or_else(|| OmniError::Transport("no shared rendezvous runtime".into()))
+}
+
 /// Spawn the full per-profile rendezvous runtime: the best-effort `omni-dht-helper` (R7 Phase 2) +
 /// the rendezvous helper pointed at its endpoint via `OMNI_DHT_HELPER_ENDPOINT`. The DHT helper is
 /// spawned FIRST so we have its loopback address to hand the rendezvous child; if it can't start, the
 /// rendezvous helper is spawned without it (the BT-DHT leg is skipped and N-of-many covers it — a
 /// missing DHT engine must never block a dial). The single place that wires the two helpers together,
 /// shared by the app-owned dial path and the mesh autoconnect/bootstrap sweeps.
-fn spawn_rendezvous_runtime(
-    providers: &[String],
-    dht_enabled: bool,
-    dht_bootstrap: &[String],
-    dht_extra_nodes: &[String],
-    dht_entry_node: bool,
-) -> OmniResult<RendezvousRuntime> {
+#[cfg(target_os = "android")]
+fn spawn_rendezvous_runtime(db_path: &str) -> OmniResult<RendezvousRuntime> {
+    let port = ANDROID_COURIER_PORT.load(std::sync::atomic::Ordering::Acquire);
+    if port == 0 {
+        return Err(OmniError::Transport("Android courier not bound".into()));
+    }
+    // The profile's set, as a desktop helper is started with; Mainline has no engine on Android and
+    // is left out by the courier itself. An empty set is sent as such («-»), not skipped.
+    let entries = resolve_rendezvous_providers_for_db(db_path).join(",");
+    ANDROID_COURIERS.lock().unwrap_or_else(|poison| poison.into_inner()).wanted =
+        if entries.is_empty() { "-".to_string() } else { entries };
+    Ok(RendezvousRuntime {
+        helper: std::sync::Arc::new(RendezvousHelper::connected(None, format!("127.0.0.1:{port}"))),
+        dht_helper: None,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+fn spawn_rendezvous_runtime(db_path: &str) -> OmniResult<RendezvousRuntime> {
+    let providers = resolve_rendezvous_providers_for_db(db_path);
     // The BT-DHT leg exposes this node's IP to the global swarm, so it only starts when the
     // profile has opted in (app_dht_rendezvous). Off → skip the helper entirely; the web couriers
     // still carry rendezvous. `dht_bootstrap` (custom nodes for an isolated segment) is threaded
     // to the helper; empty → the global Mainline routers. `dht_entry_node` additionally runs it as a
     // reachable in-segment ENTRY node (server_mode + fixed port + UPnP) — others bootstrap FROM us.
-    let dht_helper = if dht_enabled {
-        match DhtHelper::spawn(dht_bootstrap, dht_extra_nodes, dht_entry_node) {
+    let dht_helper = if couriers_include_dht(&providers) {
+        let bootstrap = dht_startup_bootstrap_set(db_path);
+        let extra = dht_startup_extra_nodes(db_path);
+        let entry = load_dht_entry_node_enabled(db_path);
+        let helper = DhtHelper::spawn(&bootstrap, &extra, entry);
+        match helper {
             Ok(helper) => Some(std::sync::Arc::new(helper)),
             Err(error) => {
                 eprintln!("rendezvous: omni-dht-helper unavailable ({error}) — DHT leg disabled");
@@ -1215,8 +1396,9 @@ fn spawn_rendezvous_runtime(
     } else {
         None
     };
-    let dht_endpoint = dht_helper.as_ref().map(|h| h.endpoint().to_string());
-    let helper = RendezvousHelper::spawn_with_providers(providers, dht_endpoint.as_deref())?;
+    let dht_endpoint = dht_helper.as_ref().map(|h| h.endpoint());
+    let proxy = crate::app_exit_sessions::rendezvous_proxy_for(db_path);
+    let helper = RendezvousHelper::spawn_with_providers(&providers, dht_endpoint, proxy.as_deref())?;
     Ok(RendezvousRuntime {
         helper: std::sync::Arc::new(helper),
         dht_helper,
@@ -1282,10 +1464,15 @@ fn build_self_beacon(
         // (`rendezvous_dial_with`) fills it from `beacon_reflexive`, same as `tcp_direct` below.
         forwarded: Vec::new(),
         reflexive,
-        // TCP-direct front doors — defaults empty; the production publisher
+        // TCP-direct front TCP listeners — defaults empty; the production publisher
         // (`rendezvous_dial_with`) overwrites this with our UPnP-mapped
-        // bridge endpoint from `MeshRuntime::direct_tcp_endpoint`. See tcp-direct-peer-fallback.md.
+        // TCP listener endpoint from `MeshRuntime::tcp_listen_endpoint`. See tcp-direct-peer-fallback.md.
         tcp_direct: Vec::new(),
+        // Local (same-LAN) endpoints — defaults empty; the production publisher
+        // (`rendezvous_dial_with`) fills them from `MeshRuntime::local_endpoints`, stripped by hop
+        // transport exactly like the public ones.
+        local: Vec::new(),
+        local_tcp: Vec::new(),
         tcp_punch: None,
         nat_type,
         // R1c increment 3b: attach my current signed `om3relay:` bundle (the relays I flagged `shared`)
@@ -1297,6 +1484,70 @@ fn build_self_beacon(
         ts_ms: current_unix_ms() as u64,
         ttl_secs: PAIR_BEACON_TTL_SECS,
     }
+}
+
+/// How many own-network endpoints of a peer's beacon we dial, per list (UDP and TCP). A real device
+/// publishes one address of each; the cap bounds what a hostile or broken beacon can make us probe.
+const MAX_PEER_LOCAL_ENDPOINTS: usize = 4;
+
+/// The usable part of a peer's `local` / `local_tcp` list, plus how many entries were ignored.
+/// The list is untrusted: only an RFC 1918 IPv4 address with a port can be a LAN address (so no
+/// public, link-local, CGNAT or IPv6 address — a probe of those would reach someone else's host),
+/// loopback only when `loopback_ok` (the same-host test mesh), never one of `own` (the address we
+/// publish ourselves), no duplicates, and at most [`MAX_PEER_LOCAL_ENDPOINTS`] entries. Pure.
+fn accept_peer_local(
+    listed: &[String],
+    own: &[std::net::SocketAddr],
+    loopback_ok: bool,
+) -> (Vec<std::net::SocketAddr>, usize) {
+    let mut kept: Vec<std::net::SocketAddr> = Vec::new();
+    for entry in listed {
+        let Ok(addr) = entry.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        let lan = match addr.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_private() || (loopback_ok && v4.is_loopback()),
+            std::net::IpAddr::V6(_) => false,
+        };
+        if lan
+            && addr.port() != 0
+            && !own.contains(&addr)
+            && !kept.contains(&addr)
+            && kept.len() < MAX_PEER_LOCAL_ENDPOINTS
+        {
+            kept.push(addr);
+        }
+    }
+    let ignored = listed.len() - kept.len();
+    (kept, ignored)
+}
+
+/// The peer's TCP listener to remember as the failover target: the first PUBLIC one. A local-class
+/// (private/loopback) listener is reachable only from the network position that learned it, while the
+/// failover must work from anywhere — and the registry also feeds the warm-rejoin redial. Pure.
+fn failover_tcp_listener(tcp_endpoints: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
+    tcp_endpoints
+        .iter()
+        .copied()
+        .find(|addr| !omni_mesh_runtime::is_local_dial_address(addr.ip()))
+}
+
+/// The local endpoints to publish in the beacon, stripped by the hop transport exactly like the
+/// public ones: a TCP hop publishes no UDP `local`; a QUIC hop publishes no `local_tcp`. RelayOnly
+/// is stripped separately in rendezvous_connect_to. Pure → unit-tested.
+fn local_beacon_endpoints(
+    udp: Vec<std::net::SocketAddr>,
+    tcp: Vec<std::net::SocketAddr>,
+    transport: omni_mesh_runtime::TransportPreference,
+) -> (Vec<String>, Vec<String>) {
+    let mut local: Vec<String> = udp.iter().map(|a| a.to_string()).collect();
+    let mut local_tcp: Vec<String> = tcp.iter().map(|a| a.to_string()).collect();
+    match transport {
+        omni_mesh_runtime::TransportPreference::Tcp => local.clear(),
+        omni_mesh_runtime::TransportPreference::Quic => local_tcp.clear(),
+        omni_mesh_runtime::TransportPreference::Auto => {}
+    }
+    (local, local_tcp)
 }
 
 /// A pair beacon is posted once per topic window (see [`publish_own_beacon_via`]), at whatever moment
@@ -2222,10 +2473,11 @@ fn rendezvous_connect(
         my_beacon,
         skip_nodes,
         InviteSeal::None,
-        move |node, udp, tcp, _punch| dial(node, udp, tcp),
+        move |node, udp, tcp, _punch, _peer| dial(node, udp, tcp),
         consume_peer_beacon,
         allow_direct,
         on_peer_nat,
+        false,
     )
 }
 
@@ -2242,15 +2494,16 @@ fn rendezvous_connect_to(
     // Our side of a first-contact invite on its topic (`InviteSeal::None` elsewhere): an importer
     // addresses its beacon to the inviter and dials nobody else who imported the same invite.
     invite: InviteSeal,
-    // dial(node, udp_reflexive, tcp_direct, tcp_punch): UDP-direct is the preferred carrier; tcp_direct
-    // are the peer's TLS-over-TCP front doors to fall back to on a UDP-hostile carrier (same wrapper as
-    // the relay fallback). The dialer attempts both; `path_rank` prefers UDP when it comes up.
-    // tcp_punch is the peer's door as its NAT shows it, for a TCP hole punch when neither comes up.
+    // dial(node, udp_reflexive, tcp_direct, tcp_punch): UDP-direct is the preferred transport; tcp_direct
+    // are the peer's TCP hop listeners to fall back to on a UDP-hostile carrier. The dialer attempts
+    // both; `path_rank` prefers UDP when it comes up.
+    // tcp_punch is the peer's TCP listener as its NAT shows it, for a TCP hole punch when neither comes up.
     dial: impl FnMut(
         [u8; 20],
         Vec<std::net::SocketAddr>,
         Vec<std::net::SocketAddr>,
         Option<std::net::SocketAddr>,
+        &Beacon,
     ) -> OmniResult<()>,
     // The peer's beacon, as soon as it opens — before and independent of the dial: what it carries
     // for us (a relay bundle, a revocation mark) matters most exactly when the dial cannot succeed.
@@ -2259,10 +2512,13 @@ fn rendezvous_connect_to(
     // this is the privacy chokepoint — see the beacon-strip + dial-skip below.
     allow_direct: bool,
     // Connectivity Phase C: called with (peer node, peer NAT class, whether the peer advertises an
-    // endpoint that is dialable REGARDLESS of its NAT class — a forward or a TCP door) the moment
+    // endpoint that is dialable REGARDLESS of its NAT class — a forward or a TCP listener) the moment
     // their beacon opens. The caller records it; the connection state uses it to decide whether a
     // direct link is genuinely impossible, which a NAT class alone cannot say.
     on_peer_nat: impl FnMut([u8; 20], NatType, bool),
+    // Whether a peer's loopback `local` endpoint is dialable: the same-host test mesh only
+    // (`MeshRuntime::local_loopback_allowed`); a product node accepts RFC 1918 addresses alone.
+    local_loopback_ok: bool,
 ) -> OmniResult<RendezvousOutcome> {
     // RelayOnly privacy (follow-up d): when the direct upgrade is OFF, advertise NO direct endpoints —
     // the beacon is sealed to the contact, so leaking my reflexive / UPnP / TCP-direct endpoints there
@@ -2282,6 +2538,8 @@ fn rendezvous_connect_to(
         stripped.forwarded.clear();
         stripped.reflexive.clear();
         stripped.tcp_direct.clear();
+        stripped.local.clear();
+        stripped.local_tcp.clear();
         stripped.tcp_punch = None;
         relay_only_beacon = stripped;
         &relay_only_beacon
@@ -2305,6 +2563,7 @@ fn rendezvous_connect_to(
             consume_peer_beacon,
             allow_direct,
             on_peer_nat,
+            local_loopback_ok,
         );
         match publishing.join() {
             Ok(Ok(_)) => {}
@@ -2337,10 +2596,12 @@ fn find_and_dial_peer(
         Vec<std::net::SocketAddr>,
         Vec<std::net::SocketAddr>,
         Option<std::net::SocketAddr>,
+        &Beacon,
     ) -> OmniResult<()>,
     mut consume_peer_beacon: impl FnMut(&Beacon),
     allow_direct: bool,
     mut on_peer_nat: impl FnMut([u8; 20], NatType, bool),
+    local_loopback_ok: bool,
 ) -> OmniResult<RendezvousOutcome> {
     // R7 2e-3: also publish my beacon to the CURRENT bucket's DHT slot via a proxy peer (mode b), the
     // same way the local BT-DHT leg publishes the current bucket — additive N-of-many.
@@ -2417,23 +2678,50 @@ fn find_and_dial_peer(
     //
     // The rule covers the STUN address and NOTHING ELSE. A UPnP port-forward and a native global
     // IPv6 (`forwarded`) are inbound-dialable regardless of NAT class — the same argument that has
-    // always exempted the TCP door. They used to share one list with the STUN address, and this rule
+    // always exempted the TCP listener. They used to share one list with the STUN address, and this rule
     // threw them away together: live 2026-09-24, a laptop and a PC that had talked over UDP to the
-    // PC's forward three weeks earlier were pushed onto the TCP door the day the laptop's NAT started
+    // PC's forward three weeks earlier were pushed onto the TCP listener the day the laptop's NAT started
     // classifying as symmetric. See docs/bugs/a-forwarded-port-was-dropped-as-symmetric.md.
     let both_symmetric =
         my_beacon.nat_type == NatType::Symmetric && peer.nat_type == NatType::Symmetric;
-    // Forwards first: the order is the dialer's preference (`Network::dial` starts the endpoints in
-    // this order, overlapping them Happy Eyeballs style), so what is dialable by anyone goes before
-    // what is dialable only maybe.
-    let endpoints: Vec<std::net::SocketAddr> = peer
-        .forwarded
+    // The peer's own-network endpoints are untrusted input: keep only what a LAN address can be
+    // (RFC 1918 IPv4; loopback in the same-host test mesh), never our own, at most
+    // `MAX_PEER_LOCAL_ENDPOINTS` per list. The rest is ignored and traced once.
+    let own_local: Vec<std::net::SocketAddr> = my_beacon
+        .local
         .iter()
-        .chain(peer.reflexive.iter().filter(|_| !both_symmetric))
+        .chain(&my_beacon.local_tcp)
         .filter_map(|s| s.parse().ok())
         .collect();
-    let tcp_endpoints: Vec<std::net::SocketAddr> =
-        peer.tcp_direct.iter().filter_map(|s| s.parse().ok()).collect();
+    let (peer_local, ignored_udp) = accept_peer_local(&peer.local, &own_local, local_loopback_ok);
+    let (peer_local_tcp, ignored_tcp) = accept_peer_local(&peer.local_tcp, &own_local, local_loopback_ok);
+    if ignored_udp + ignored_tcp > 0 {
+        omni_app_trace_log(
+            "rendezvous/local-ignored",
+            &format!(
+                "node={} ignored local={ignored_udp} local_tcp={ignored_tcp} of the peer's lists (not a private LAN address, our own, or over the cap of {MAX_PEER_LOCAL_ENDPOINTS})",
+                MeshNodeAddress::from_bytes(peer.node),
+            ),
+        );
+    }
+    // Local (own-network) candidates go FIRST: they are the only ones that can win when the public
+    // ones cannot (same public IP, no hairpin NAT), and the race starts the list in order, one every
+    // `DIAL_ATTEMPT_DELAY`. A dead one ahead costs only its short `LOCAL_DIAL_TIMEOUT` (a foreign LAN
+    // address once cost 12.9 s when it had the full handshake timeout) and never blocks a public one
+    // behind it. They are exempt from the symmetric×symmetric rule — a local address is dialable
+    // regardless of NAT class from the right network position.
+    // Forwards then the STUN address: the order is the dialer's preference (`Network::dial` starts
+    // the endpoints in this order, overlapping them Happy Eyeballs style), so what is dialable by
+    // anyone goes before what is dialable only maybe.
+    let mut endpoints: Vec<std::net::SocketAddr> = peer_local.clone();
+    endpoints.extend(
+        peer.forwarded
+            .iter()
+            .chain(peer.reflexive.iter().filter(|_| !both_symmetric))
+            .filter_map(|s| s.parse::<std::net::SocketAddr>().ok()),
+    );
+    let mut tcp_endpoints: Vec<std::net::SocketAddr> = peer_local_tcp.clone();
+    tcp_endpoints.extend(peer.tcp_direct.iter().filter_map(|s| s.parse::<std::net::SocketAddr>().ok()));
     let tcp_punch: Option<std::net::SocketAddr> = peer.tcp_punch.as_deref().and_then(|s| s.parse().ok());
     // Why the UDP leg has (or hasn't) anything to dial. A peer advertising a perfectly good UDP
     // endpoint still ends up with an EMPTY list when both sides are symmetric — the suppression
@@ -2442,11 +2730,14 @@ fn find_and_dial_peer(
     omni_app_trace_log(
         "rendezvous/dial-plan",
         &format!(
-            "peer_nat={:?} my_nat={:?} both_symmetric={both_symmetric} peer_forwarded={} peer_reflexive={} udp_kept={} tcp_direct={} tcp_punch={tcp_punch:?}",
+            "peer={} peer_nat={:?} my_nat={:?} both_symmetric={both_symmetric} peer_forwarded={} peer_reflexive={} local={} local_tcp={} udp_kept={} tcp_direct={} tcp_punch={tcp_punch:?}",
+            MeshNodeAddress::from_bytes(peer.node),
             peer.nat_type,
             my_beacon.nat_type,
             peer.forwarded.len(),
             peer.reflexive.len(),
+            peer_local.len(),
+            peer_local_tcp.len(),
             endpoints.len(),
             tcp_endpoints.len(),
         ),
@@ -2454,10 +2745,10 @@ fn find_and_dial_peer(
     if endpoints.is_empty() && tcp_endpoints.is_empty() && tcp_punch.is_none() {
         return Ok(RendezvousOutcome::NoEndpoints);
     }
-    dial(peer.node, endpoints.clone(), tcp_endpoints.clone(), tcp_punch)?;
+    dial(peer.node, endpoints.clone(), tcp_endpoints.clone(), tcp_punch, &peer)?;
     Ok(RendezvousOutcome::Dialed {
         node: peer.node,
-        // Trace every endpoint we dialed — UDP reflexive + TCP-direct front doors.
+        // Trace every endpoint we dialed — UDP reflexive + TCP-direct TCP listeners.
         endpoints: endpoints
             .iter()
             .chain(tcp_endpoints.iter())
@@ -2536,8 +2827,6 @@ struct BeaconUdpEndpoints {
     /// The STUN-observed address — on a symmetric NAT, valid only towards the STUN server.
     reflexive: Vec<String>,
     nat_type: NatType,
-    /// Our proven egress IP (what STUN saw), for the TCP front door's phantom-mapping guard.
-    reflexive_ip: Option<std::net::IpAddr>,
 }
 
 impl BeaconUdpEndpoints {
@@ -2551,9 +2840,7 @@ impl BeaconUdpEndpoints {
 fn beacon_reflexive(runtime: &MeshRuntime) -> BeaconUdpEndpoints {
     let mut forwarded = Vec::new();
     let mut nat_type = NatType::Unknown;
-    // Our proven egress IP (what STUN saw) — used to reject a UPnP endpoint that isn't on our path
-    // (tunnel / double-NAT). See `upnp_beacon_candidate`. Returned so the TCP front-door gate
-    // (`tcp_beacon_candidate`) applies the SAME phantom-mapping guard.
+    // STUN egress IP for the UDP mapping check.
     let mut reflexive_ip: Option<std::net::IpAddr> = None;
     // STUN first for the IP + NAT class, but its ADDRESS is appended last (see below).
     let mut stun_endpoint: Option<String> = None;
@@ -2625,101 +2912,26 @@ fn beacon_reflexive(runtime: &MeshRuntime) -> BeaconUdpEndpoints {
     // again as "maybe" would let the symmetric rule drop a copy of something dialable.
     let reflexive: Vec<String> =
         stun_endpoint.into_iter().filter(|stun| !forwarded.contains(stun)).collect();
-    BeaconUdpEndpoints { forwarded, reflexive, nat_type, reflexive_ip }
+    BeaconUdpEndpoints { forwarded, reflexive, nat_type }
 }
 
 /// Where a public relay can be reached by anyone (docs/decisions/public-relay-directory.md §3): UDP —
 /// forwards, plus the STUN address only on a cone NAT (on a symmetric one it is valid towards the STUN
-/// server alone); TCP — the front door as the beacon advertises it.
+/// server alone); TCP — the front TCP listener as the beacon advertises it.
 pub(crate) fn public_relay_endpoints(runtime: &MeshRuntime) -> (Vec<String>, Vec<String>) {
     let udp = beacon_reflexive(runtime);
     let mut dialable = udp.forwarded.clone();
     if matches!(udp.nat_type, NatType::Cone | NatType::Public) {
         dialable.extend(udp.reflexive.iter().cloned());
     }
-    (dialable, beacon_tcp_direct(runtime, udp.reflexive_ip))
+    (dialable, beacon_tcp_direct(runtime.tcp_listener_status()))
 }
 
-/// The TCP front-door endpoint(s) to advertise in the beacon `tcp_direct` — the TCP analogue of the
-/// UPnP UDP path in [`beacon_reflexive`]. Prefer the AutoNAT-CONFIRMED endpoint; if none exists yet
-/// (first contact — no verifier has TCP-connected back), fall back to the RAW UPnP-mapped TCP
-/// endpoint OPTIMISTICALLY, gated by [`tcp_beacon_candidate`] on the egress-IP match so a phantom
-/// router mapping is still withheld. This is what lets a peer on a UDP-hostile carrier (mobile
-/// that drops UDP) reach us relay-less on the very first contact — the exact gap the live test hit:
-/// `tcp_direct=[]` because only the confirmed path was advertised. See
-/// docs/decisions/tcp-direct-peer-fallback.md + relay-less-first-contact-validate-before-advertise.md.
-fn beacon_tcp_direct(runtime: &MeshRuntime, reflexive_ip: Option<std::net::IpAddr>) -> Vec<String> {
-    let mapped_tcp = runtime.mapped_tcp_external_endpoint();
-    let confirmed_tcp = runtime.direct_tcp_endpoint();
-    let allows_direct = runtime.allows_direct_punch();
-    let fixed_port = runtime.configured_direct_tcp_port();
-    let base: Vec<String> =
-        tcp_beacon_candidate(mapped_tcp, confirmed_tcp, reflexive_ip, allows_direct)
-            .into_iter()
-            .map(|e| e.to_string())
-            .collect();
-    let advertised = append_fixed_port_tcp_direct(base, fixed_port, reflexive_ip, allows_direct);
-    // Diagnostic for the relay-less TCP front door: this is the exact decision that determines
-    // whether a peer whose UDP is dead (mobile carrier drop) can still reach us over TCP. If
-    // `advertised` is empty the peer sees "no verified announce" and TCP-direct dial fails — the
-    // reason is right here (no UPnP TCP map / RelayOnly / reflexive-IP mismatch). See
-    // docs/decisions/connectivity-upgrade-via-peer-relay.md (optimistic TCP advertise).
-    omni_app_trace_log(
-        "rendezvous/tcp_front_door",
-        &format!(
-            "mapped_tcp={mapped_tcp:?} confirmed_tcp={confirmed_tcp:?} reflexive_ip={reflexive_ip:?} \
-             fixed_port={fixed_port:?} allows_direct={allows_direct} advertised={advertised:?}"
-        ),
-    );
-    advertised
-}
-
-/// Manual-forward mode: when the user pinned a FIXED direct-TCP port (and forwarded it on their
-/// router), advertise `reflexive_ip:fixed_port` DIRECTLY — no UPnP needed. This is the reliable
-/// relay-less door for a UDP-hostile (mobile) peer: the ephemeral UPnP mapping proved unreliable live
-/// (`tcp/reconnect-fail` to a phantom-forwarded map). Gated on `allows_direct` (never in RelayOnly)
-/// and a known egress IP; appended to (and deduped against) the UPnP-derived candidates. Pure so it
-/// is unit-testable. See docs/decisions/tcp-direct-peer-fallback.md.
-fn append_fixed_port_tcp_direct(
-    mut base: Vec<String>,
-    fixed_port: Option<u16>,
-    reflexive_ip: Option<std::net::IpAddr>,
-    allows_direct: bool,
-) -> Vec<String> {
-    if !allows_direct {
-        return base;
-    }
-    if let (Some(port), Some(ip)) = (fixed_port.filter(|p| *p != 0), reflexive_ip) {
-        let endpoint = std::net::SocketAddr::new(ip, port).to_string();
-        if !base.contains(&endpoint) {
-            base.push(endpoint);
-        }
-    }
-    base
-}
-
-/// Decide the TCP front-door endpoint to advertise, mirroring [`upnp_beacon_candidate`] for TCP:
-///  • `!allows_direct` (RelayOnly) → never advertise a direct endpoint.
-///  • `confirmed == Some(c)` → advertise the AutoNAT-validated endpoint (always safe).
-///  • else → advertise the RAW UPnP-mapped TCP endpoint OPTIMISTICALLY iff it is plausibly on our
-///    egress path (`reflexive_ip` matches its IP, or egress unknown → fail-open). A mismatch =
-///    tunnel / double-NAT / phantom mapping → withhold, exactly as the UDP gate does.
-fn tcp_beacon_candidate(
-    mapped_tcp: Option<std::net::SocketAddr>,
-    confirmed_tcp: Option<std::net::SocketAddr>,
-    reflexive_ip: Option<std::net::IpAddr>,
-    allows_direct: bool,
-) -> Option<std::net::SocketAddr> {
-    if !allows_direct {
-        return None;
-    }
-    if let Some(confirmed) = confirmed_tcp {
-        return Some(confirmed);
-    }
-    let mapped = mapped_tcp?;
-    match reflexive_ip {
-        Some(rip) if rip != mapped.ip() => None,
-        _ => Some(mapped),
+/// The beacon and public relay directory publish only the confirmed TCP listener.
+fn beacon_tcp_direct(status: omni_mesh_runtime::TcpListenerStatus) -> Vec<String> {
+    match status {
+        omni_mesh_runtime::TcpListenerStatus::Open { address } => vec![address.to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -2812,6 +3024,79 @@ fn maybe_harvest_dht_node_cache(db_path: &str) {
     );
 }
 
+/// Both direct legs failed; each carries its own reason so a caller can tell a transport-level
+/// refusal (`our hops are TCP`/`QUIC`) from a dead peer.
+pub(crate) struct DirectDialFailure {
+    pub udp: omni_mesh_runtime::MeshRuntimeError,
+    pub tcp: omni_mesh_runtime::MeshRuntimeError,
+}
+
+/// The one deadline a direct dial may spend on a caller's thread: the warm-rejoin redial and the
+/// warm rejoin at start both use it, so a stale address cannot hold a startup/dial worker longer.
+pub(crate) const RENDEZVOUS_DIAL_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Race the direct paths allowed by the hop transport.
+pub(crate) fn dial_direct_within(
+    runtime: &MeshRuntime,
+    transport: omni_mesh_runtime::TransportPreference,
+    peer: MeshNodeAddress,
+    udp_endpoints: Vec<std::net::SocketAddr>,
+    tcp_endpoints: Vec<std::net::SocketAddr>,
+    within: Option<std::time::Duration>,
+) -> Result<(), DirectDialFailure> {
+    use omni_mesh_runtime::MeshRuntimeError;
+    let udp_allowed = transport != omni_mesh_runtime::TransportPreference::Tcp;
+    let tcp_allowed = transport != omni_mesh_runtime::TransportPreference::Quic;
+    let race = runtime.dial_direct_race(
+        peer,
+        udp_allowed.then_some(udp_endpoints),
+        tcp_allowed.then_some(tcp_endpoints),
+        within,
+    );
+    let udp = match race.udp {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => Err(error),
+        None => Err(MeshRuntimeError::Dial("our hops are TCP".to_string())),
+    };
+    let tcp = match race.tcp {
+        Some(Ok(true)) => Ok(()),
+        Some(Ok(false)) => Err(MeshRuntimeError::Dial(
+            "the peer supplied no TCP listener"
+                .to_string(),
+        )),
+        Some(Err(error)) => Err(error),
+        None => Err(MeshRuntimeError::Dial("our hops are QUIC".to_string())),
+    };
+    match (udp, tcp) {
+        (Ok(_), _) | (_, Ok(_)) => Ok(()),
+        (Err(udp), Err(tcp)) => Err(DirectDialFailure { udp, tcp }),
+    }
+}
+
+/// Which candidate kind won a rendezvous dial (for the trace): a TCP listener path, the peer's
+/// own-network UDP endpoint (local), a forward, the STUN reflexive, or udp (fallback). Pure.
+fn dial_won_kind(
+    remote: std::net::SocketAddr,
+    best: Option<omni_mesh_runtime::MeshInterfaceKind>,
+    peer: &Beacon,
+) -> &'static str {
+    if best == Some(omni_mesh_runtime::MeshInterfaceKind::Tcp) {
+        return "tcp";
+    }
+    let hit = |list: &[String]| {
+        list.iter().any(|s| s.parse::<std::net::SocketAddr>().ok() == Some(remote))
+    };
+    if hit(&peer.local) {
+        "local"
+    } else if hit(&peer.forwarded) {
+        "forwarded"
+    } else if hit(&peer.reflexive) {
+        "reflexive"
+    } else {
+        "udp"
+    }
+}
+
 fn rendezvous_dial_with(
     helper: &RendezvousHelper,
     couriers: &PairCouriers,
@@ -2827,39 +3112,68 @@ fn rendezvous_dial_with(
     revocation_notice: Option<RevocationNotice>,
     consume_db_path: Option<String>,
 ) -> OmniResult<RendezvousOutcome> {
+    rendezvous_dial_over(
+        &PairCourier { helper, couriers },
+        runtime,
+        secret,
+        my_node,
+        skip_nodes,
+        invite,
+        my_relay_bundle,
+        revocation_notice,
+        consume_db_path,
+    )
+}
+
+/// [`rendezvous_dial_with`] over any courier: builds my beacon from the live runtime (reflexive,
+/// forwarded, TCP listener, local endpoints), publishes it, and dials the peer's. Split out so a test
+/// can run the whole publish path against an in-memory courier.
+#[allow(clippy::too_many_arguments)]
+fn rendezvous_dial_over(
+    courier: &dyn RendezvousCourier,
+    runtime: &MeshRuntime,
+    secret: &[u8; 32],
+    my_node: [u8; 20],
+    skip_nodes: &[[u8; 20]],
+    invite: InviteSeal,
+    my_relay_bundle: Option<String>,
+    revocation_notice: Option<RevocationNotice>,
+    consume_db_path: Option<String>,
+) -> OmniResult<RendezvousOutcome> {
     // Обслуживание сегмента DHT (обучение сидам + кэш живых узлов) СЮДА НЕ ВХОДИТ — оно
     // периодическое и переехало в `rendezvous_sweep_unlinked_contacts`. Здесь оно было привязано к
     // дозвону и потому не выполнялось в самом нужном случае: нода часами стоит слинкованной, никому
     // не дозванивается, кэш не пишется — и после перезапуска ей нечем вернуться в рой.
     let udp = beacon_reflexive(runtime);
     let nat_type = udp.nat_type;
-    let reflexive_ip = udp.reflexive_ip;
     let mut my_beacon = build_self_beacon(my_node, udp.reflexive, nat_type, my_relay_bundle);
     my_beacon.forwarded = udp.forwarded;
     my_beacon.revoked_through_ms = revocation_notice.as_ref().map(|notice| notice.mark_ms);
-    // Advertise our direct-TCP front door so a peer on a UDP-hostile carrier can dial us over
-    // TCP-direct — now including the OPTIMISTIC raw UPnP-TCP map on first contact (see
-    // `beacon_tcp_direct`), not only the AutoNAT-confirmed one. See tcp-direct-peer-fallback.md.
-    my_beacon.tcp_direct = beacon_tcp_direct(runtime, reflexive_ip);
-    // The TCP hole punch: our door as the NAT shows it to everyone, when two STUN servers agreed on
-    // it. The peer punches only when our door (if any) did not answer. See tcp-hole-punch.md.
+    my_beacon.tcp_direct = beacon_tcp_direct(runtime.tcp_listener_status());
+    // The TCP hole punch: our TCP listener as the NAT shows it to everyone, when two STUN servers agreed on
+    // it. The peer punches only when our TCP listener (if any) did not answer. See tcp-hole-punch.md.
     my_beacon.tcp_punch = runtime
         .tcp_punch_endpoint()
         .map(|addr| addr.to_string())
         .filter(|addr| !my_beacon.tcp_direct.contains(addr));
-    // Our hop's carrier decides what the peer may dial us by: TCP — only our door (no UDP address, so
-    // the peer does not bring the link up over UDP); QUIC — no door.
-    let carrier = runtime.carrier_preference();
-    match carrier {
-        omni_mesh_runtime::CarrierPreference::Tcp => {
+    let (local_udp, local_tcp) = runtime.local_endpoints();
+    let (local, local_tcp) = local_beacon_endpoints(local_udp, local_tcp, runtime.transport_preference());
+    my_beacon.local = local;
+    my_beacon.local_tcp = local_tcp;
+    // Our hop's transport decides what the peer may dial us by: TCP — only our TCP listener (no UDP address, so
+    // the peer does not bring the link up over UDP); QUIC — no TCP listener. This is the publish-time
+    // snapshot; the dial below reads the policy afresh when it runs.
+    let transport_for_beacon = runtime.transport_preference();
+    match transport_for_beacon {
+        omni_mesh_runtime::TransportPreference::Tcp => {
             my_beacon.reflexive.clear();
             my_beacon.forwarded.clear();
         }
-        omni_mesh_runtime::CarrierPreference::Quic => {
+        omni_mesh_runtime::TransportPreference::Quic => {
             my_beacon.tcp_direct.clear();
             my_beacon.tcp_punch = None;
         }
-        omni_mesh_runtime::CarrierPreference::Auto => {}
+        omni_mesh_runtime::TransportPreference::Auto => {}
     }
     // What the PEER can reach us by regardless of our NAT class — only what we actually publish, so
     // a RelayOnly profile (which strips every endpoint) never claims to be directly reachable.
@@ -2908,81 +3222,65 @@ fn rendezvous_dial_with(
             SlotDhtLeg::new(ways).for_profile(consume_db_path.as_deref())
         })
         .filter(|leg| !leg.ways.is_empty());
-    let courier = PairCourier { helper, couriers };
     if let (Some(db_path), Some(notice)) = (consume_db_path.as_deref(), revocation_notice.as_ref()) {
-        publish_revocation_notice_if_due(&courier, db_path, secret, notice, current_unix_ms());
+        publish_revocation_notice_if_due(courier, db_path, secret, notice, current_unix_ms());
     }
     let consume_db_path_for_mark = consume_db_path.clone();
     let outcome = rendezvous_connect_to(
-        &courier,
+        courier,
         dht_leg.as_ref().map(|l| l as &dyn DhtOverPeerLeg),
         secret,
         &my_beacon,
         skip_nodes,
         invite,
-        |node, udp_endpoints, tcp_endpoints, tcp_punch| {
+        |node, udp_endpoints, tcp_endpoints, tcp_punch, peer_beacon| {
+            // Read live: a policy change between publishing the beacon and the dial must apply to the
+            // dial, not wait for the next sweep.
+            let transport = runtime.transport_preference();
             let peer = MeshNodeAddress::from_bytes(node);
-            // S3 honest failover: remember the peer's advertised direct-TCP door (first endpoint) so a
-            // later phantom-drop migrates this peer's connection onto it instead of the inert UDP demote.
-            // Approved (db_path-bearing) context only; refreshed every sweep so a rotated door overwrites.
-            if let (Some(db_path), Some(door)) = (consume_db_path.as_deref(), tcp_endpoints.first()) {
-                crate::app_peer_door::set_peer_door(db_path, &node, *door);
+            if let Some(listener) = consume_db_path.as_ref().and_then(|_| failover_tcp_listener(&tcp_endpoints)) {
+                runtime.remember_tcp_listener(peer, listener);
             }
-            // UDP-direct (preferred carrier) + an additive TCP-direct attempt over the peer's
-            // advertised front doors (same TLS-over-TCP wrapper as the relay fallback). path_rank
-            // prefers UDP-direct when both come up; TCP-direct carries the link on a UDP-hostile
-            // carrier. Either carrier establishing a direct link is success; an error only when BOTH
-            // legs fail (the relay backstop still carries traffic regardless).
-            // "Start reliable, then move to fast": a peer we reached over its door is retried on
-            // UDP every sweep. `dial_at` below short-circuits once a link exists, so without this
-            // an door-carried link would never even attempt the faster carrier. Additive and
-            // validated — see `Network::upgrade_peer_to_udp`.
-            // Our hop's carrier: TCP dials only the door, QUIC only UDP.
-            let udp_allowed = carrier != omni_mesh_runtime::CarrierPreference::Tcp;
-            let door_allowed = carrier != omni_mesh_runtime::CarrierPreference::Quic;
-            if udp_allowed
-                && !udp_endpoints.is_empty()
-                && runtime.upgrade_peer_to_udp(peer, udp_endpoints.clone())
-            {
-                return Ok(());
-            }
-            let udp = if udp_allowed {
-                runtime.dial_at(peer, udp_endpoints)
-            } else {
-                Err(omni_mesh_runtime::MeshRuntimeError::Dial("our hops are TCP".to_string()))
-            };
-            // `Ok(false)` = the door had nothing to migrate (no live connection yet), which is NOT a
-            // connection. Treating it as success is what made a UDP-hostile carrier report `Dialed`
-            // forever while nothing was ever dialed. See docs/bugs/door-first-contact.md.
-            let tcp = match door_allowed.then(|| runtime.dial_peer_tcp_direct(peer, tcp_endpoints)) {
-                Some(Ok(true)) => Ok(()),
-                Some(Ok(false)) => Err(omni_mesh_runtime::MeshRuntimeError::Dial(
-                    "no live connection to route over the peer's door (door cannot make first contact)"
-                        .to_string(),
-                )),
-                Some(Err(error)) => Err(error),
-                None => Err(omni_mesh_runtime::MeshRuntimeError::Dial("our hops are QUIC".to_string())),
-            };
-            // Neither came up: punch a TCP path through both NATs, in the background (the window
-            // runs on the mesh runtime, so the sweep does not wait for it). See tcp-hole-punch.md.
-            let punching = match (udp.is_err() && tcp.is_err() && door_allowed, tcp_punch) {
-                (true, Some(punch)) => {
-                    let started = runtime.start_tcp_punch(peer, punch);
-                    omni_app_trace_log("rendezvous/tcp-punch", &format!("node={peer} punch={punch} {started:?}"));
-                    matches!(
-                        started,
-                        omni_mesh_runtime::TcpPunchStart::Started
-                            | omni_mesh_runtime::TcpPunchStart::Extended
-                            | omni_mesh_runtime::TcpPunchStart::AlreadyLinked
-                    )
+            match crate::dial_direct_within(runtime, transport, peer, udp_endpoints, tcp_endpoints, None) {
+                Ok(()) => {
+                    if let Some(remote) = runtime.peer_link_facts(&peer).and_then(|f| f.remote) {
+                        let kind = dial_won_kind(remote, runtime.peer_best_transport(&peer), peer_beacon);
+                        omni_app_trace_log(
+                            "rendezvous/dial-won",
+                            &format!("node={peer} kind={kind} endpoint={remote}"),
+                        );
+                    }
+                    Ok(())
                 }
-                _ => false,
-            };
-            match (udp, tcp) {
-                (Ok(_), _) | (_, Ok(_)) => Ok(()),
-                (Err(_), Err(_)) if punching => Ok(()),
-                (Err(error), Err(_)) => {
-                    Err(OmniError::Transport(format!("rendezvous dial: {error}")))
+                Err(failure) => {
+                    // Neither came up: punch a TCP path through both NATs, in the background (the window
+                    // runs on the mesh runtime, so the sweep does not wait for it). See tcp-hole-punch.md.
+                    let tcp_listener_allowed = transport != omni_mesh_runtime::TransportPreference::Quic;
+                    let punching = match (tcp_listener_allowed, tcp_punch) {
+                        (true, Some(punch)) => {
+                            let started = runtime.start_tcp_punch(peer, punch);
+                            omni_app_trace_log(
+                                "rendezvous/tcp-punch",
+                                &format!("node={peer} punch={punch} {started:?}"),
+                            );
+                            matches!(
+                                started,
+                                omni_mesh_runtime::TcpPunchStart::Started
+                                    | omni_mesh_runtime::TcpPunchStart::Extended
+                                    | omni_mesh_runtime::TcpPunchStart::AlreadyLinked
+                            )
+                        }
+                        _ => false,
+                    };
+                    if punching || runtime.dial_relay_fallback(peer, None) {
+                        return Ok(());
+                    }
+                    // Both legs' reasons: with our hops on TCP the UDP leg's is only «our hops are TCP»,
+                    // and the TCP listener's real failure (TLS, identity, timeout) was the one dropped.
+                    Err(OmniError::Transport(format!(
+                        "rendezvous dial: udp: {}; tcp: {}",
+                        failure.udp, failure.tcp
+                    )))
                 }
             }
         },
@@ -3003,7 +3301,7 @@ fn rendezvous_dial_with(
                 apply_propagated_relay_bundle_on_worker(db_path, peer.node, token);
             }
             if let Some(mark) = peer.revoked_through_ms {
-                read_revocation_notice_if_marked(&courier, db_path, secret, mark, current_unix_ms());
+                read_revocation_notice_if_marked(courier, db_path, secret, mark, current_unix_ms());
             }
         },
         // Master direct-upgrade gate, read LIVE (follow-up d): a `RelayOnly` profile strips my beacon
@@ -3025,6 +3323,7 @@ fn rendezvous_dial_with(
                 );
             }
         },
+        runtime.local_loopback_allowed(),
     );
     // Read, whatever the beacons said: sending to that account need not wait for them any more.
     if let (Ok(_), Some(db_path)) = (&outcome, consume_db_path_for_mark.as_deref()) {
@@ -3202,10 +3501,7 @@ fn build_identity_beacon_body(
     } else {
         let udp = beacon_reflexive(runtime);
         let reflexive = udp.combined();
-        // Optimistic first-contact TCP front door (relay-less path for a UDP-hostile finder), not
-        // only the AutoNAT-confirmed endpoint — the live gap where the identity beacon shipped
-        // `tcp_direct=[]`.
-        let tcp_direct: Vec<String> = beacon_tcp_direct(runtime, udp.reflexive_ip);
+        let tcp_direct: Vec<String> = beacon_tcp_direct(runtime.tcp_listener_status());
         if runtime.allows_direct_punch() {
             crate::app_nat_class::set_local_address_families(
                 &storage.db_path().to_string_lossy(),
@@ -3213,7 +3509,7 @@ fn build_identity_beacon_body(
                     .with_host_routes(),
             );
         }
-        // The TCP hole punch (tcp-hole-punch.md): our door as the NAT shows it, and the key a finder
+        // The TCP hole punch (tcp-hole-punch.md): our TCP listener as the NAT shows it, and the key a finder
         // seals its knock to — its own punch address, so that we punch towards it too. The address
         // moves only while a window runs (`MeshRuntime::tcp_punch_endpoint`), so it does not make
         // every sweep a publication.
@@ -3596,7 +3892,7 @@ pub(crate) enum BeaconWake {
     Contact([u8; 20]),
     OwnAccount,
     Invite([u8; 32]),
-    /// A knock: punch towards `punch`, the finder `node`'s door.
+    /// A knock: punch towards `punch`, the finder `node`'s TCP listener.
     Knock { node: [u8; 20], punch: std::net::SocketAddr },
 }
 
@@ -4253,7 +4549,7 @@ mod rendezvous_helper_tests {
 
         let a = identity_beacon_fingerprint(&[1u8; 20], &["1.2.3.4:1".into()], &[], None, None, b"{}");
         let moved = identity_beacon_fingerprint(&[1u8; 20], &["5.6.7.8:1".into()], &[], None, None, b"{}");
-        let door = identity_beacon_fingerprint(
+        let tcp_listener = identity_beacon_fingerprint(
             &[1u8; 20],
             &["1.2.3.4:1".into()],
             &["1.2.3.4:2".into()],
@@ -4263,7 +4559,7 @@ mod rendezvous_helper_tests {
         );
         let punch = identity_beacon_fingerprint(&[1u8; 20], &["1.2.3.4:1".into()], &[], Some("1.2.3.4:3"), None, b"{}");
         assert_ne!(a, moved, "a new reflexive endpoint must republish");
-        assert_ne!(a, door, "a new TCP front door must republish");
+        assert_ne!(a, tcp_listener, "a new TCP listener must republish");
         assert_ne!(a, punch, "a new punch address must republish");
         assert_eq!(
             a,
@@ -4513,6 +4809,60 @@ mod rendezvous_helper_tests {
         assert_eq!(spawns.load(Ordering::SeqCst), 2, "re-spawned after clear");
         let _ = (rt1, rt2, rt3);
         clear_rendezvous_runtime_for_profile(db);
+    }
+
+    #[test]
+    fn pinned_relay_directory_skips_missing_or_busy_shared_runtime() {
+        let db = "pinned-relay-directory-test/omni.db";
+        let lookup = || {
+            super::relay_directory_runtime(db)
+                .err()
+                .map(|error| error.to_string())
+        };
+        // Neither case may start helpers of its own: the lookup skips the round instead.
+        // The registry is process-wide: a neighbouring test may hold it for a moment (spawning a
+        // helper), and then the answer is «busy» — wait that out, the busy case is checked below.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let missing = loop {
+            let answer = lookup().expect("a missing runtime skips the lookup");
+            if !answer.contains("busy") || std::time::Instant::now() > deadline {
+                break answer;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        println!("pinned relay directory: {missing}");
+        assert!(missing.contains("no shared rendezvous runtime"), "{missing}");
+
+        let registry = super::rendezvous_runtime_registry().lock().unwrap();
+        let busy = lookup().expect("a busy registry skips the lookup");
+        assert!(busy.contains("shared rendezvous runtime busy"), "{busy}");
+        assert!(!registry.contains_key(db));
+    }
+
+    #[test]
+    fn a_partial_directory_reply_expires_at_the_helper_deadline() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (release, keep_open) = std::sync::mpsc::channel();
+        let mock = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&mut stream);
+            reader.read_line(&mut request).unwrap();
+            request.clear();
+            reader.read_line(&mut request).unwrap();
+            reader.get_mut().write_all(b"OK partial reply").unwrap();
+            keep_open.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+        });
+
+        let started = std::time::Instant::now();
+        let reply = crate::helper_request_within(&endpoint, "fetch-many allow-web test", std::time::Duration::from_millis(250));
+        release.send(()).unwrap();
+        assert!(mock.join().unwrap(), "client returned before the helper closed");
+        assert!(reply.is_err(), "an unfinished reply cannot count as a result");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// The DHT-over-peer responder's IPC client (`dht_helper_put`/`get`) round-trips against a mock
@@ -5538,34 +5888,23 @@ mod rendezvous_helper_tests {
     }
 
     #[test]
-    fn fixed_port_tcp_direct_appends_reflexive_endpoint_without_upnp() {
-        use super::append_fixed_port_tcp_direct;
-        use std::net::{IpAddr, Ipv4Addr};
-        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
-        // No UPnP candidate + pinned fixed port + known egress IP → advertise reflexive:port directly
-        // (the manual-forward relay-less door — no UPnP dependency).
+    fn beacon_advertises_only_an_open_tcp_listener() {
+        use super::beacon_tcp_direct;
+        use omni_mesh_runtime::TcpListenerStatus;
+
+        let address = "198.51.100.20:48555".parse().unwrap();
         assert_eq!(
-            append_fixed_port_tcp_direct(vec![], Some(48555), Some(ip), true),
+            beacon_tcp_direct(TcpListenerStatus::Open { address }),
             vec!["198.51.100.20:48555".to_string()]
         );
-        // RelayOnly (no direct) → never advertise a direct endpoint.
-        assert!(append_fixed_port_tcp_direct(vec![], Some(48555), Some(ip), false).is_empty());
-        // No known egress IP → nothing to anchor the fixed port to.
-        assert!(append_fixed_port_tcp_direct(vec![], Some(48555), None, true).is_empty());
-        // Unset / 0 port → no-op (ephemeral/UPnP mode).
-        assert!(append_fixed_port_tcp_direct(vec![], Some(0), Some(ip), true).is_empty());
-        assert!(append_fixed_port_tcp_direct(vec![], None, Some(ip), true).is_empty());
-        // Dedup: a UPnP-derived candidate already equal to reflexive:port is not duplicated.
-        let base = vec!["198.51.100.20:48555".to_string()];
-        assert_eq!(
-            append_fixed_port_tcp_direct(base.clone(), Some(48555), Some(ip), true),
-            base
-        );
+        for status in [TcpListenerStatus::Checking, TcpListenerStatus::Closed, TcpListenerStatus::Off] {
+            assert!(beacon_tcp_direct(status).is_empty());
+        }
     }
 
     #[test]
-    fn rendezvous_connect_threads_tcp_direct_front_doors_to_the_dialer() {
-        // Task 3 — a peer's TCP-direct front doors (beacon `tcp_direct`) are parsed and handed to the
+    fn rendezvous_connect_threads_tcp_direct_front_tcp_listeners_to_the_dialer() {
+        // Task 3 — a peer's TCP-direct front TCP listeners (beacon `tcp_direct`) are parsed and handed to the
         // dialer alongside its UDP reflexive endpoints, AND a peer reachable ONLY over TCP-direct (no
         // UDP reflexive — a UDP-hostile carrier) is still dialed, not reported NoEndpoints. See
         // docs/decisions/tcp-direct-peer-fallback.md.
@@ -5575,7 +5914,7 @@ mod rendezvous_helper_tests {
         let my_beacon =
             build_self_beacon(my_node, vec!["203.0.113.1:1111".to_string()], NatType::Cone, None);
 
-        // (1) peer advertises BOTH carriers → the dialer receives both.
+        // (1) peer advertises BOTH transports → the dialer receives both.
         let courier = InMemoryCourier::default();
         let mut peer_beacon =
             build_self_beacon(peer_node, vec!["198.51.100.50:9000".to_string()], NatType::Cone, None);
@@ -5603,7 +5942,7 @@ mod rendezvous_helper_tests {
         assert_eq!(
             dialed[0].2,
             vec!["198.51.100.50:8443".parse::<std::net::SocketAddr>().unwrap()],
-            "the TCP-direct front door reached the dialer"
+            "the TCP-direct front TCP listener reached the dialer"
         );
         assert!(
             matches!(&outcome, RendezvousOutcome::Dialed { endpoints, .. }
@@ -5636,8 +5975,8 @@ mod rendezvous_helper_tests {
         assert_eq!(dialed2, vec![vec!["198.51.100.50:8443".parse::<std::net::SocketAddr>().unwrap()]]);
     }
 
-    /// A peer that publishes only a TCP punch address (no UDP endpoint, no door — two NATs, TCP
-    /// carrier) is dialed with it, not reported NoEndpoints; a RelayOnly profile never publishes its
+    /// A peer that publishes only a TCP punch address (no UDP endpoint, no TCP listener — two NATs, TCP
+    /// transport) is dialed with it, not reported NoEndpoints; a RelayOnly profile never publishes its
     /// own. See docs/decisions/tcp-hole-punch.md.
     #[test]
     fn a_peer_with_only_a_tcp_punch_address_reaches_the_dialer() {
@@ -5655,7 +5994,7 @@ mod rendezvous_helper_tests {
             &my_beacon,
             &[],
             InviteSeal::None,
-            |_, udp, tcp, punch| {
+            |_, udp, tcp, punch, _peer| {
                 assert!(udp.is_empty() && tcp.is_empty());
                 punches.push(punch);
                 Ok(())
@@ -5663,6 +6002,7 @@ mod rendezvous_helper_tests {
             |_| {},
             true,
             |_, _, _| {},
+            false,
         )
         .expect("connect");
         assert_eq!(punches, vec![Some("198.51.100.60:47500".parse().unwrap())]);
@@ -5683,10 +6023,11 @@ mod rendezvous_helper_tests {
             &mine,
             &[],
             InviteSeal::None,
-            |_, _, _, _| Ok(()),
+            |_, _, _, _, _| Ok(()),
             |_| {},
             false,
             |_, _, _| {},
+            false,
         );
         let published = super::fetch_beacon_via(&courier, &secret, &[]).expect("fetch").expect("my beacon is there");
         assert_eq!(published.node, [0xAAu8; 20]);
@@ -5812,7 +6153,7 @@ mod rendezvous_helper_tests {
         // secret from it, meet on the same blinded bootstrap topic via the shared courier, and the
         // importer dials the inviter's published endpoint — the exact durable-rendezvous machinery,
         // keyed off the invite nonce instead of a pair secret. See invite-bootstrap-rendezvous.md.
-        let nonce = [0x42u8; 32];
+        let nonce = [0x42u8; 16];
         let inviter_secret = omni_crypto::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
         let importer_secret = omni_crypto::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
         assert_eq!(inviter_secret, importer_secret, "both sides derive the same bootstrap secret");
@@ -5863,16 +6204,20 @@ mod rendezvous_helper_tests {
         x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*secret)).to_bytes()
     }
 
-    /// Two importers of one invite on its topic: each one's beacon is addressed to the inviter, who
-    /// reads both; neither importer reads the other's — not its addresses, not even that it is there.
-    /// Each still finds its own (the "is my beacon at the couriers" check) and the inviter's.
+    /// Two importers of one invite on its topic: each one's beacon is addressed to the inviter — to the
+    /// X25519 form of the identity key the invite carries — and the inviter reads both with the key it
+    /// derives from its identity seed; neither importer reads the other's — not its addresses, not even
+    /// that it is there. Each still finds its own (the "is my beacon at the couriers" check) and the
+    /// inviter's.
     #[test]
     fn an_invite_importers_beacon_is_read_by_the_inviter_and_not_by_another_importer() {
-        let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&[0x46u8; 32]).unwrap();
+        let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&[0x46u8; 16]).unwrap();
         let courier = InMemoryCourier::default();
         let (inviter, first, second) = ([0xA1u8; 20], [0xB2u8; 20], [0xC3u8; 20]);
-        let reply = [0x61u8; 32];
-        let inviter_key = invite_reply_public(&reply);
+        let seed = [0x61u8; 32];
+        let (reply, _) = omni_crypto::invite_reply_key(&seed);
+        let signing_public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let inviter_key = omni_crypto::invite_reply_public(&signing_public).unwrap();
         let as_inviter = InviteSeal::Inviter { reply };
         let first_seal = InviteSeal::Importer { inviter, own: [0x62u8; 32], inviter_key };
         let second_seal = InviteSeal::Importer { inviter, own: [0x63u8; 32], inviter_key };
@@ -5901,7 +6246,7 @@ mod rendezvous_helper_tests {
     /// away it dials nobody.
     #[test]
     fn an_invite_importer_dials_the_inviter_and_never_another_importer() {
-        let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&[0x43u8; 32]).unwrap();
+        let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&[0x43u8; 16]).unwrap();
         let courier = InMemoryCourier::default();
         let inviter_node = [0xA1u8; 20];
         let other_importer = [0xC3u8; 20];
@@ -5921,13 +6266,14 @@ mod rendezvous_helper_tests {
                 &my_beacon,
                 &[],
                 InviteSeal::Importer { inviter: inviter_node, own: [0x44u8; 32], inviter_key: invite_reply_public(&[0x55u8; 32]) },
-                |node, _eps, _tcp, _punch| {
+                |node, _eps, _tcp, _punch, _peer| {
                     dialed.push(node);
                     Ok(())
                 },
                 |_| {},
                 true,
                 |_, _, _| {},
+                false,
             )
             .expect("bootstrap connect")
         };
@@ -6012,6 +6358,898 @@ mod rendezvous_helper_tests {
         assert_eq!(mine.node, my_node, "fetched my own beacon");
         assert!(mine.forwarded.is_empty(), "RelayOnly strips my forwards (UPnP, global IPv6)");
         assert!(mine.reflexive.is_empty(), "RelayOnly strips my UDP reflexive endpoints");
-        assert!(mine.tcp_direct.is_empty(), "RelayOnly strips my TCP-direct front doors");
+        assert!(mine.tcp_direct.is_empty(), "RelayOnly strips my TCP-direct front TCP listeners");
+    }
+
+    #[test]
+    fn relay_only_publishes_no_local_endpoints() {
+        // RelayOnly hides my IP from the peer even on my own network: the local endpoints (like the
+        // public ones) must be stripped from my published beacon, or the same-host/own-LAN address
+        // leaks exactly what this mode withholds.
+        let secret = [45u8; 32];
+        let courier = InMemoryCourier::default();
+        let my_node = [0xAAu8; 20];
+        let peer_node = [0xBBu8; 20];
+
+        let mut peer_beacon = build_self_beacon(
+            peer_node,
+            vec!["198.51.100.50:9000".to_string()],
+            NatType::Cone,
+            Some("om3relay:opaque-token".to_string()),
+        );
+        peer_beacon.tcp_direct = vec!["198.51.100.50:8443".to_string()];
+        publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
+
+        let mut my_beacon =
+            build_self_beacon(my_node, vec!["203.0.113.1:1111".to_string()], NatType::Cone, None);
+        my_beacon.tcp_direct = vec!["203.0.113.1:8443".to_string()];
+        my_beacon.forwarded = vec!["203.0.113.1:40000".to_string()];
+        my_beacon.local = vec!["10.0.0.5:5000".to_string()];
+        my_beacon.local_tcp = vec!["10.0.0.5:8443".to_string()];
+
+        rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, _, _| Ok(()),
+            |_| {},
+            false, // RelayOnly: direct upgrade disabled
+            |_, _, _| {},
+        )
+        .expect("connect");
+
+        let mine = fetch_beacon_via(&courier, &secret, &[peer_node])
+            .expect("fetch ok")
+            .expect("my own beacon is on the topic");
+        assert_eq!(mine.node, my_node, "fetched my own beacon");
+        assert!(mine.forwarded.is_empty(), "RelayOnly strips my forwards (UPnP, global IPv6)");
+        assert!(mine.reflexive.is_empty(), "RelayOnly strips my UDP reflexive endpoints");
+        assert!(mine.tcp_direct.is_empty(), "RelayOnly strips my TCP-direct front TCP listeners");
+        assert!(mine.local.is_empty(), "RelayOnly strips my local UDP endpoints");
+        assert!(mine.local_tcp.is_empty(), "RelayOnly strips my local TCP endpoints");
+    }
+
+    #[test]
+    fn local_beacon_endpoints_strip_by_transport() {
+        use super::local_beacon_endpoints;
+        use omni_mesh_runtime::TransportPreference;
+
+        let udp = vec!["10.0.0.5:5000".parse::<std::net::SocketAddr>().unwrap()];
+        let tcp = vec!["10.0.0.5:8443".parse::<std::net::SocketAddr>().unwrap()];
+        assert_eq!(
+            local_beacon_endpoints(udp.clone(), tcp.clone(), TransportPreference::Tcp),
+            (Vec::new(), vec!["10.0.0.5:8443".to_string()]),
+            "a TCP hop publishes no UDP local endpoint"
+        );
+        assert_eq!(
+            local_beacon_endpoints(udp.clone(), tcp.clone(), TransportPreference::Quic),
+            (vec!["10.0.0.5:5000".to_string()], Vec::new()),
+            "a QUIC hop publishes no TCP local endpoint"
+        );
+        assert_eq!(
+            local_beacon_endpoints(udp, tcp, TransportPreference::Auto),
+            (
+                vec!["10.0.0.5:5000".to_string()],
+                vec!["10.0.0.5:8443".to_string()]
+            ),
+            "Auto keeps both local lists"
+        );
+    }
+
+    #[test]
+    fn local_candidates_start_first_and_are_exempt_from_the_symmetric_rule() {
+        let peer_node = [0xB3u8; 20];
+
+        // (a) both sides Symmetric: the reflexive is dropped by the rule, the local endpoint is kept.
+        let secret = [46u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut peer_beacon = build_self_beacon(
+            peer_node,
+            vec!["198.51.100.50:9000".to_string()],
+            NatType::Symmetric,
+            None,
+        );
+        peer_beacon.local = vec!["10.0.0.5:5000".to_string()];
+        publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
+        let my_beacon =
+            build_self_beacon([0xA3u8; 20], vec!["203.0.113.5:5555".to_string()], NatType::Symmetric, None);
+        let mut dialed_udp: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, udp, _| {
+                dialed_udp.push(udp);
+                Ok(())
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+        )
+        .expect("connect");
+        assert_eq!(
+            dialed_udp,
+            vec![vec!["10.0.0.5:5000".parse::<std::net::SocketAddr>().unwrap()]],
+            "the reflexive is dropped by the symmetric rule; the local endpoint is kept"
+        );
+
+        // (b) Cone peer: the local candidate first, then forward, then reflexive.
+        let secret = [47u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut peer_beacon = build_self_beacon(
+            peer_node,
+            vec!["198.51.100.50:9000".to_string()],
+            NatType::Cone,
+            None,
+        );
+        peer_beacon.forwarded = vec!["198.51.100.50:40123".to_string()];
+        peer_beacon.local = vec!["10.0.0.5:5000".to_string()];
+        publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
+        let my_beacon = build_self_beacon([0xA4u8; 20], vec![], NatType::Cone, None);
+        let mut dialed_udp: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, udp, _| {
+                dialed_udp.push(udp);
+                Ok(())
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+        )
+        .expect("connect");
+        assert_eq!(
+            dialed_udp,
+            vec![vec![
+                "10.0.0.5:5000".parse::<std::net::SocketAddr>().unwrap(),
+                "198.51.100.50:40123".parse::<std::net::SocketAddr>().unwrap(),
+                "198.51.100.50:9000".parse::<std::net::SocketAddr>().unwrap(),
+            ]],
+            "local, forward, reflexive — the local starts first in the race, with its short cap"
+        );
+    }
+
+    #[test]
+    fn a_peer_with_only_local_endpoints_is_dialed() {
+        let secret = [48u8; 32];
+        let my_beacon = build_self_beacon([0xA5u8; 20], vec![], NatType::Cone, None);
+        let peer_node = [0xB4u8; 20];
+
+        // A peer with no public endpoint at all, only an own-network UDP address: still dialed.
+        let courier = InMemoryCourier::default();
+        let mut peer_beacon = build_self_beacon(peer_node, vec![], NatType::Cone, None);
+        peer_beacon.local = vec!["10.0.0.5:5000".to_string()];
+        publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
+        let mut dialed_udp: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let outcome = rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, udp, _| {
+                dialed_udp.push(udp);
+                Ok(())
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+        )
+        .expect("connect");
+        assert!(
+            matches!(outcome, RendezvousOutcome::Dialed { .. }),
+            "a local-only peer is dialed, not NoEndpoints: {outcome:?}"
+        );
+        assert_eq!(
+            dialed_udp,
+            vec![vec!["10.0.0.5:5000".parse::<std::net::SocketAddr>().unwrap()]]
+        );
+
+        // A peer with only an own-network TCP listener (no public TCP): it reaches the dialer too.
+        let courier = InMemoryCourier::default();
+        let mut tcp_peer = build_self_beacon(peer_node, vec![], NatType::Cone, None);
+        tcp_peer.local_tcp = vec!["10.0.0.5:8443".to_string()];
+        publish_beacon_via(&courier, &secret, &tcp_peer).expect("peer publishes");
+        let mut dialed_tcp: Vec<Vec<std::net::SocketAddr>> = Vec::new();
+        let outcome = rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, _, tcp| {
+                dialed_tcp.push(tcp);
+                Ok(())
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+        )
+        .expect("connect");
+        assert!(
+            matches!(outcome, RendezvousOutcome::Dialed { .. }),
+            "a local_tcp-only peer is dialed: {outcome:?}"
+        );
+        assert_eq!(
+            dialed_tcp,
+            vec![vec!["10.0.0.5:8443".parse::<std::net::SocketAddr>().unwrap()]]
+        );
+    }
+
+    /// Start a real mesh for two nodes on one host: loopback QUIC, multicast discovery off (so the
+    /// two test nodes cannot find each other except through the rendezvous candidate the test hands
+    /// them). Mirrors `redial_mesh`'s same-host pattern.
+    fn start_same_host_mesh() -> std::sync::Arc<omni_mesh_runtime::MeshRuntime> {
+        use omni_mesh_runtime::{MeshCallbacks, MeshConfig, MeshRuntime};
+        let key = ed25519_dalek::SigningKey::from_bytes(
+            &omni_crypto::random_bytes(32).unwrap().try_into().unwrap(),
+        );
+        let mut config = MeshConfig::same_host(key.to_bytes());
+        config.multicast_loopback = false;
+        // The same-host test mesh may publish its bound loopback as the local endpoint.
+        config.local_loopback_for_test = true;
+        std::sync::Arc::new(
+            MeshRuntime::start(
+                config,
+                MeshCallbacks {
+                    on_wire: None,
+                    on_durable_wire: None,
+                    on_media: std::sync::Arc::new(|_, _| {}),
+                    make_hello: None,
+                    on_peer_down: None,
+                    on_dht_proxy_request: None,
+                    on_dht_bootstrap_request: None,
+                },
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The owner's case: two nodes on one network, multicast discovery off, the public (reflexive)
+    /// endpoint unreachable (no hairpin NAT), and only the local address works — the link still comes
+    /// up through the rendezvous exchange, and the LOCAL candidate won.
+    #[test]
+    fn the_owner_case_links_over_the_local_address_when_public_is_unreachable() {
+        use omni_mesh_runtime::MeshNodeAddress;
+
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let alice_node = alice.node_address();
+        let bob_node = bob.node_address();
+
+        // Bob's "public" reflexive address: a bound UDP socket that never answers — the packets
+        // arrive and nothing replies, exactly like a router that does no hairpin. Kept alive for the
+        // whole dial.
+        let silent_public = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent public socket");
+        let silent_public_addr = silent_public.local_addr().expect("silent public address");
+
+        let secret = [61u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut bob_beacon = build_self_beacon(
+            *bob_node.as_bytes(),
+            vec![silent_public_addr.to_string()],
+            NatType::Cone,
+            None,
+        );
+        // The real, working endpoint: the loopback QUIC address of bob's same-host mesh.
+        bob_beacon.local = bob
+            .local_endpoints()
+            .0
+            .iter()
+            .map(|addr| addr.to_string())
+            .collect();
+        assert!(
+            !bob_beacon.local.is_empty(),
+            "a same-host mesh publishes its bound loopback as the local candidate"
+        );
+        publish_beacon_via(&courier, &secret, &bob_beacon).expect("bob publishes");
+
+        let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
+
+        let outcome = super::rendezvous_connect_to(
+            &courier,
+            None,
+            &secret,
+            &alice_beacon,
+            &[],
+            InviteSeal::None,
+            |node, udp, tcp, _punch, _peer| {
+                let peer = MeshNodeAddress::from_bytes(node);
+                crate::dial_direct_within(&alice, alice.transport_preference(), peer, udp, tcp, None)
+                    .map_err(|failure| {
+                        crate::OmniError::Transport(format!(
+                            "udp: {}; tcp: {}",
+                            failure.udp, failure.tcp
+                        ))
+                    })
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+            true,
+        )
+        .expect("connect");
+
+        assert!(
+            matches!(&outcome, RendezvousOutcome::Dialed { node, .. } if *node == *bob_node.as_bytes()),
+            "the rendezvous dialed bob: {outcome:?}"
+        );
+        assert!(alice.has_link(&bob_node), "the link is up after the synchronous dial");
+        assert_eq!(
+            alice.peer_link_facts(&bob_node).and_then(|facts| facts.remote),
+            Some(bob.quic_addr()),
+            "the LOCAL candidate won — the public reflexive was unreachable"
+        );
+
+        alice.shutdown();
+        bob.shutdown();
+        drop(silent_public);
+    }
+
+    /// A dead local candidate that STARTS FIRST must not hold a working public one: the public
+    /// reflexive is the real loopback QUIC address and the local candidate is a silent socket listed
+    /// ahead of it; the race overlaps them, so the dial returns on the public winner a
+    /// `DIAL_ATTEMPT_DELAY` later, not after the dead one gives up. This is about the parallel race
+    /// and the local-first order; the 3 s cap itself is observed by
+    /// `a_dead_local_candidate_alone_is_cut_at_the_short_timeout`.
+    #[test]
+    fn a_dead_local_candidate_does_not_delay_a_working_public_candidate() {
+        use omni_mesh_runtime::MeshNodeAddress;
+
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let alice_node = alice.node_address();
+        let bob_node = bob.node_address();
+
+        // Bob's LOCAL candidate: a bound UDP socket that never answers. Kept alive for the dial.
+        let silent_local = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent local socket");
+        let silent_local_addr = silent_local.local_addr().expect("silent local address");
+
+        let secret = [62u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut bob_beacon = build_self_beacon(
+            *bob_node.as_bytes(),
+            vec![bob.quic_addr().to_string()],
+            NatType::Cone,
+            None,
+        );
+        bob_beacon.local = vec![silent_local_addr.to_string()];
+        publish_beacon_via(&courier, &secret, &bob_beacon).expect("bob publishes");
+
+        let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
+
+        let start = std::time::Instant::now();
+        let outcome = super::rendezvous_connect_to(
+            &courier,
+            None,
+            &secret,
+            &alice_beacon,
+            &[],
+            InviteSeal::None,
+            |node, udp, tcp, _punch, _peer| {
+                let peer = MeshNodeAddress::from_bytes(node);
+                crate::dial_direct_within(&alice, alice.transport_preference(), peer, udp, tcp, None)
+                    .map_err(|failure| {
+                        crate::OmniError::Transport(format!(
+                            "udp: {}; tcp: {}",
+                            failure.udp, failure.tcp
+                        ))
+                    })
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+            true,
+        )
+        .expect("connect");
+        let elapsed = start.elapsed();
+        eprintln!("a_dead_local_candidate_does_not_delay_a_working_public_candidate: dial took {elapsed:?}");
+
+        assert!(
+            matches!(&outcome, RendezvousOutcome::Dialed { node, .. } if *node == *bob_node.as_bytes()),
+            "the rendezvous dialed bob: {outcome:?}"
+        );
+        assert!(alice.has_link(&bob_node), "the link is up after the synchronous dial");
+        assert_eq!(
+            alice.peer_link_facts(&bob_node).and_then(|facts| facts.remote),
+            Some(bob.quic_addr()),
+            "the working PUBLIC/reflexive candidate won"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the dead local candidate did not delay the working public one: dial took {elapsed:?}"
+        );
+
+        alice.shutdown();
+        bob.shutdown();
+        drop(silent_local);
+    }
+
+    /// The cap, observed: a silent local candidate is the ONLY candidate, so nothing races it. The
+    /// dial ends when its short timeout (`LOCAL_DIAL_TIMEOUT`, 3 s) cuts it, not when the QUIC
+    /// handshake gives up (10 s and more). With the cap removed this fails on the upper bound.
+    #[test]
+    fn a_dead_local_candidate_alone_is_cut_at_the_short_timeout() {
+        use omni_mesh_runtime::MeshNodeAddress;
+
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let alice_node = alice.node_address();
+        let bob_node = bob.node_address();
+
+        let silent_local = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent local socket");
+        let silent_local_addr = silent_local.local_addr().expect("silent local address");
+
+        let secret = [63u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut bob_beacon = build_self_beacon(*bob_node.as_bytes(), Vec::new(), NatType::Cone, None);
+        bob_beacon.local = vec![silent_local_addr.to_string()];
+        publish_beacon_via(&courier, &secret, &bob_beacon).expect("bob publishes");
+        let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
+
+        let start = std::time::Instant::now();
+        let outcome = super::rendezvous_connect_to(
+            &courier,
+            None,
+            &secret,
+            &alice_beacon,
+            &[],
+            InviteSeal::None,
+            |node, udp, tcp, _punch, _peer| {
+                let peer = MeshNodeAddress::from_bytes(node);
+                crate::dial_direct_within(&alice, alice.transport_preference(), peer, udp, tcp, None)
+                    .map_err(|failure| {
+                        crate::OmniError::Transport(format!(
+                            "udp: {}; tcp: {}",
+                            failure.udp, failure.tcp
+                        ))
+                    })
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+            true,
+        );
+        let elapsed = start.elapsed();
+        eprintln!("a_dead_local_candidate_alone_is_cut_at_the_short_timeout: dial took {elapsed:?}");
+
+        let error = outcome.expect_err("a silent local candidate cannot link");
+        assert!(
+            error.to_string().contains("local candidate timed out"),
+            "the short local deadline cut the attempt: {error}"
+        );
+        assert!(!alice.has_link(&bob_node), "no link came up");
+        assert!(
+            elapsed >= std::time::Duration::from_secs(3),
+            "the attempt ran until its cap: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "the 3 s cap cut the attempt, not the QUIC handshake timeout: {elapsed:?}"
+        );
+
+        alice.shutdown();
+        bob.shutdown();
+        drop(silent_local);
+    }
+
+    /// Two devices on one network, every courier closed, no multicast: the importer dials the
+    /// own-network address the invite carries (through the text form and back) and the link comes up
+    /// over it within the short local cap.
+    #[test]
+    fn an_invites_own_network_address_links_the_importer_with_no_courier() {
+        use crate::app_mesh_invite::{decode, encode, MeshPairingInvite};
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let bob_node = bob.node_address();
+        let local = crate::invite_local_address(&bob.local_endpoints()).expect("bob has an own-network address");
+        let token = encode(&MeshPairingInvite {
+            signing_public_key: [0xab; 32],
+            nonce: [0xcd; 16],
+            expires_at_unix_ms: current_unix_ms() + 60_000,
+            local: Some(local),
+            rendezvous_providers: Vec::new(),
+            dht_bootstrap_nodes: Vec::new(),
+        });
+        let carried = decode(&token).unwrap().local.expect("the address rides the invite");
+        assert_eq!(carried, local);
+
+        let start = std::time::Instant::now();
+        assert_eq!(crate::dial_invite_local(&alice, bob_node, carried), Some(true), "dialed and linked");
+        let elapsed = start.elapsed();
+        assert!(alice.has_link(&bob_node), "the link is up");
+        assert!(elapsed < std::time::Duration::from_secs(3), "within the local cap: {elapsed:?}");
+        assert_eq!(crate::dial_invite_local(&alice, bob_node, carried), None, "a link is up: no second dial");
+
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// An invite's own-network address is untrusted: a public address, our own, or any address while
+    /// direct links are off is not dialed at all.
+    #[test]
+    fn a_public_or_own_address_in_an_invite_is_not_dialed() {
+        use crate::app_mesh_invite::InviteLocalAddress;
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let stranger = omni_mesh_runtime::MeshNodeAddress::from_bytes([0x5e; 20]);
+        let public = InviteLocalAddress { udp: "203.0.113.9:5000".parse().unwrap(), tcp_port: Some(5001) };
+        assert_eq!(crate::dial_invite_local(&alice, stranger, public), None, "a public address");
+        let own = crate::invite_local_address(&alice.local_endpoints()).unwrap();
+        assert_eq!(crate::dial_invite_local(&alice, stranger, own), None, "our own address");
+        let private = InviteLocalAddress { udp: "192.168.77.5:5000".parse().unwrap(), tcp_port: None };
+        alice.set_allow_direct_punch(false);
+        assert_eq!(crate::dial_invite_local(&alice, stranger, private), None, "direct links are off");
+        alice.shutdown();
+    }
+
+    /// The address an invite carries is the first IPv4 we publish, with our TCP listener when it is on
+    /// that address; nothing when we publish nothing.
+    #[test]
+    fn the_invites_own_network_address_is_the_published_one() {
+        let at = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let picked = crate::invite_local_address(&(vec![at("192.168.1.5:5000")], vec![at("192.168.1.5:5001")])).unwrap();
+        assert_eq!((picked.udp.to_string(), picked.tcp_port), ("192.168.1.5:5000".to_string(), Some(5001)));
+        let other_tcp = crate::invite_local_address(&(vec![at("192.168.1.5:5000")], vec![at("10.0.0.2:5001")])).unwrap();
+        assert_eq!(other_tcp.tcp_port, None, "a listener on another address is not ours here");
+        assert!(crate::invite_local_address(&(Vec::new(), vec![at("192.168.1.5:5001")])).is_none());
+    }
+
+    /// Item 1: the peer's PUBLIC `tcp_direct` is unreachable from us (no hairpin NAT), its `local_tcp`
+    /// works. The old single-listener dial tried only the first listener and waited out the 10 s TCP
+    /// connect; the TCP race starts the local listener first and the link comes up over it within the
+    /// local cap.
+    #[test]
+    fn an_unreachable_public_tcp_direct_does_not_hide_a_working_local_tcp() {
+        use omni_mesh_runtime::{MeshInterfaceKind, MeshNodeAddress};
+
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let alice_node = alice.node_address();
+        let bob_node = bob.node_address();
+
+        let (_, bob_local_tcp) = bob.local_endpoints();
+        assert_eq!(bob_local_tcp.len(), 1, "a same-host mesh publishes its TCP listener as local_tcp");
+
+        let secret = [64u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut bob_beacon = build_self_beacon(*bob_node.as_bytes(), Vec::new(), NatType::Cone, None);
+        // A documentation address: public class (no short cap), nothing there to answer a SYN.
+        bob_beacon.tcp_direct = vec!["203.0.113.9:8443".to_string()];
+        bob_beacon.local_tcp = bob_local_tcp.iter().map(|addr| addr.to_string()).collect();
+        publish_beacon_via(&courier, &secret, &bob_beacon).expect("bob publishes");
+        let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
+
+        let start = std::time::Instant::now();
+        let outcome = super::rendezvous_connect_to(
+            &courier,
+            None,
+            &secret,
+            &alice_beacon,
+            &[],
+            InviteSeal::None,
+            |node, udp, tcp, _punch, _peer| {
+                assert!(udp.is_empty(), "the peer published no UDP endpoint");
+                assert_eq!(tcp.len(), 2, "local_tcp and tcp_direct are both dialed: {tcp:?}");
+                assert_eq!(tcp[0], bob_local_tcp[0], "the local listener is listed first");
+                // Hand the dialer the PUBLIC listener first: the race must find the local one behind
+                // it, as the old first-listener-only dial could not.
+                let mut tcp = tcp;
+                tcp.reverse();
+                let peer = MeshNodeAddress::from_bytes(node);
+                crate::dial_direct_within(&alice, alice.transport_preference(), peer, udp, tcp, None)
+                    .map_err(|failure| {
+                        crate::OmniError::Transport(format!(
+                            "udp: {}; tcp: {}",
+                            failure.udp, failure.tcp
+                        ))
+                    })
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+            true,
+        )
+        .expect("connect");
+        let elapsed = start.elapsed();
+        eprintln!("an_unreachable_public_tcp_direct_does_not_hide_a_working_local_tcp: dial took {elapsed:?}");
+
+        assert!(matches!(outcome, RendezvousOutcome::Dialed { .. }), "{outcome:?}");
+        assert!(alice.has_link(&bob_node), "the link is up");
+        assert_eq!(
+            alice.peer_best_transport(&bob_node),
+            Some(MeshInterfaceKind::Tcp),
+            "the link came up over TCP, through the local listener"
+        );
+        assert_eq!(
+            alice.peer_link_facts(&bob_node).and_then(|facts| facts.remote),
+            Some(bob_local_tcp[0]),
+            "the local TCP listener won"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "the local listener won within the local cap, not after the public 10 s connect: {elapsed:?}"
+        );
+
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// Item 4: a link that came up over a local-class address leaves no trace of it in what is cached
+    /// for later: the peer book (UDP dial hints) and the snapshot the app writes to `mesh_peer_book`
+    /// (`snapshot_peer_book` is the only source of that table's rows).
+    #[test]
+    fn a_link_over_a_local_address_leaves_no_local_address_in_the_peer_book() {
+        use omni_mesh_runtime::{is_local_dial_address, MeshNodeAddress};
+
+        let _guard = crate::tests::network_test_guard();
+        let alice = start_same_host_mesh();
+        let bob = start_same_host_mesh();
+        let alice_node = alice.node_address();
+        let bob_node = bob.node_address();
+
+        let secret = [65u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut bob_beacon = build_self_beacon(*bob_node.as_bytes(), Vec::new(), NatType::Cone, None);
+        bob_beacon.local = bob.local_endpoints().0.iter().map(|addr| addr.to_string()).collect();
+        publish_beacon_via(&courier, &secret, &bob_beacon).expect("bob publishes");
+        let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
+
+        super::rendezvous_connect_to(
+            &courier,
+            None,
+            &secret,
+            &alice_beacon,
+            &[],
+            InviteSeal::None,
+            |node, udp, tcp, _punch, _peer| {
+                let peer = MeshNodeAddress::from_bytes(node);
+                crate::dial_direct_within(&alice, alice.transport_preference(), peer, udp, tcp, None)
+                    .map_err(|failure| {
+                        crate::OmniError::Transport(format!(
+                            "udp: {}; tcp: {}",
+                            failure.udp, failure.tcp
+                        ))
+                    })
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+            true,
+        )
+        .expect("connect");
+        assert_eq!(
+            alice.peer_link_facts(&bob_node).and_then(|facts| facts.remote),
+            Some(bob.quic_addr()),
+            "the link is over bob's local (loopback) address"
+        );
+
+        let hints = alice.udp_dial_hints_for_test(&bob_node);
+        assert!(
+            hints.iter().all(|addr| !is_local_dial_address(addr.ip())),
+            "the peer book holds no local-class address: {hints:?}"
+        );
+        let persisted = alice.snapshot_peer_book();
+        assert!(
+            persisted.iter().all(|(_, endpoint, _)| endpoint
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| !is_local_dial_address(addr.ip()))),
+            "the mesh_peer_book snapshot holds no local-class address: {persisted:?}"
+        );
+
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// Item 3 through the dial: a hostile / oversized `local` and `local_tcp` list is filtered and
+    /// capped before anything is dialed — public, loopback, link-local, CGNAT, IPv6, our own address
+    /// and duplicates are dropped, and at most four entries per list stay.
+    #[test]
+    fn a_hostile_local_list_is_filtered_and_capped_before_the_dial() {
+        let secret = [66u8; 32];
+        let courier = InMemoryCourier::default();
+        let mut peer_beacon =
+            build_self_beacon([0xB6u8; 20], vec!["198.51.100.50:9000".to_string()], NatType::Cone, None);
+        peer_beacon.local = [
+            "8.8.8.8:5000",       // public
+            "127.0.0.1:5000",     // loopback: not a product LAN address
+            "169.254.1.1:5000",   // link-local
+            "100.64.0.1:5000",    // CGNAT
+            "[fd00::1]:5000",     // IPv6
+            "10.0.0.7:5000",      // our own published address
+            "10.0.0.8:0",         // no port
+            "10.0.0.1:5000",
+            "10.0.0.1:5000",      // duplicate
+            "10.0.0.2:5000",
+            "172.16.0.3:5000",
+            "172.31.255.4:5000",
+            "192.168.1.5:5000",   // over the cap of four
+            "192.168.1.6:5000",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        peer_beacon.local_tcp = ["10.0.0.7:8443", "192.168.7.7:8443", "1.1.1.1:8443"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
+        let mut my_beacon = build_self_beacon([0xA6u8; 20], vec![], NatType::Cone, None);
+        my_beacon.local = vec!["10.0.0.7:5000".to_string()];
+        my_beacon.local_tcp = vec!["10.0.0.7:8443".to_string()];
+
+        let mut dialed: Vec<(Vec<std::net::SocketAddr>, Vec<std::net::SocketAddr>)> = Vec::new();
+        rendezvous_connect(
+            &courier,
+            None,
+            &secret,
+            &my_beacon,
+            &[],
+            |_, udp, tcp| {
+                dialed.push((udp, tcp));
+                Ok(())
+            },
+            |_| {},
+            true,
+            |_, _, _| {},
+        )
+        .expect("connect");
+
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        assert_eq!(
+            dialed,
+            vec![(
+                vec![
+                    addr("10.0.0.1:5000"),
+                    addr("10.0.0.2:5000"),
+                    addr("172.16.0.3:5000"),
+                    addr("172.31.255.4:5000"),
+                    addr("198.51.100.50:9000"),
+                ],
+                vec![addr("192.168.7.7:8443")],
+            )],
+            "four private local endpoints (first four valid), then the public reflexive; local_tcp keeps \
+             the one private non-own listener"
+        );
+    }
+
+    #[test]
+    fn accept_peer_local_keeps_only_private_lan_addresses() {
+        use super::accept_peer_local;
+        let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let own: Vec<std::net::SocketAddr> = vec!["192.168.0.2:6000".parse().unwrap()];
+
+        // RFC 1918 boundaries: 172.16/12 ends at 172.31, 172.32 is public.
+        let (kept, ignored) = accept_peer_local(
+            &strings(&["172.15.0.1:1", "172.16.0.1:1", "172.31.0.1:1", "172.32.0.1:1", "192.168.0.2:6000", "not an address"]),
+            &own,
+            false,
+        );
+        assert_eq!(
+            kept,
+            vec!["172.16.0.1:1".parse().unwrap(), "172.31.0.1:1".parse().unwrap()]
+        );
+        assert_eq!(ignored, 4);
+
+        // Loopback is accepted only in the same-host test configuration.
+        let list = strings(&["127.0.0.1:7000"]);
+        assert!(accept_peer_local(&list, &own, false).0.is_empty());
+        assert_eq!(accept_peer_local(&list, &own, true).0, vec!["127.0.0.1:7000".parse().unwrap()]);
+        // An empty list ignores nothing.
+        assert_eq!(accept_peer_local(&[], &own, false), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn the_failover_listener_is_never_a_private_address() {
+        use super::failover_tcp_listener;
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        // The local listener ahead of the public one: the public one is the failover target.
+        assert_eq!(
+            failover_tcp_listener(&[addr("10.0.0.5:8443"), addr("198.51.100.9:8443")]),
+            Some(addr("198.51.100.9:8443"))
+        );
+        // Only private (or loopback) listeners: no failover target at all.
+        assert_eq!(failover_tcp_listener(&[addr("10.0.0.5:8443"), addr("127.0.0.1:8443")]), None);
+        assert_eq!(failover_tcp_listener(&[]), None);
+    }
+
+    /// The publish wiring end to end: `rendezvous_dial_over` (the body of `rendezvous_dial_with`)
+    /// reads `MeshRuntime::local_endpoints()` and the beacon it posts carries them, stripped by the
+    /// hop transport and absent under RelayOnly.
+    #[test]
+    fn the_dial_publishes_the_runtimes_local_endpoints_in_the_beacon() {
+        let _guard = crate::tests::network_test_guard();
+        let runtime = start_same_host_mesh();
+        let me = *runtime.node_address().as_bytes();
+        let other = [0xC7u8; 20];
+        let secret = [67u8; 32];
+        let (local_udp, local_tcp) = runtime.local_endpoints();
+        assert!(!local_udp.is_empty() && !local_tcp.is_empty(), "the same-host mesh has local endpoints");
+
+        let publish = || {
+            let courier = InMemoryCourier::default();
+            let outcome = super::rendezvous_dial_over(
+                &courier,
+                runtime.as_ref(),
+                &secret,
+                me,
+                &[],
+                InviteSeal::None,
+                None,
+                None,
+                None,
+            )
+            .expect("dial over");
+            assert!(matches!(outcome, RendezvousOutcome::NoPeerBeacon), "{outcome:?}");
+            fetch_beacon_via(&courier, &secret, &[other])
+                .expect("fetch ok")
+                .expect("my own beacon is on the topic")
+        };
+
+        let mine = publish();
+        assert_eq!(mine.node, me);
+        assert_eq!(
+            mine.local,
+            local_udp.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "the beacon's local list is the runtime's local UDP endpoints"
+        );
+        assert_eq!(
+            mine.local_tcp,
+            local_tcp.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            "the beacon's local_tcp list is the runtime's local TCP listener"
+        );
+
+        runtime.set_allow_direct_punch(false);
+        let relay_only = publish();
+        assert!(
+            relay_only.local.is_empty() && relay_only.local_tcp.is_empty(),
+            "a RelayOnly runtime publishes no local endpoint: {:?} {:?}",
+            relay_only.local,
+            relay_only.local_tcp
+        );
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn dial_won_kind_names_the_candidate() {
+        use super::dial_won_kind;
+        use omni_mesh_runtime::MeshInterfaceKind;
+
+        let mut peer = build_self_beacon(
+            [0xB5u8; 20],
+            vec!["198.51.100.50:9000".to_string()],
+            NatType::Cone,
+            None,
+        );
+        peer.forwarded = vec!["198.51.100.50:40123".to_string()];
+        peer.local = vec!["10.0.0.5:5000".to_string()];
+        let local: std::net::SocketAddr = "10.0.0.5:5000".parse().unwrap();
+        let forwarded: std::net::SocketAddr = "198.51.100.50:40123".parse().unwrap();
+        let reflexive: std::net::SocketAddr = "198.51.100.50:9000".parse().unwrap();
+        assert_eq!(dial_won_kind(local, Some(MeshInterfaceKind::QuicOverUdp), &peer), "local");
+        assert_eq!(dial_won_kind(forwarded, Some(MeshInterfaceKind::QuicOverUdp), &peer), "forwarded");
+        assert_eq!(dial_won_kind(reflexive, Some(MeshInterfaceKind::QuicOverUdp), &peer), "reflexive");
+        assert_eq!(dial_won_kind(local, Some(MeshInterfaceKind::Tcp), &peer), "tcp");
+        assert_eq!(
+            dial_won_kind(
+                "192.0.2.99:7777".parse().unwrap(),
+                Some(MeshInterfaceKind::QuicOverUdp),
+                &peer
+            ),
+            "udp"
+        );
     }
 }

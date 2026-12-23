@@ -134,7 +134,7 @@ pub struct RelayDirectoryEntry {
     pub node_pubkey: [u8; 32],
     /// `ip:port` the mesh accepts QUIC on.
     pub udp: Vec<String>,
-    /// `ip:port` of its TLS-over-TCP door, for a network that drops UDP.
+    /// `ip:port` of its TLS-over-TCP listener, for a network that drops UDP.
     pub tcp: Vec<String>,
     /// Shown next to its id, never instead of it (owner, 2026-10-14).
     pub name: String,

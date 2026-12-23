@@ -28,6 +28,12 @@ public sealed partial class GroupConversationControl
         };
         GroupSelectionBar.ForwardRequested += async (_, _) => await ForwardAsync(Selection.Picked);
         GroupSelectionBar.DeleteRequested += async (_, _) => await DeleteAsync(Selection.Picked);
+        GroupSelectionBar.DownloadRequested += (_, _) =>
+        {
+            List<MessageRow> files = Selection.PickedFiles;
+            Selection.Stop();
+            FilesDownloadRequested?.Invoke(files);
+        };
         GroupPinnedBar.Opened += (_, id) => GoToLine(id);
         GroupPinnedBar.UnpinRequested += (_, id) => Pin(id, false);
     }
@@ -38,9 +44,24 @@ public sealed partial class GroupConversationControl
 
     private void OnMessageSelectionToggled(object? sender, MessageRow row) => Selection.Toggle(row);
 
-    private async void OnMessageForwardRequested(object? sender, MessageRow row) => await ForwardAsync([row]);
+    // On an album, forwarding and deleting take all of its files.
+    private async void OnMessageForwardRequested(object? sender, MessageRow row) => await ForwardAsync(MessageRow.WithAlbum(row).ToList());
 
-    private async void OnMessageDeleteRequested(object? sender, MessageRow row) => await DeleteAsync([row]);
+    private async void OnMessageDeleteRequested(object? sender, MessageRow row) => await DeleteAsync(MessageRow.WithAlbum(row).ToList());
+
+    /// «Скачать» on picked lines, «Скачать все» on an album: the window saves them into a folder.
+    internal event Action<IReadOnlyList<MessageRow>>? FilesDownloadRequested;
+
+    private void OnAlbumDownloadRequested(object? sender, MessageRow head) => FilesDownloadRequested?.Invoke(head.AlbumRows);
+
+    /// After «Скачать»: the files' new state shows at once.
+    internal void RefreshAfterDownload()
+    {
+        if (group is not null)
+        {
+            RefreshMessages();
+        }
+    }
 
     private void Pin(string messageId, bool pinned)
     {
@@ -56,7 +77,7 @@ public sealed partial class GroupConversationControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось закрепить: {ex.Message}");
+            SetStatus(Loc.F("Не удалось закрепить: {0}", ex.Message));
         }
     }
 
@@ -80,7 +101,7 @@ public sealed partial class GroupConversationControl
             return;
         }
 
-        string? everyone = rows.All(r => r.IsOutgoing) ? "Удалить у всех в группе" : null;
+        string? everyone = rows.All(r => r.IsOutgoing) ? Loc.T("Удалить у всех в группе") : null;
         if (await MessageActions.AskDeleteAsync(XamlRoot, rows.Count, everyone) is not { } forEveryone)
         {
             return;
@@ -95,7 +116,7 @@ public sealed partial class GroupConversationControl
         }
         catch (Exception ex)
         {
-            SetStatus($"Не удалось удалить: {ex.Message}");
+            SetStatus(Loc.F("Не удалось удалить: {0}", ex.Message));
         }
 
         Selection.Stop();

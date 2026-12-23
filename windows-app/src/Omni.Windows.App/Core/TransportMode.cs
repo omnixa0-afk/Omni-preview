@@ -25,7 +25,7 @@ internal static class TransportModeExtensions
         => mode switch
         {
             TransportMode.Quic =>
-                "Современный UDP-транспорт с TLS 1.3 внутри QUIC. Удобен для сообщений, файлов и адресов подключения.",
+                Loc.T("Современный UDP-транспорт с TLS 1.3 внутри QUIC. Удобен для сообщений, файлов и адресов подключения."),
             _ => TransportMode.Quic.ToDescription(),
         };
 

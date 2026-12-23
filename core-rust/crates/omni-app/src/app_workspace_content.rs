@@ -9,7 +9,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use omni_mesh_runtime::{BulkStream, MeshNodeAddress};
+use omni_mesh_runtime::{BulkEstablishment, BulkStream, MeshNodeAddress};
 use omni_types::{OmniError, OmniResult};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -19,8 +19,9 @@ pub(crate) use store::{configure_store, existing_object_path, object_path, remov
 #[path = "app_workspace_blocks.rs"]
 pub(crate) mod blocks;
 
-/// Opens a bulk stream to a member's node; called from several threads when content comes by blocks.
-pub(crate) type OpenStream<'a> = dyn Fn(MeshNodeAddress) -> OmniResult<BulkStream> + Sync + 'a;
+/// Opens a bulk stream to a member's node for service `tag`; called from several threads when content
+/// comes by blocks.
+pub(crate) type OpenStream<'a> = dyn Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<BulkStream> + Sync + 'a;
 
 /// First bytes of a bulk stream that asks for one object of a files project, whole.
 pub(crate) const CONTENT_MAGIC: [u8; 4] = *b"OCNT";
@@ -33,11 +34,10 @@ fn runtime() -> OmniResult<tokio::runtime::Runtime> {
         .map_err(|e| OmniError::Transport(format!("content IO runtime: {e}")))
 }
 
-/// `magic`, one length byte, then `<group_id>:<repo>`.
-fn encode_request(magic: [u8; 4], group_id: &str, repo: &str) -> Vec<u8> {
+/// One length byte, then `<group_id>:<repo>` (the service tag is written by the mesh).
+fn encode_request(group_id: &str, repo: &str) -> Vec<u8> {
     let what = format!("{group_id}:{repo}");
-    let mut request = Vec::with_capacity(5 + what.len());
-    request.extend_from_slice(&magic);
+    let mut request = Vec::with_capacity(1 + what.len());
     request.push(what.len() as u8); // a group id (32 hex) and a project name (≤ 64) fit
     request.extend_from_slice(what.as_bytes());
     request
@@ -52,7 +52,7 @@ pub(crate) fn is_content_id(oid: &str) -> bool {
 /// start from (u64 LE). The answer: one byte (0 — here, 1 — not here), then the object's size (u64 LE)
 /// and its bytes from the offset.
 fn encode_content_request(group_id: &str, repo: &str, oid: &str, offset: u64) -> Vec<u8> {
-    let mut request = encode_request(CONTENT_MAGIC, group_id, repo);
+    let mut request = encode_request(group_id, repo);
     request.extend_from_slice(oid.as_bytes());
     request.extend_from_slice(&offset.to_le_bytes());
     request
@@ -60,7 +60,12 @@ fn encode_content_request(group_id: &str, repo: &str, oid: &str, offset: u64) ->
 
 /// The rest of an inbound stream that began with [`CONTENT_MAGIC`]: a member's node gets the object
 /// of that project from us, if we have it and it may.
-pub(crate) fn serve_content_stream(db_path: &str, peer: MeshNodeAddress, bulk: BulkStream) {
+pub(crate) fn serve_content_stream(
+    db_path: &str,
+    peer: MeshNodeAddress,
+    bulk: BulkStream,
+    establishment: Option<&BulkEstablishment>,
+) {
     let outcome = (|| -> OmniResult<String> {
         let BulkStream { send, mut recv } = bulk;
         let rt = runtime()?;
@@ -73,6 +78,9 @@ pub(crate) fn serve_content_stream(db_path: &str, peer: MeshNodeAddress, bulk: B
         let (group_id, repo) = name.split_once(':').ok_or_else(|| OmniError::InvalidInput("content request is malformed".into()))?;
         let oid = std::str::from_utf8(&rest[..64]).unwrap_or_default().to_string();
         let offset = u64::from_le_bytes(rest[64..72].try_into().expect("8 bytes"));
+        if let Some(establishment) = establishment {
+            establishment.established();
+        }
         omni_protocol::validate_workspace_repo_name(repo)?;
         if !is_content_id(&oid) {
             return Err(OmniError::InvalidInput("content request names no object".into()));
@@ -140,11 +148,19 @@ pub(crate) fn serve_object(path: &Path, offset: u64, bulk: BulkStream, right: &m
 
 /// The rest of an inbound stream that began with [`blocks::BLOCKS_MAGIC`]: a block list or a run of
 /// blocks of an object, under the same gate as a whole one.
-pub(crate) fn serve_blocks_stream(db_path: &str, peer: MeshNodeAddress, bulk: BulkStream) {
+pub(crate) fn serve_blocks_stream(
+    db_path: &str,
+    peer: MeshNodeAddress,
+    bulk: BulkStream,
+    establishment: Option<&BulkEstablishment>,
+) {
     let outcome = (|| -> OmniResult<String> {
         let BulkStream { send, mut recv } = bulk;
         let rt = runtime()?;
         let request = blocks::read_blocks_request(&mut *recv, &rt)?;
+        if let Some(establishment) = establishment {
+            establishment.established();
+        }
         let (path, _) = crate::app_workspace::published_repo_for_member_node(db_path, &request.group_id, &request.repo, &peer)?;
         let object = crate::app_workspace::custody::object_to_serve(db_path, &request.group_id, &request.repo, &peer, &request.oid, &path)?;
         let mut right = crate::app_serve_right::ServeRight::new(|| {
@@ -238,7 +254,7 @@ pub(crate) fn fetch_object(
     for node in nodes {
         let have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let offset = if have > size { 0 } else { have };
-        let bulk = match open(*node) {
+        let bulk = match open(*node, CONTENT_MAGIC) {
             Ok(bulk) => bulk,
             Err(error) => {
                 last_error = error;
@@ -369,8 +385,8 @@ mod content_stream_tests {
     use sha2::Digest as _;
 
     /// A member that answers any request with `size` as the object's size and then `body`.
-    fn member(size: u64, body: Vec<u8>) -> impl Fn(MeshNodeAddress) -> OmniResult<BulkStream> + Sync {
-        move |_| {
+    fn member(size: u64, body: Vec<u8>) -> impl Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<BulkStream> + Sync {
+        move |_, _tag| {
             let (a, b) = tokio::io::duplex(1 << 16);
             let (a_recv, a_send) = tokio::io::split(a);
             let (mut b_recv, mut b_send) = tokio::io::split(b);
@@ -461,9 +477,9 @@ mod content_stream_tests {
         #[cfg(windows)]
         {
             let asked = std::sync::atomic::AtomicUsize::new(0);
-            let counting = |node| {
+            let counting = |node, tag| {
                 asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                member(16, body.clone())(node)
+                member(16, body.clone())(node, tag)
             };
             assert!(fetch_object(&dir.join("huge"), &dir.join("tmp"), "g", "files", &oid, u64::MAX / 2, &nodes, &counting).is_err());
             assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0, "no stream for what does not fit");

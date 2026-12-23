@@ -11,35 +11,35 @@ internal static class ChatPresentationText
     // Three cases: chats to choose from; contacts but no conversation yet (Chats lists conversations
     // only, docs/decisions/omni-app-ux.md R1); nobody at all.
     public static string BuildTranscriptSelectionHeading(bool hasChats, bool hasContacts = false)
-        => hasChats ? "Выберите чат" : hasContacts ? "Начните разговор" : "Здесь появятся ваши чаты";
+        => hasChats ? Loc.T("Выберите чат") : hasContacts ? Loc.T("Начните разговор") : Loc.T("Здесь появятся ваши чаты");
 
     public static string BuildTranscriptEmptyHeading()
-        => "Пока тихо";
+        => Loc.T("Пока тихо");
 
     public static string BuildTranscriptChatSelectionPrompt(bool hasChats, bool hasContacts = false)
         => hasChats
-            ? "Переписка откроется здесь."
+            ? Loc.T("Переписка откроется здесь.")
             : hasContacts
-                ? "Выберите человека в Контактах и нажмите «Написать» — разговор появится здесь."
-                : "Добавьте первый контакт — по приглашению или Omni-ID.";
+                ? Loc.T("Выберите человека в Контактах и нажмите «Написать» — разговор появится здесь.")
+                : Loc.T("Добавьте первый контакт — по приглашению или Omni-ID.");
 
     public static string BuildTranscriptUnavailableText()
-        => "История переписки недоступна.";
+        => Loc.T("История переписки недоступна.");
 
     public static string BuildTranscriptAwaitingFirstConnectionHistoryText()
-        => "Контакт сохранён. Переписка начнётся, когда он появится в сети.";
+        => Loc.T("Контакт сохранён. Переписка начнётся, когда он появится в сети.");
 
     public static string BuildTranscriptEmptyText()
-        => "Сообщений пока нет. Напишите первое сообщение, чтобы начать разговор.";
+        => Loc.T("Сообщений пока нет. Напишите первое сообщение, чтобы начать разговор.");
 
     public static string BuildTranscriptAwaitingFirstConnectionEmptyText()
-        => "Контакт сохранён локально. Ждём первое подключение, после этого можно будет писать.";
+        => Loc.T("Контакт сохранён локально. Ждём первое подключение, после этого можно будет писать.");
 
     public static string BuildChatPreviewText(ChatMessageRecord? lastMessage)
     {
         if (lastMessage is null)
         {
-            return "Сообщений пока нет.";
+            return Loc.T("Сообщений пока нет.");
         }
 
         bool outgoing = lastMessage.Direction.Equals("outgoing", StringComparison.OrdinalIgnoreCase);
@@ -53,10 +53,11 @@ internal static class ChatPresentationText
         {
             body = lastMessage.Attachment.Presentation switch
             {
-                { IsPhoto: true } => "Фото",
-                { IsVoice: true } => "Голосовое сообщение",
-                { IsVideoNote: true } => "Видеосообщение",
-                _ => $"Файл: {lastMessage.Attachment.FileName}",
+                { IsPhoto: true } => Loc.T("Фото"),
+                { IsVideo: true } => Loc.T("Видео"),
+                { IsVoice: true } => Loc.T("Голосовое сообщение"),
+                { IsVideoNote: true } => Loc.T("Видеосообщение"),
+                _ => Loc.F("Файл: {0}", lastMessage.Attachment.FileName),
             };
         }
         if (body.Length > 96)
@@ -67,6 +68,6 @@ internal static class ChatPresentationText
         // Omni is 1-on-1, so an incoming message's author is always the peer — whose name is
         // already the chat-list card title. Prefixing the preview with "{peer}: " just repeats
         // it; only tag your own messages ("Вы: …") to distinguish them.
-        return outgoing ? $"Вы: {body}" : body;
+        return outgoing ? Loc.F("Вы: {0}", body) : body;
     }
 }

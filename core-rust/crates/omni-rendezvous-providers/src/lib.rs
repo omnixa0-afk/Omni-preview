@@ -17,6 +17,9 @@ pub use nostr::NostrChannel;
 mod btdht;
 pub use btdht::BtDhtChannel;
 
+mod egress_proxy;
+pub use egress_proxy::EgressProxy;
+
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,8 @@ pub struct NtfyChannel {
     agent: ureq::Agent,
     /// Connect only to public addresses, follow no redirect — a courier someone else named (V-13).
     public_only: bool,
+    /// Go out through this HTTP CONNECT proxy (friend-exit) instead of straight to the broker.
+    proxy: Option<EgressProxy>,
     /// Messages left to publish today, as the broker last said (and counted down since), and when it
     /// said it. `None` — not asked yet, or the broker does not say (a self-hosted one without limits).
     allowance: Mutex<Option<(u32, Instant)>>,
@@ -57,8 +62,9 @@ impl NtfyChannel {
     pub fn with_base(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            agent: agent(Duration::from_secs(8), false),
+            agent: agent(Duration::from_secs(8), false, None),
             public_only: false,
+            proxy: None,
             allowance: Mutex::new(None),
         }
     }
@@ -67,8 +73,17 @@ impl NtfyChannel {
     /// that later resolves into the LAN is refused too) and without redirects: for a courier a
     /// contact named, which must not make us reach into our own network (V-13).
     pub fn public_only(mut self) -> Self {
-        self.agent = agent(Duration::from_secs(8), true);
+        self.agent = agent(Duration::from_secs(8), true, self.proxy.as_ref());
         self.public_only = true;
+        self
+    }
+
+    /// The same broker, reached through `proxy` (friend-exit: the core's entry to a friend's
+    /// connection). The name is then resolved at the far end, where the friend lets out to public
+    /// addresses only.
+    pub fn via_proxy(mut self, proxy: EgressProxy) -> Self {
+        self.agent = agent(Duration::from_secs(8), self.public_only, Some(&proxy));
+        self.proxy = Some(proxy);
         self
     }
 
@@ -185,7 +200,7 @@ impl RendezvousChannel for NtfyChannel {
         let ids: Vec<String> = topics.iter().map(Topic::id).collect();
         let url = format!("{}/{}/json", self.base_url, ids.join(","));
         let started = std::time::Instant::now();
-        let response = agent(wait, self.public_only).get(&url).call().map_err(|e| channel_error("ntfy watch", e))?;
+        let response = agent(wait, self.public_only, self.proxy.as_ref()).get(&url).call().map_err(|e| channel_error("ntfy watch", e))?;
         // Bounded as a whole: keepalives are tiny, the first message ends the wait (V-12).
         let body = response.into_reader().take(NTFY_MAX_BODY as u64);
         for line in std::io::BufReader::new(body).lines() {
@@ -202,9 +217,16 @@ impl RendezvousChannel for NtfyChannel {
     }
 }
 
-/// An HTTP agent; `public_only` — resolve to public addresses only and follow no redirect (V-13).
-fn agent(read_timeout: Duration, public_only: bool) -> ureq::Agent {
+/// An HTTP agent; `public_only` — resolve to public addresses only and follow no redirect (V-13);
+/// `proxy` — tunnel through that HTTP CONNECT proxy. Proxied, nothing is resolved here (the proxy is
+/// a loopback address; the broker's name is resolved by the friend, which lets out to public
+/// addresses only), so only the redirect half of `public_only` applies.
+fn agent(read_timeout: Duration, public_only: bool, proxy: Option<&EgressProxy>) -> ureq::Agent {
     let builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(read_timeout);
+    if let Some(proxy) = proxy.and_then(|proxy| ureq::Proxy::new(proxy.url()).ok()) {
+        let builder = builder.proxy(proxy);
+        return if public_only { builder.redirects(0).build() } else { builder.build() };
+    }
     if public_only {
         builder.redirects(0).resolver(|netloc: &str| resolve_public(netloc)).build()
     } else {
@@ -330,6 +352,8 @@ mod tests {
             node: [0u8; 20],
             reflexive: vec!["203.0.113.7:51820".into()],
             tcp_direct: vec![],
+            local: vec![],
+            local_tcp: vec![],
             tcp_punch: None,
             nat_type: NatType::Symmetric,
             relay_bundle: None,

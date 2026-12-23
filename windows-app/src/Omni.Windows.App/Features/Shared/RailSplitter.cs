@@ -29,11 +29,13 @@ internal sealed partial class RailSplitter : Grid
         set
         {
             source = value;
-            ToolTipService.SetToolTip(this, ReferenceEquals(value, ColumnWidth.Details)
-                ? "Ширина панели: потяните; двойной щелчок вернёт как было"
-                : "Ширина списка: потяните; двойной щелчок вернёт как было");
+            ApplyTexts();
         }
     }
+
+    private void ApplyTexts() => ToolTipService.SetToolTip(this, ReferenceEquals(source, ColumnWidth.Details)
+        ? Loc.T("Ширина панели: потяните; двойной щелчок вернёт как было")
+        : Loc.T("Ширина списка: потяните; двойной щелчок вернёт как было"));
 
     /// <summary>The column is to the right of the edge: dragging left widens it.</summary>
     internal bool OnLeft
@@ -71,7 +73,7 @@ internal sealed partial class RailSplitter : Grid
         Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
         ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast);
         Canvas.SetZIndex(this, 10);
-        ToolTipService.SetToolTip(this, "Ширина списка: потяните; двойной щелчок вернёт как было");
+        Loc.Bind(this, ApplyTexts);
         PointerPressed += OnPressed;
         PointerMoved += OnMoved;
         PointerReleased += OnReleased;

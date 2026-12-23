@@ -105,7 +105,7 @@ internal sealed partial class RustBridge
                      "internet-routing.json",
                      "stun-servers.json",
                      "connection-privacy-mode.json",
-                     "carrier-policy.json",
+                     "transport-policy.json",
                      "transport-identity.key",
                  })
         {
@@ -260,7 +260,7 @@ internal sealed partial class RustBridge
         string destinationFullPath = Path.GetFullPath(destinationDirectory);
         if (string.Equals(sourceFullPath, destinationFullPath, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Каталог копии совпадает с исходным каталогом приложения.");
+            throw new InvalidOperationException(Loc.T("Каталог копии совпадает с исходным каталогом приложения."));
         }
 
         if (destinationFullPath.StartsWith(
@@ -270,7 +270,7 @@ internal sealed partial class RustBridge
                 sourceFullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.AltDirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException("Каталог копии не должен лежать внутри исходного каталога приложения.");
+            throw new InvalidOperationException(Loc.T("Каталог копии не должен лежать внутри исходного каталога приложения."));
         }
 
         PrepareEmptyDirectory(destinationFullPath);

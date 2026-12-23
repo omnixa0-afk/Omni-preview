@@ -5,6 +5,7 @@ internal enum AuthenticatedShellSection
     Chats,
     Contacts,
     Workspaces,
+    Proxy,
     Settings,
     Diagnostics,
 }

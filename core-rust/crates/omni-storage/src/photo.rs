@@ -74,9 +74,14 @@ pub(crate) fn decode_picked_picture(source_path: &Path, max_bytes: u64, max_pixe
     if size > max_bytes {
         return Err(OmniError::InvalidInput(format!("the picture exceeds the {max_bytes} byte limit")));
     }
-    let mut reader = ImageReader::open(source_path)
-        .and_then(ImageReader::with_guessed_format)
+    let reader = ImageReader::open(source_path)
         .map_err(|error| OmniError::InvalidInput(format!("failed to open the picture: {error}")))?;
+    decode_reader(reader, max_pixels)
+}
+
+fn decode_reader(reader: ImageReader<impl std::io::BufRead + std::io::Seek>, max_pixels: u64) -> OmniResult<DynamicImage> {
+    let mut reader = reader.with_guessed_format()
+        .map_err(|error| OmniError::InvalidInput(format!("failed to identify the picture: {error}")))?;
     reader.limits(decode_limits(PHOTO_DECODE_MAX_ALLOC_BYTES));
     let mut decoder = reader
         .into_decoder()
@@ -97,19 +102,47 @@ pub(crate) fn decode_picked_picture(source_path: &Path, max_bytes: u64, max_pixe
 /// Re-encode a picked picture as the photo to send (and its preview).
 pub fn prepare_photo(source_path: &Path) -> OmniResult<PreparedPhoto> {
     let image = decode_picked_picture(source_path, PHOTO_SOURCE_MAX_BYTES, PHOTO_SOURCE_MAX_PIXELS)?;
-    let sent = fit_within(image, PHOTO_SENT_MAX_SIDE);
-    let jpeg = encode_jpeg(&sent, PHOTO_SENT_JPEG_QUALITY)?;
-    let mut preview = encode_jpeg(&fit_within(sent.clone(), PHOTO_PREVIEW_MAX_SIDE), PHOTO_PREVIEW_JPEG_QUALITY)?;
+    encode_photo(image)
+}
+
+// Android's picker import is already encrypted. Decode the bounded stream in place.
+#[cfg(target_os = "android")]
+pub(crate) fn prepare_mobile_photo(input: omni_crypto::FileAtRestReader) -> OmniResult<PreparedPhoto> {
+    if input.len() > PHOTO_SOURCE_MAX_BYTES {
+        return Err(OmniError::InvalidInput("photo too large".into()));
+    }
+    let reader = ImageReader::new(std::io::BufReader::new(input));
+    encode_photo(decode_reader(reader, u64::from(PHOTO_SENT_MAX_SIDE).pow(2))?)
+}
+
+/// The small JPEG an offer carries; `None` when even a rough one is too big.
+fn preview_of(image: DynamicImage) -> OmniResult<Option<String>> {
+    let thumbnail = fit_within(image, PHOTO_PREVIEW_MAX_SIDE);
+    let mut preview = encode_jpeg(&thumbnail, PHOTO_PREVIEW_JPEG_QUALITY)?;
     if preview.len() > PHOTO_PREVIEW_MAX_BYTES {
         // A busy picture: a smaller, rougher preview rather than none.
-        preview = encode_jpeg(&fit_within(sent.clone(), PHOTO_PREVIEW_MAX_SIDE / 2), 45)?;
+        preview = encode_jpeg(&fit_within(thumbnail, PHOTO_PREVIEW_MAX_SIDE / 2), 45)?;
     }
+    Ok((preview.len() <= PHOTO_PREVIEW_MAX_BYTES).then(|| B64.encode(&preview)))
+}
+
+/// The preview made of a video's frame, given as any picture this app reads.
+pub(crate) fn preview_of_frame(frame_b64: &str) -> Option<String> {
+    let bytes = B64.decode(frame_b64).ok()?;
+    let image = decode_reader(ImageReader::new(Cursor::new(&bytes)), PHOTO_SOURCE_MAX_PIXELS).ok()?;
+    preview_of(image).ok()?
+}
+
+fn encode_photo(image: DynamicImage) -> OmniResult<PreparedPhoto> {
+    let sent = fit_within(image, PHOTO_SENT_MAX_SIDE);
+    let jpeg = encode_jpeg(&sent, PHOTO_SENT_JPEG_QUALITY)?;
+    let (width, height) = (sent.width(), sent.height());
     Ok(PreparedPhoto {
         presentation: AttachmentPresentationV1 {
             kind: AttachmentPresentationKindV1::Photo,
-            width: sent.width(),
-            height: sent.height(),
-            preview_jpeg_b64: (preview.len() <= PHOTO_PREVIEW_MAX_BYTES).then(|| B64.encode(&preview)),
+            width,
+            height,
+            preview_jpeg_b64: preview_of(sent)?,
             duration_ms: None,
             waveform_b64: None,
         },
@@ -137,7 +170,14 @@ pub fn accept_received_presentation(
         AttachmentPresentationKindV1::Photo => accept_received_photo_presentation(Some(presentation), file_size_bytes),
         AttachmentPresentationKindV1::Voice => crate::voice::accept_received_voice_presentation(presentation, file_size_bytes),
         AttachmentPresentationKindV1::VideoNote => crate::video_note::accept_received_video_note_presentation(presentation, file_size_bytes),
+        AttachmentPresentationKindV1::Video => crate::video::accept_video_presentation(presentation, file_size_bytes),
     }
+}
+
+/// Whether a downloaded file is checked against what its offer said: the small ones the chat draws by
+/// itself. A video is only ever read by the player, and may be larger than the memory.
+pub fn is_checked_when_downloaded(kind: AttachmentPresentationKindV1) -> bool {
+    kind != AttachmentPresentationKindV1::Video
 }
 
 /// Whether a downloaded file (its plaintext bytes) is what its offer said it is.
@@ -146,6 +186,7 @@ pub fn downloaded_file_matches(bytes: &[u8], presentation: &AttachmentPresentati
         AttachmentPresentationKindV1::Photo => downloaded_photo_matches(bytes, presentation),
         AttachmentPresentationKindV1::Voice => crate::voice::downloaded_voice_matches(bytes, presentation),
         AttachmentPresentationKindV1::VideoNote => crate::video_note::downloaded_video_note_matches(bytes, presentation),
+        AttachmentPresentationKindV1::Video => true,
     }
 }
 
