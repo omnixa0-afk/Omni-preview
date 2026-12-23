@@ -248,6 +248,24 @@ public sealed partial class MainWindow
         }
     }
 
+    private bool OpenGroupInChats(string groupId)
+    {
+        ShowChatsSection();
+        RefreshChatsList(force: true);
+        ChatThreadListItem? row = chatThreadItems.FirstOrDefault(i => i.GroupId == groupId && !i.IsGroupInvite);
+        if (row is null)
+        {
+            return false;
+        }
+        // The conversation keeps its group while another chat is on screen, so the row decides.
+        if (currentGroupRowKey != row.DialogKey)
+        {
+            WithSelectionSyncSuppressed(ref suppressChatSelectionSync, () => ChatsListView.SelectedItem = row);
+            OpenGroupRow(row);
+        }
+        return true;
+    }
+
     // A group row opens its conversation; an invitation row opens the invitation card (Telegram-like:
     // the answer is given in the pane, not in a modal over the list).
     private void OpenGroupRow(ChatThreadListItem item)

@@ -179,6 +179,9 @@ const MAX_DURABLE_FRAMES: usize = 8192;
 /// Per-`from` cap on stored durable frames, so one source can't monopolise the
 /// global budget (fairness — extends TM-005/008 to the durable layer).
 const MAX_DURABLE_FRAMES_PER_SOURCE: usize = 512;
+/// How long a frame the store had no room for is not asked for again (`durable_refused`). Asked for at
+/// every reconcile, it came whole each time only to be dropped.
+const REFUSED_ASKED_AGAIN_AFTER: Duration = Duration::from_secs(30 * 60);
 /// How many handled frames are remembered past their place in the store (`durable_done`).
 const MAX_DURABLE_DONE: usize = 4 * MAX_DURABLE_FRAMES;
 /// How many durable frames may be on their way through the app at once (see `durable_in_flight`).
@@ -1003,6 +1006,12 @@ pub struct Network {
     /// a group we are in: the mark persists beside the frame (`restore_durable_handled`), so a
     /// restart hands the app only what it has not seen.
     durable_handled: SyncMutex<HashSet<(FeedId, u64)>>,
+    /// Frames we only carry that the store had no room for, and when: not asked for again until
+    /// [`REFUSED_ASKED_AGAIN_AFTER`]. Forgotten when what we need changes (a group joined, a contact
+    /// approved): the frame may be ours to take now.
+    durable_refused: SyncMutex<HashMap<(FeedId, u64), Instant>>,
+    #[cfg(test)]
+    durable_turned_away: std::sync::atomic::AtomicUsize,
     /// Every frame the app has handled, with the UNIX second it expires at: remembered until then, also
     /// once the store let the frame go (a sender's quota is smaller than a busy week). Persisted, or a
     /// holder offered those frames again after every restart, and the app read them as a broken session
@@ -1457,6 +1466,9 @@ impl Network {
             durable_store: Arc::new(SyncMutex::new(DurableStore::new())),
             durable_reconcile: Arc::new(SyncMutex::new(ReconcileEngine::new())),
             durable_handled: SyncMutex::new(HashSet::new()),
+            durable_refused: SyncMutex::new(HashMap::new()),
+            #[cfg(test)]
+            durable_turned_away: std::sync::atomic::AtomicUsize::new(0),
             durable_done: SyncMutex::new(HashMap::new()),
             durable_given_up: SyncMutex::new(HashSet::new()),
             durable_waiting: SyncMutex::new(std::collections::BTreeSet::new()),
@@ -4655,7 +4667,14 @@ impl Network {
     /// Re-subscribing replaces the member push set (membership changed).
     /// Name the nodes trusted to carry our 1:1 frames (see `durable_carriers`). The whole set, each time.
     pub fn set_durable_carriers(&self, carriers: HashSet<NodeAddress>) {
-        *self.durable_carriers.lock() = Some(carriers);
+        let carriers = Some(carriers);
+        let mut current = self.durable_carriers.lock();
+        if *current != carriers {
+            *current = carriers;
+            drop(current);
+            // A frame turned away may be one we need now.
+            self.durable_refused.lock().clear();
+        }
     }
 
     pub fn subscribe_group_destination(&self, dest: NodeAddress, members: Vec<NodeAddress>) {
@@ -4663,6 +4682,8 @@ impl Network {
         if !newly {
             return;
         }
+        // One turned away while we only carried for this group is ours to take now.
+        self.durable_refused.lock().clear();
         // Frames of this group that arrived BEFORE we subscribed were only held (e.g. the first
         // message after our Welcome, sent while we were still joining). Our reconcile marks say we
         // have them, so no peer will ever offer them again — hand them to the inbox now, like
@@ -4752,6 +4773,7 @@ impl Network {
             needed,
         );
         if !newly_stored {
+            self.note_durable_turned_away(&frame, needed);
             return Vec::new();
         }
         self.durable_reconcile
@@ -4784,6 +4806,27 @@ impl Network {
         Vec::new()
         // else: held for store-and-forward; anti-entropy hands it on when the
         // destination becomes reachable.
+    }
+
+    /// Remember that the store did not take this frame, so it is not asked for again soon. One we need
+    /// is asked for as before, unless it is past its time.
+    fn note_durable_turned_away(&self, frame: &DurableDataFrame, needed: bool) {
+        let key = (frame.feed_id, frame.seq);
+        if self.durable_store.lock().get(&key).is_some() {
+            return; // held already
+        }
+        if needed && !durable_lifetime(frame, unix_now_secs()).is_zero() {
+            return;
+        }
+        #[cfg(test)]
+        self.durable_turned_away.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut refused = self.durable_refused.lock();
+        if refused.len() >= MAX_DURABLE_FRAMES {
+            refused.retain(|_, at| at.elapsed() < REFUSED_ASKED_AGAIN_AFTER);
+        }
+        if refused.len() < MAX_DURABLE_FRAMES {
+            refused.insert(key, Instant::now());
+        }
     }
 
     /// Hand a frame to the app's inbox, counted until the app has settled it. Counted before it is
@@ -6572,10 +6615,14 @@ impl Network {
     ) {
         let want: Vec<u64> = {
             let reconcile = self.durable_reconcile.lock();
+            let refused = self.durable_refused.lock();
             offer
                 .entries
                 .iter()
                 .filter(|(feed, seq, _)| !reconcile.contains(feed, *seq))
+                .filter(|(feed, seq, _)| {
+                    refused.get(&(*feed, *seq)).is_none_or(|at| at.elapsed() >= REFUSED_ASKED_AGAIN_AFTER)
+                })
                 .map(|(_, _, msg_id)| *msg_id)
                 .take(crate::protocol::MAX_REQUEST_IDS)
                 .collect()
@@ -9741,6 +9788,72 @@ mod tests {
         a.shutdown();
         b.shutdown();
         c.shutdown();
+    }
+
+    /// A node keeps writing to one that is gone for good; its neighbour carries those frames until the
+    /// writer's quota there is full. What the neighbour then turned away it asked for again at every
+    /// reconcile, whole: a phone spent its battery on the same few hundred frames every 20 seconds
+    /// (docs/bugs/refused-held-frames-came-every-20-seconds.md).
+    #[tokio::test]
+    async fn a_carried_frame_turned_away_by_a_full_quota_is_not_asked_for_at_every_reconcile() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let (a_addr, b_addr): (SocketAddr, SocketAddr) = ("10.0.1.1:1".parse().unwrap(), "10.0.1.2:1".parse().unwrap());
+        let (a_key, b_key) = (fresh_signing(), fresh_signing());
+        let (a_pub, b_pub) = (a_key.verifying_key(), b_key.verifying_key());
+        let a = Arc::new(Network::new(a_key, vec![fabric.interface(a_addr, NatModel::Public) as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![fabric.interface(b_addr, NatModel::Public) as Arc<dyn Interface>]));
+        seed_peer(&a, b_pub, vec![b_addr]);
+        seed_peer(&b, a_pub, vec![a_addr]);
+        a.start();
+        b.start();
+        a.dial(b.local_address()).await.expect("A dials B");
+        let gone = node();
+        let write = |seq: u64| DurableDataFrame {
+            to: gone,
+            from: a.local_address(),
+            feed_id: direct_feed_id(&a.local_address(), &gone),
+            seq,
+            msg_id: seq,
+            ttl_secs: 3600,
+            sent_at_unix_secs: unix_now_secs(),
+            ciphertext: vec![7; 64],
+            signature: vec![],
+        };
+        let quota = MAX_DURABLE_FRAMES_PER_SOURCE as u64;
+        for seq in 1..=quota {
+            a.send_durable(write(seq)).await.unwrap();
+        }
+        timeout(Duration::from_secs(20), async {
+            while b.durable_store.lock().len() < quota as usize {
+                b.reconcile_all_peers().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("B carries a full quota");
+        for seq in quota + 1..=quota + 50 {
+            a.send_durable(write(seq)).await.unwrap();
+        }
+        let turned_away = || b.durable_turned_away.load(std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..10 {
+            b.reconcile_all_peers().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(turned_away(), 50, "each came once, in ten reconciles");
+
+        // In a group of ours now: what was turned away is needed, and is asked for at once.
+        b.subscribe_group_destination(gone, vec![a.local_address()]);
+        timeout(Duration::from_secs(10), async {
+            while !b.durable_store.lock().contains(&(write(1).feed_id, quota + 50)) {
+                b.reconcile_all_peers().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("needed now, the frame is taken");
+        a.shutdown();
+        b.shutdown();
     }
 
     // --- mesh-level frame dedup window ---

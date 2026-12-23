@@ -125,13 +125,18 @@ mod tests {
         let process_before = process_cpu_time().expect("process time");
         let started = std::time::Instant::now();
         let mut x = 0_u64;
-        while started.elapsed() < Duration::from_millis(200) {
-            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        // Until the work is counted, not for a set time: on a loaded machine the thread waits for its core.
+        let mut thread_used = Duration::ZERO;
+        while thread_used < Duration::from_millis(100) && started.elapsed() < Duration::from_secs(20) {
+            for _ in 0..1_000_000 {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+            thread_used = thread_cpu_time().unwrap() - thread_before;
         }
-        let thread_used = thread_cpu_time().unwrap() - thread_before;
         let process_used = process_cpu_time().unwrap() - process_before;
-        // The clock ticks in ~15.6 ms steps; a 200 ms busy loop must register well above zero.
         assert!(thread_used >= Duration::from_millis(100), "thread {thread_used:?}");
+        // And no more than the time that passed (the clock ticks in ~15.6 ms steps).
+        assert!(thread_used <= started.elapsed() + Duration::from_millis(32), "thread {thread_used:?}");
         assert!(process_used >= thread_used, "process {process_used:?} thread {thread_used:?}");
     }
 }

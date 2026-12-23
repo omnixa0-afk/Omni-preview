@@ -1460,25 +1460,31 @@ mod tests {
         // последовательным, раунд стоил сумму: живой замер дал ntfy ~0.5 с + nostr ~1 с +
         // BT-DHT 3-10 с, и каждый добавленный релей делал рандеву медленнее.
         //
-        // Порог намеренно грубый (полторы задержки при трёх курьерах): тест ловит возврат к
-        // последовательному обходу, а не соревнуется с планировщиком.
-        let delay = Duration::from_millis(300);
-        let providers: Providers = Arc::new(vec![
-            slow("test:a", delay),
-            slow("test:b", delay),
-            slow("test:c", delay),
-        ]);
+        // Каждый курьер ждёт, пока внутри окажутся все трое: по очереди они не сошлись бы никогда.
+        // Порог по времени здесь падал на загруженной машине (458 мс при пороге 450).
+        struct Meets(Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>);
+        impl RendezvousChannel for Meets {
+            fn publish(&self, _t: &Topic, _k: Option<&[u8; 32]>, _b: &[u8], _ttl: u32) -> Result<(), ChannelError> {
+                let (inside, changed) = &*self.0;
+                let mut inside = inside.lock().unwrap();
+                *inside += 1;
+                changed.notify_all();
+                let (inside, _) = changed.wait_timeout_while(inside, Duration::from_secs(20), |n| *n < 3).unwrap();
+                assert_eq!(*inside, 3, "веер обошёл курьеров последовательно");
+                Ok(())
+            }
+            fn fetch(&self, _t: &Topic, _k: Option<&[u8; 32]>) -> Result<Vec<Vec<u8>>, ChannelError> {
+                Ok(Vec::new())
+            }
+        }
+        let met = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let courier = |label: &str| GatedProvider::new(label.to_string(), Box::new(Meets(Arc::clone(&met))));
+        let providers: Providers = Arc::new(vec![courier("test:a"), courier("test:b"), courier("test:c")]);
 
-        let started = Instant::now();
         let (out, reports) = fan_out(&providers, Op::Publish, 0, |ch| ch.publish(&topic(), None, &[1], 600), |_| true);
-        let elapsed = started.elapsed();
 
         assert_eq!(out.len(), 3, "ответить должны все три");
         assert_eq!(reports.len(), 3);
-        assert!(
-            elapsed < delay.mul_f32(1.5),
-            "веер обошёл курьеров последовательно: {elapsed:?} при задержке {delay:?} на курьера"
-        );
     }
 
     /// Once a courier had the beacon, a courier stuck on its connect no longer holds the round (and the
@@ -1491,7 +1497,7 @@ mod tests {
         let providers: Providers = Arc::new(vec![slow("test:stuck", stuck), labeled(&fast, true, "test:fast")]);
         let started = Instant::now();
         let (got, reports) = fan_out(&providers, Op::Read, 0, |ch| ch.fetch(&topic(), None), |b: &Vec<Vec<u8>>| !b.is_empty());
-        assert!(started.elapsed() < ROUND_FLOOR + Duration::from_millis(400), "{:?}", started.elapsed());
+        assert!(started.elapsed() < stuck, "{:?}", started.elapsed());
         assert_eq!(got, vec![vec![vec![0xAB, 0xCD]]]);
         let attr = attribution(&reports);
         assert!(attr.starts_with("test:stuck=late+"), "{attr}");
@@ -2098,7 +2104,7 @@ mod tests {
         let deaf: Providers = Arc::new(vec![gated(&calls, true)]);
         let started = Instant::now();
         assert_eq!(handle_watch(&format!(" 5 {}", topic().id()), &deaf), "OK	none-can-watch");
-        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_secs(4), "it did not sit out the 5 s asked for");
 
         assert!(handle_watch(" 5 zz", &deaf).starts_with("ERR"));
         assert!(handle_watch(" x", &deaf).starts_with("ERR"));

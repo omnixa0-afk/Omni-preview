@@ -228,23 +228,6 @@ public sealed partial class MainWindow
         }
     }
 
-    private bool OpenGroupInChats(string groupId)
-    {
-        ShowChatsSection();
-        RefreshChatsList(force: true);
-        ChatThreadListItem? row = chatThreadItems.FirstOrDefault(i => i.GroupId == groupId && !i.IsGroupInvite);
-        if (row is null)
-        {
-            return false;
-        }
-        if (GroupConversation.CurrentGroupId != groupId)
-        {
-            WithSelectionSyncSuppressed(ref suppressChatSelectionSync, () => ChatsListView.SelectedItem = row);
-            OpenGroupRow(row);
-        }
-        return true;
-    }
-
     // Groups, invitations, calls and the ring bar as tab-separated lines.
     private string BuildUiTestGroupDump()
     {

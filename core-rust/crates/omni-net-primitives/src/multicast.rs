@@ -173,6 +173,12 @@ mod tests {
     use std::time::Duration;
     use tokio::time::timeout;
 
+    /// A UDP port free right now. Fixed numbers lie in Windows' range for outgoing sockets: any
+    /// program may hold one (a tunnel client held 53001, 2026-12-23), and the bind is refused.
+    fn free_port() -> u16 {
+        std::net::UdpSocket::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port()
+    }
+
     fn loopback_config(port: u16) -> MulticastSocketConfig {
         MulticastSocketConfig {
             group: Ipv4Addr::new(239, 42, 42, 43), // test group, distinct from prod
@@ -198,14 +204,15 @@ mod tests {
 
     #[tokio::test]
     async fn bind_succeeds() {
-        let _sock = MulticastSocket::bind(&loopback_config(53001))
+        let _sock = MulticastSocket::bind(&loopback_config(free_port()))
             .expect("multicast bind должен работать");
     }
 
     #[tokio::test]
     async fn two_sockets_same_port_via_reuseaddr() {
-        let _a = MulticastSocket::bind(&loopback_config(53002)).unwrap();
-        let _b = MulticastSocket::bind(&loopback_config(53002))
+        let port = free_port();
+        let _a = MulticastSocket::bind(&loopback_config(port)).unwrap();
+        let _b = MulticastSocket::bind(&loopback_config(port))
             .expect("SO_REUSEADDR позволяет второй bind");
     }
 
@@ -229,7 +236,7 @@ mod tests {
     /// вернулся: до правки этот круг не замыкался.
     #[tokio::test]
     async fn explicit_iface_is_used_for_sending_too() {
-        if !host_supports_multicast(53005).await {
+        if !host_supports_multicast(free_port()).await {
             eprintln!("SKIP: multicast loopback недоступен");
             return;
         }
@@ -252,7 +259,7 @@ mod tests {
         // который реально стоит на сокете для отправки.
         let config = MulticastSocketConfig {
             local_iface: iface,
-            ..loopback_config(53006)
+            ..loopback_config(free_port())
         };
         let sock = MulticastSocket::bind(&config).expect("bind на явном интерфейсе");
         assert_eq!(
@@ -264,11 +271,11 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_recv_round_trip() {
-        if !host_supports_multicast(53003).await {
+        if !host_supports_multicast(free_port()).await {
             eprintln!("SKIP: multicast loopback недоступен");
             return;
         }
-        let sock = MulticastSocket::bind(&loopback_config(53004)).unwrap();
+        let sock = MulticastSocket::bind(&loopback_config(free_port())).unwrap();
         sock.broadcast(b"hello mesh").await.unwrap();
         let (_from, frame) = timeout(Duration::from_secs(2), sock.recv(1200))
             .await
