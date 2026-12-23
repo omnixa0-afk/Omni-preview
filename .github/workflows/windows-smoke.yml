@@ -58,9 +58,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: .\core-rust
 
+      # The names of failed tests go to the summary page: the log itself needs a GitHub login.
       - name: Rust workspace tests
         shell: pwsh
-        run: cargo test --workspace -- --test-threads=1
+        run: |
+          cargo test --workspace --no-fail-fast -- --test-threads=1 2>&1 | Tee-Object -FilePath $env:RUNNER_TEMP\tests.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Select-String -Path $env:RUNNER_TEMP\tests.log -Pattern 'panicked at|^error: test failed|exit code: 0x' -Context 0,3 |
+              Select-Object -First 9 | ForEach-Object {
+                Write-Output ('::error::' + ((@($_.Line) + $_.Context.PostContext) -join '%0A'))
+              }
+          }
+          exit $code
         working-directory: .\core-rust
 
       - name: Vendored quinn-proto tests

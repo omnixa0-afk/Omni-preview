@@ -25,10 +25,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-chat-dark.png">
-    <img src="docs/images/windows-chat-light.png" alt="Omni для Windows" height="430">
+    <img src="docs/images/windows-chat-light.png" alt="Omni для Windows" width="73%">
   </picture>
   &nbsp;
-  <img src="docs/images/android-chat.png" alt="Omni для Android" height="430">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/android-chat-dark.png">
+    <img src="docs/images/android-chat-light.png" alt="Omni для Android" width="23%">
+  </picture>
 </p>
 
 **Состояние: альфа.** Протокол и формат данных могут меняться от версии к версии. Независимой проверки
@@ -52,21 +55,30 @@
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-group-dark.png">
         <img src="docs/images/windows-group-light.png" alt="Групповой чат">
       </picture>
       <br>Групповой чат
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-call-dark.png">
         <img src="docs/images/windows-call-light.png" alt="Звонок">
       </picture>
       <br>Звонок
     </td>
-    <td align="center" width="33%">
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-contact-dark.png">
+        <img src="docs/images/windows-contact-light.png" alt="Карточка контакта">
+      </picture>
+      <br>Карточка контакта
+    </td>
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-workspace-dark.png">
         <img src="docs/images/windows-workspace-light.png" alt="Workspace">

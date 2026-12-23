@@ -25,10 +25,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-chat-dark.png">
-    <img src="docs/images/windows-chat-light.png" alt="Omni für Windows" height="430">
+    <img src="docs/images/windows-chat-light.png" alt="Omni für Windows" width="73%">
   </picture>
   &nbsp;
-  <img src="docs/images/android-chat.png" alt="Omni für Android" height="430">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/android-chat-dark.png">
+    <img src="docs/images/android-chat-light.png" alt="Omni für Android" width="23%">
+  </picture>
 </p>
 
 **Status: Alpha.** Protokoll und Datenformat können sich zwischen den Versionen ändern. Eine unabhängige
@@ -52,21 +55,30 @@ Sprachen der Oberfläche: Deutsch, Englisch, Russisch.
 
 <table>
   <tr>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-group-dark.png">
         <img src="docs/images/windows-group-light.png" alt="Gruppenchat">
       </picture>
       <br>Gruppenchat
     </td>
-    <td align="center" width="33%">
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-call-dark.png">
         <img src="docs/images/windows-call-light.png" alt="Anruf">
       </picture>
       <br>Anruf
     </td>
-    <td align="center" width="33%">
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-contact-dark.png">
+        <img src="docs/images/windows-contact-light.png" alt="Kontaktkarte">
+      </picture>
+      <br>Kontaktkarte
+    </td>
+    <td align="center" width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/images/windows-workspace-dark.png">
         <img src="docs/images/windows-workspace-light.png" alt="Workspace">

@@ -69,6 +69,8 @@ data class UiState(
     val messages: List<Message> = emptyList(), // oldest first
     val hasOlder: Boolean = false,
     val draft: String = "",
+    /** Grows when something other than typing sets [draft]: another chat, a name picked, a message sent. */
+    val draftSet: Int = 0,
     /** Whom `@` can name in the open group. */
     val people: List<Member> = emptyList(),
     val reply: Quote? = null,

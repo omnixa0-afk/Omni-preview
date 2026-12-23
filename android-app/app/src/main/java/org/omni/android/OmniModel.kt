@@ -485,7 +485,8 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         session.notices.clear(key)
         lastPage = null
         screen = screen.copy(
-            dialogKey = key, dialogName = contact?.name ?: group?.name.orEmpty(), dialogLink = null, draft = drafts[key].orEmpty(),
+            dialogKey = key, dialogName = contact?.name ?: group?.name.orEmpty(), dialogLink = null,
+            draft = drafts[key].orEmpty(), draftSet = screen.draftSet + 1,
             dialogContact = contact, dialogGroup = group, groupDetails = null, card = null, pinned = emptyList(),
             reply = replies[key], documents = emptyList(),
             messages = emptyList(), hasOlder = false, chatNotice = null, people = emptyList(),
@@ -572,7 +573,8 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         lastPage = null
         screen = screen.copy(
             dialogContact = null, dialogGroup = null, groupDetails = null, pinned = emptyList(),
-            dialogKey = null, dialogName = "", dialogLink = null, messages = emptyList(), hasOlder = false, draft = "", reply = null, documents = emptyList(),
+            dialogKey = null, dialogName = "", dialogLink = null, messages = emptyList(), hasOlder = false,
+            draft = "", draftSet = screen.draftSet + 1, reply = null, documents = emptyList(),
             chatNotice = null,
         )
     }
@@ -669,13 +671,18 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         val key = screen.dialogKey ?: return
         val start = naming(screen.draft) ?: return
         mentions[key] = mentions[key].orEmpty() + member
-        editDraft(screen.draft.take(start) + "@${member.name} ")
+        setDraft(screen.draft.take(start) + "@${member.name} ")
     }
 
     override fun editDraft(text: String) {
         val key = screen.dialogKey ?: return
         if (text.isEmpty()) drafts.remove(key) else drafts[key] = text
         screen = screen.copy(draft = text)
+    }
+
+    private fun setDraft(text: String) {
+        editDraft(text)
+        screen = screen.copy(draftSet = screen.draftSet + 1)
     }
 
     override fun replyTo(message: Message?) {
@@ -755,7 +762,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
             val chat = checkNotNull(screen.chats.find { it.dialogKey == key }) { tr("Чат недоступен") }
             val picked = shared.uris.map { core.describe(it, asFile = false) }
             showChat(chat)
-            if (shared.text.isNotBlank()) editDraft(listOf(screen.draft, shared.text).filter { it.isNotBlank() }.joinToString("\n"))
+            if (shared.text.isNotBlank()) setDraft(listOf(screen.draft, shared.text).filter { it.isNotBlank() }.joinToString("\n"))
             screen = screen.copy(shared = null, documents = picked)
         }
     }
@@ -836,8 +843,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
             core.send(key, text, replies[key]?.id, mentions[key].orEmpty().filter { "@${it.name}" in text }.map { it.account })
             mentions.remove(key)
             if (drafts[key] == text) {
-                drafts.remove(key)
-                if (screen.dialogKey == key) screen = screen.copy(draft = "")
+                if (screen.dialogKey == key) setDraft("") else drafts.remove(key)
             }
             sent(key)
         }
@@ -849,7 +855,8 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         val reply = replies[key]
         drafts.remove(key)
         replies.remove(key)
-        screen = screen.copy(documents = emptyList(), draft = "", reply = null, sending = screen.sending + (key to 0f))
+        screen = screen.copy(documents = emptyList(), draft = "", draftSet = screen.draftSet + 1, reply = null,
+            sending = screen.sending + (key to 0f))
         viewModelScope.launch {
             try {
                 core.sendDocuments(key, documents, text, reply?.id) { screen = screen.copy(sending = screen.sending + (key to it)) }
@@ -863,7 +870,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
                 if (text.isNotBlank() && key !in drafts) drafts[key] = text
                 if (reply != null && key !in replies) replies[key] = reply
                 screen = screen.copy(notice = e.message)
-                if (screen.dialogKey == key) screen = screen.copy(draft = drafts[key].orEmpty(), reply = replies[key],
+                if (screen.dialogKey == key) screen = screen.copy(draft = drafts[key].orEmpty(), draftSet = screen.draftSet + 1, reply = replies[key],
                     documents = (documents + screen.documents).distinctBy { it.uri })
             } finally {
                 screen = screen.copy(sending = screen.sending - key)

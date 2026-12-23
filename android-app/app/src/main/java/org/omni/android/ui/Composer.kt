@@ -87,9 +87,9 @@ internal fun Composer(state: UiState, audio: ChatAudio, actions: UiActions) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MessageField(state: UiState, actions: UiActions, modifier: Modifier) {
-    // The field keeps its caret; a text set from outside (a name picked, another chat's draft) puts it at the end.
-    var field by remember { mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length))) }
-    if (field.text != state.draft) field = TextFieldValue(state.draft, TextRange(state.draft.length))
+    // The field owns the text while it is typed: the state comes back a moment later, and taking it then would
+    // undo the last letters. A text set from outside (a name picked, another chat's draft) replaces it.
+    var field by remember(state.draftSet) { mutableStateOf(TextFieldValue(state.draft, TextRange(state.draft.length))) }
     val touch = remember { MutableInteractionSource() }
     val colors = TextFieldDefaults.colors(
         focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -97,7 +97,7 @@ private fun MessageField(state: UiState, actions: UiActions, modifier: Modifier)
         focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
     )
     BasicTextField(
-        field, { field = it; if (it.text != state.draft) actions.editDraft(it.text) },
+        field, { val typed = it.text != field.text; field = it; if (typed) actions.editDraft(it.text) },
         modifier.padding(vertical = 2.dp).heightIn(min = 44.dp), maxLines = 6, interactionSource = touch,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
         cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
