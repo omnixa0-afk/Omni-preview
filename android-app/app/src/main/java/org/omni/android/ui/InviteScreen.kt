@@ -142,7 +142,7 @@ private fun FoundRow(person: FoundPerson, busy: Boolean, add: () -> Unit) {
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (photo != null) Image(photo, null, Modifier.size(44.dp).clip(CircleShape), contentScale = ContentScale.Crop)
-        else Avatar(person.name, 44.dp)
+        else Avatar(person.name, null, 44.dp)
         Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
             Text(person.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             val hex = person.omniId.removePrefix("omni:")

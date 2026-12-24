@@ -1,7 +1,16 @@
-#[cfg(target_os = "android")]
+/// The app is out of sight (hidden, minimized) or back: out of sight and with nothing under way, the
+/// core's workers look around less often. Messages and calls arrive as before.
 #[no_mangle]
-pub extern "C" fn omni_android_background(background: i32) {
+pub extern "C" fn omni_app_background(background: i32) {
     omni_app::set_background(background != 0);
+}
+
+/// Block (up to `timeout_ms`) until something the shell shows changed after revision `since`; returns
+/// the current revision. No handle: process-wide, as `omni_calls_wait_change`.
+#[no_mangle]
+pub extern "C" fn omni_data_wait_change(since: u64, timeout_ms: u32) -> u64 {
+    catch_unwind(|| omni_app::wait_for_data_change(since, std::time::Duration::from_millis(u64::from(timeout_ms))))
+        .unwrap_or(since)
 }
 
 // Notifications (docs/decisions/notifications.md): the core decides what to show; the shell shows it

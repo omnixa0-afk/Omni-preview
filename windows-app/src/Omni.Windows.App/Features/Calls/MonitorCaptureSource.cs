@@ -1,8 +1,11 @@
 using System.Runtime.InteropServices;
-using Windows.Graphics.Imaging;
-using WinRT;
 
 namespace Omni.Windows.App.Features.Calls;
+
+/// One captured BGRA picture. The pixels are the source's and are valid only during the call. Nothing the
+/// size of a frame is allocated on the way to the encoder: 8 MB for every frame kept the garbage
+/// collector running through the whole share (docs/bugs/idle-cost-2026-12.md).
+internal delegate void ScreenFrameHandler(ReadOnlySpan<byte> bgra, int width, int height, int stride);
 
 /// <summary>
 /// A shared MONITOR, captured by the native engine with libwebrtc's desktop capturer: DXGI Desktop
@@ -17,8 +20,7 @@ namespace Omni.Windows.App.Features.Calls;
 /// when nobody sits at the computer. It is also upstream's default for a screen, and RustDesk's.
 ///
 /// Frames come on the engine's capture thread: a changed screen at once, a still one again every
-/// 500 ms, as the WGC source repeats it. Each is copied into a new <see cref="SoftwareBitmap"/> that
-/// the callback owns.
+/// 500 ms, as the WGC source repeats it. The callback reads the engine's own pixels: no copy is made.
 /// </summary>
 internal sealed class MonitorCaptureSource : IDisposable
 {
@@ -27,7 +29,7 @@ internal sealed class MonitorCaptureSource : IDisposable
     private const int MaxStatsBytes = 512;
 
     private readonly NativeWebRtcMediaEngine.NativeWebRtcLibrary library;
-    private readonly Action<SoftwareBitmap> onFrame;
+    private readonly ScreenFrameHandler onFrame;
     private readonly Action<string> onError;
     // Held for the native side's lifetime: the engine calls through them until stop returns.
     private readonly NativeWebRtcMediaEngine.ScreenFrameCallback frameThunk;
@@ -43,7 +45,7 @@ internal sealed class MonitorCaptureSource : IDisposable
 
     private MonitorCaptureSource(
         NativeWebRtcMediaEngine.NativeWebRtcLibrary library,
-        Action<SoftwareBitmap> onFrame,
+        ScreenFrameHandler onFrame,
         Action<string> onError)
     {
         this.library = library;
@@ -95,7 +97,7 @@ internal sealed class MonitorCaptureSource : IDisposable
     /// </summary>
     internal static MonitorCaptureSource? TryStart(
         SharedMonitor monitor,
-        Action<SoftwareBitmap> frameCallback,
+        ScreenFrameHandler frameCallback,
         Action<string> errorCallback,
         out string diagnostics)
     {
@@ -166,43 +168,22 @@ internal sealed class MonitorCaptureSource : IDisposable
     /// The engine's capture thread. The pixels are valid only during this call.
     private unsafe void OnNativeFrame(IntPtr context, IntPtr bgra, int width, int height, int stride, int changed)
     {
-        SoftwareBitmap? bitmap = null;
         try
         {
-            bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, width, height, BitmapAlphaMode.Ignore);
-            using (BitmapBuffer buffer = bitmap.LockBuffer(BitmapBufferAccessMode.Write))
-            using (var reference = buffer.CreateReference())
+            int rowBytes = checked(width * 4);
+            if (bgra == IntPtr.Zero || height <= 0 || rowBytes <= 0 || stride < rowBytes)
             {
-                BitmapPlaneDescription plane = buffer.GetPlaneDescription(0);
-                reference.As<IMemoryBufferByteAccess>().GetBuffer(out byte* target, out uint capacity);
-                int rowBytes = width * 4;
-                if (plane.Stride < rowBytes || (long)plane.Stride * (height - 1) + rowBytes > capacity)
-                {
-                    throw new InvalidOperationException("the bitmap buffer is smaller than the frame");
-                }
-
-                byte* source = (byte*)bgra;
-                for (int row = 0; row < height; row++)
-                {
-                    Buffer.MemoryCopy(source + (long)row * stride, target + plane.StartIndex + (long)row * plane.Stride,
-                        rowBytes, rowBytes);
-                }
+                throw new InvalidOperationException($"not a frame: {width}x{height}, stride {stride}");
             }
 
             Interlocked.Increment(ref frames);
-            SoftwareBitmap delivered = bitmap;
-            bitmap = null;
-            onFrame(delivered);
+            onFrame(new ReadOnlySpan<byte>((void*)bgra, checked(stride * (height - 1) + rowBytes)), width, height, stride);
         }
         catch (Exception ex)
         {
             // One frame lost; the next one comes in 33 ms. Never let an exception unwind into native code.
             Interlocked.Increment(ref failedFrames);
             Core.AppTrace.Write("screen/capture", $"monitor frame dropped: {ex.Message}");
-        }
-        finally
-        {
-            bitmap?.Dispose();
         }
     }
 
@@ -286,13 +267,5 @@ internal sealed class MonitorCaptureSource : IDisposable
         GC.KeepAlive(errorThunk);
         GC.KeepAlive(cursorShapeThunk);
         GC.KeepAlive(cursorPositionThunk);
-    }
-
-    [ComImport]
-    [Guid("5B0D3235-4DBA-4D44-865E-8F1D0E4FD04D")]
-    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private unsafe interface IMemoryBufferByteAccess
-    {
-        void GetBuffer(out byte* buffer, out uint capacity);
     }
 }

@@ -1949,44 +1949,46 @@ impl Storage {
         let contact_id =
             self.resolve_canonical_contact_id_for_profile(&profile_id, contact_id, now_unix_ms)?;
         let _ = self.get_contact(&contact_id)?;
-        self.connection
-            .execute(
-                "
-                INSERT INTO contact_presence (
-                    contact_id,
-                    profile_id,
-                    last_seen_at_unix_ms,
-                    last_sent_at_unix_ms,
-                    last_activity_at_unix_ms,
-                    presence_state,
-                    consecutive_missed_heartbeats,
-                    next_heartbeat_due_at_unix_ms,
-                    created_at_unix_ms,
-                    updated_at_unix_ms
+        self.without_waiting_for_the_disk(|| {
+            self.connection
+                .execute(
+                    "
+                    INSERT INTO contact_presence (
+                        contact_id,
+                        profile_id,
+                        last_seen_at_unix_ms,
+                        last_sent_at_unix_ms,
+                        last_activity_at_unix_ms,
+                        presence_state,
+                        consecutive_missed_heartbeats,
+                        next_heartbeat_due_at_unix_ms,
+                        created_at_unix_ms,
+                        updated_at_unix_ms
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 'offline'), COALESCE(?7, 0), ?8, ?9, ?9)
+                    ON CONFLICT(contact_id, profile_id) DO UPDATE SET
+                        last_seen_at_unix_ms = COALESCE(excluded.last_seen_at_unix_ms, contact_presence.last_seen_at_unix_ms),
+                        last_sent_at_unix_ms = COALESCE(excluded.last_sent_at_unix_ms, contact_presence.last_sent_at_unix_ms),
+                        last_activity_at_unix_ms = COALESCE(excluded.last_activity_at_unix_ms, contact_presence.last_activity_at_unix_ms),
+                        presence_state = COALESCE(excluded.presence_state, contact_presence.presence_state),
+                        consecutive_missed_heartbeats = COALESCE(excluded.consecutive_missed_heartbeats, contact_presence.consecutive_missed_heartbeats),
+                        next_heartbeat_due_at_unix_ms = excluded.next_heartbeat_due_at_unix_ms,
+                        updated_at_unix_ms = excluded.updated_at_unix_ms
+                    ",
+                    params![
+                        contact_id.0,
+                        profile_id.0,
+                        last_seen_at_unix_ms,
+                        last_sent_at_unix_ms,
+                        last_activity_at_unix_ms,
+                        presence_state.map(|value| value.as_db_value()),
+                        consecutive_missed_heartbeats,
+                        next_heartbeat_due_at_unix_ms,
+                        now_unix_ms,
+                    ],
                 )
-                VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, 'offline'), COALESCE(?7, 0), ?8, ?9, ?9)
-                ON CONFLICT(contact_id, profile_id) DO UPDATE SET
-                    last_seen_at_unix_ms = COALESCE(excluded.last_seen_at_unix_ms, contact_presence.last_seen_at_unix_ms),
-                    last_sent_at_unix_ms = COALESCE(excluded.last_sent_at_unix_ms, contact_presence.last_sent_at_unix_ms),
-                    last_activity_at_unix_ms = COALESCE(excluded.last_activity_at_unix_ms, contact_presence.last_activity_at_unix_ms),
-                    presence_state = COALESCE(excluded.presence_state, contact_presence.presence_state),
-                    consecutive_missed_heartbeats = COALESCE(excluded.consecutive_missed_heartbeats, contact_presence.consecutive_missed_heartbeats),
-                    next_heartbeat_due_at_unix_ms = excluded.next_heartbeat_due_at_unix_ms,
-                    updated_at_unix_ms = excluded.updated_at_unix_ms
-                ",
-                params![
-                    contact_id.0,
-                    profile_id.0,
-                    last_seen_at_unix_ms,
-                    last_sent_at_unix_ms,
-                    last_activity_at_unix_ms,
-                    presence_state.map(|value| value.as_db_value()),
-                    consecutive_missed_heartbeats,
-                    next_heartbeat_due_at_unix_ms,
-                    now_unix_ms,
-                ],
-            )
-            .map_err(map_sqlite_error)?;
+                .map_err(map_sqlite_error)
+        })?;
 
         Ok(())
     }

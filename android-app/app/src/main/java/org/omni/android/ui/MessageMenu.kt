@@ -109,7 +109,7 @@ internal fun ChatPicker(title: String, state: UiState, dismiss: () -> Unit, pick
                     items(chats, key = { it.dialogKey }) { chat ->
                         Row(Modifier.fillMaxWidth().clickable(enabled = !state.busy) { pick(chat.dialogKey) }
                             .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Avatar(chat.name, 40.dp, chat.contact?.avatar ?: chat.group?.avatar)
+                            Avatar(chat.name, chat.seed, 40.dp, chat.contact?.avatar ?: chat.group?.avatar)
                             Text(chat.name, Modifier.padding(start = 12.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }

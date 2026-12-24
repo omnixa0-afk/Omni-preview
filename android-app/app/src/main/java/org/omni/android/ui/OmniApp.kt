@@ -178,8 +178,9 @@ internal class AvatarImages(val read: suspend (String) -> ByteArray?) {
 
 internal val LocalAvatars = staticCompositionLocalOf<AvatarImages> { error("Missing avatar cache") }
 
+/** [seed]: whose colour it is without a photo — the account id, a group's id; null — not known. */
 @Composable
-internal fun Avatar(name: String, size: Dp = 48.dp, source: AvatarSource? = null) {
+internal fun Avatar(name: String, seed: String?, size: Dp = 48.dp, source: AvatarSource? = null) {
     if (source != null) key(source) {
         val avatars = LocalAvatars.current
         val cache = avatars.cache
@@ -210,11 +211,11 @@ internal fun Avatar(name: String, size: Dp = 48.dp, source: AvatarSource? = null
         }.ifBlank { "?" }
     }
     Box(
-        Modifier.size(size).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape).clearAndSetSemantics {},
+        Modifier.size(size).background(avatarColor(seed), CircleShape).clearAndSetSemantics {},
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            initials, color = MaterialTheme.colorScheme.onSecondaryContainer, fontSize = (size.value * 0.36f).sp,
+            initials, color = Color.White, fontSize = (size.value * 0.36f).sp,
             fontWeight = FontWeight.SemiBold, maxLines = 1,
         )
     }

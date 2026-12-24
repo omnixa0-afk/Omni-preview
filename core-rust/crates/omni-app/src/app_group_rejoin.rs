@@ -32,6 +32,25 @@ const B64: base64::engine::general_purpose::GeneralPurpose = base64::engine::gen
 
 /// The next contact is asked this long after the previous one.
 const DEVICE_JOIN_ASK_EVERY_MS: i64 = 10 * 60 * 1000;
+
+/// An offer that did not leave is sent again after this, then after twice as long each time, up to
+/// [`DEVICE_JOIN_ASK_EVERY_MS`].
+const DEVICE_OFFER_RETRY_FIRST_MS: i64 = 30 * 1000;
+
+/// When a group was last offered to a device of ours, and how many tries in a row did not leave:
+/// `<unix ms>` or `<unix ms>:<failures>`.
+fn device_offer_state(stored: &str) -> (i64, u32) {
+    let (at, failures) = stored.split_once(':').unwrap_or((stored, "0"));
+    (at.parse().unwrap_or(0), failures.parse().unwrap_or(0))
+}
+
+fn device_offer_is_due((offered_at, failures): (i64, u32), now: i64) -> bool {
+    let wait = match failures {
+        0 => DEVICE_JOIN_ASK_EVERY_MS,
+        failures => (DEVICE_OFFER_RETRY_FIRST_MS << (failures - 1).min(16)).min(DEVICE_JOIN_ASK_EVERY_MS),
+    };
+    now - offered_at >= wait
+}
 /// A restored device stops asking this long after the restore.
 const DEVICE_JOIN_GIVE_UP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -179,8 +198,8 @@ pub(crate) fn offer_groups_to_own_devices(storage: &Storage, transport: &crate::
                 continue;
             }
             let key = format!("group_device_offer:{}:{}", group.group_id, device_id.0);
-            let offered_at = storage.get_profile_meta(&key).ok().flatten().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-            if now - offered_at < DEVICE_JOIN_ASK_EVERY_MS {
+            let offered = device_offer_state(&storage.get_profile_meta(&key).ok().flatten().unwrap_or_default());
+            if !device_offer_is_due(offered, now) {
                 continue;
             }
             if transport.connection_snapshot_for_dialog(dialog_key).is_none() {
@@ -194,10 +213,14 @@ pub(crate) fn offer_groups_to_own_devices(storage: &Storage, transport: &crate::
                 renew: false,
                 authored_at_unix_ms: now,
             };
-            let _ = storage.upsert_profile_meta(&key, &now.to_string());
-            if let Err(error) = crate::app_groups::send_device_offer(storage, transport, dialog_key, &offer) {
-                crate::omni_app_trace_log("group/device-offer", &format!("group={} device={} not told: {error}", group.group_id, device_id.0));
-            }
+            let state = match crate::app_groups::send_device_offer(storage, transport, dialog_key, &offer) {
+                Ok(_) => now.to_string(),
+                Err(error) => {
+                    crate::omni_app_trace_log("group/device-offer", &format!("group={} device={} not told: {error}", group.group_id, device_id.0));
+                    format!("{now}:{}", offered.1 + 1)
+                }
+            };
+            let _ = storage.upsert_profile_meta(&key, &state);
         }
     }
 }
@@ -253,5 +276,22 @@ pub(crate) fn group_rejoin_round(storage: &Storage, transport: &crate::Transport
             let _ = storage.upsert_profile_meta(&ask_state_key(&group.group_id), &format!("{now}:{}", index + 1));
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_offer_that_did_not_leave_is_sent_again_soon() {
+        for (failures, wait) in [(1, 30_000), (2, 60_000), (3, 120_000), (6, DEVICE_JOIN_ASK_EVERY_MS), (40, DEVICE_JOIN_ASK_EVERY_MS)] {
+            let state = device_offer_state(&format!("1000:{failures}"));
+            assert_eq!(state, (1000, failures));
+            assert!(!device_offer_is_due(state, 1000 + wait - 1) && device_offer_is_due(state, 1000 + wait), "{failures}");
+        }
+        let sent = device_offer_state("1000");
+        assert!(!device_offer_is_due(sent, 1000 + DEVICE_JOIN_ASK_EVERY_MS - 1));
+        assert!(device_offer_is_due(device_offer_state(""), DEVICE_JOIN_ASK_EVERY_MS), "never offered");
     }
 }

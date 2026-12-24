@@ -31,6 +31,8 @@ mod dial;
 pub use dial::{DirectDialRace, DirectDialTargets};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dial::UdpUpgradeEvent;
+mod port_lease;
+use port_lease::{keep_port, Answer};
 
 /// Re-export so omni-app maps contacts ↔ addresses without depending on
 /// omni-network directly.
@@ -780,8 +782,8 @@ const RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// inner QUIC, seconds at most on a slow path).
 const TUNNEL_CLOSE_DRAIN: Duration = Duration::from_secs(5);
 
-/// UPnP port-mapping lease (seconds); refreshed at ~80% so the mapping never lapses.
-const MESH_UPNP_LEASE_SECS: u32 = 60 * 60;
+/// The term we ask the router to forward a port for, seconds.
+const MESH_UPNP_LEASE_SECS: u32 = port_lease::LEASE.as_secs() as u32;
 
 /// Why the router did or did not give us a port: stderr for the headless harness, `trace.log`
 /// (`net/port-map`) for the app, which has no stderr. Stand 2026-11-08: neither side got a TCP listener,
@@ -800,8 +802,8 @@ fn tcp_listener_trace(message: &str) {
 }
 
 /// Best-effort: ask the local router (UPnP-IGD) to forward a UDP port to our mesh QUIC
-/// `internal_port` on `lan_ip`, returning the **public** external endpoint to advertise.
-/// `None` if no IGD gateway answers, the request fails, or the external IP isn't
+/// `internal_port` on `lan_ip`, answering with the **public** external endpoint to advertise,
+/// or that no IGD gateway answered or the request failed, or that the external IP isn't
 /// internet-public (CGNAT — inbound still blocked upstream). This makes a node behind a
 /// UPnP-capable router directly dialable even on an otherwise-symmetric NAT, so the peer
 /// connects OUT to it without a relay. See docs/decisions/serverless-bootstrap-rendezvous.md.
@@ -809,7 +811,7 @@ async fn map_upnp(
     lan_ip: Ipv4Addr,
     internal_port: u16,
     protocol: igd_next::PortMappingProtocol,
-) -> Option<SocketAddr> {
+) -> Answer {
     let options = igd_next::SearchOptions {
         bind_addr: SocketAddr::new(IpAddr::V4(lan_ip), 0),
         timeout: Some(Duration::from_secs(4)),
@@ -821,7 +823,7 @@ async fn map_upnp(
         Ok(gateway) => gateway,
         Err(error) => {
             port_map_trace(&format!("{protocol:?}: no IGD gateway on {lan_ip} ({error})"));
-            return None;
+            return Answer::Failed;
         }
     };
     let local = SocketAddr::new(IpAddr::V4(lan_ip), internal_port);
@@ -839,7 +841,7 @@ async fn map_upnp(
             Ok(ip) => SocketAddr::new(ip, internal_port),
             Err(error) => {
                 port_map_trace(&format!("{protocol:?}: mapped {internal_port} but get_external_ip failed ({error})"));
-                return None;
+                return Answer::Failed;
             }
         },
         Err(add_error) => match gateway
@@ -852,7 +854,7 @@ async fn map_upnp(
             }
             Err(error) => {
                 port_map_trace(&format!("{protocol:?}: AddPortMapping+AddAnyPortMapping both failed ({error})"));
-                return None;
+                return Answer::Failed;
             }
         },
     };
@@ -861,13 +863,27 @@ async fn map_upnp(
         // NAT: the mapping would not help a remote peer reach us.
         ip @ IpAddr::V4(_) if omni_net_primitives::is_public_ip(ip) => {
             port_map_trace(&format!("{protocol:?}: mapped {lan_ip}:{internal_port} -> {external} (public)"));
-            Some(external)
+            Answer::Mapped(external)
         }
         other => {
             port_map_trace(&format!("{protocol:?}: external {other} is not internet-public (CGNAT) — withheld"));
-            None
+            Answer::NotPublic
         }
     }
+}
+
+/// Ask the router for one port: UPnP-IGD, then NAT-PMP, so a router with either is reached.
+async fn map_port(lan_ip: Ipv4Addr, internal_port: u16, protocol: igd_next::PortMappingProtocol) -> Answer {
+    let upnp = map_upnp(lan_ip, internal_port, protocol).await;
+    if let Answer::Mapped(_) = upnp {
+        return upnp;
+    }
+    // Asked for each time: it changes on roaming.
+    let Some(gateway) = detect_default_gateway_ipv4() else {
+        port_map_trace(&format!("{protocol:?}: no default IPv4 gateway — NAT-PMP not tried"));
+        return upnp;
+    };
+    map_nat_pmp(lan_ip, gateway, internal_port, protocol).await.map_or(upnp, Answer::Mapped)
 }
 
 /// NAT-PMP (RFC 6886) wire helpers — pure encode/decode, no I/O. NAT-PMP is the simple
@@ -1587,7 +1603,7 @@ impl MeshRuntime {
         // QUIC UDP port and advertise the public external endpoint, so a peer can dial us
         // directly even behind an otherwise-symmetric NAT (it connects OUT to us — no relay
         // needed, the "torrent-like" reachability win). Best-effort + refreshed before the
-        // lease expires; loopback / unspecified / CGNAT yield nothing. See
+        // lease expires (`port_lease`); loopback / unspecified / CGNAT yield nothing. See
         // docs/decisions/serverless-bootstrap-rendezvous.md §Integration.
         // The v4 LAN address UPnP forwards to: the explicit `advertise_ipv4` (set when bound
         // dual-stack `[::]`, where `quic_addr.ip()` is the unspecified `::`), else the bound
@@ -1599,96 +1615,39 @@ impl MeshRuntime {
         };
         let mapped_external: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         if config.discover_nat_endpoints && portmap_enabled() {
+            // Prefer the interface the QUIC socket is actually BOUND to (`bound_v4`) over the
+            // 8.8.8.8 route-trick guess: the UPnP mapping must forward to the socket's real
+            // interface, and the route trick is hijacked by a capturing VPN/proxy (live: a
+            // the VPN's tunnel adapter picked the tunnel's `172.19.0.1`, so SSDP went to a network with no
+            // IGD → no TCP listener). When bound dual-stack `[::]`/unspecified (`bound_v4` = None) we
+            // still fall back to the route trick. See tcp-direct-peer-fallback.md.
+            let lan_source = || {
+                let addresses = Arc::clone(&addresses);
+                move || bound_v4.or_else(|| addresses.mapping_lan_v4())
+            };
+            // Each port is kept by a task of its own: a router that does not answer for one must not
+            // hold up the other.
             let slot = Arc::clone(&mapped_external);
-            let net = Arc::clone(&network);
-            let tcp_internal = tcp_listen_internal;
             let internal_port = quic_addr.port();
-            let upnp_addresses = Arc::clone(&addresses);
-            background.push(runtime.spawn(async move {
-                // Re-derive the LAN IPv4 EACH cycle so a network change (roaming) re-maps on the NEW
-                // interface and DROPS a stale mapping from the previous network — checked at the announce
-                // cadence, NOT the hour-long lease, so a roamed node stops advertising a dead endpoint
-                // promptly (the home→mobile bug). No LAN IPv4 (CGNAT/mobile) → no UPnP endpoint advertised.
-                let mut last_lan: Option<Ipv4Addr> = None;
-                let mut last_mapped = std::time::Instant::now()
-                    .checked_sub(Duration::from_secs(MESH_UPNP_LEASE_SECS as u64))
-                    .unwrap_or_else(std::time::Instant::now);
-                loop {
-                    // Prefer the interface the QUIC socket is actually BOUND to (`bound_v4`) over the
-                    // 8.8.8.8 route-trick guess: the UPnP mapping must forward to the socket's real
-                    // interface, and the route trick is hijacked by a capturing VPN/proxy (live: a
-                    // the VPN's tunnel adapter picked the tunnel's `172.19.0.1`, so SSDP went to a network with no
-                    // IGD → no TCP listener). When bound dual-stack `[::]`/unspecified (`bound_v4` = None) we
-                    // still fall back to the route trick. See tcp-direct-peer-fallback.md.
-                    let lan = bound_v4.or_else(|| upnp_addresses.mapping_lan_v4());
-                    let lease_due = last_mapped.elapsed()
-                        >= Duration::from_secs(MESH_UPNP_LEASE_SECS as u64 * 4 / 5);
-                    if lan != last_lan || lease_due {
-                        if lan != last_lan {
-                            // The old mapping forwards to an address that is no longer ours: never
-                            // advertise it while the new one is being asked for.
-                            net.set_mapped_tcp_address(None);
-                            *slot.lock() = None;
-                        }
-                        if lan.is_none() {
-                            port_map_trace("no LAN IPv4 (no route, or a mobile/CGNAT link) — nothing to map");
-                        }
-                        if tcp_internal.is_none() {
-                            port_map_trace("TCP: the TCP listener has no listening port — nothing to map");
-                        }
-                        let external = match lan {
-                            // Prefer UPnP-IGD; fall back to NAT-PMP so a router with EITHER is reached.
-                            // The gateway is re-detected here too (it changes on roaming).
-                            Some(ip) => {
-                                let mut e =
-                                    map_upnp(ip, internal_port, igd_next::PortMappingProtocol::UDP)
-                                        .await;
-                                if e.is_none() {
-                                    match detect_default_gateway_ipv4() {
-                                        Some(gw) => {
-                                            e = map_nat_pmp(ip, gw, internal_port, igd_next::PortMappingProtocol::UDP).await;
-                                        }
-                                        None => port_map_trace("UDP: no default IPv4 gateway — NAT-PMP not tried"),
-                                    }
-                                }
-                                e
-                            }
-                            None => None,
-                        };
-                        *slot.lock() = external;
-                        // Task 3: map the direct-TCP listener's port too, so a peer can dial us
-                        // over TCP-direct when UDP is throttled. Prefer UPnP-IGD; fall back to
-                        // NAT-PMP-TCP so a router with EITHER is reached (mirrors the UDP path).
-                        // Best-effort, same lease cadence as the UDP mapping.
-                        let tcp_external = match (lan, tcp_internal) {
-                            (Some(ip), Some(tport)) => {
-                                let mut e =
-                                    map_upnp(ip, tport, igd_next::PortMappingProtocol::TCP).await;
-                                if e.is_none() {
-                                    match detect_default_gateway_ipv4() {
-                                        Some(gw) => {
-                                            e = map_nat_pmp(
-                                                ip,
-                                                gw,
-                                                tport,
-                                                igd_next::PortMappingProtocol::TCP,
-                                            )
-                                            .await;
-                                        }
-                                        None => port_map_trace("TCP: no default IPv4 gateway — NAT-PMP not tried"),
-                                    }
-                                }
-                                e
-                            }
-                            _ => None,
-                        };
-                        net.set_mapped_tcp_address(tcp_external);
-                        last_lan = lan;
-                        last_mapped = std::time::Instant::now();
-                    }
-                    tokio::time::sleep(jittered(announce_interval)).await;
+            background.push(runtime.spawn(keep_port(
+                lan_source(),
+                announce_interval,
+                move |ip| map_port(ip, internal_port, igd_next::PortMappingProtocol::UDP),
+                move |external| *slot.lock() = external,
+            )));
+            // The TCP listener's port too, so a peer can dial us over TCP when UDP is throttled.
+            match tcp_listen_internal {
+                Some(port) => {
+                    let net = Arc::clone(&network);
+                    background.push(runtime.spawn(keep_port(
+                        lan_source(),
+                        announce_interval,
+                        move |ip| map_port(ip, port, igd_next::PortMappingProtocol::TCP),
+                        move |external| net.set_mapped_tcp_address(external),
+                    )));
                 }
-            }));
+                None => port_map_trace("TCP: the TCP listener has no listening port — nothing to map"),
+            }
         } else {
             omni_network::diag_trace("mesh/upnp", "router port mapping disabled for this runtime");
         }

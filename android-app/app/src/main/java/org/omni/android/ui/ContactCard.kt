@@ -28,7 +28,7 @@ internal fun ContactCard(card: Card, busy: Boolean, actions: UiActions) {
         ScreenHeader(tr("Контакт"), actions::closeCard)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Avatar(contact.name, 84.dp, contact.avatar)
+            Avatar(contact.name, contact.seed, 84.dp, contact.avatar)
             Text(contact.name, style = MaterialTheme.typography.headlineSmall)
             TextButton(onClick = { edit = EditContact.RENAME }, enabled = !busy) { Text(tr("Переименовать")) }
             ActionButton(tr("Написать"), enabled = !busy) { actions.startChat(contact) }

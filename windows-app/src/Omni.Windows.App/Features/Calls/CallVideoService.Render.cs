@@ -161,10 +161,9 @@ internal sealed partial class CallVideoService
             try
             {
                 await RenderFrameAsync(remoteVideoImage, false, frame);
-                Interlocked.Increment(ref framesRendered);
-                Interlocked.Exchange(ref lastRemoteFrameRenderedAtMs, Environment.TickCount64);
+                // As on the GPU path: a drawn frame changes nothing else in the window.
+                NoteRemoteFramePresented();
                 PublishDiagnostics();
-                PublishStateChanged();
             }
             catch (Exception ex)
             {

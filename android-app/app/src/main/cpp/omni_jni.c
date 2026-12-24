@@ -305,12 +305,18 @@ REQUEST(markRead, omni_chat_mark_read)
 REQUEST(notifications, omni_notifications_command)
 REQUEST(findByOmniId, omni_discoverability_find_by_omni_id)
 extern uint64_t omni_notifications_wait_change(uint64_t, uint32_t);
-extern void omni_android_background(int32_t);
+extern void omni_app_background(int32_t);
 extern void omni_mesh_network_moved(void);
 JNIEXPORT jlong JNICALL JNI(waitNotes)(JNIEnv *env, jobject self, jlong revision, jint timeout) {
     (void)env;
     (void)self;
     return (jlong)omni_notifications_wait_change((uint64_t)revision, (uint32_t)timeout);
+}
+extern uint64_t omni_data_wait_change(uint64_t, uint32_t);
+JNIEXPORT jlong JNICALL JNI(waitData)(JNIEnv *env, jobject self, jlong revision, jint timeout) {
+    (void)env;
+    (void)self;
+    return (jlong)omni_data_wait_change((uint64_t)revision, (uint32_t)timeout);
 }
 JNIEXPORT void JNICALL JNI(networkMoved)(JNIEnv *env, jobject self) {
     (void)env;
@@ -321,7 +327,7 @@ JNIEXPORT void JNICALL JNI(networkMoved)(JNIEnv *env, jobject self) {
 JNIEXPORT void JNICALL JNI(background)(JNIEnv *env, jobject self, jboolean background) {
     (void)env;
     (void)self;
-    omni_android_background(background);
+    omni_app_background(background);
 }
 
 // Groups (group-membership-model.md): a member's own calls; the 1:1 message actions serve groups too.

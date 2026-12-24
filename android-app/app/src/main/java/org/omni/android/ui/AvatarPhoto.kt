@@ -45,7 +45,7 @@ import org.omni.android.core.*
 
 /** The photo of the profile or of a group: a tap changes it, through the round frame, or takes it away. */
 @Composable
-internal fun AvatarEditor(name: String, avatar: AvatarSource?, size: Dp, enabled: Boolean, set: (Uri) -> Unit, clear: () -> Unit) {
+internal fun AvatarEditor(name: String, seed: String, avatar: AvatarSource?, size: Dp, enabled: Boolean, set: (Uri) -> Unit, clear: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var picked by rememberSaveable { mutableStateOf<String?>(null) }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { if (it != null) picked = it.toString() }
@@ -56,7 +56,7 @@ internal fun AvatarEditor(name: String, avatar: AvatarSource?, size: Dp, enabled
     Box {
         Box(Modifier.clip(CircleShape).clickable(enabled = enabled, onClickLabel = tr("Выбрать фото")) {
             if (avatar == null) pick() else menu = true
-        }) { Avatar(name, size, avatar) }
+        }) { Avatar(name, seed, size, avatar) }
         if (enabled) Box(Modifier.align(Alignment.BottomEnd).size(size * .32f).background(MaterialTheme.colorScheme.primary, CircleShape)
             .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape), Alignment.Center) {
             Icon(painterResource(R.drawable.ic_camera), null, Modifier.size(size * .17f), tint = MaterialTheme.colorScheme.onPrimary)

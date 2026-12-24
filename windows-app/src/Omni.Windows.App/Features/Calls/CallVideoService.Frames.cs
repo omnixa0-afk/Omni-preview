@@ -49,10 +49,35 @@ internal sealed partial class CallVideoService
         return Task.FromResult(CapturedVideoFrame.FromBgra(CopyBgraFrame(sourceBitmap), includePreview));
     }
 
-    // Screen-share frames arrive as BGRA8 SoftwareBitmaps (Windows.Graphics.Capture). Reuse the same
-    // BGRA copy path camera BGRA frames take, so the encode/send pipeline is source-agnostic.
-    private static CapturedVideoFrame CopyCapturedFrameFromBitmap(SoftwareBitmap source, bool includePreview)
-        => CapturedVideoFrame.FromBgra(CopyBgraFrame(source), includePreview);
+    // A window's frames arrive as BGRA8 SoftwareBitmaps (Windows.Graphics.Capture): read in place.
+    private static unsafe void ReadBgraPixels(SoftwareBitmap source, ScreenFrameHandler read)
+    {
+        using BitmapBuffer buffer = source.LockBuffer(BitmapBufferAccessMode.Read);
+        using IMemoryBufferReference reference = buffer.CreateReference();
+        reference.As<IMemoryBufferByteAccess>().GetBuffer(out byte* pixels, out uint capacity);
+        BitmapPlaneDescription plane = buffer.GetPlaneDescription(0);
+        int rowBytes = checked(plane.Width * 4);
+        int length = checked(plane.Stride * (plane.Height - 1) + rowBytes);
+        if (plane.StartIndex < 0 || plane.Stride < rowBytes || plane.Height <= 0 || (long)plane.StartIndex + length > capacity)
+        {
+            throw new InvalidOperationException("the bitmap buffer is smaller than the frame");
+        }
+
+        read(new ReadOnlySpan<byte>(pixels + plane.StartIndex, length), plane.Width, plane.Height, plane.Stride);
+    }
+
+    private static LocalPreviewFrame CopyForLocalPreview(ReadOnlySpan<byte> bgra, int width, int height, int stride)
+    {
+        int rowBytes = checked(width * 4);
+        int length = checked(rowBytes * height);
+        byte[] copy = FrameBuffers.Pool.Rent(length);
+        for (int row = 0; row < height; row++)
+        {
+            bgra.Slice(row * stride, rowBytes).CopyTo(copy.AsSpan(row * rowBytes));
+        }
+
+        return new LocalPreviewFrame(width, height, copy, length, CallVideoPixelFormat.Bgra);
+    }
 
     private static CapturedVideoFrame CopyNv12Frame(SoftwareBitmap source, bool includePreview)
     {
@@ -76,7 +101,7 @@ internal sealed partial class CallVideoService
         {
             if (!ownershipTransferred)
             {
-                ArrayPool<byte>.Shared.Return(nv12.Buffer);
+                FrameBuffers.Pool.Return(nv12.Buffer);
             }
         }
     }
@@ -137,7 +162,7 @@ internal sealed partial class CallVideoService
         }
 
         int encodeLength = checked(width * height * 3 / 2);
-        byte[] destination = ArrayPool<byte>.Shared.Rent(encodeLength);
+        byte[] destination = FrameBuffers.Pool.Rent(encodeLength);
         bool copied = false;
         try
         {
@@ -171,7 +196,7 @@ internal sealed partial class CallVideoService
         {
             if (!copied)
             {
-                ArrayPool<byte>.Shared.Return(destination);
+                FrameBuffers.Pool.Return(destination);
             }
         }
     }
@@ -215,7 +240,7 @@ internal sealed partial class CallVideoService
             return false;
         }
 
-        byte[] destination = ArrayPool<byte>.Shared.Rent(encodeLength);
+        byte[] destination = FrameBuffers.Pool.Rent(encodeLength);
         Marshal.Copy((IntPtr)sourceBytes, destination, 0, encodeLength);
         frame = new Nv12FrameBuffer(width, height, destination, encodeLength);
         return true;
@@ -256,7 +281,7 @@ internal sealed partial class CallVideoService
             int width = bitmap.PixelWidth;
             int height = bitmap.PixelHeight;
             int rowBytes = checked(width * 4);
-            byte[] rented = ArrayPool<byte>.Shared.Rent(checked(rowBytes * height));
+            byte[] rented = FrameBuffers.Pool.Rent(checked(rowBytes * height));
             CopyBgraSoftwareBitmap(bitmap, rented, width, height);
             return new BgraFrame(width, height, rented, rowBytes * height);
         }
@@ -460,7 +485,7 @@ internal sealed partial class CallVideoService
 
             if (ownsEncodeBuffer)
             {
-                ArrayPool<byte>.Shared.Return(EncodeBuffer);
+                FrameBuffers.Pool.Return(EncodeBuffer);
             }
 
             preview?.Dispose();
@@ -516,7 +541,7 @@ internal sealed partial class CallVideoService
             buffer = null;
             if (owned is not null)
             {
-                ArrayPool<byte>.Shared.Return(owned);
+                FrameBuffers.Pool.Return(owned);
             }
         }
     }
@@ -546,7 +571,7 @@ internal sealed partial class CallVideoService
         {
             if (returnToPool)
             {
-                ArrayPool<byte>.Shared.Return(Buffer);
+                FrameBuffers.Pool.Return(Buffer);
             }
         }
     }

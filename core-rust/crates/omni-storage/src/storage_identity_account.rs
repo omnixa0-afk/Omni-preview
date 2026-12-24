@@ -1354,6 +1354,33 @@ fn open_profile_master_key(
     Ok(Ok(profile_master_key))
 }
 
+/// Whether this machine holds the profile's root: its seal opens here, with or without a password
+/// layer inside. Found out once for a seal: opening it goes through the system's key service. Only a
+/// hash of the seal is kept, and only of one that opened (a new seal is a new hash).
+fn profile_root_is_held_here(row: &ProfileSecretsRow) -> bool {
+    static OPENED: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut hash = sha2::Sha256::new();
+    for part in [&row.profile_master_key_protection_scheme, &row.profile_master_key_blob_hex, &row.encrypted_profile_secrets_json] {
+        hash.update(part.as_deref().unwrap_or_default().as_bytes());
+        hash.update([0]);
+    }
+    hash.update([u8::from(row.profile_master_key_password_layer)]);
+    let seal: [u8; 32] = hash.finalize().into();
+    let opened = || OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if opened().contains(&seal) {
+        return true;
+    }
+    let held = matches!(
+        read_stored_profile_root(row, None),
+        Ok(StoredProfileRoot::Open(_) | StoredProfileRoot::NeedsPassword)
+    );
+    if held {
+        opened().insert(seal);
+    }
+    held
+}
+
 /// The root secret and the phrase of a profile. `password_unlock_key` opens a root that is under
 /// the profile password; without it such a root is `NeedsPassword`.
 fn read_stored_profile_root(

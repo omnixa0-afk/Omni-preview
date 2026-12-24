@@ -171,19 +171,21 @@ internal sealed partial class CallVideoService
     }
 
     /// Blit a frame into a registered tile on the UI thread (the caller keeps the frame). Nothing when
-    /// the tile is not there: the call screen is closed, or the member left.
+    /// the tile is not there (the call screen is closed, or the member left) or nobody sees the window.
     private Task RenderIntoGroupTileAsync(string tileKey, BgraFrame frame)
-        => RunOnUiAsync(() =>
-        {
-            GroupTileTarget? target;
-            lock (groupTileSync)
+        => !windowInSight()
+            ? Task.CompletedTask
+            : RunOnUiAsync(() =>
             {
-                groupTiles.TryGetValue(tileKey, out target);
-            }
+                GroupTileTarget? target;
+                lock (groupTileSync)
+                {
+                    groupTiles.TryGetValue(tileKey, out target);
+                }
 
-            if (target?.Image is { } image)
-            {
-                RenderFrameToImage(image, ref target.Bitmap, frame);
-            }
-        });
+                if (target?.Image is { } image)
+                {
+                    RenderFrameToImage(image, ref target.Bitmap, frame);
+                }
+            });
 }

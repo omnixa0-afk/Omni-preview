@@ -255,8 +255,8 @@ internal sealed class ScreenShareCaptureSource : IDisposable
     [DllImport("combase.dll")]
     private static extern int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);
 
-    // Begin capturing `captureItem`. `frameCallback` is invoked (off the UI thread) with a fresh BGRA
-    // SoftwareBitmap per frame — the caller OWNS and must Dispose it. `errorCallback` reports capture
+    // Begin capturing `captureItem`. `frameCallback` is invoked (off the UI thread) with a BGRA
+    // SoftwareBitmap per frame, which stays OURS: the callback reads it and returns. `errorCallback` reports capture
     // faults (e.g. the shared window closed). Idempotent-safe: call Stop()/Dispose() before re-Start().
     internal void Start(
         GraphicsCaptureItem captureItem,
@@ -320,7 +320,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
     /// frame arrived within the interval, so a moving screen never pays for this.
     private void RepeatLastFrame()
     {
-        SoftwareBitmap? copy = null;
+        SoftwareBitmap? still = null;
         Action<SoftwareBitmap>? callback;
         try
         {
@@ -339,21 +339,41 @@ internal sealed class ScreenShareCaptureSource : IDisposable
                     return;
                 }
 
-                copy = SoftwareBitmap.Copy(lastFrame);
+                still = lastFrame;
+                lastFrame = null;
                 lastDeliveryAtMs = Environment.TickCount64;
             }
 
-            SoftwareBitmap delivered = copy;
-            copy = null;
             Interlocked.Increment(ref repeats);
-            callback(delivered);
+            callback(still);
         }
         catch (Exception)
         {
             // A repeat is best-effort: the next real frame or the next tick will do. Never let
             // it fault the capture session.
-            copy?.Dispose();
         }
+        finally
+        {
+            KeepForRepeat(still, null);
+        }
+    }
+
+    /// Whoever delivers a frame has it alone; this puts it back for the repeats, unless a newer one is
+    /// there or the capture has moved on. A new frame (with its pool) takes the older one's place.
+    private void KeepForRepeat(SoftwareBitmap? frame, Direct3D11CaptureFramePool? newFrom)
+    {
+        if (frame is null) return;
+        SoftwareBitmap? unused = frame;
+        lock (sync)
+        {
+            bool current = !disposed && framePool is not null && (newFrom is null || newFrom == framePool);
+            if (current && (newFrom is not null || lastFrame is null))
+            {
+                unused = lastFrame;
+                lastFrame = frame;
+            }
+        }
+        unused?.Dispose();
     }
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
@@ -514,37 +534,28 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             Action<SoftwareBitmap>? callback;
             lock (sync)
             {
-                callback = disposed ? null : onFrame;
+                callback = disposed || sender != framePool ? null : onFrame;
+                if (callback is not null) lastDeliveryAtMs = Environment.TickCount64;
             }
 
             if (callback is null)
             {
                 bitmap.Dispose();
-                bitmap = null;
                 return;
             }
 
-            // Keep our own copy so the repeat pump can re-deliver a still screen; the callback
-            // owns and disposes what it is handed, so it can never be the cached one.
-            SoftwareBitmap cached = SoftwareBitmap.Copy(bitmap);
-            lock (sync)
-            {
-                if (disposed || sender != framePool)
-                {
-                    cached.Dispose();
-                    bitmap.Dispose();
-                    return;
-                }
-                lastFrame?.Dispose();
-                lastFrame = cached;
-                lastDeliveryAtMs = Environment.TickCount64;
-            }
-
-            // Ownership passes to the callback (it disposes after copy/encode).
             SoftwareBitmap delivered = bitmap;
             bitmap = null;
             Interlocked.Increment(ref deliveredFrames);
-            callback(delivered);
+            try
+            {
+                callback(delivered);
+            }
+            finally
+            {
+                // The repeat pump re-delivers it while the screen is still.
+                KeepForRepeat(delivered, sender);
+            }
         }
         catch (Exception ex)
         {

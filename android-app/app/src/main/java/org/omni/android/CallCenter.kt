@@ -30,8 +30,10 @@ import org.omni.android.core.*
 data class CallView(
     val call: Call,
     val avatar: AvatarSource? = null,
-    /** Names of a group call's people, by their key. */
-    val names: Map<String, String> = emptyMap(),
+    /** Whose colour the avatar without a photo has. */
+    val seed: String? = null,
+    /** A group call's people, by their key. */
+    val members: Map<String, Member> = emptyMap(),
     val media: MediaState = MediaState(),
     /** Whether we may control the screen they show. */
     val control: ControlState = ControlState(),
@@ -156,10 +158,10 @@ class CallCenter(private val app: OmniApplication) {
     /** Whose call it is, as the chats name them. */
     private suspend fun describe(call: Call) {
         try {
-            val names = call.groupId?.let { group -> core.members(group).associate { it.pub to it.name } }.orEmpty()
+            val members = call.groupId?.let { group -> core.members(group).associateBy { it.pub } }.orEmpty()
             val contact = if (call.groupId == null) core.contacts().find { it.id == call.contactId || it.dialogKey == call.key } else null
             val now = view.value ?: return
-            if (now.call.id == call.id) view.value = now.copy(names = names, avatar = contact?.avatar)
+            if (now.call.id == call.id) view.value = now.copy(members = members, avatar = contact?.avatar, seed = call.groupId ?: contact?.seed)
         } catch (e: IllegalStateException) {
             if (e is CancellationException) throw e
         }
@@ -169,7 +171,7 @@ class CallCenter(private val app: OmniApplication) {
         val before = view.value ?: return
         view.value = before.copy(call = call)
         if (before.call.phase != call.phase) Trace.line("android/call", "phase=${call.phase}")
-        if (call.people.any { it.pub !in before.names }) scope.launch { describe(call) }
+        if (call.people.any { it.pub !in before.members }) scope.launch { describe(call) }
         if (before.call.rings && !call.rings) {
             notices.quiet()
             serve()

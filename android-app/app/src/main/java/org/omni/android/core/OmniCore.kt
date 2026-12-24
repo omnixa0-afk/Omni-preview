@@ -23,7 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 
-data class Profile(val name: String, val id: String, val avatar: AvatarSource? = null)
+data class Profile(val name: String, val id: String, val account: String, val avatar: AvatarSource? = null)
 /** A mailbox (rendezvous courier): `kind` ntfy · nostr · dht; `mode` publish_read · read · off. */
 data class Courier(
     val id: Long, val url: String, val kind: String, val source: String, val mode: String,
@@ -83,7 +83,10 @@ data class Contact(
     val outgoing: Boolean = false,
     val accountId: String? = null,
     val avatar: AvatarSource? = null,
-)
+) {
+    /** What the avatar's colour is picked by ([org.omni.android.ui.avatarHue]), as on Windows. */
+    val seed get() = accountId?.takeIf { it.isNotBlank() } ?: id
+}
 /** A 1:1 chat with [contact], or a group chat ([group]). */
 data class Chat(
     val dialogKey: String,
@@ -93,7 +96,9 @@ data class Chat(
     val time: Long,
     val contact: Contact?,
     val group: GroupInfo? = null,
-)
+) {
+    val seed get() = contact?.seed ?: group?.id ?: dialogKey
+}
 /** `status` member · removed (taken out) · dissolved (deleted by an admin). */
 data class GroupInfo(
     val id: String, val name: String, val dialogKey: String, val admin: Boolean, val status: String,
@@ -105,7 +110,9 @@ data class GroupInvite(val groupId: String, val name: String, val inviter: Strin
 data class Member(
     val pub: String, val name: String, val admin: Boolean, val status: String, val me: Boolean,
     val account: String = "", val avatar: AvatarSource? = null,
-)
+) {
+    val seed get() = account.ifBlank { pub }
+}
 /** A contact invited and not in yet. */
 data class SentInvite(val dialogKey: String, val name: String)
 data class Quote(val id: String, val outgoing: Boolean, val text: String)
@@ -278,7 +285,7 @@ class OmniCore(context: Context) {
         val descriptor = account.getJSONObject("descriptor")
         val id = NativeBridge.omniId(handle).json() as String
         check(id.startsWith("omni:"))
-        return Profile(descriptor.getString("display_name"), id, account.avatarSource())
+        return Profile(descriptor.getString("display_name"), id, descriptor.getString("account_id"), account.avatarSource())
     }
 
     /**

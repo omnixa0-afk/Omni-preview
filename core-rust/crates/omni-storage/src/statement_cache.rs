@@ -4,6 +4,7 @@
 //! SQLite's work for a small lookup is mostly compiling its text. `rusqlite::Connection::query_row`
 //! and `execute` compile it anew at each call.
 
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 
 use rusqlite::{CachedStatement, Connection, Params, Result, Row};
@@ -14,16 +15,32 @@ const KEPT_STATEMENTS: usize = 128;
 
 /// A [`Connection`] whose `prepare`, `query_row` and `execute` go through its statement cache;
 /// everything else is the connection's own.
-pub(crate) struct CachingConnection(Connection);
+///
+/// It also tells [`crate::change_signal`] of every write once it is committed.
+pub(crate) struct CachingConnection {
+    connection: Connection,
+    /// `Connection::total_changes` as of the last look: more now means rows were written.
+    told: Cell<u64>,
+}
 
 impl CachingConnection {
     pub(crate) fn new(connection: Connection) -> Self {
         connection.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
-        Self(connection)
+        Self { connection, told: Cell::new(0) }
+    }
+
+    /// Tell of rows written since the last look, unless a transaction still holds them back.
+    fn tell(&self) {
+        if self.connection.is_autocommit() {
+            let total = self.connection.total_changes();
+            if self.told.replace(total) != total {
+                crate::change_signal::changed();
+            }
+        }
     }
 
     pub(crate) fn prepare(&self, sql: &str) -> Result<CachedStatement<'_>> {
-        self.0.prepare_cached(sql)
+        self.connection.prepare_cached(sql)
     }
 
     pub(crate) fn query_row<T, P, F>(&self, sql: &str, params: P, read: F) -> Result<T>
@@ -31,11 +48,21 @@ impl CachingConnection {
         P: Params,
         F: FnOnce(&Row<'_>) -> Result<T>,
     {
-        self.0.prepare_cached(sql)?.query_row(params, read)
+        let row = self.connection.prepare_cached(sql)?.query_row(params, read);
+        self.tell();
+        row
     }
 
     pub(crate) fn execute<P: Params>(&self, sql: &str, params: P) -> Result<usize> {
-        self.0.prepare_cached(sql)?.execute(params)
+        let rows = self.connection.prepare_cached(sql)?.execute(params);
+        self.tell();
+        rows
+    }
+
+    pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
+        let done = self.connection.execute_batch(sql);
+        self.tell();
+        done
     }
 }
 
@@ -43,13 +70,13 @@ impl Deref for CachingConnection {
     type Target = Connection;
 
     fn deref(&self) -> &Connection {
-        &self.0
+        &self.connection
     }
 }
 
 impl DerefMut for CachingConnection {
     fn deref_mut(&mut self) -> &mut Connection {
-        &mut self.0
+        &mut self.connection
     }
 }
 
@@ -73,5 +100,25 @@ mod tests {
         assert_eq!(columns.unwrap(), 2);
         db.execute_batch("DROP TABLE t").unwrap();
         assert!(sum().is_err());
+    }
+
+    /// Whoever waits is woken once the rows can be read, not while a transaction holds them back,
+    /// and not by a look. The signal is the process's, so other tests move it too: what this
+    /// connection told of is read from its own mark.
+    #[test]
+    fn a_write_is_told_of_after_its_commit() {
+        let db = CachingConnection::new(Connection::open_in_memory().unwrap());
+        db.execute_batch("CREATE TABLE t (a INTEGER)").unwrap();
+        let (untold, before) = (db.told.get(), crate::change_signal::wait(0, std::time::Duration::ZERO));
+        db.execute_batch("BEGIN IMMEDIATE TRANSACTION").unwrap();
+        db.execute("INSERT INTO t VALUES (?1)", [1]).unwrap();
+        assert_eq!(db.told.get(), untold, "not committed yet");
+        db.execute_batch("COMMIT").unwrap();
+        let told = db.told.get();
+        assert!(told > untold);
+        assert!(crate::change_signal::wait(before, std::time::Duration::from_secs(5)) > before);
+        db.query_row("SELECT SUM(a) FROM t", [], |row| row.get::<_, i64>(0)).unwrap();
+        db.execute("UPDATE t SET a = 5 WHERE a = 7", []).unwrap();
+        assert_eq!(db.told.get(), told, "nothing was written");
     }
 }

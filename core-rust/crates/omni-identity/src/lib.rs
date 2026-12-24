@@ -346,9 +346,9 @@ pub struct PublicAccountDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalAccountSnapshot {
     pub descriptor: PublicAccountDescriptor,
-    /// `None` on a device that cannot open the root secret: a profile folder copied to another
-    /// computer, where the DPAPI seal does not open. That device still acts for the account through
-    /// its working key; the phrase is not there until it is entered.
+    /// Only in the answer to making or restoring an account. A snapshot read from the database has
+    /// `None`: whoever needs the phrase asks for it by name (`reveal_profile_recovery_phrase_*`).
+    /// Whether this device holds it is `local_profile_summary.has_recovery_phrase_v2`.
     #[serde(default)]
     pub recovery_phrase_v2: Option<RecoveryPhraseV2>,
     pub current_device_id: DeviceId,

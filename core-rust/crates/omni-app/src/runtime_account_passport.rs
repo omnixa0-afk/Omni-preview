@@ -58,6 +58,11 @@ const PASSPORT_SIGNING_CONTEXT: &[u8] = b"omni-account-passport-v1\0";
 /// A holder's mark is posted again this often (ntfy keeps a message about 12 hours).
 const PASSPORT_MARK_REPUBLISH_MS: i64 = 6 * 60 * 60 * 1000;
 
+/// Marks that did not go out are posted again after this, then after twice as long each time, up to
+/// [`PASSPORT_MARK_RETRY_LONGEST_MS`].
+const PASSPORT_MARK_RETRY_FIRST_MS: i64 = 60 * 1000;
+const PASSPORT_MARK_RETRY_LONGEST_MS: i64 = 60 * 60 * 1000;
+
 /// A passport kept for an account that never refreshes it is let go after this.
 const HELD_PASSPORT_KEEP_MS: i64 = 180 * 24 * 60 * 60 * 1000;
 
@@ -185,6 +190,8 @@ struct AccountPassportState {
     checked_at_unix_ms: i64,
     marks_posted_at_unix_ms: i64,
     marks_posted_fingerprint: u64,
+    /// Tries in a row that left a mark with no courier.
+    marks_post_failures: u32,
     marks_read_at_unix_ms: i64,
     asked_at_unix_ms: HashMap<String, i64>,
 }
@@ -1177,6 +1184,25 @@ fn adopt_passport_holder_mark(
     Ok(true)
 }
 
+/// Marks changed since they were posted, or long ago; those that did not go out wait less.
+fn passport_marks_are_due(state: &AccountPassportState, fingerprint: u64, now_unix_ms: i64) -> bool {
+    let wait = match state.marks_post_failures {
+        0 => PASSPORT_MARK_REPUBLISH_MS,
+        failures => (PASSPORT_MARK_RETRY_FIRST_MS << (failures - 1).min(16)).min(PASSPORT_MARK_RETRY_LONGEST_MS),
+    };
+    state.marks_posted_fingerprint != fingerprint || now_unix_ms - state.marks_posted_at_unix_ms >= wait
+}
+
+/// What came of posting the marks. Only while they are still the marks last posted: a newer set since
+/// has its own result.
+fn note_passport_marks_posted(db_path: &str, fingerprint: u64, all_taken: bool) {
+    with_account_passport_state(db_path, |state| {
+        if state.marks_posted_fingerprint == fingerprint {
+            state.marks_post_failures = if all_taken { 0 } else { state.marks_post_failures + 1 };
+        }
+    });
+}
+
 /// One courier round: a holder posts its marks for the accounts it keeps a passport of; a restored
 /// device reads its own marks and dials the holders. Network calls run on a worker thread.
 fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>, db_path: &str) {
@@ -1199,17 +1225,19 @@ fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>,
         .and_then(|_| storage.get_account_rendezvous_secret().ok().flatten())
         .map(|secret| omni_rendezvous::passport_mark_secret(&secret));
     let (post, read) = with_account_passport_state(db_path, |state| {
-        let post = !marks.is_empty()
-            && (state.marks_posted_fingerprint != marks_fingerprint
-                || now - state.marks_posted_at_unix_ms >= PASSPORT_MARK_REPUBLISH_MS);
+        let post = !marks.is_empty() && passport_marks_are_due(state, marks_fingerprint, now);
         let read_every = match &recovery {
             Some(recovery) if now - recovery.started_at_unix_ms < 60 * 60 * 1000 => RECOVERY_MARKS_READ_EARLY_MS,
             _ => RECOVERY_MARKS_READ_LATER_MS,
         };
         let read = own_mark_secret.is_some() && now - state.marks_read_at_unix_ms >= read_every;
         if post {
+            // Not posted by anyone else meanwhile; what came of it is told to `note_passport_marks_posted`.
             state.marks_posted_at_unix_ms = now;
-            state.marks_posted_fingerprint = marks_fingerprint;
+            if state.marks_posted_fingerprint != marks_fingerprint {
+                state.marks_posted_fingerprint = marks_fingerprint;
+                state.marks_post_failures = 0;
+            }
         }
         if read {
             state.marks_read_at_unix_ms = now;
@@ -1220,8 +1248,25 @@ fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>,
         return;
     }
     let beacon = if post { build_signed_identity_beacon(storage, runtime, None) } else { None };
-    let Ok(rendezvous) = profile_rendezvous_runtime(db_path) else {
-        return;
+    if post && beacon.is_none() {
+        omni_app_trace_log("passport/marks", "not posted: no beacon of ours yet");
+        note_passport_marks_posted(db_path, marks_fingerprint, false);
+    }
+    let rendezvous = match profile_rendezvous_runtime(db_path) {
+        Ok(rendezvous) => rendezvous,
+        Err(error) => {
+            omni_app_trace_log("passport/marks", &format!("no couriers: {error}"));
+            if beacon.is_some() {
+                note_passport_marks_posted(db_path, marks_fingerprint, false);
+            }
+            if read {
+                // Not read: again in the early pace, whatever the hour.
+                with_account_passport_state(db_path, |state| {
+                    state.marks_read_at_unix_ms = now - RECOVERY_MARKS_READ_LATER_MS + RECOVERY_MARKS_READ_EARLY_MS;
+                });
+            }
+            return;
+        }
     };
     let runtime = Arc::clone(runtime);
     let db_path = db_path.to_string();
@@ -1229,11 +1274,10 @@ fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>,
         let courier = rendezvous.helper.as_ref();
         if let Some(beacon) = beacon {
             let wire = beacon.to_wire();
-            let mut posted = 0;
-            for mark_secret in &marks {
-                posted += publish_account_mailbox_with(courier, mark_secret, &wire, now);
-            }
-            omni_app_trace_log("passport/marks", &format!("{} mark(s) posted to {posted} courier(s)", marks.len()));
+            let taken: Vec<usize> =
+                marks.iter().map(|mark_secret| publish_account_mailbox_with(courier, mark_secret, &wire, now)).collect();
+            omni_app_trace_log("passport/marks", &format!("{} mark(s) posted, couriers per mark {taken:?}", marks.len()));
+            note_passport_marks_posted(&db_path, marks_fingerprint, taken.iter().all(|couriers| *couriers > 0));
         }
         let Some(mark_secret) = own_mark_secret.filter(|_| read) else {
             return;

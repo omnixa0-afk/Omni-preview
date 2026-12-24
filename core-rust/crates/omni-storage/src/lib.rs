@@ -1,3 +1,4 @@
+pub mod change_signal;
 mod statement_cache;
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -821,6 +822,21 @@ impl Storage {
                 Err(error)
             }
         }
+    }
+
+    /// Run writes that may be lost to a power cut, and so need not wait for the disk: a commit in here
+    /// returns once the system holds it (the next ordinary commit puts it on the disk too). Only for
+    /// what the network tells anew, such as when a contact was last heard. Never for a session's keys:
+    /// docs/bugs/power-cut-rolled-the-ratchet-back.md. Inside a transaction it changes nothing: that
+    /// transaction's own commit decides.
+    pub(crate) fn without_waiting_for_the_disk<T>(&self, write: impl FnOnce() -> OmniResult<T>) -> OmniResult<T> {
+        if self.in_transaction() {
+            return write();
+        }
+        self.connection.pragma_update(None, "synchronous", "NORMAL").map_err(map_sqlite_error)?;
+        let written = write();
+        self.connection.pragma_update(None, "synchronous", "FULL").map_err(map_sqlite_error)?;
+        written
     }
 
     /// Whether a transaction is open on this connection: what is written now may still be rolled

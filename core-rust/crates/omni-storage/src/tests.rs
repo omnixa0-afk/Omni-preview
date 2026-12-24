@@ -3849,6 +3849,9 @@ mod tests {
         storage
             .record_contact_presence_sent(&contact.contact_id, 1_200)
             .expect("first presence heartbeat should create a row without null violations");
+        // The mark itself does not wait for the disk; what is written next does.
+        let waits: i64 = storage.connection.query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap();
+        assert_eq!(waits, 2, "FULL again");
 
         let refreshed = storage
             .get_contact(&contact.contact_id)
@@ -6004,8 +6007,13 @@ mod tests {
         let reopened_device = reopened.get_local_device().unwrap().unwrap();
 
         assert_eq!(reopened_account.descriptor, created.descriptor);
+        assert!(reopened_account.recovery_phrase_v2.is_none(), "a snapshot does not carry the phrase");
         assert_eq!(
-            reopened_account.recovery_phrase_v2,
+            Some(
+                reopened
+                    .reveal_profile_recovery_phrase_on_device(&reopened.get_active_profile_id().unwrap().unwrap())
+                    .unwrap()
+            ),
             created.recovery_phrase_v2
         );
         assert_eq!(
@@ -7021,6 +7029,15 @@ mod tests {
         assert_eq!(stored.send_counter, rebuilt.send_counter, "the replacement is what is stored");
         assert_eq!(stored.revision, 5);
         assert_eq!(rebuilt.revision, 5);
+
+        // The window that goes with a refused step is not kept either: the two are one commit.
+        let mut window = storage.ensure_replay_window(&address, 1_302).unwrap();
+        window.highest_counter = 5;
+        assert!(storage.store_received_step(&mut reread, &window).is_err());
+        assert_eq!(storage.ensure_replay_window(&address, 1_302).unwrap().highest_counter, 0);
+        let mut third = storage.get_session_record(&address).unwrap().unwrap();
+        storage.store_received_step(&mut third, &window).unwrap();
+        assert_eq!(storage.ensure_replay_window(&address, 1_302).unwrap().highest_counter, 5);
         // A new session replacing the row is as old as itself: the fresh-session grace for stray
         // frames of the old one is measured from it (it kept the old one's age before).
         let (newer, _) =
@@ -9821,7 +9838,8 @@ b".to_string()], action: crate::ProxyRuleAction::Block }],
                 .connection
                 .execute("UPDATE profile_secrets SET profile_master_key_blob_hex = '00'", [])
                 .unwrap();
-            assert!(storage.get_local_account().unwrap().unwrap().recovery_phrase_v2.is_none());
+            let summary = storage.get_local_account().unwrap().unwrap().local_profile_summary.unwrap();
+            assert!(!summary.has_root_secret);
             (account.recovery_phrase_v2.as_ref().unwrap().mnemonic.clone(), state)
         };
         as_if_from_another_machine(&db_path);
@@ -9830,12 +9848,13 @@ b".to_string()], action: crate::ProxyRuleAction::Block }],
         let storage = Storage::open(&db_path).unwrap();
         storage.adopt_profile_root_with_mnemonic(&mnemonic).unwrap();
         let account = storage.get_local_account().unwrap().unwrap();
-        assert_eq!(
-            account.recovery_phrase_v2.as_ref().map(|phrase| phrase.mnemonic.as_str()),
-            Some(mnemonic.as_str()),
-            "the root opens on this machine now"
-        );
-        assert_eq!(account.local_profile_summary.unwrap().state, state, "not signed in by it");
+        let summary = account.local_profile_summary.unwrap();
+        assert!(summary.has_root_secret, "the root opens on this machine now");
+        let super::StoredProfileRoot::Open(secrets) = stored_root(&storage, &summary.profile_id, None) else {
+            panic!("the root opens on this machine now");
+        };
+        assert_eq!(secrets.recovery_phrase_v2.mnemonic, mnemonic);
+        assert_eq!(summary.state, state, "not signed in by it");
 
         let stranger = {
             let other = Storage::open(encrypted_test_db("at-rest-adopt-stranger")).unwrap();

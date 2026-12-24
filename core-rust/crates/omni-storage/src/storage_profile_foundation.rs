@@ -512,28 +512,26 @@ impl Storage {
         // account through the working key, and the account's public identity comes from the
         // master PUBLIC key every device holds (docs/decisions/multi-device-equal-nodes.md).
         // A root under the profile password is held here but not opened: nothing in the snapshot
-        // needs it once the account has its key chain.
-        let stored_root = read_stored_profile_root(&secrets_row, None)
-            .unwrap_or(StoredProfileRoot::OtherMachine);
-        let root_held_here = matches!(
-            stored_root,
-            StoredProfileRoot::Open(_) | StoredProfileRoot::NeedsPassword
-        );
-        let profile_secrets = stored_root.open();
-        let derived_public_identity = match (&profile_secrets, self.get_account_keys(&account_id)?) {
-            (_, Some(keys)) => omni_identity::account_public_identity_from_master_public_key(
+        // needs it once the account has its key chain. Every tick of the queue and the mesh asks for
+        // this snapshot, so the root is not opened for it either: that woke the system's key service
+        // a dozen times a second and laid the phrase out in memory each time
+        // (docs/bugs/idle-cost-2026-12.md).
+        let derived_public_identity = match self.get_account_keys(&account_id)? {
+            Some(keys) => omni_identity::account_public_identity_from_master_public_key(
                 &keys.master_public_key.0,
                 &registry_row.display_name,
             )?,
-            (Some(secrets), None) => omni_identity::derive_account_public_identity(
-                &secrets.root_secret,
-                &registry_row.display_name,
-            )?,
-            (None, None) => {
-                return Err(OmniError::Storage(
-                    "the profile's secrets do not open on this computer and it has no account key chain"
-                        .to_string(),
-                ))
+            None => {
+                let secrets = read_stored_profile_root(&secrets_row, None)
+                    .ok()
+                    .and_then(StoredProfileRoot::open)
+                    .ok_or_else(|| {
+                        OmniError::Storage(
+                            "the profile's secrets do not open on this computer and it has no account key chain"
+                                .to_string(),
+                        )
+                    })?;
+                omni_identity::derive_account_public_identity(&secrets.root_secret, &registry_row.display_name)?
             }
         };
         if derived_public_identity.account_id != account_id {
@@ -541,14 +539,14 @@ impl Storage {
                 "stored profile secrets do not match persisted account identity".to_string(),
             ));
         }
-        let has_root_secret = root_held_here;
+        let has_root_secret = profile_root_is_held_here(&secrets_row);
 
         Ok(Some(LocalAccountSnapshot {
             descriptor: PublicAccountDescriptor {
                 account_id: AccountId(registry_row.account_id.clone()),
                 display_name: registry_row.display_name.clone(),
             },
-            recovery_phrase_v2: profile_secrets.map(|secrets| secrets.recovery_phrase_v2),
+            recovery_phrase_v2: None,
             current_device_id: device.device_id,
             restored_from_recovery: registry_row.restored_from_recovery,
             account_representation_version: registry_row.account_representation_version as u16,

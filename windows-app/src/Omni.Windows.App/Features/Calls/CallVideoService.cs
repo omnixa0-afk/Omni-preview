@@ -50,6 +50,8 @@ internal sealed partial class CallVideoService : IAsyncDisposable
     private readonly RustBridge rustBridge;
     private readonly DispatcherQueue dispatcherQueue;
     private readonly Image localPreviewImage;
+    // Any thread. Minimised or in the tray, nothing drawn in the window is seen.
+    private readonly Func<bool> windowInSight;
     private readonly Image remoteVideoImage;
     // #5 increment 3b (2026-06-05): GPU video path. The native D3D11 renderer presents decoded
     // frames into this panel's composition swapchain (no BGRA across FFI, no UI-thread blit).
@@ -168,8 +170,10 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         Image localPreviewImage,
         Image remoteVideoImage,
         SwapChainPanel remoteVideoSwapChainPanel,
-        TextBlock diagnosticsTextBlock)
+        TextBlock diagnosticsTextBlock,
+        Func<bool> windowInSight)
     {
+        this.windowInSight = windowInSight;
         this.rustBridge = rustBridge;
         this.dispatcherQueue = dispatcherQueue;
         this.localPreviewImage = localPreviewImage;
@@ -999,7 +1003,7 @@ internal sealed partial class CallVideoService : IAsyncDisposable
             screenShareSource?.Dispose();
             SyntheticPatternSource pattern = new(syntheticPatternBars);
             screenShareSource = pattern;
-            pattern.Start(bitmap => ProcessScreenFrame(bitmap, dialogKey));
+            pattern.Start((bgra, width, height, stride) => ProcessScreenFrame(bgra, width, height, stride, dialogKey));
             captureDiagnostics = "screen_share=synthetic";
             return;
         }
@@ -1016,7 +1020,7 @@ internal sealed partial class CallVideoService : IAsyncDisposable
             screenShareCaptureStartedAtMs = Environment.TickCount64;
             MonitorCaptureSource? monitorSource = MonitorCaptureSource.TryStart(
                 monitor,
-                frameCallback: bitmap => ProcessScreenFrame(bitmap, dialogKey),
+                frameCallback: (bgra, width, height, stride) => ProcessScreenFrame(bgra, width, height, stride, dialogKey),
                 errorCallback: message =>
                 {
                     RecordError(message);
@@ -1072,7 +1076,8 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         screenShareCaptureStartedAtMs = Environment.TickCount64;
         source.Start(
             item,
-            frameCallback: bitmap => ProcessScreenFrame(bitmap, dialogKey),
+            frameCallback: bitmap => ReadBgraPixels(
+                bitmap, (bgra, width, height, stride) => ProcessScreenFrame(bgra, width, height, stride, dialogKey)),
             errorCallback: message =>
             {
                 RecordError(message);
@@ -1082,9 +1087,9 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         captureDiagnostics = "screen_share=capturing";
     }
 
-    // Screen-frame counterpart of OnFrameArrived: copy the BGRA screen bitmap into an encode frame and
-    // push it down the same EncodeAndSend + local-preview path the camera uses. Owns + disposes the
-    // bitmap. Best-effort per frame (a fault records + drops, never crashes the share).
+    // Screen-frame counterpart of OnFrameArrived: the source's pixels go to the core as they are, and a
+    // copy is made only for the self-view. Best-effort per frame (a fault records + drops, never
+    // crashes the share).
     /// Screen frames since the current share started — zero for long means nothing to show (the
     /// owner's monitor is really off, or capture itself is broken — the 2026-10-05 "monitor off"
     /// reading was the latter, see ScreenShareCaptureSource.Start).
@@ -1098,11 +1103,10 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         Interlocked.Read(ref screenFramesSinceShareStart) == 0 &&
         Environment.TickCount64 - screenShareCaptureStartedAtMs > 4_000;
 
-    private void ProcessScreenFrame(SoftwareBitmap bitmap, string dialogKey)
+    private void ProcessScreenFrame(ReadOnlySpan<byte> bgra, int width, int height, int stride, string dialogKey)
     {
         Interlocked.Increment(ref screenFramesSinceShareStart);
         CancellationToken token = CallToken;
-        CapturedVideoFrame? capturedFrame = null;
         long startedAtMs = Environment.TickCount64;
         try
         {
@@ -1115,25 +1119,22 @@ internal sealed partial class CallVideoService : IAsyncDisposable
 
             // A single desktop can change resolution while the share is live.
             if (sharedMonitor is { } prior &&
-                (prior.Width != bitmap.PixelWidth || prior.Height != bitmap.PixelHeight))
+                (prior.Width != width || prior.Height != height))
             {
                 var (bounds, count) = ScreenShareCaptureSource.VirtualDesktop();
-                if (count == 1 && bounds.Width == bitmap.PixelWidth && bounds.Height == bitmap.PixelHeight)
+                if (count == 1 && bounds.Width == width && bounds.Height == height)
                     Interlocked.CompareExchange(ref sharedMonitor, bounds, prior);
             }
 
             Interlocked.Increment(ref captureFramesArrived);
-            bool queueLocalPreview = ShouldRenderLocalPreview();
-            capturedFrame = CopyCapturedFrameFromBitmap(bitmap, includePreview: false);
-            if (token.IsCancellationRequested)
+            if (coreCall is { } call)
             {
-                return;
+                PushBgraToCoreCall(call, bgra, stride, width, height);
             }
 
-            EncodeAndSend(capturedFrame);
-            if (queueLocalPreview)
+            if (ShouldRenderLocalPreview())
             {
-                QueueLocalPreviewFrame(capturedFrame.DetachForLocalPreview());
+                QueueLocalPreviewFrame(CopyForLocalPreview(bgra, width, height, stride));
             }
         }
         catch (Exception ex)
@@ -1142,8 +1143,6 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         }
         finally
         {
-            capturedFrame?.Dispose();
-            bitmap.Dispose();
             NoteCaptureProcessing(startedAtMs);
         }
     }
@@ -1756,6 +1755,11 @@ internal sealed partial class CallVideoService : IAsyncDisposable
 
     private bool ShouldRenderLocalPreview()
     {
+        if (!windowInSight())
+        {
+            return false;
+        }
+
         long nowMs = Environment.TickCount64;
         long nextMs = Interlocked.Read(ref nextLocalPreviewAtMs);
         if (nowMs < nextMs)

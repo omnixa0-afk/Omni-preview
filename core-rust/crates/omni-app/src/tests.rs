@@ -6185,7 +6185,8 @@ fn lifecycle_confirm_delete_requires_token_and_deletes_after_confirm() {
             app.get_local_account()
                 .unwrap()
                 .expect("active account should remain"),
-            alice
+            // The recovery phrase is told once, in the answer to creating the account.
+            LocalAccountSnapshot { recovery_phrase_v2: None, ..alice }
         );
     }
 
@@ -18091,7 +18092,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 .is_err(),
             "the folder and the password must not yield the phrase"
         );
-        assert!(desktop.storage.get_local_account().unwrap().unwrap().recovery_phrase_v2.is_none());
+        let holds_the_root = |storage: &Storage| {
+            storage.get_local_account().unwrap().unwrap().local_profile_summary.unwrap().has_root_secret
+        };
+        assert!(!holds_the_root(&desktop.storage));
 
         let tablet = copy_to_second_device(&alice, "md-pw-tablet");
         tablet.unlock_profile_with_mnemonic(&profile_id, &phrase.mnemonic).unwrap();
@@ -18104,10 +18108,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             phrase.mnemonic,
             "the phrase sealed the root for this machine"
         );
-        assert_eq!(
-            tablet.storage.get_local_account().unwrap().unwrap().recovery_phrase_v2,
-            Some(phrase)
-        );
+        assert!(holds_the_root(&tablet.storage));
     }
 
     /// A new device of an approved contact may reach us first with a bare session bootstrap — no
@@ -18401,7 +18402,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // Omni-ID — only the phrase is not on it.
         let desktop_account = desktop.storage.get_local_account().unwrap().unwrap();
         let laptop_account = alice.app.storage.get_local_account().unwrap().unwrap();
-        assert!(desktop_account.recovery_phrase_v2.is_none());
+        assert!(!desktop_account.local_profile_summary.as_ref().unwrap().has_root_secret);
+        assert!(laptop_account.local_profile_summary.as_ref().unwrap().has_root_secret);
         assert_eq!(desktop_account.public_summary, laptop_account.public_summary);
         assert_eq!(desktop.get_my_omni_id().unwrap(), alice.app.get_my_omni_id().unwrap());
         link_apps_over_mesh(&desktop, &bob.app);
@@ -20448,6 +20450,32 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         crate::with_account_mailbox(db, |state| state.published_fingerprint = crate::account_mailbox_fingerprint(&newer));
         crate::note_account_mailbox_posted(db, &note, 0);
         assert_eq!(marked(), crate::account_mailbox_fingerprint(&newer), "a newer note set since stays");
+    }
+
+    /// A holder's marks that no courier took counted as posted for six hours. They are posted again in a
+    /// minute, then less and less often; a success or a new mark starts over.
+    #[test]
+    fn passport_marks_no_courier_took_are_posted_again_soon() {
+        const MINUTE: i64 = 60 * 1000;
+        let db = "test-db-passport-marks-posted";
+        let due = |fingerprint, now| crate::with_account_passport_state(db, |state| crate::passport_marks_are_due(state, fingerprint, now));
+        let posted = |now, taken| {
+            crate::with_account_passport_state(db, |state| {
+                state.marks_posted_at_unix_ms = now;
+                state.marks_posted_fingerprint = 7;
+            });
+            crate::note_passport_marks_posted(db, 7, taken);
+        };
+        for wait in [1, 2, 4, 8, 16, 32, 60, 60] {
+            posted(0, false);
+            assert!(!due(7, wait * MINUTE - 1) && due(7, wait * MINUTE), "{wait} min");
+        }
+        assert!(due(8, 1), "another mark goes out at once");
+        crate::note_passport_marks_posted(db, 8, true);
+        assert!(due(7, 60 * MINUTE), "a result for other marks changes nothing");
+        posted(0, true);
+        assert!(!due(7, 6 * 60 * MINUTE - 1) && due(7, 6 * 60 * MINUTE));
+        crate::clear_account_passport_state_for_profile(db);
     }
 
     /// Blind audit 2026-11-11, F8: declining a contact is blocking it, and its direct link goes at

@@ -550,7 +550,7 @@ impl QuicOverUdpInterface {
         let mut liveness = PathLiveness::default();
         let mut last_probe = std::time::Instant::now();
         while conn.close_reason().is_none() {
-            tokio::time::sleep(liveness.sample_interval()).await;
+            tokio::time::sleep(liveness.sample_interval(std::time::Instant::now())).await;
             // A silent path is asked every PROBE_EVERY: an empty datagram is ack-eliciting, so the
             // first one that gets through brings an answer back, even when the call above has
             // stopped sending because the path is down. The receiver drops it (`datagram_loop`).

@@ -220,7 +220,7 @@ internal fun Unlock(name: String, busy: Boolean, unlock: (String) -> Unit, delet
         }
     }
     CenteredForm {
-        Avatar(name.ifBlank { "?" }, 88.dp, null)
+        Avatar(name.ifBlank { "?" }, null, 88.dp)
         Spacer(Modifier.height(14.dp))
         Text(name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))

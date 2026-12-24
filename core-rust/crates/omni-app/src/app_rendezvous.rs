@@ -4015,6 +4015,7 @@ pub(crate) fn spawn_beacon_watch_group(
                         if stop.load(Ordering::Relaxed) || wake.send(woken).is_err() {
                             return;
                         }
+                        crate::maintenance::nudge_rendezvous();
                     }
                 }
                 Err(error) => {

@@ -70,6 +70,8 @@ internal object NativeBridge {
     external fun inspectBackup(request: ByteArray): ByteArray
     external fun importBackup(config: ByteArray, request: ByteArray): ByteArray
     external fun waitNotes(revision: Long, timeout: Int): Long
+    /** Blocks until something shown changed after [revision], or [timeout] ms pass; the revision now. */
+    external fun waitData(revision: Long, timeout: Int): Long
     external fun background(background: Boolean)
     external fun networkMoved()
     external fun adapters(snapshot: ByteArray): Boolean

@@ -10,9 +10,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.omni.android.core.*
 import org.omni.android.ui.*
 
@@ -330,6 +332,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
             var lastLists = 0L
             var lastLink = 0L
             while (isActive) {
+                val seen = session.data.value
                 try {
                     operations.withLock {
                         if (lastLists == 0L) core.background(false)
@@ -352,11 +355,15 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
                     if (lastFailure != e.message) screen = screen.copy(notice = e.message)
                     lastFailure = e.message
                 }
-                delay(when {
-                    lastFailure != null -> 5_000L
-                    (screen.dialogKey != null && screen.card == null) || screen.invite != null -> 1_000L
-                    else -> 3_000L
-                })
+                if (lastFailure != null) {
+                    delay(5_000)
+                    continue
+                }
+                // The core says when there is something new ([OmniApplication.data]); what it does not
+                // tell of (a link gone quiet, a day that turned) is found by looking now and then.
+                val chat = (screen.dialogKey != null && screen.card == null) || screen.invite != null
+                delay(if (chat) 1_000 else 2_000)
+                withTimeoutOrNull(if (chat) 2_000 else 3_000) { session.data.first { it != seen } }
             }
         }
     }

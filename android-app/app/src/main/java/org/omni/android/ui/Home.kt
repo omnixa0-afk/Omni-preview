@@ -219,7 +219,7 @@ internal fun CountBadge(count: Int) {
 /** A line of «Чаты» and of «Контакты»: one shape, so nothing moves between the tabs. */
 @Composable
 private fun PersonRow(
-    name: String, avatar: AvatarSource?, enabled: Boolean, onClick: () -> Unit,
+    name: String, seed: String, avatar: AvatarSource?, enabled: Boolean, onClick: () -> Unit,
     aside: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null,
     second: @Composable RowScope.() -> Unit,
 ) {
@@ -228,7 +228,7 @@ private fun PersonRow(
             .padding(start = 18.dp, end = if (trailing == null) 18.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(name, source = avatar)
+        Avatar(name, seed, source = avatar)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -243,7 +243,7 @@ private fun PersonRow(
 
 @Composable
 private fun ChatRow(chat: Chat, enabled: Boolean, onClick: () -> Unit) {
-    PersonRow(chat.name, chat.contact?.avatar ?: chat.group?.avatar, enabled, onClick, aside = {
+    PersonRow(chat.name, chat.seed, chat.contact?.avatar ?: chat.group?.avatar, enabled, onClick, aside = {
         if (chat.time > 0) Text(
             dateLabel(chat.time, true), Modifier.padding(start = 8.dp),
             color = if (chat.unread > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -263,7 +263,7 @@ private fun ChatRow(chat: Chat, enabled: Boolean, onClick: () -> Unit) {
 @Composable
 private fun ContactRow(contact: Contact, online: Boolean, busy: Boolean, actions: UiActions) {
     Column {
-        PersonRow(contact.name, contact.avatar, !busy && !contact.pending, { actions.startChat(contact) }, trailing = {
+        PersonRow(contact.name, contact.seed, contact.avatar, !busy && !contact.pending, { actions.startChat(contact) }, trailing = {
             if (!contact.pending) IconButton(onClick = { actions.openCard(contact.id) }, enabled = !busy) {
                 Icon(Icons.Default.Info, tr("О контакте"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }

@@ -67,6 +67,7 @@ const NETWORK_MOVE_FLOOR: std::time::Duration = std::time::Duration::from_secs(2
 /// contacts now instead of on the sweep's schedule, so a return to a known network links in seconds.
 pub fn network_moved() {
     NETWORK_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::maintenance::nudge_rendezvous();
     omni_app_trace_log("mesh/network-moved", "the platform reported a network change");
 }
 
@@ -84,6 +85,7 @@ static REVOCATION_READS_WANTED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// The sweep reads every pair not read since the start, linked or not; floored like the moves.
 pub(crate) fn revocation_read_wanted() {
     REVOCATION_READS_WANTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::maintenance::nudge_rendezvous();
 }
 
 fn revocation_reads_wanted() -> u64 {
@@ -3770,7 +3772,7 @@ fn run_mesh_autoconnect_worker(
     // fetches, publishes, a dial per contact), and on the tick it held contacts, relays, groups and
     // the passports of running calls for that long (live 2026-11-08: ticks of up to 98 s). The lane
     // owns all rendezvous state; it stops when this worker returns (the sender below drops).
-    let (_rendezvous_lane_stop, rendezvous_lane_stop_rx) = crate::maintenance::channel();
+    let (_rendezvous_lane_stop, rendezvous_lane_stop_rx) = crate::maintenance::rendezvous_channel();
     {
         let lane_db_path = db_path.clone();
         let lane_mesh = Arc::clone(&mesh);
@@ -3794,7 +3796,9 @@ fn run_mesh_autoconnect_worker(
     }
     // The housekeeper (`app_housekeeping`): its own lane, stopped with this worker like the
     // rendezvous lane — a pass counts tables and must not hold the tick.
-    let (_housekeeping_lane_stop, housekeeping_lane_stop_rx) = crate::maintenance::channel();
+    // Its own channel, not `maintenance`'s: that one wakes everybody when the app comes to the screen,
+    // and a pass (counting tables, checking files) then ran at every opening of the app.
+    let (_housekeeping_lane_stop, housekeeping_lane_stop_rx) = mpsc::channel::<()>();
     {
         let lane_db_path = db_path.clone();
         let _ = std::thread::Builder::new()
@@ -4140,7 +4144,12 @@ fn run_mesh_rendezvous_lane(
             {
                 break;
             }
-            match stop_rx.recv_timeout(left.min(crate::maintenance::interval(BEACON_WAKE_POLL, 5))) {
+            // Whoever sets one of the above ends this wait (`maintenance::nudge_rendezvous`): looking for
+            // them four times a second was a third of a million wake-ups a day on a phone at rest.
+            match stop_rx.recv_timeout(left.min(crate::maintenance::interval(left, 5))) {
+                // A read already asked for waits out its floor: asking again, as a held send does every
+                // tick, brings no round of its own.
+                Ok(()) if read_pending && revocation_reads_wanted() != reads_seen => {}
                 Ok(()) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -6109,8 +6118,6 @@ const BEACON_WATCH_RECONCILE_EVERY: std::time::Duration = std::time::Duration::f
 /// A contact that keeps publishing (a new address, a restart) wakes us at most this often — each
 /// wake costs one rendezvous.
 const BEACON_WAKE_FLOOR: std::time::Duration = std::time::Duration::from_secs(30);
-/// How often the worker, between its ticks, looks whether a subscription woke it.
-const BEACON_WAKE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 impl BeaconWatches {
     pub(crate) fn new() -> Self {

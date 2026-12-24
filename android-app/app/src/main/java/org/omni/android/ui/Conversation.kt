@@ -10,6 +10,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import org.omni.android.R
 import org.omni.android.core.*
 
@@ -58,7 +61,10 @@ internal fun Conversation(state: UiState, actions: UiActions) {
     }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(state.dialogName, actions::closeChat, subtitle = subtitle, onTitle = openCard, leading = {
-            IconButton(onClick = openCard) { Avatar(state.dialogName, 38.dp, state.dialogContact?.avatar ?: state.dialogGroup?.avatar) }
+            IconButton(onClick = openCard) {
+                Avatar(state.dialogName, state.dialogContact?.seed ?: state.dialogGroup?.id, 38.dp,
+                    state.dialogContact?.avatar ?: state.dialogGroup?.avatar)
+            }
             Spacer(Modifier.width(6.dp))
         }) {
             val calling = rememberCalling()
@@ -148,14 +154,17 @@ private fun ChatMenu(key: String, name: String, notice: org.omni.android.core.Ch
 @Composable
 internal fun rememberComputers(contact: Contact?): List<RemoteComputer> {
     val core = (LocalContext.current.applicationContext as org.omni.android.OmniApplication).core
-    return produceState(emptyList<RemoteComputer>(), contact?.id) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    return produceState(emptyList<RemoteComputer>(), contact?.id, lifecycle) {
         val id = contact?.id ?: return@produceState
-        while (true) {
-            value = try { core.computers(id) } catch (e: IllegalStateException) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                emptyList()
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = try { core.computers(id) } catch (e: IllegalStateException) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    emptyList()
+                }
+                kotlinx.coroutines.delay(3_000)
             }
-            kotlinx.coroutines.delay(3_000)
         }
     }.value
 }

@@ -112,6 +112,7 @@ mod app_disk_pressure;
 mod app_housekeeping;
 mod app_retention;
 pub use maintenance::set_background;
+pub use omni_storage::change_signal::wait as wait_for_data_change;
 
 /// Name a failed transport receive-dispatch instead of dropping it on the floor.
 ///

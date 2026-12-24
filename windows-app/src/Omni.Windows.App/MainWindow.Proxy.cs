@@ -22,6 +22,9 @@ public sealed partial class MainWindow
     private string? shownExitAsk;
     private bool readingExitAsks;
     private bool readingSystemProxy;
+    // With the proxy off (the default) there is nothing to follow but the switch itself, and that is
+    // a write in the database.
+    private readonly RefreshDeadline exitProxyOffRefresh = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10));
     // The Windows system proxy, owned by the window: restored at app start (crash recovery), followed
     // while signed in, restored at app exit. The «Прокси» section only shows; it does not touch the
     // registry. One worker; the latest wish wins.
@@ -63,6 +66,12 @@ public sealed partial class MainWindow
             ApplyProxyFeature(false);
             return;
         }
+        ulong revision = DataRevision;
+        if (!proxyFeatureEnabled && DateTimeOffset.UtcNow < exitProxyOffRefresh.DueAt(revision))
+        {
+            return;
+        }
+        exitProxyOffRefresh.Read(DateTimeOffset.UtcNow, revision);
         readingSystemProxy = true;
         try
         {

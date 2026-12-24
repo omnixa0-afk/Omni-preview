@@ -20,7 +20,7 @@
          Omni: launched under its canonical name, Program.cs has nothing to re-launch. -->
     <AssemblyName>Omni</AssemblyName>
     <!-- The same as versionName in android-app/app/build.gradle.kts and the release tag. -->
-    <Version>0.3.0-alpha</Version>
+    <Version>0.3.1-alpha</Version>
     <!-- Provide our own entry point (Program.cs) instead of the XAML-generated Main, so we can
          self-heal a renamed exe. WinUI 3 unpackaged resolves Window/Page XAML via MRT keyed to the
          executable's base name — a renamed exe (e.g. a browser "Foo (1).exe" copy) can't find

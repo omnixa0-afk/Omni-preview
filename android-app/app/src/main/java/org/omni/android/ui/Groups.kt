@@ -60,7 +60,7 @@ private fun ContactPicker(contacts: List<Contact>, picked: List<String>, pick: (
             val on = key in picked
             Row(Modifier.fillMaxWidth().clickable { pick(if (on) picked - key else picked + key) }
                 .padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Avatar(contact.name, 40.dp, contact.avatar)
+                Avatar(contact.name, contact.seed, 40.dp, contact.avatar)
                 Spacer(Modifier.width(12.dp))
                 Text(contact.name, Modifier.weight(1f))
                 Checkbox(on, onCheckedChange = null)
@@ -140,8 +140,8 @@ internal fun GroupScreen(group: GroupInfo, details: GroupDetails, contacts: List
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             item {
                 Column(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    if (changes) AvatarEditor(group.name, group.avatar, 88.dp, !busy, { actions.setGroupPhoto(it) }) { actions.setGroupPhoto(null) }
-                    else Avatar(group.name, 88.dp, group.avatar)
+                    if (changes) AvatarEditor(group.name, group.id, group.avatar, 88.dp, !busy, { actions.setGroupPhoto(it) }) { actions.setGroupPhoto(null) }
+                    else Avatar(group.name, group.id, 88.dp, group.avatar)
                 }
             }
             if (!member) item {
@@ -228,7 +228,7 @@ private fun MemberRow(person: Member, canManage: Boolean, busy: Boolean, actions
     )
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Avatar(person.name, 40.dp, person.avatar)
+        Avatar(person.name, person.seed, 40.dp, person.avatar)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(if (person.me) tr("{0} (вы)", person.name) else person.name)

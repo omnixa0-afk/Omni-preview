@@ -1,11 +1,8 @@
-using System.Runtime.InteropServices.WindowsRuntime;
-using Windows.Graphics.Imaging;
-
 namespace Omni.Windows.App.Features.Calls;
 
 /// <summary>
 /// A synthetic video source for UNATTENDED measurements: 1280x720 BGRA at 30 fps, deterministic
-/// (fixed seed), handed to the screen-share frame callback so everything from the bitmap on —
+/// (fixed seed), handed to the screen-share frame callback so everything from the frame on —
 /// downscale, adaptation, encoder, pacing, transport — is the product path unchanged.
 ///
 /// Why it exists. Screen capture only delivers a frame when the picture changes, and a camera in a
@@ -35,7 +32,7 @@ internal sealed class SyntheticPatternSource(bool bars) : IDisposable
     private CancellationTokenSource? cancellation;
     private Thread? thread;
 
-    internal void Start(Action<SoftwareBitmap> frameCallback)
+    internal void Start(ScreenFrameHandler frameCallback)
     {
         if (bars)
         {
@@ -71,7 +68,7 @@ internal sealed class SyntheticPatternSource(bool bars) : IDisposable
         }
     }
 
-    private void Run(Action<SoftwareBitmap> frameCallback, CancellationToken token)
+    private void Run(ScreenFrameHandler frameCallback, CancellationToken token)
     {
         long frameIndex = 0;
         long startedAt = Environment.TickCount64;
@@ -90,13 +87,7 @@ internal sealed class SyntheticPatternSource(bool bars) : IDisposable
                 }
             }
 
-            SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
-                pixels.AsBuffer(),
-                BitmapPixelFormat.Bgra8,
-                Width,
-                Height,
-                BitmapAlphaMode.Ignore);
-            frameCallback(bitmap);
+            frameCallback(pixels, Width, Height, Width * 4);
 
             frameIndex++;
             long due = startedAt + frameIndex * 1000 / FramesPerSecond;

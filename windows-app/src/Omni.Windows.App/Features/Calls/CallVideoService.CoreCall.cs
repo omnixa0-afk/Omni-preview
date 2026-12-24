@@ -322,6 +322,8 @@ internal sealed partial class CallVideoService
             _ = CallEndDiagnostics.WriteLateAsync(stopContext, nativeObjectsAtStart);
         }
 
+        _ = GiveBackCallMemoryAsync();
+
         if (call.Snapshot is { HardwareFault: true })
         {
             NativeWebRtcMediaProbe.NoteHardwareFault();
@@ -333,6 +335,18 @@ internal sealed partial class CallVideoService
         }
 
         PublishStateChanged();
+    }
+
+    // At rest nothing allocates enough for the collector to run, so what a call took stays taken
+    // (docs/bugs/idle-cost-2026-12.md).
+    private async Task GiveBackCallMemoryAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (coreCall is null)
+        {
+            FrameBuffers.Forget();
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        }
     }
 
     // ---- what the core is told ---------------------------------------------------------------------
@@ -780,15 +794,27 @@ internal sealed partial class CallVideoService
 
     // ---- frames ------------------------------------------------------------------------------------
 
-    // Capture thread. The frame goes as it is: the lease paces it and scales it to the ABR's size.
-    private void PushFrameToCoreCall(CoreCall call, CapturedVideoFrame frame)
+    private CallMediaLease? CoreSender(CoreCall call)
     {
-        CallMediaLease? lease;
         lock (call.SenderSync)
         {
-            lease = call.Sender ??= rustBridge.AcquireCallMediaSenderLease();
+            return call.Sender ??= rustBridge.AcquireCallMediaSenderLease();
         }
+    }
 
+    // Capture thread. The frame goes as it is: the lease paces it and scales it to the ABR's size.
+    private void PushBgraToCoreCall(CoreCall call, ReadOnlySpan<byte> bgra, int stride, int width, int height)
+    {
+        if (CoreSender(call) is { } lease)
+        {
+            SettlePush(call, lease, lease.PushBgra(bgra, stride, width, height, out _, out _), width, height);
+        }
+    }
+
+    // The same for a camera's frame.
+    private void PushFrameToCoreCall(CoreCall call, CapturedVideoFrame frame)
+    {
+        CallMediaLease? lease = CoreSender(call);
         if (lease is null)
         {
             return; // no sender now (audio only, or between senders)
@@ -817,6 +843,11 @@ internal sealed partial class CallVideoService
             throw new InvalidOperationException($"The call's sender does not take {frame.EncodePixelFormat}.");
         }
 
+        SettlePush(call, lease, code, frame.Width, frame.Height);
+    }
+
+    private void SettlePush(CoreCall call, CallMediaLease lease, CallMediaCode code, int width, int height)
+    {
         switch (code)
         {
             case CallMediaCode.Ok:
@@ -829,7 +860,7 @@ internal sealed partial class CallVideoService
                 DropCoreSender(call, lease);
                 break;
             default:
-                throw new InvalidOperationException($"the call's sender refused a {frame.Width}x{frame.Height} frame: {code}");
+                throw new InvalidOperationException($"the call's sender refused a {width}x{height} frame: {code}");
         }
     }
 
@@ -949,6 +980,11 @@ internal sealed partial class CallVideoService
                 {
                     NoteRemoteFramePresented();
                 }
+                else if (!RemoteVideoIsMoving(call))
+                {
+                    // A voice call: look for a first picture, not for the next frame of one.
+                    token.WaitHandle.WaitOne(NoRemoteVideoPauseMs);
+                }
 
                 long now = Environment.TickCount64;
                 if (now >= nextSizeReadMs)
@@ -985,6 +1021,13 @@ internal sealed partial class CallVideoService
 
         return tick;
     }
+
+    private const int NoRemoteVideoPauseMs = 50;
+    private const int RemoteVideoStillMs = 2_000;
+
+    private bool RemoteVideoIsMoving(CoreCall call)
+        => call.Snapshot is { RemoteVideoPresent: true } ||
+           Environment.TickCount64 - Interlocked.Read(ref lastRemoteFrameRenderedAtMs) < RemoteVideoStillMs;
 
     private void NoteRemoteFramePresented()
     {
@@ -1093,11 +1136,12 @@ internal sealed partial class CallVideoService
             return code;
         }
 
-        byte[] frame = new byte[length];
+        // From the pool: a fresh array of this size for every frame keeps the garbage collector running.
+        byte[] frame = FrameBuffers.Pool.Rent(length);
         Buffer.BlockCopy(buffer, 0, frame, 0, length);
         Interlocked.Increment(ref framesReceived);
         // The software queue counts the frame as rendered once the UI thread has blitted it.
-        QueueRemoteRenderFrame(new BgraFrame(width, height, frame, length, returnToPool: false));
+        QueueRemoteRenderFrame(new BgraFrame(width, height, frame, length));
         return CallMediaCode.Ok;
     }
 

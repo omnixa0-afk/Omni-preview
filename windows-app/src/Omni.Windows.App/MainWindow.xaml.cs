@@ -39,22 +39,15 @@ public sealed partial class MainWindow : Window
         Declined,
     }
 
-    private static readonly TimeSpan LifecycleRefreshCadence = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan TransportRefreshCadence = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan CallRefreshHotCadence = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan CallRefreshIdleCadence = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan ChatHeaderRefreshCadence = TimeSpan.FromMilliseconds(1000);
-    private static readonly TimeSpan ChatListRefreshCadence = TimeSpan.FromMilliseconds(1500);
-    private static readonly TimeSpan MessageRefreshCadence = TimeSpan.FromMilliseconds(350);
-    private static readonly TimeSpan QueueRefreshCadence = TimeSpan.FromMilliseconds(1000);
-    private static readonly TimeSpan ContactsRefreshCadence = TimeSpan.FromSeconds(1);
-    private static readonly TimeSpan SettingsRefreshCadence = TimeSpan.FromSeconds(2);
+    // The core wakes the shell when a call changes (MainWindow.CallWake.cs); this is only the backstop.
+    private static readonly TimeSpan CallRefreshIdleCadence = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan FootprintRefreshCadence = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan BackgroundRefreshIdleRecheckCadence = TimeSpan.FromSeconds(5);
-    // When the window is unfocused the UI isn't visible, so the refresh loop polls at this coarse
-    // cadence instead of the fine per-domain deadlines (cuts idle CPU/battery — threat-model
-    // forbids idle overhead). Calls stay live; re-focus forces an immediate full catch-up.
-    private static readonly TimeSpan BackgroundUnfocusedCadence = TimeSpan.FromSeconds(3);
+    // Out of sight (minimized, in the notification area) everything is read at this one coarse pace
+    // instead of the parts' own. Calls stay live; back in sight, all of it is read at once.
+    private readonly RefreshDeadline outOfSightRefresh = new(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(30));
     private readonly RustBridge rustBridge;
     private readonly CallVideoService callVideoService;
     private readonly string appDirectory;
@@ -145,18 +138,17 @@ public sealed partial class MainWindow : Window
     private bool pendingPublicAvatarClearRequested;
     private bool isUpdatingPublicProfile;
     private bool pendingChatAutoScrollToLatest;
-    private DateTimeOffset nextLifecycleRefreshAt = DateTimeOffset.MinValue;
+    private readonly RefreshDeadline lifecycleRefresh = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10));
     private DateTimeOffset nextTransportRefreshAt = DateTimeOffset.MinValue;
     private DateTimeOffset nextCallRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextChatHeaderRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextChatListRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextMessageRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextQueueRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextContactsRefreshAt = DateTimeOffset.MinValue;
-    private DateTimeOffset nextSettingsRefreshAt = DateTimeOffset.MinValue;
+    private readonly RefreshDeadline chatHeaderRefresh = new(TimeSpan.FromMilliseconds(1000), TimeSpan.FromSeconds(1));
+    private readonly RefreshDeadline chatListRefresh = new(TimeSpan.FromMilliseconds(1500), TimeSpan.FromSeconds(3));
+    private readonly RefreshDeadline messageRefresh = new(TimeSpan.FromMilliseconds(350), TimeSpan.FromSeconds(2));
+    private readonly RefreshDeadline queueRefresh = new(TimeSpan.FromMilliseconds(1000), TimeSpan.FromSeconds(2));
+    private readonly RefreshDeadline contactsRefresh = new(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2));
+    private readonly RefreshDeadline settingsRefresh = new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10));
     private DateTimeOffset nextFootprintRefreshAt = DateTimeOffset.MinValue;
     private int refreshLoopGeneration;
-    private int refreshDispatchQueued;
     private BackgroundRefreshDomain pendingRefreshWakeDomains = BackgroundRefreshDomain.None;
     private CancellationTokenSource? refreshLoopCancellation;
     private readonly SemaphoreSlim refreshLoopWakeSignal = new(0, 1);
@@ -179,7 +171,8 @@ public sealed partial class MainWindow : Window
             LocalCallVideoImage,
             RemoteCallVideoImage,
             RemoteCallVideoSwapChainPanel,
-            CallVideoDiagnosticsTextBlock);
+            CallVideoDiagnosticsTextBlock,
+            IsWindowInSight);
         callVideoService.StateChanged += OnCallVideoServiceStateChanged;
 #if OMNI_DEV_TOOLS
         // Dev-only, no-op unless OMNI_UI_TEST_CHANNEL points at a directory. Not compiled into Release.

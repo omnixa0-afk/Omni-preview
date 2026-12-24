@@ -18,6 +18,17 @@ struct Policy {
     retry_after: Option<Instant>,
     last_loss: Option<Instant>,
     workers: Vec<Weak<mpsc::SyncSender<()>>>,
+    /// The rendezvous lanes among them ([`nudge_rendezvous`]).
+    rendezvous: Vec<Weak<mpsc::SyncSender<()>>>,
+}
+
+fn wake_all(workers: &mut Vec<Weak<mpsc::SyncSender<()>>>) {
+    workers.retain(|worker| {
+        let Some(tx) = worker.upgrade() else {
+            return false;
+        };
+        !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
+    });
 }
 
 impl Policy {
@@ -28,12 +39,7 @@ impl Policy {
     // One pending wake per worker. Only the owner keeps a strong sender, so
     // stopping a mesh or profile still disconnects its blocking receive.
     fn wake(&mut self) {
-        self.workers.retain(|worker| {
-            let Some(tx) = worker.upgrade() else {
-                return false;
-            };
-            !matches!(tx.try_send(()), Err(mpsc::TrySendError::Disconnected(_)))
-        });
+        wake_all(&mut self.workers);
     }
 
     fn boost(&mut self, now: Instant, force: bool) {
@@ -65,6 +71,12 @@ impl Policy {
         let owner = Arc::new(tx);
         self.workers.retain(|worker| worker.strong_count() > 0);
         self.workers.push(Arc::downgrade(&owner));
+        (owner, rx)
+    }
+
+    fn subscribe_rendezvous(&mut self) -> (Control, mpsc::Receiver<()>) {
+        let (owner, rx) = self.subscribe();
+        self.rendezvous.push(Arc::downgrade(&owner));
         (owner, rx)
     }
 }
@@ -112,6 +124,18 @@ pub(super) fn link_lost() {
 
 pub(super) fn pending() {
     update(Policy::backlog);
+}
+
+/// The channel of a rendezvous lane: woken as the others are, and by [`nudge_rendezvous`].
+pub(super) fn rendezvous_channel() -> (Control, mpsc::Receiver<()>) {
+    POLICY.lock().subscribe_rendezvous()
+}
+
+/// Something a rendezvous lane waits for has happened (a beacon, a move to another network): its wait
+/// ends now. What it looks at is set before this. Only the lanes: the queue's tick asks for a read of
+/// revocations itself and would wake itself round and round.
+pub(super) fn nudge_rendezvous() {
+    wake_all(&mut POLICY.lock().rendezvous);
 }
 
 pub(super) fn interactive() {
@@ -170,6 +194,23 @@ mod tests {
         assert!(state.idle(now + ACTIVE));
         state.backlog(now + RETRY_PERIOD);
         assert!(!state.idle(now + RETRY_PERIOD));
+    }
+
+    #[test]
+    fn a_nudge_ends_the_wait_of_the_rendezvous_lanes_only() {
+        let mut state = Policy::default();
+        let (_queue, queue_rx) = state.subscribe();
+        let (lane, lane_rx) = state.subscribe_rendezvous();
+        wake_all(&mut state.rendezvous);
+        assert_eq!(lane_rx.try_recv(), Ok(()));
+        assert_eq!(queue_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        state.wake();
+        assert_eq!(lane_rx.try_recv(), Ok(()), "the lane is woken with the others too");
+        assert_eq!(queue_rx.try_recv(), Ok(()));
+        drop(lane);
+        assert_eq!(lane_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        wake_all(&mut state.rendezvous);
+        assert!(state.rendezvous.is_empty(), "a lane that ended is forgotten");
     }
 
     #[test]

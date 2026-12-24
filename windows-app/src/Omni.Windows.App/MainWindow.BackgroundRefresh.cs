@@ -75,7 +75,6 @@ public sealed partial class MainWindow
         loopCancellation?.Cancel();
         ReleaseRefreshLoopWakeSignal();
         Interlocked.Increment(ref refreshLoopGeneration);
-        Interlocked.Exchange(ref refreshDispatchQueued, 0);
         refreshCoordinator.CancelPending();
     }
 
@@ -92,6 +91,7 @@ public sealed partial class MainWindow
             _ = RunAuthenticatedRefreshLoopAsync(refreshLoopCancellation);
             StartCallChangeWatcher();
             StartNotificationWatcher();
+            StartDataChangeWatcher();
         }
     }
 
@@ -109,6 +109,13 @@ public sealed partial class MainWindow
                     {
                         break;
                     }
+
+                    // A change was told of, but nothing on screen is due for a read yet (or the window
+                    // is out of sight): wait out the rest without troubling the UI thread.
+                    if (wokeEarly && GetAuthenticatedRefreshLoopDelay() > TimeSpan.Zero)
+                    {
+                        continue;
+                    }
                 }
 
                 if (loopCancellation.Token.IsCancellationRequested)
@@ -116,22 +123,18 @@ public sealed partial class MainWindow
                     break;
                 }
 
-                if (Interlocked.CompareExchange(ref refreshDispatchQueued, 1, 0) != 0)
-                {
-                    await Task.Delay(TimeSpan.FromMilliseconds(50), loopCancellation.Token);
-                    continue;
-                }
-
+                // The UI thread's part moves the deadlines on, so the loop waits for it instead of
+                // asking again every 50 ms whether it is through.
+                TaskCompletionSource through = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 bool enqueued = DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (loopCancellation.Token.IsCancellationRequested)
-                    {
-                        Interlocked.Exchange(ref refreshDispatchQueued, 0);
-                        return;
-                    }
-
                     try
                     {
+                        if (loopCancellation.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
                         if (TryReturnToOnboardingIfProfileWasErased())
                         {
                             return;
@@ -146,14 +149,21 @@ public sealed partial class MainWindow
                     }
                     finally
                     {
-                        Interlocked.Exchange(ref refreshDispatchQueued, 0);
+                        through.SetResult();
                     }
                 });
 
                 if (!enqueued)
                 {
-                    Interlocked.Exchange(ref refreshDispatchQueued, 0);
                     break;
+                }
+
+                await through.Task.WaitAsync(loopCancellation.Token);
+                // Something is due again at once: a wake just came, or a deadline nothing moved on. Never
+                // round and round without a breath.
+                if (GetAuthenticatedRefreshLoopDelay() <= TimeSpan.Zero)
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(50), loopCancellation.Token);
                 }
             }
         }
@@ -277,9 +287,11 @@ public sealed partial class MainWindow
         // «unfocused», but a window without focus is often in plain sight — beside the one being
         // typed in, on a second screen — and its chat showed a message up to 3 s late (owner,
         // 2026-10-17).
-        if (!IsWindowInSight())
+        bool inSight = IsWindowInSight();
+        TellCoreWhetherInSight(inSight);
+        if (!inSight)
         {
-            DateTimeOffset coarseDueAt = MinDueAt(now + BackgroundUnfocusedCadence, nextCallRefreshAt);
+            DateTimeOffset coarseDueAt = MinDueAt(outOfSightRefresh.DueAt(DataRevision), nextCallRefreshAt);
             return coarseDueAt <= now ? TimeSpan.Zero : coarseDueAt - now;
         }
 
@@ -308,7 +320,8 @@ public sealed partial class MainWindow
     private DateTimeOffset GetNextAuthenticatedRefreshDueAt(DateTimeOffset now)
     {
         AuthenticatedShellSection section = windowState.CurrentSection;
-        DateTimeOffset nextDueAt = nextLifecycleRefreshAt;
+        ulong revision = DataRevision;
+        DateTimeOffset nextDueAt = lifecycleRefresh.DueAt(revision);
 
         if (SectionShowsTransportDiscoverySurface(section))
         {
@@ -322,19 +335,24 @@ public sealed partial class MainWindow
             case AuthenticatedShellSection.Chats:
                 nextDueAt = MinDueAt(
                     nextDueAt,
-                    nextChatHeaderRefreshAt,
-                    nextChatListRefreshAt,
-                    nextMessageRefreshAt,
-                    nextQueueRefreshAt);
+                    chatHeaderRefresh.DueAt(revision),
+                    chatListRefresh.DueAt(revision),
+                    queueRefresh.DueAt(revision));
+                // Only what can be read has a deadline: with no 1:1 chat open this one stayed in the
+                // past and the loop went round without a pause.
+                if (CanReadOpenChat(GetResolvedCurrentDialogKey()))
+                {
+                    nextDueAt = MinDueAt(nextDueAt, messageRefresh.DueAt(revision));
+                }
                 break;
             case AuthenticatedShellSection.Contacts:
-                nextDueAt = MinDueAt(nextDueAt, nextContactsRefreshAt);
+                nextDueAt = MinDueAt(nextDueAt, contactsRefresh.DueAt(revision));
                 break;
             case AuthenticatedShellSection.Diagnostics:
-                nextDueAt = MinDueAt(nextDueAt, nextQueueRefreshAt, nextFootprintRefreshAt);
+                nextDueAt = MinDueAt(nextDueAt, queueRefresh.DueAt(revision), nextFootprintRefreshAt);
                 break;
             case AuthenticatedShellSection.Settings:
-                nextDueAt = MinDueAt(nextDueAt, nextSettingsRefreshAt, nextFootprintRefreshAt);
+                nextDueAt = MinDueAt(nextDueAt, settingsRefresh.DueAt(revision), nextFootprintRefreshAt);
                 break;
             default:
                 break;
@@ -344,6 +362,12 @@ public sealed partial class MainWindow
             ? now + BackgroundRefreshIdleRecheckCadence
             : nextDueAt;
     }
+
+    /// The open 1:1 chat's transcript is loaded and not being loaded again: its changes can be read.
+    private bool CanReadOpenChat(string? dialogKey)
+        => !string.IsNullOrWhiteSpace(dialogKey) &&
+           activeChatTranscriptState.LiveCursor is not null &&
+           transcriptTailLoadCancellation is null;
 
     private static DateTimeOffset MinDueAt(DateTimeOffset first, DateTimeOffset second)
         => first <= second ? first : second;
@@ -391,47 +415,55 @@ public sealed partial class MainWindow
         }
 
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        ulong revision = DataRevision;
         AuthenticatedShellSection section = windowState.CurrentSection;
+        // Out of sight, a look at the calls does not bring the rest with it: that has a pace of its own.
+        bool partsRead = IsWindowInSight() || now >= outOfSightRefresh.DueAt(revision);
+        DateTimeOffset partsNow = partsRead ? now : DateTimeOffset.MinValue;
+        if (partsRead)
+        {
+            outOfSightRefresh.Read(now, revision);
+        }
         BackgroundRefreshDomain wakeDomains = forceAll ? BackgroundRefreshDomain.All : ConsumePendingRefreshWakeDomains();
-        bool lifecycleDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.Lifecycle) || now >= nextLifecycleRefreshAt;
+        bool lifecycleDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.Lifecycle) || partsNow >= lifecycleRefresh.DueAt(revision);
         bool transportDue = IsWakeOrVisibleCadenceDue(
             forceAll,
             wakeDomains,
             BackgroundRefreshDomain.Transport,
             SectionShowsTransportDiscoverySurface(section),
-            now,
+            partsNow,
             nextTransportRefreshAt);
         bool callDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.Call) || now >= nextCallRefreshAt;
-        bool chatHeaderDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.ChatHeader) || now >= nextChatHeaderRefreshAt;
-        bool chatListDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.ChatThreads) || now >= nextChatListRefreshAt;
-        bool messageDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.Messages) || now >= nextMessageRefreshAt;
+        bool chatHeaderDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.ChatHeader) || partsNow >= chatHeaderRefresh.DueAt(revision);
+        bool chatListDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.ChatThreads) || partsNow >= chatListRefresh.DueAt(revision);
+        bool messageDue = forceAll || wakeDomains.HasFlag(BackgroundRefreshDomain.Messages) || partsNow >= messageRefresh.DueAt(revision);
         bool queueDue = IsWakeOrVisibleCadenceDue(
             forceAll,
             wakeDomains,
             BackgroundRefreshDomain.Queue,
             SectionShowsQueueSurface(section),
-            now,
-            nextQueueRefreshAt);
+            partsNow,
+            queueRefresh.DueAt(revision));
         bool contactsDue = IsWakeOrVisibleCadenceDue(
             forceAll,
             wakeDomains,
             BackgroundRefreshDomain.Contacts,
             SectionShowsContactsSurface(section),
-            now,
-            nextContactsRefreshAt);
+            partsNow,
+            contactsRefresh.DueAt(revision));
         bool settingsDue = IsWakeOrVisibleCadenceDue(
             forceAll,
             wakeDomains,
             BackgroundRefreshDomain.Settings,
             SectionShowsSettingsSurface(section),
-            now,
-            nextSettingsRefreshAt);
+            partsNow,
+            settingsRefresh.DueAt(revision));
         bool footprintDue = IsWakeOrVisibleCadenceDue(
             forceAll,
             wakeDomains,
             BackgroundRefreshDomain.Footprint,
             SectionShowsFootprintSurface(section),
-            now,
+            partsNow,
             nextFootprintRefreshAt);
 
         string? dialogKey = GetResolvedCurrentDialogKey();
@@ -440,10 +472,6 @@ public sealed partial class MainWindow
         // wherever the user is (docs/decisions/unread-counters.md). Cheap — the fetch compares the
         // core's list signature first and reads the threads only when it moved.
         bool effectiveChatListDue = chatListDue;
-        bool canRunLiveMessageRefresh =
-            !string.IsNullOrWhiteSpace(dialogKey) &&
-            activeChatTranscriptState.LiveCursor is not null &&
-            transcriptTailLoadCancellation is null;
         bool effectiveMessageDue = false;
         bool effectiveQueueDue = queueDue;
         bool effectiveContactsDue = contactsDue;
@@ -453,7 +481,7 @@ public sealed partial class MainWindow
         {
             case AuthenticatedShellSection.Chats:
                 effectiveChatHeaderDue = chatHeaderDue;
-                effectiveMessageDue = messageDue && canRunLiveMessageRefresh;
+                effectiveMessageDue = messageDue && CanReadOpenChat(dialogKey);
                 break;
             case AuthenticatedShellSection.Diagnostics:
                 // «Открытый чат» (сессия, пинг, keepalive) живёт здесь с 2026-10-10, а питается
@@ -502,7 +530,7 @@ public sealed partial class MainWindow
 
         if (lifecycleDue)
         {
-            nextLifecycleRefreshAt = now + LifecycleRefreshCadence;
+            lifecycleRefresh.Read(now, revision);
         }
         if (footprintDue)
         {
@@ -518,27 +546,27 @@ public sealed partial class MainWindow
         }
         if (effectiveChatHeaderDue)
         {
-            nextChatHeaderRefreshAt = now + ChatHeaderRefreshCadence;
+            chatHeaderRefresh.Read(now, revision);
         }
         if (effectiveChatListDue)
         {
-            nextChatListRefreshAt = now + ChatListRefreshCadence;
+            chatListRefresh.Read(now, revision);
         }
         if (effectiveMessageDue)
         {
-            nextMessageRefreshAt = now + MessageRefreshCadence;
+            messageRefresh.Read(now, revision);
         }
         if (effectiveQueueDue)
         {
-            nextQueueRefreshAt = now + QueueRefreshCadence;
+            queueRefresh.Read(now, revision);
         }
         if (effectiveContactsDue)
         {
-            nextContactsRefreshAt = now + ContactsRefreshCadence;
+            contactsRefresh.Read(now, revision);
         }
         if (effectiveSettingsDue)
         {
-            nextSettingsRefreshAt = now + SettingsRefreshCadence;
+            settingsRefresh.Read(now, revision);
         }
 
         return request;

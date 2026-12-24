@@ -26,7 +26,7 @@ internal static class CallVideoFrameScaler
         }
 
         int bgraLength = checked(width * height * 4);
-        byte[] bgra = ArrayPool<byte>.Shared.Rent(bgraLength);
+        byte[] bgra = FrameBuffers.Pool.Rent(bgraLength);
         try
         {
             NativeWebRtcMediaEngine.Nv12ToBgra(
@@ -37,7 +37,7 @@ internal static class CallVideoFrameScaler
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(bgra);
+            FrameBuffers.Pool.Return(bgra);
             throw;
         }
 
@@ -66,7 +66,7 @@ internal static class CallVideoFrameScaler
         }
 
         int targetLength = checked(targetWidth * targetHeight * 3 / 2);
-        byte[] scaled = ArrayPool<byte>.Shared.Rent(targetLength);
+        byte[] scaled = FrameBuffers.Pool.Rent(targetLength);
         try
         {
             NativeWebRtcMediaEngine.ScaleNv12(
@@ -79,7 +79,7 @@ internal static class CallVideoFrameScaler
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(scaled);
+            FrameBuffers.Pool.Return(scaled);
             throw;
         }
 
@@ -116,7 +116,7 @@ internal static class CallVideoFrameScaler
         {
             if (ownsBuffer)
             {
-                ArrayPool<byte>.Shared.Return(Buffer);
+                FrameBuffers.Pool.Return(Buffer);
             }
         }
     }
@@ -151,7 +151,7 @@ internal static class CallVideoFrameScaler
         {
             if (ownsBuffer)
             {
-                ArrayPool<byte>.Shared.Return(Buffer);
+                FrameBuffers.Pool.Return(Buffer);
             }
         }
     }

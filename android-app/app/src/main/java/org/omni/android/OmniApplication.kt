@@ -37,6 +37,10 @@ class OmniApplication : Application() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val listening = MutableStateFlow(false)
     private var listener: Job? = null
+    private val shown = MutableStateFlow(false)
+    private var dataWatcher: Job? = null
+    /** Goes up when something the screens show changed in the core; followed while the app is on screen. */
+    val data = MutableStateFlow(0L)
     private var park: Job? = null
     var visible = false
         private set
@@ -253,6 +257,8 @@ class OmniApplication : Application() {
 
     fun activity(show: Boolean) {
         visible = show
+        shown.value = show
+        if (show) watchData()
         lan.visible(awake)
         Trace.line("android/visible", if (show) "shown" else "hidden delivery=$receiving")
         watchRoute()
@@ -321,6 +327,20 @@ class OmniApplication : Application() {
                     if (e is CancellationException) throw e
                     if (receiving) failed()
                 }
+            }
+        }
+    }
+
+    private fun watchData() {
+        if (dataWatcher?.isActive == true) return
+        // A blocking native wait, as [watch] has: hidden, one wait is left in flight and wakes for nothing.
+        dataWatcher = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                shown.first { it }
+                val next = NativeBridge.waitData(data.value, 60_000)
+                if (next == data.value) continue
+                data.value = next
+                delay(100) // a burst of writes is one change
             }
         }
     }

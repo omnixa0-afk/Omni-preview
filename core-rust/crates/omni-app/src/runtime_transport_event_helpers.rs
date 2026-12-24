@@ -821,6 +821,8 @@ fn record_core_event(db_path: &str, event: CoreEvent) {
         }
         queue.push_back(event);
     }
+    // A link's state is not in the database, and the shells show it.
+    omni_storage::change_signal::changed();
 }
 
 pub(crate) fn record_inbound_message_event(

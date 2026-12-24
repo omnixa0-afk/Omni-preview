@@ -335,6 +335,21 @@ const DHT_UPNP_LEASE_SECS: u32 = 3600;
 /// the mapping after `DHT_UPNP_LEASE_SECS` and the node silently falls off the segment.
 const DHT_UPNP_REFRESH_SECS: u64 = (DHT_UPNP_LEASE_SECS as u64) / 2;
 
+/// How long until the router is asked again: half the lease after a success. After a failure 30 s, then
+/// twice the pause before it, up to 10 min, so a router that restarts does not cost us the mapping.
+fn upnp_pause(mapped: bool, before: Option<std::time::Duration>) -> std::time::Duration {
+    const FIRST: std::time::Duration = std::time::Duration::from_secs(30);
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+    if mapped {
+        return std::time::Duration::from_secs(DHT_UPNP_REFRESH_SECS);
+    }
+    match before {
+        Some(before) if before <= LONGEST => (before * 2).min(LONGEST),
+        // The first failure, or the first after a success.
+        _ => FIRST,
+    }
+}
+
 /// Best-effort detect this host's LAN IPv4 on the interface with the default route to the internet.
 /// Connecting a UDP socket sends nothing — it just resolves the local address the OS would use — so this
 /// picks the REAL NIC, not an overlay adapter (e.g. a RadminVPN 26.x virtual NIC). Portable (no OS APIs).
@@ -459,8 +474,9 @@ pub fn run(args: Vec<String>) -> i32 {
     // mapped PUBLIC endpoint is printed (a bootstrap peer dials THIS) and its IP feeds `public_ip`.
     if config.upnp {
         match config.port {
-            Some(port) => match detect_lan_ipv4() {
-                Some(lan) => match map_dht_port_upnp(lan, port) {
+            Some(port) => {
+                let external = detect_lan_ipv4().and_then(|lan| map_dht_port_upnp(lan, port));
+                match external {
                     Some(external) => {
                         eprintln!("omni-dht-helper UPnP public endpoint {external}");
                         if config.public_ip.is_none() {
@@ -468,19 +484,24 @@ pub fn run(args: Vec<String>) -> i32 {
                                 config.public_ip = Some(ip);
                             }
                         }
-                        // Keep the mapping alive for the process lifetime: re-map before the lease
-                        // expires, else a long-running entry node silently drops off after ~1h.
-                        std::thread::spawn(move || loop {
-                            std::thread::sleep(std::time::Duration::from_secs(DHT_UPNP_REFRESH_SECS));
-                            let _ = map_dht_port_upnp(lan, port);
-                        });
                     }
                     None => eprintln!(
-                        "omni-dht-helper UPnP mapping failed (no IGD gateway / CGNAT) — this node may be unreachable as an entry point"
+                        "omni-dht-helper UPnP mapping failed (no LAN IPv4 / no IGD gateway / CGNAT) — this node may be unreachable as an entry point"
                     ),
-                },
-                None => eprintln!("omni-dht-helper UPnP: could not detect a LAN IPv4 to map from"),
-            },
+                }
+                // Keep the mapping alive for the process lifetime, and keep asking for one that failed.
+                std::thread::spawn(move || {
+                    let mut pause = upnp_pause(external.is_some(), None);
+                    loop {
+                        std::thread::sleep(pause);
+                        let mapped = detect_lan_ipv4().and_then(|lan| map_dht_port_upnp(lan, port));
+                        if mapped.is_none() {
+                            eprintln!("omni-dht-helper UPnP renewal failed after {} s", pause.as_secs());
+                        }
+                        pause = upnp_pause(mapped.is_some(), Some(pause));
+                    }
+                });
+            }
             None => eprintln!("omni-dht-helper: OMNI_DHT_UPNP set but OMNI_DHT_PORT missing — nothing to map"),
         }
     }
@@ -750,6 +771,20 @@ mod tests {
     use super::*;
     use mainline::Testnet;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_failed_port_renewal_is_tried_again_soon_and_then_less_often() {
+        let mut pause = upnp_pause(false, None);
+        let mut pauses = vec![pause.as_secs()];
+        for _ in 0..6 {
+            pause = upnp_pause(false, Some(pause));
+            pauses.push(pause.as_secs());
+        }
+        assert_eq!(pauses, [30, 60, 120, 240, 480, 600, 600]);
+        let renewed = upnp_pause(true, Some(pause));
+        assert_eq!(renewed.as_secs(), DHT_UPNP_REFRESH_SECS);
+        assert_eq!(upnp_pause(false, Some(renewed)).as_secs(), 30, "the first failure after a success");
+    }
 
     /// An engine whose `Dht` is bound to LOCALHOST so it can join the in-process testnet (mainline's
     /// own tests bind this way; without it the client never populates a routing table for the

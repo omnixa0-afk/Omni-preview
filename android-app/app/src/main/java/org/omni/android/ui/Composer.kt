@@ -129,7 +129,7 @@ private fun Names(state: UiState, actions: UiActions) {
     LazyRow(Modifier.fillMaxWidth().padding(top = 6.dp), contentPadding = PaddingValues(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(found, key = { it.account }) { person ->
-            AssistChip({ actions.mention(person) }, { Text(person.name) }, leadingIcon = { Avatar(person.name, 24.dp, person.avatar) })
+            AssistChip({ actions.mention(person) }, { Text(person.name) }, leadingIcon = { Avatar(person.name, person.seed, 24.dp, person.avatar) })
         }
     }
 }

@@ -54,6 +54,9 @@ const IPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// BEP44 item after about two hours; a beacon lives half a day (`omni_rendezvous::TOPIC_WINDOW_SECS`)
 /// and is posted once per window, so without this it would be gone from the DHT for most of its life.
 const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(45 * 60);
+/// An item the swarm did not take is put again after this, then after twice as long each time, up to
+/// [`KEEP_ALIVE_EVERY`].
+const RETRY_FIRST: Duration = Duration::from_secs(60);
 
 /// One item this courier keeps alive in the swarm until `expires_at_ms`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,9 @@ struct KeptItem {
     salt: &'static [u8],
     value: Vec<u8>,
     expires_at_ms: u64,
+    /// When to put it again, and how many puts in a row failed.
+    due_at_ms: u64,
+    failures: u32,
 }
 
 /// A `RendezvousChannel` over the BitTorrent Mainline DHT, as an IPC client to `omni-dht-helper`.
@@ -98,8 +104,8 @@ impl BtDhtChannel {
         put(&self.endpoint, key, salt, value)
     }
 
-    /// Put every kept item again; drop the expired. Returns how many went out. The keeper thread calls
-    /// it every [`KEEP_ALIVE_EVERY`] through the free function.
+    /// Put the kept items that are due again; drop the expired. Returns how many went out. The keeper
+    /// thread calls it through the free function.
     #[cfg(test)]
     fn refresh_kept(&self, now_ms: u64) -> usize {
         refresh_kept(&self.endpoint, &self.kept, now_ms)
@@ -112,12 +118,13 @@ impl BtDhtChannel {
         {
             let mut kept = self.kept.lock().unwrap_or_else(|poison| poison.into_inner());
             kept.retain(|item| !(item.key == *key && item.salt == salt));
-            kept.push(KeptItem { key: *key, salt, value: value.to_vec(), expires_at_ms });
+            let due_at_ms = now_ms() + KEEP_ALIVE_EVERY.as_millis() as u64;
+            kept.push(KeptItem { key: *key, salt, value: value.to_vec(), expires_at_ms, due_at_ms, failures: 0 });
         }
         self.keeper.get_or_init(|| {
             let (endpoint, kept) = (self.endpoint.clone(), Arc::clone(&self.kept));
             let _ = std::thread::Builder::new().name("omni-btdht-keeper".to_string()).spawn(move || loop {
-                std::thread::sleep(KEEP_ALIVE_EVERY);
+                std::thread::sleep(until_next_due(&kept, now_ms()));
                 refresh_kept(&endpoint, &kept, now_ms());
             });
         });
@@ -206,12 +213,37 @@ fn refresh_kept(endpoint: &str, kept: &Mutex<Vec<KeptItem>>, now_ms: u64) -> usi
     let items: Vec<KeptItem> = {
         let mut kept = kept.lock().unwrap_or_else(|poison| poison.into_inner());
         kept.retain(|item| item.expires_at_ms > now_ms);
-        kept.clone()
+        kept.iter().filter(|item| item.due_at_ms <= now_ms).cloned().collect()
     };
-    items
-        .iter()
-        .filter(|item| put(endpoint, &item.key, item.salt, &item.value).is_ok())
-        .count()
+    let mut went_out = 0;
+    for item in items {
+        let failures = match put(endpoint, &item.key, item.salt, &item.value) {
+            Ok(()) => 0,
+            Err(_) => item.failures + 1,
+        };
+        went_out += usize::from(failures == 0);
+        let pause = match failures {
+            0 => KEEP_ALIVE_EVERY,
+            _ => (RETRY_FIRST * (1 << (failures - 1).min(16))).min(KEEP_ALIVE_EVERY),
+        };
+        // A newer value put in this slot meanwhile keeps its own time.
+        let mut kept = kept.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(held) = kept.iter_mut().find(|held| **held == item) {
+            (held.failures, held.due_at_ms) = (failures, now_ms + pause.as_millis() as u64);
+        }
+    }
+    went_out
+}
+
+/// The keeper's sleep. An item kept while it sleeps is due no sooner than it wakes.
+fn until_next_due(kept: &Mutex<Vec<KeptItem>>, now_ms: u64) -> Duration {
+    let kept = kept.lock().unwrap_or_else(|poison| poison.into_inner());
+    kept.iter()
+        .map(|item| Duration::from_millis(item.due_at_ms.saturating_sub(now_ms)))
+        .min()
+        .unwrap_or(KEEP_ALIVE_EVERY)
+        // One put takes up to its timeout; a pass that finds nothing due costs a look.
+        .clamp(Duration::from_secs(1), KEEP_ALIVE_EVERY)
 }
 
 fn now_ms() -> u64 {
@@ -358,10 +390,29 @@ mod tests {
         ch.publish(&ignored_topic(), Some(&key), b"old", 3_600).unwrap();
         ch.publish(&ignored_topic(), Some(&key), b"new", 3_600).unwrap();
         let now = now_ms();
-        assert_eq!(ch.refresh_kept(now + 60_000), 1, "one slot of ours, its latest value");
+        assert_eq!(ch.refresh_kept(now + 60_000), 0, "not due yet");
+        assert_eq!(ch.refresh_kept(now + 46 * 60_000), 1, "one slot of ours, its latest value");
         assert!(ch.fetch(&ignored_topic(), Some(&key)).unwrap().iter().any(|v| v == b"new"));
         assert_eq!(ch.refresh_kept(now + 3_601_000), 0, "expired: no longer put");
         assert!(ch.kept.lock().unwrap().is_empty());
+    }
+
+    /// A put the swarm did not take is tried again in a minute, not in 45, then less and less often.
+    #[test]
+    fn an_item_that_was_not_taken_is_put_again_soon() {
+        let endpoint = spawn_mock_helper();
+        let ch = BtDhtChannel::connect(&endpoint);
+        ch.publish(&ignored_topic(), Some(&[0x6Cu8; 32]), b"beacon", 12 * 3_600).unwrap();
+        // A port nobody listens on: every put is refused at once.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut now = now_ms() + 46 * 60_000;
+        for minutes in [1, 2, 4, 8, 16, 32, 45, 45] {
+            assert_eq!(refresh_kept(&dead, &ch.kept, now), 0);
+            assert_eq!(until_next_due(&ch.kept, now), Duration::from_secs(minutes * 60));
+            now += minutes * 60_000;
+        }
+        assert_eq!(ch.refresh_kept(now), 1);
+        assert_eq!(until_next_due(&ch.kept, now), KEEP_ALIVE_EVERY);
     }
 
     /// No seed → the courier can't address a slot and fails best-effort BEFORE any IPC (so the bogus

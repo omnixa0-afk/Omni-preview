@@ -17,10 +17,12 @@ pub use nostr::NostrChannel;
 mod btdht;
 pub use btdht::BtDhtChannel;
 
+mod ntfy_watch;
+
 mod egress_proxy;
 pub use egress_proxy::EgressProxy;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use omni_rendezvous::{ChannelError, RendezvousChannel, Topic};
@@ -43,6 +45,7 @@ pub struct NtfyChannel {
     /// Messages left to publish today, as the broker last said (and counted down since), and when it
     /// said it. `None` — not asked yet, or the broker does not say (a self-hosted one without limits).
     allowance: Mutex<Option<(u32, Instant)>>,
+    watches: ntfy_watch::NtfyWatches,
 }
 
 /// `stats.messages_remaining` of an ntfy `GET /v1/account` reply.
@@ -66,6 +69,7 @@ impl NtfyChannel {
             public_only: false,
             proxy: None,
             allowance: Mutex::new(None),
+            watches: ntfy_watch::NtfyWatches::new(ntfy_watch::TIMINGS),
         }
     }
 
@@ -192,29 +196,32 @@ impl RendezvousChannel for NtfyChannel {
         true
     }
 
-    /// ntfy's own subscription: `GET /<t1>,<t2>/json` (no `since` = new messages only) stays open and writes one JSON line
-    /// per event (`open`, a `keepalive` every ~45 s, `message`). Free on the server side — the quota
-    /// counts publishes, not subscribers.
+    /// ntfy's own subscription: `GET /<t1>,<t2>/json` stays open and writes one JSON line per event
+    /// (`open`, a `keepalive` every ~45 s, `message`). Free on the server side — the quota counts
+    /// publishes, not subscribers. Held between calls (`ntfy_watch.rs`).
     fn watch(&self, topics: &[Topic], wait: Duration) -> Result<Vec<Vec<u8>>, ChannelError> {
-        use std::io::{BufRead, Read};
-        let ids: Vec<String> = topics.iter().map(Topic::id).collect();
-        let url = format!("{}/{}/json", self.base_url, ids.join(","));
-        let started = std::time::Instant::now();
-        let response = agent(wait, self.public_only, self.proxy.as_ref()).get(&url).call().map_err(|e| channel_error("ntfy watch", e))?;
-        // Bounded as a whole: keepalives are tiny, the first message ends the wait (V-12).
-        let body = response.into_reader().take(NTFY_MAX_BODY as u64);
-        for line in std::io::BufReader::new(body).lines() {
-            // A read timeout ends the wait like a deadline does: nothing arrived.
-            let Ok(line) = line else { break };
-            if let Some(blob) = ntfy_message_blob(&line) {
-                return Ok(vec![blob]);
-            }
-            if started.elapsed() >= wait {
-                break;
-            }
-        }
-        Ok(Vec::new())
+        let (base, public_only, proxy) = (self.base_url.clone(), self.public_only, self.proxy.clone());
+        let connect: Arc<ntfy_watch::Connect> = Arc::new(move |path, silence| {
+            let response = agent(silence, public_only, proxy.as_ref())
+                .get(&format!("{base}/{path}"))
+                .call()
+                .map_err(|e| channel_error("ntfy watch", e))?;
+            Ok(response.into_reader())
+        });
+        self.watches.watch(&watch_key(topics), wait, &connect)
     }
+
+    fn release_watch(&self, topics: &[Topic]) {
+        self.watches.release(&watch_key(topics));
+    }
+}
+
+/// The topics as a subscription names them; the same set in any order is the same subscription.
+fn watch_key(topics: &[Topic]) -> String {
+    let mut ids: Vec<String> = topics.iter().map(Topic::id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.join(",")
 }
 
 /// An HTTP agent; `public_only` — resolve to public addresses only and follow no redirect (V-13);

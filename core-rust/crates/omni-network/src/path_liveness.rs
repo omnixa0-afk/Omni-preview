@@ -52,7 +52,18 @@ pub const LIVENESS_SAMPLE: Duration = Duration::from_millis(50);
 
 static IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The host's shared maintenance policy. Normal sampling until explicitly idle.
+/// How often the counters of a connection nothing goes over are read: what goes out next is seen
+/// within this, and from there every [`LIVENESS_SAMPLE`]. Twenty reads a second of every link, day and
+/// night, kept a phone and a laptop from sleeping between them.
+pub const QUIET_SAMPLE: Duration = Duration::from_millis(250);
+
+/// The same while the app is out of sight with nothing under way.
+pub const HIDDEN_QUIET_SAMPLE: Duration = Duration::from_millis(1000);
+
+/// A connection is quiet once nothing went over it for this long.
+pub const QUIET_AFTER: Duration = Duration::from_millis(1000);
+
+/// The host's shared maintenance policy: out of sight with nothing under way.
 pub fn set_idle_sampling(value: bool) {
     IDLE.store(value, std::sync::atomic::Ordering::Relaxed);
 }
@@ -79,6 +90,8 @@ pub struct PathLiveness {
     silent: bool,
     /// When the last packet came in (the first sample counts as one).
     last_heard: Option<Instant>,
+    /// When a counter last moved.
+    last_moved: Option<Instant>,
 }
 
 impl PathLiveness {
@@ -87,6 +100,9 @@ impl PathLiveness {
     /// Returns the new state when it changed.
     pub fn observe(&mut self, now: Instant, rx: u64, eliciting_tx: u64, silent_after: Duration) -> Option<bool> {
         let rx_moved = rx != self.rx;
+        if rx_moved || eliciting_tx != self.eliciting_tx {
+            self.last_moved = Some(now);
+        }
         if rx_moved {
             self.last_heard = Some(now);
             self.rx = rx;
@@ -123,20 +139,20 @@ impl PathLiveness {
         self.silent
     }
 
-    pub(crate) fn sample_interval(&self) -> Duration {
-        if IDLE.load(std::sync::atomic::Ordering::Relaxed) {
-            return self.interval_for_idle();
-        }
-        LIVENESS_SAMPLE
+    pub(crate) fn sample_interval(&self, now: Instant) -> Duration {
+        self.interval(now, IDLE.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    fn interval_for_idle(&self) -> Duration {
-        // Only coarsen passive counter reads. An unanswered send, recovery or
-        // silent path keeps the fast cadence and all probe deadlines.
-        if self.silent || self.waiting_since.is_some() {
+    fn interval(&self, now: Instant, hidden: bool) -> Duration {
+        // Only passive counter reads get coarser. Traffic, an unanswered send, recovery or a
+        // silent path keep the fast pace and all probe deadlines.
+        let busy = self.last_moved.is_some_and(|at| now.duration_since(at) < QUIET_AFTER);
+        if busy || self.silent || self.waiting_since.is_some() {
             LIVENESS_SAMPLE
+        } else if hidden {
+            HIDDEN_QUIET_SAMPLE
         } else {
-            Duration::from_millis(250)
+            QUIET_SAMPLE
         }
     }
 
@@ -154,18 +170,23 @@ mod tests {
     }
 
     #[test]
-    fn background_checks_speed_up_when_an_answer_is_missing() {
+    fn a_quiet_connection_is_read_seldom_and_one_that_waits_often() {
         let start = Instant::now();
         let mut live = PathLiveness::default();
-        assert!(live.interval_for_idle() > LIVENESS_SAMPLE);
+        assert_eq!(live.interval(start, false), QUIET_SAMPLE);
+        assert_eq!(live.interval(start, true), HIDDEN_QUIET_SAMPLE);
         live.observe(start, 0, 1, SILENT_AFTER_MAX);
-        assert_eq!(live.interval_for_idle(), LIVENESS_SAMPLE);
+        assert_eq!(live.interval(start, true), LIVENESS_SAMPLE);
+        assert_eq!(live.interval(start + QUIET_AFTER * 2, true), LIVENESS_SAMPLE, "an answer is still owed");
         live.observe(start + SILENT_AFTER_MAX, 0, 1, SILENT_AFTER_MAX);
         assert!(live.is_silent());
-        live.observe(start + SILENT_AFTER_MAX + LIVENESS_SAMPLE, 1, 1, SILENT_AFTER_MAX);
-        assert_eq!(live.interval_for_idle(), LIVENESS_SAMPLE);
-        live.observe(start + SILENT_AFTER_MAX + LIVENESS_SAMPLE + RECOVER_AFTER, 2, 2, SILENT_AFTER_MAX);
-        assert!(live.interval_for_idle() > LIVENESS_SAMPLE);
+        let back = start + SILENT_AFTER_MAX + LIVENESS_SAMPLE;
+        live.observe(back, 1, 1, SILENT_AFTER_MAX);
+        assert_eq!(live.interval(back, true), LIVENESS_SAMPLE);
+        live.observe(back + RECOVER_AFTER, 2, 2, SILENT_AFTER_MAX);
+        assert!(!live.is_silent());
+        assert_eq!(live.interval(back + RECOVER_AFTER, false), LIVENESS_SAMPLE, "something just went over it");
+        assert_eq!(live.interval(back + RECOVER_AFTER + QUIET_AFTER, false), QUIET_SAMPLE);
     }
 
     #[test]

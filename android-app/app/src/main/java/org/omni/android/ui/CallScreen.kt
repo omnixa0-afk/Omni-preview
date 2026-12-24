@@ -50,6 +50,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
 import org.json.JSONObject
 import org.omni.android.*
 import org.omni.android.R
@@ -200,7 +203,7 @@ private fun Pictures(view: CallView, calls: CallCenter, media: CallMedia, video:
         RemotePicture(media, null, true, if (swapped) window else whole)
         if (!video) {
             if (!swapped) Box(whole.zIndex(1f).background(Night))
-            else Box(window.background(Tile), Alignment.Center) { Avatar(view.call.name, 64.dp, view.avatar) }
+            else Box(window.background(Tile), Alignment.Center) { Avatar(view.call.name, view.seed, 64.dp, view.avatar) }
         }
         if (alone) return@BoxWithConstraints
         if (view.camera) OwnPicture(calls, if (swapped) whole else window)
@@ -235,10 +238,13 @@ private fun status(view: CallView): String {
     if (call.phase == CallPhase.OUTGOING) return tr("Звоним…")
     if (call.groupId != null && call.people.size < 2) return tr("Ждём остальных")
     val since = call.connectedAt ?: return tr("Подключаем…")
-    val now by produceState(System.currentTimeMillis(), since) {
-        while (true) {
-            value = System.currentTimeMillis()
-            delay(1_000 - (value - since).mod(1_000L))
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), since, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(1_000 - (value - since).mod(1_000L))
+            }
         }
     }
     val time = clock(((now - since) / 1000).coerceAtLeast(0))
@@ -249,7 +255,7 @@ private fun status(view: CallView): String {
 @Composable
 private fun Face(view: CallView) {
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
-        Avatar(view.call.name, 132.dp, view.avatar)
+        Avatar(view.call.name, view.seed, 132.dp, view.avatar)
         Text(view.call.name, Modifier.padding(top = 24.dp, bottom = 6.dp), textAlign = TextAlign.Center, maxLines = 2,
             overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
         Text(status(view), color = Color.White.copy(alpha = .75f), style = MaterialTheme.typography.titleMedium)
@@ -337,20 +343,23 @@ private fun Round(@DrawableRes icon: Int, text: String, color: Color, big: Boole
 /** A group call: a tile for everyone, whoever speaks is framed. */
 @Composable
 private fun Tiles(view: CallView, calls: CallCenter, media: CallMedia) {
-    val people = remember(view.call.people, view.names) {
-        view.call.people.sortedWith(compareBy({ it.me }, { view.names[it.pub].orEmpty() }))
+    val people = remember(view.call.people, view.members) {
+        view.call.people.sortedWith(compareBy({ it.me }, { view.members[it.pub]?.name.orEmpty() }))
     }
-    val levels by produceState(emptyMap<String, Float>(), media) {
-        while (true) {
-            value = withContext(Dispatchers.IO) {
-                try {
-                    val levels = NativeBridge.groupLevels(media.live).json() as JSONObject
-                    val senders = levels.getJSONObject("senders")
-                    senders.keys().asSequence().associateWith { senders.getDouble(it).toFloat() } +
-                        ("" to levels.getDouble("own").toFloat())
-                } catch (_: Exception) { emptyMap() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val levels by produceState(emptyMap<String, Float>(), media, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = withContext(Dispatchers.IO) {
+                    try {
+                        val levels = NativeBridge.groupLevels(media.live).json() as JSONObject
+                        val senders = levels.getJSONObject("senders")
+                        senders.keys().asSequence().associateWith { senders.getDouble(it).toFloat() } +
+                            ("" to levels.getDouble("own").toFloat())
+                    } catch (_: Exception) { emptyMap() }
+                }
+                delay(200)
             }
-            delay(200)
         }
     }
     val wide = LocalConfiguration.current.let { it.screenWidthDp > it.screenHeightDp }
@@ -369,7 +378,7 @@ private fun Tiles(view: CallView, calls: CallCenter, media: CallMedia) {
                         Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(18.dp)).background(Tile)
                             .border(2.dp, if (speaks) Green else Color.Transparent, RoundedCornerShape(18.dp)),
                             contentAlignment = Alignment.Center) {
-                            val name = if (person.me) tr("Вы") else view.names[person.pub] ?: tr("Участник")
+                            val name = if (person.me) tr("Вы") else view.members[person.pub]?.name ?: tr("Участник")
                             val picture = if (person.me) null else view.media.senders[person.tag]
                             // Before the picture and after it the surface is black: the name's circle covers it.
                             if (picture != null) RemotePicture(media, person.tag, false, Modifier.fillMaxSize())
@@ -377,7 +386,7 @@ private fun Tiles(view: CallView, calls: CallCenter, media: CallMedia) {
                                 picture == true -> Unit
                                 person.me && view.camera -> OwnPicture(calls, Modifier.fillMaxSize())
                                 else -> Box(Modifier.fillMaxSize().background(Tile), Alignment.Center) {
-                                    Avatar(name, if (people.size <= 4) 84.dp else 56.dp)
+                                    Avatar(name, view.members[person.pub]?.seed ?: person.pub, if (people.size <= 4) 84.dp else 56.dp)
                                 }
                             }
                             Row(Modifier.align(Alignment.BottomStart).padding(8.dp).background(Color.Black.copy(alpha = .45f), CircleShape)

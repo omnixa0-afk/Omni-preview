@@ -949,6 +949,29 @@ fn should_send_public_profile_avatar_sync(
 mod runtime_transport_events_unit_tests {
     use super::*;
 
+    /// Two peers probing each other from any two moments come to speak together at once, and
+    /// then each probes no more often than before.
+    #[test]
+    fn peers_probes_fall_together_and_come_no_more_often() {
+        for apart_ms in (0..10_000).step_by(500) {
+            let mut last_sent = [Some(0), Some(apart_ms - 10_000)];
+            let mut wakes = Vec::new();
+            for now in (1_000..200_000).step_by(500) {
+                let Some(first) = (0..2).find(|side| now - last_sent[*side].unwrap() >= 10_000) else {
+                    continue;
+                };
+                last_sent[first] = Some(now);
+                if own_probe_joins_theirs(last_sent[1 - first], now) {
+                    last_sent[1 - first] = Some(now);
+                }
+                wakes.push(now);
+            }
+            let settled = &wakes[1..];
+            assert!(settled.windows(2).all(|pair| pair[1] - pair[0] == 10_000), "{apart_ms}: {wakes:?}");
+        }
+        assert!(!own_probe_joins_theirs(None, 1_000), "never probed: the queue sends the first");
+    }
+
     #[test]
     fn descriptor_sync_resends_for_new_session_with_same_profile_version() {
         let entry = PublicProfileSyncRegistryEntry {
@@ -1372,8 +1395,7 @@ fn handle_incoming_wire_envelope(
                         return Err(error);
                     }
                 };
-            storage.store_session_record(&mut session)?;
-            storage.store_replay_window(&replay_window)?;
+            storage.store_received_step(&mut session, &replay_window)?;
             // The frame is the dialog's contact's, or it is not taken: a hello names its dialog by an
             // instance id anyone can claim, while the session that opened the frame is the one of the
             // bundle that hello carried. A stranger with a session of his own, naming an approved
@@ -3398,10 +3420,8 @@ fn persist_attachment_transfer_chunk_with_writer(
         now_unix_ms,
     ) {
         checkpoint_attachment_receive_writer(storage, writer, now_unix_ms)?;
-        // Presence activity rides the checkpoint cadence instead of firing per chunk. Every DB write
-        // commits with SQLite's default `synchronous=FULL`, so a per-chunk presence UPDATE was an
-        // fsync per 1 MB on the receiver — the same tax the per-chunk trace was. Start/Complete still
-        // mark activity, and this keeps a long transfer's presence fresh without paying it per chunk.
+        // Presence activity rides the checkpoint cadence instead of a commit per 1 MB chunk.
+        // Start/Complete still mark activity, and this keeps a long transfer's presence fresh.
         let _ = mark_contact_activity_for_dialog(storage, dialog_key, current_unix_ms());
     }
     Ok(())
@@ -4367,8 +4387,8 @@ fn handle_incoming_attachment_transfer_frame(
     }
 
     // Chunk frames mark presence on the checkpoint cadence inside the chunk handler instead — a
-    // per-frame presence UPDATE is an fsync per 1 MB during a bulk download (SQLite defaults to
-    // `synchronous=FULL`). Every other frame kind is rare, so it marks activity right here.
+    // commit per 1 MB would be wasted during a bulk download. Every other frame kind is rare, so it
+    // marks activity right here.
     let db_path = storage.db_path().to_string_lossy().into_owned();
     if !matches!(frame, AttachmentTransferFrameV2::Chunk(_)) {
         mark_contact_activity_for_dialog(storage, &receive_context.dialog_key, current_unix_ms())?;

@@ -1193,7 +1193,7 @@ pub trait RendezvousChannel {
     /// End now the [`watch`](RendezvousChannel::watch) calls waiting on `topics` with nothing taken:
     /// another courier answered first, and what arrives here next is kept for the next call instead of
     /// being taken by a call whose answer nobody reads. Only a courier that keeps a subscription
-    /// between calls (a Nostr relay's held `REQ`) has anything to do.
+    /// between calls (a Nostr relay's held `REQ`, a held ntfy stream) has anything to do.
     fn release_watch(&self, topics: &[Topic]) {
         let _ = topics;
     }

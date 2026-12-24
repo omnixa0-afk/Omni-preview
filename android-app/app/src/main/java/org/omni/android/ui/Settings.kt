@@ -318,7 +318,7 @@ internal fun Settings(part: Part?, open: (Part?) -> Unit,
                 else -> {
                     Surface(shape = RoundedCornerShape(20.dp)) {
                         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            AvatarEditor(profile.name, profile.avatar, 72.dp, !busy, { update(profile.name, it, false) }) {
+                            AvatarEditor(profile.name, profile.account, profile.avatar, 72.dp, !busy, { update(profile.name, it, false) }) {
                                 update(profile.name, null, true)
                             }
                             Column(Modifier.weight(1f).padding(start = 8.dp)) {

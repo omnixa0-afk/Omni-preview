@@ -50,6 +50,11 @@ const DIAL_RETRY_PAUSE: Duration = Duration::from_millis(200);
 const PUNCHED_HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
 /// Re-learn our punch address this often when no window runs (a NAT may remap).
 const REPROBE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// After a probe too few servers answered, again after this, then after twice as long each time, up to
+/// [`REPROBE_EVERY`].
+const REPROBE_FIRST: Duration = Duration::from_secs(30);
+/// An address no probe has confirmed for this long is not published any more.
+const UNCONFIRMED_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 /// … and this often while a window runs: the address the peer is given must be the one the NAT uses
 /// now. It also keeps that address: a full connection from the TCP listener's port renews the mapping, which
 /// the listener's low-TTL SYNs may not reach. Measured on a CGNAT line (2026-11-09): a TCP mapping
@@ -342,21 +347,33 @@ pub(crate) async fn keep_own_address(
 ) {
     let mut last_lan = None;
     let mut probed_at: Option<Instant> = None;
+    let mut unanswered: u32 = 0;
+    let mut confirmed_at: Option<Instant> = None;
     loop {
         if network.transport_preference() == TransportPreference::Quic {
             *state.own_address.lock() = None;
             probed_at = None;
         } else {
             let lan = crate::detect_primary_lan_ipv4();
-            let due = if state.punching() { REPROBE_WHILE_PUNCHING } else { REPROBE_EVERY };
+            let due = if state.punching() { REPROBE_WHILE_PUNCHING } else { reprobe_after(unanswered) };
             if lan != last_lan || probed_at.is_none_or(|at| at.elapsed() >= due) {
+                if lan != last_lan {
+                    (unanswered, confirmed_at) = (0, None);
+                }
                 last_lan = lan;
                 probed_at = Some(Instant::now());
                 let servers = resolve_tcp_stun_servers().await;
                 let probe = tcp_stun_probe_from_port(tcp_listen_port, &servers, STUN_QUERY_LIMIT, &state.egress).await;
                 let agreed = omni_net_primitives::stun::tcp_punch_consensus(&probe.answers)
                     .filter(|addr| omni_net_primitives::is_public_ip(addr.ip()));
-                let before = std::mem::replace(&mut *state.own_address.lock(), agreed);
+                let own_address = &mut *state.own_address.lock();
+                let before = *own_address;
+                if agreed.is_some() {
+                    confirmed_at = Some(Instant::now());
+                }
+                let still_good = confirmed_at.is_some_and(|at| at.elapsed() < UNCONFIRMED_KEPT_FOR);
+                *own_address = agreed.or_else(|| before.filter(|held| still_good && says_nothing_against(&probe.answers, *held)));
+                unanswered = if probe.answers.len() < 2 { unanswered + 1 } else { 0 };
                 state.probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if before != agreed || agreed.is_none() {
                     punch_trace(&format!(
@@ -375,6 +392,20 @@ pub(crate) async fn keep_own_address(
             _ = tokio::time::sleep(crate::jittered(pause)) => {}
         }
     }
+}
+
+/// Until the next probe outside a window, after `unanswered` probes in a row too few servers answered.
+fn reprobe_after(unanswered: u32) -> Duration {
+    match unanswered {
+        0 => REPROBE_EVERY,
+        n => (REPROBE_FIRST * (1 << (n - 1).min(16))).min(REPROBE_EVERY),
+    }
+}
+
+/// Too few answers to agree on an address, and none of them names another than `held`: the servers did
+/// not answer, which is no news of our NAT.
+fn says_nothing_against(answers: &[SocketAddr], held: SocketAddr) -> bool {
+    answers.len() < 2 && answers.iter().all(|answer| *answer == held)
 }
 
 async fn resolve_tcp_stun_servers() -> Vec<SocketAddr> {
@@ -399,6 +430,18 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([198, 51, 100, 7], port))
+    }
+
+    /// Servers that did not answer neither take our address away nor put the next probe off for five
+    /// minutes; an answer that names another address does take it away.
+    #[test]
+    fn a_probe_nobody_answered_keeps_the_address_and_comes_again_soon() {
+        let held = addr(1000);
+        assert!(says_nothing_against(&[], held) && says_nothing_against(&[held], held));
+        assert!(!says_nothing_against(&[addr(1001)], held), "the NAT gives another port now");
+        assert!(!says_nothing_against(&[held, addr(1001)], held), "a port per destination");
+        let pauses: Vec<u64> = (0..7).map(|n| reprobe_after(n).as_secs()).collect();
+        assert_eq!(pauses, [300, 30, 60, 120, 240, 300, 300]);
     }
 
     /// Exactly one side dials in every epoch, and the roles swap from one epoch to the next.

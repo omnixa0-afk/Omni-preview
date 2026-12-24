@@ -41,6 +41,16 @@ fn persist_contact_presence(
     Ok(())
 }
 
+/// How old our last probe must be for the next one to go early, with the answer to the peer's: half
+/// the probe interval. However far apart two peers began, one of the two gaps between their probes is
+/// at least this, so they meet once and then stay together.
+const JOIN_PEER_PROBE_AFTER_MS: i64 = OPEN_CHAT_KEEPALIVE_INTERVAL_MS / 2;
+
+fn own_probe_joins_theirs(last_sent_at_unix_ms: Option<i64>, now_unix_ms: i64) -> bool {
+    last_sent_at_unix_ms
+        .is_some_and(|sent| now_unix_ms.saturating_sub(sent) >= JOIN_PEER_PROBE_AFTER_MS)
+}
+
 fn persist_contact_presence_ping(
     storage: &Storage,
     transport_handle: &Arc<Mutex<Option<TransportManager>>>,
@@ -156,8 +166,8 @@ fn persist_contact_presence_ping(
         return Ok(());
     }
 
+    // Seen now is active now: one write, not two.
     let _ = storage.record_contact_presence_seen(&contact.contact_id, now);
-    let _ = storage.record_contact_presence_activity(&contact.contact_id, now);
     if !contact.has_met {
         let _ = storage.mark_contact_met(&contact.contact_id, now);
     }
@@ -204,8 +214,21 @@ fn persist_contact_presence_ping(
         storage.store_session_record(&mut outgoing.updated_session)?;
         transport
             .send_wire_envelope_for_dialog_key(&receive_context.dialog_key, &outgoing.envelope)?;
+        // Our own probe, due in a few seconds anyway, goes with the answer: one radio wake for both
+        // directions instead of one each. docs/bugs/idle-cost-2026-12.md.
+        if own_probe_joins_theirs(contact.presence_last_sent_at_unix_ms, current_unix_ms()) {
+            // The answer has gone: a probe that did not is sent again by the queue, in its own time.
+            if let Err(error) = send_presence_ping_to_session(
+                storage,
+                &transport,
+                &contact,
+                &receive_context.dialog_key,
+                current_unix_ms(),
+            ) {
+                omni_app_trace_log("session/probe", &format!("not sent with the answer: {error}"));
+            }
+        }
     }
-    let _ = storage.record_contact_presence_activity(&contact.contact_id, current_unix_ms());
     let _ = set_runtime_chat_session_confirmed_keepalive_at(
         &db_path,
         &receive_context.dialog_key,

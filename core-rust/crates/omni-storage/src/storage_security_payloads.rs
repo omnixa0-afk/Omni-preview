@@ -949,6 +949,15 @@ impl Storage {
             .map_err(map_sqlite_error)
     }
 
+    /// What opening one received frame changed, in one commit: the session's step and the window that
+    /// keeps the frame from being opened twice.
+    pub fn store_received_step(&self, session: &mut SessionRecord, replay_window: &ReplayWindowState) -> OmniResult<()> {
+        self.with_immediate_transaction("store received step", |storage| {
+            storage.store_session_record(session)?;
+            storage.store_replay_window(replay_window)
+        })
+    }
+
     pub fn store_replay_window(&self, replay_window: &ReplayWindowState) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
         self.connection
