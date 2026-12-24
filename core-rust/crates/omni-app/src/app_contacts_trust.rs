@@ -380,14 +380,6 @@ impl OmniApp {
                     let _ = mark_runtime_chat_session_approval_signal_pending(&db_path, dialog_key);
                 }
             }
-            if previous_contact.relationship_state != ContactRelationshipState::Approved {
-                if let (Some(dialog_key), Some(peer_id)) =
-                    (snapshot.dialog_key.as_deref(), snapshot.peer_id.as_deref())
-                {
-                    let db_path = self.storage.db_path().to_string_lossy().to_string();
-                    mark_verification_challenge_ready(&db_path, dialog_key, peer_id);
-                }
-            }
             if has_established_session {
                 if should_send_approval_signal {
                     let _session_guard = lock_app_session_guard(&self.session_lock)?;
@@ -445,44 +437,16 @@ impl OmniApp {
                     let _ = self.refresh_contact_request_on_active_transport();
                 }
             }
-            if previous_contact.relationship_state != ContactRelationshipState::Approved {
-                if should_send_approval_signal {
-                    if let Some(dialog_key) = target_dialog_key {
-                        schedule_contact_approval_signal_retry_for_active_transport(
-                            &self.storage,
-                            Arc::clone(&self.transport_handle),
-                            Arc::clone(&self.session_lock),
-                            &approved.contact_id,
-                            dialog_key,
-                        );
-                    }
+            if previous_contact.relationship_state != ContactRelationshipState::Approved && should_send_approval_signal {
+                if let Some(dialog_key) = target_dialog_key {
+                    schedule_contact_approval_signal_retry_for_active_transport(
+                        &self.storage,
+                        Arc::clone(&self.transport_handle),
+                        Arc::clone(&self.session_lock),
+                        &approved.contact_id,
+                        dialog_key,
+                    );
                 }
-                if request_signal_confirmed {
-                    if let (Some(dialog_key), Some(peer_id)) =
-                        (target_dialog_key, snapshot.peer_id.as_deref())
-                    {
-                        schedule_verification_challenge_retry_for_active_transport(
-                            &self.storage,
-                            Arc::clone(&self.transport_handle),
-                            Arc::clone(&self.session_lock),
-                            &approved.contact_id,
-                            dialog_key,
-                            peer_id,
-                        );
-                    } else {
-                        let _session_guard = lock_app_session_guard(&self.session_lock)?;
-                        let _ = maybe_send_verification_challenge_for_active_transport(
-                            &self.storage,
-                            &self.transport,
-                        );
-                    }
-                }
-            } else {
-                let _session_guard = lock_app_session_guard(&self.session_lock)?;
-                let _ = maybe_send_verification_challenge_for_active_transport(
-                    &self.storage,
-                    &self.transport,
-                );
             }
         }
         // Mesh fallback (relay path). A contact reachable only over the mesh — e.g. via a relay —
@@ -564,7 +528,6 @@ impl OmniApp {
                 .delete_session_state_for_remote_account(remote_account_id)?;
         }
         drop_mesh_link_for_removed_contact(self, &removed);
-        let _ = clear_verification_challenges_for_contact(&self.storage, &removed);
         let _ = clear_runtime_chat_session_for_contact(&self.storage, &removed);
         let _ = clear_runtime_contact_ephemera_for_active_profile(&self.storage);
         drop(_session_guard);
@@ -595,7 +558,6 @@ impl OmniApp {
                 .delete_session_state_for_remote_account(remote_account_id)?;
         }
         drop_mesh_link_for_removed_contact(self, &removed);
-        clear_verification_challenges_for_contact(&self.storage, &removed)?;
         clear_runtime_chat_session_for_contact(&self.storage, &removed)?;
         clear_runtime_contact_ephemera_for_active_profile(&self.storage)?;
         drop(_session_guard);

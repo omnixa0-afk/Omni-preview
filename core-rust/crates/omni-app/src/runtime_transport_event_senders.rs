@@ -479,7 +479,6 @@ pub(crate) fn clear_runtime_contact_ephemera_for_active_profile(
     storage: &Storage,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    lock_verification_registry()?.remove(&db_path);
     let prefix = format!("{db_path}::");
     lock_public_profile_sync_registry()?.retain(|key, _| !key.starts_with(&prefix));
     lock_relay_set_push_registry()?.retain(|key, _| !key.starts_with(&prefix));

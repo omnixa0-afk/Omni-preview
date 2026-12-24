@@ -1,19 +1,3 @@
-#[derive(Debug, Clone)]
-struct PendingVerificationChallenge {
-    dialog_key: String,
-    peer_id: String,
-    remote_instance_id: Option<String>,
-    remote_account_id: Option<String>,
-    challenge_bytes: Vec<u8>,
-    expires_at_unix_ms: i64,
-}
-
-#[derive(Default, Debug)]
-struct VerificationChallengeRegistry {
-    pending_by_id: HashMap<String, PendingVerificationChallenge>,
-    ready_session_keys: HashSet<String>,
-}
-
 #[derive(Default, Debug, Clone)]
 struct PublicProfileSyncRegistryEntry {
     descriptor_updated_at_unix_ms: i64,
@@ -24,8 +8,6 @@ struct PublicProfileSyncRegistryEntry {
     avatar_attempt_count: u8,
 }
 
-static VERIFICATION_CHALLENGES: OnceLock<Mutex<HashMap<String, VerificationChallengeRegistry>>> =
-    OnceLock::new();
 static PUBLIC_PROFILE_SYNCS_SENT: OnceLock<Mutex<HashMap<String, PublicProfileSyncRegistryEntry>>> =
     OnceLock::new();
 // R1c: per-session high-water of MY relay-bundle version already pushed over the live channel
@@ -183,10 +165,6 @@ const CONTACT_REQUEST_SIGNAL_PREFIX: &str = "__omni_contact_request__::";
 /// ни нового пути. См. docs/bugs/session-wedged-by-counter-gap.md.
 const SESSION_RESYNC_SIGNAL_PREFIX: &str = "__omni_session_resync__::";
 const PUBLIC_PROFILE_AVATAR_SYNC_MAX_ATTEMPTS: u8 = 3;
-#[cfg(test)]
-const VERIFICATION_CHALLENGE_RETRY_DELAYS_MS: [u64; 3] = [600, 1_200, 2_400];
-#[cfg(not(test))]
-const VERIFICATION_CHALLENGE_RETRY_DELAYS_MS: [u64; 3] = [1_000, 4_000, 10_000];
 #[cfg(test)]
 const CONTACT_APPROVAL_RETRY_DELAYS_MS: [u64; 8] = [
     120, 240, 480, 960, 1_920, 3_840, 7_680, 15_360,
@@ -409,15 +387,6 @@ fn resolve_transport_contact_for_receive_context(
         )?;
     }
     Ok(Some(contact))
-}
-
-pub(crate) fn clear_verification_challenges_for_profile(db_path: &str) {
-    if let Ok(mut registry) = VERIFICATION_CHALLENGES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        registry.remove(db_path);
-    }
 }
 
 pub(crate) fn clear_public_profile_syncs_for_profile(db_path: &str) {

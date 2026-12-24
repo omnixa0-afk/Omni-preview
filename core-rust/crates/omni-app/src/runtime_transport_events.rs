@@ -1,14 +1,14 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use omni_crypto::{random_bytes, sign_message, verify_signature};
+use omni_crypto::{random_bytes, sign_message};
 use omni_identity::ContactRelationshipState;
 
 include!("runtime_transport_event_helpers.rs");
 include!("runtime_transport_event_senders.rs");
 include!("runtime_transport_event_presence.rs");
-include!("runtime_transport_event_verification_registry.rs");
+include!("runtime_transport_event_verification.rs");
 
 fn maybe_promote_transport_pending_contact_to_approved(
     storage: &Storage,
@@ -466,39 +466,6 @@ fn attachment_event_from_its_chat(
     Ok(allowed)
 }
 
-fn contact_for_receive_context_needs_verification(
-    storage: &Storage,
-    receive_context: &ReceivedChatContext,
-) -> OmniResult<bool> {
-    let Some(contact) = resolve_transport_contact_for_receive_context(storage, receive_context)?
-    else {
-        return Ok(false);
-    };
-    if contact.relationship_state != ContactRelationshipState::Approved {
-        return Ok(false);
-    }
-
-    Ok(storage.get_contact_card(&contact.contact_id)?.trust_state
-        != omni_identity::TrustState::Verified)
-}
-
-fn decrypted_payload_defers_verification_challenge(payload: &omni_types::WirePayloadV1) -> bool {
-    match payload {
-        omni_types::WirePayloadV1::LogicalEvent(event) => match &event.payload {
-            omni_types::LogicalEventPayloadV1::ContactPresencePing(ping) => {
-                is_contact_request_signal_ping_id(&ping.ping_id)
-                    || is_contact_approval_signal_ping_id(&ping.ping_id)
-            }
-            omni_types::LogicalEventPayloadV1::ContactPresencePong(pong) => {
-                is_contact_request_signal_ping_id(&pong.ping_id)
-                    || is_contact_approval_signal_ping_id(&pong.ping_id)
-            }
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 /// Приёмник просит отправителя пересобрать сессию, когда его счётчик ушёл за окно приёма — или когда
 /// кадры одобренного контакта подряд не проходят аутентификацию.
 ///
@@ -797,25 +764,6 @@ fn should_ignore_stale_encrypted_payload_error(
     ))
 }
 
-fn lock_verification_registry(
-) -> OmniResult<std::sync::MutexGuard<'static, HashMap<String, VerificationChallengeRegistry>>> {
-    verification_registry_for_db("").lock().map_err(|_| {
-        OmniError::Internal("verification challenge registry lock is poisoned".to_string())
-    })
-}
-
-fn remove_registry_entry_if_empty(
-    registry: &mut HashMap<String, VerificationChallengeRegistry>,
-    db_path: &str,
-) {
-    if registry
-        .get(db_path)
-        .is_some_and(|entry| entry.pending_by_id.is_empty() && entry.ready_session_keys.is_empty())
-    {
-        registry.remove(db_path);
-    }
-}
-
 /// Lock a lazily-initialised global `HashMap` registry, mapping a poisoned lock to a uniform
 /// internal error. Collapses the per-registry `get_or_init(..).lock().map_err(..)` boilerplate that
 /// was copy-pasted across the runtime registries.
@@ -1086,108 +1034,6 @@ mod runtime_transport_events_unit_tests {
     }
 }
 
-fn verification_challenge_ready_session_key(dialog_key: &str, peer_id: &str) -> String {
-    format!("{dialog_key}::{peer_id}")
-}
-
-fn mark_verification_challenge_ready(db_path: &str, dialog_key: &str, peer_id: &str) {
-    let Ok(mut registry) = lock_verification_registry() else {
-        return;
-    };
-    let entry = registry
-        .entry(db_path.to_string())
-        .or_insert_with(VerificationChallengeRegistry::default);
-    entry
-        .ready_session_keys
-        .insert(verification_challenge_ready_session_key(
-            dialog_key,
-            peer_id,
-        ));
-}
-
-fn verification_challenge_is_ready(
-    db_path: &str,
-    dialog_key: &str,
-    peer_id: &str,
-) -> bool {
-    let Ok(mut registry) = lock_verification_registry() else {
-        return false;
-    };
-    let Some(entry) = registry.get_mut(db_path) else {
-        return false;
-    };
-    let ready = entry
-        .ready_session_keys
-        .contains(&verification_challenge_ready_session_key(
-            dialog_key,
-            peer_id,
-        ));
-    remove_registry_entry_if_empty(&mut registry, db_path);
-    ready
-}
-
-fn clear_verification_challenge_ready(db_path: &str, dialog_key: &str, peer_id: &str) {
-    let Ok(mut registry) = lock_verification_registry() else {
-        return;
-    };
-    if let Some(entry) = registry.get_mut(db_path) {
-        entry
-            .ready_session_keys
-            .remove(&verification_challenge_ready_session_key(
-                dialog_key,
-                peer_id,
-            ));
-    }
-    remove_registry_entry_if_empty(&mut registry, db_path);
-}
-
-pub(crate) fn clear_verification_challenges_for_contact(
-    storage: &Storage,
-    contact: &ContactSnapshot,
-) -> OmniResult<()> {
-    let db_path = storage.db_path().to_string_lossy().to_string();
-    let dialog_key = contact.primary_dialog_key.as_deref();
-    let remote_account_id = contact
-        .remote_account_id
-        .as_ref()
-        .map(|value| value.0.as_str());
-    if dialog_key.is_none() && remote_account_id.is_none() {
-        return Ok(());
-    }
-
-    let mut registry = lock_verification_registry()?;
-    if let Some(entry) = registry.get_mut(&db_path) {
-        if let Some(dialog_key) = dialog_key {
-            let ready_prefix = format!("{dialog_key}::");
-            entry
-                .ready_session_keys
-                .retain(|session_key| !session_key.starts_with(&ready_prefix));
-        }
-        entry.pending_by_id.retain(|_, pending| {
-            let matches_dialog = dialog_key.is_some_and(|value| pending.dialog_key == value);
-            let matches_account = remote_account_id
-                .is_some_and(|value| pending.remote_account_id.as_deref() == Some(value));
-            !matches_dialog && !matches_account
-        });
-    }
-    remove_registry_entry_if_empty(&mut registry, &db_path);
-    Ok(())
-}
-
-fn delete_session_state_for_received_context(
-    storage: &Storage,
-    receive_context: &ReceivedChatContext,
-) {
-    let Some(remote_bundle) = receive_context.remote_prekey_bundle.as_ref() else {
-        return;
-    };
-    let session_address = omni_crypto::SessionAddress {
-        remote_account_id: AccountId(remote_bundle.account.account_id.clone()),
-        remote_device_id: DeviceId(remote_bundle.device.device_id.clone()),
-    };
-    let _ = storage.delete_session_state_for_session_address(&session_address);
-}
-
 fn delete_unestablished_session_state_for_received_context(
     storage: &Storage,
     receive_context: &ReceivedChatContext,
@@ -1206,28 +1052,6 @@ fn delete_unestablished_session_state_for_received_context(
         storage.delete_session_state_for_session_address(&session_address)?;
     }
     Ok(())
-}
-
-fn disconnect_active_transport_for_verification_failure(
-    transport_handle: &Arc<Mutex<Option<TransportManager>>>,
-) {
-    if let Ok(Some(transport)) = clone_active_transport(transport_handle) {
-        let _ = transport.disconnect_and_reset();
-    }
-}
-
-fn fail_closed_verification_challenge_response(
-    storage: &Storage,
-    transport_handle: &Arc<Mutex<Option<TransportManager>>>,
-    db_path: &str,
-    pending: &PendingVerificationChallenge,
-    receive_context: &ReceivedChatContext,
-    message: impl Into<String>,
-) -> OmniResult<()> {
-    clear_verification_challenge_ready(db_path, &pending.dialog_key, &pending.peer_id);
-    delete_session_state_for_received_context(storage, receive_context);
-    disconnect_active_transport_for_verification_failure(transport_handle);
-    Err(OmniError::Transport(message.into()))
 }
 
 fn handle_incoming_wire_envelope(
@@ -1620,22 +1444,10 @@ fn handle_incoming_wire_envelope(
                             session = updated_session;
                         }
                     }
-                    mark_verification_challenge_ready(
-                        &db_path,
-                        &receive_context.dialog_key,
-                        &receive_context.peer_id,
-                    );
                     let _ = send_current_public_profile_sync_for_session(
                         storage, &transport, &session, Some(&receive_context.dialog_key),
                     );
                     tell_standing_grants(storage, &transport, receive_context);
-                    if contact_for_receive_context_needs_verification(storage, receive_context)? {
-                        let _ = maybe_send_verification_challenge(
-                            storage,
-                            transport_handle,
-                            receive_context,
-                        );
-                    }
                 }
             }
             // A device the account took back is not listened to (it may still be told it was).
@@ -1685,12 +1497,8 @@ fn handle_incoming_wire_envelope(
                     catch_up_contact_device_since(storage, &transport, &receive_context.dialog_key, device_id, known_since)
                 };
             }
-            if result.is_ok()
-                && !decrypted_payload_defers_verification_challenge(&decrypted_payload)
-                && contact_for_receive_context_needs_verification(storage, receive_context)?
-            {
-                let _ =
-                    maybe_send_verification_challenge(storage, transport_handle, receive_context);
+            if result.is_ok() {
+                note_contact_proven_by_session(storage, receive_context, &session)?;
             }
             result
         }
@@ -1730,21 +1538,8 @@ fn handle_application_wire_payload(
                 receive_context,
             )
         }
-        omni_types::WirePayloadV1::VerificationChallengeResponse(response) => {
-            mark_contact_activity_for_dialog(
-                storage,
-                &receive_context.dialog_key,
-                current_unix_ms(),
-            )?;
-            handle_incoming_verification_challenge_response(
-                storage,
-                transport_handle,
-                session_lock,
-                response,
-                received_encrypted,
-                receive_context,
-            )
-        }
+        // We ask no such question any more (`note_contact_proven_by_session`), so no answer is ours.
+        omni_types::WirePayloadV1::VerificationChallengeResponse(_) => Ok(()),
         omni_types::WirePayloadV1::ChatText(chat_text) => {
             let mut session = load_receive_session(storage, receive_context)?;
             storage.store_session_record(&mut session)?;
@@ -1952,7 +1747,6 @@ fn handle_application_wire_payload(
                 persist_contact_presence_ping(
                     storage,
                     transport_handle,
-                    session_lock,
                     ping,
                     receive_context,
                     &load_receive_session(storage, receive_context)?,
@@ -4277,16 +4071,10 @@ fn handle_session_closed(
             if let Some(remote_account_id) = removed.remote_account_id.as_ref() {
                 let _ = storage.delete_session_state_for_remote_account(remote_account_id);
             }
-            let _ = clear_verification_challenges_for_contact(storage, &removed);
             let _ = clear_runtime_chat_session_for_contact(storage, &removed);
             let _ = clear_runtime_contact_ephemera_for_active_profile(storage);
         }
     }
-    clear_verification_challenge_ready(
-        &db_path,
-        &receive_context.dialog_key,
-        &receive_context.peer_id,
-    );
     let _ = mark_runtime_chat_session_lease_triggered(&db_path, &receive_context.dialog_key);
     let _ = handle_call_session_closed(storage, receive_context);
 
@@ -4554,99 +4342,7 @@ fn send_session_bootstrap_ack(
             Some(&receive_context.dialog_key),
         );
     }
-    mark_verification_challenge_ready(
-        &db_path,
-        &receive_context.dialog_key,
-        &receive_context.peer_id,
-    );
-    let _ =
-        maybe_send_verification_challenge_for_receive_context(storage, transport, receive_context);
     Ok(())
-}
-
-fn maybe_send_verification_challenge_for_receive_context(
-    storage: &Storage,
-    transport: &TransportManager,
-    receive_context: &ReceivedChatContext,
-) -> OmniResult<()> {
-    let Some(remote_bundle) = receive_context.remote_prekey_bundle.as_ref() else {
-        return Ok(());
-    };
-    if !storage.is_profile_signed_in()? {
-        return Ok(());
-    }
-    let Some(contact) = storage
-        .find_contact_by_remote_account_id(&AccountId(remote_bundle.account.account_id.clone()))?
-    else {
-        return Ok(());
-    };
-    if contact.relationship_state != ContactRelationshipState::Approved {
-        return Ok(());
-    }
-
-    let now = current_unix_ms();
-    let db_path = storage.db_path().to_string_lossy().to_string();
-    let dialog_key = &receive_context.dialog_key;
-    let peer_id = &receive_context.peer_id;
-    if !verification_challenge_is_ready(&db_path, dialog_key, peer_id) {
-        return Ok(());
-    }
-    if challenge_already_pending(&db_path, dialog_key, peer_id, now) {
-        clear_verification_challenge_ready(&db_path, dialog_key, peer_id);
-        return Ok(());
-    }
-
-    let challenge_id = format!("challenge-{}-{}", now, hex::encode(random_bytes(8)?));
-    let nonce_hex = hex::encode(random_bytes(16)?);
-    let expires_at = now + 5 * 60 * 1000;
-    let challenge = omni_types::VerificationChallengeV1 {
-        version: omni_types::OMNI_PROTOCOL_VERSION_V1,
-        challenge_id: challenge_id.clone(),
-        nonce_hex,
-        issued_at_unix_ms: now,
-        expires_at_unix_ms: expires_at,
-        remote_instance_id: Some(receive_context.remote_instance_id.clone()),
-        remote_account_id: Some(remote_bundle.account.account_id.clone()),
-    };
-    let challenge_bytes = verification_challenge_signing_bytes(&challenge)?;
-
-    register_pending_verification_challenge(
-        &db_path,
-        challenge_id.clone(),
-        PendingVerificationChallenge {
-            dialog_key: dialog_key.clone(),
-            peer_id: peer_id.clone(),
-            remote_instance_id: Some(receive_context.remote_instance_id.clone()),
-            remote_account_id: Some(remote_bundle.account.account_id.clone()),
-            challenge_bytes,
-            expires_at_unix_ms: expires_at,
-        },
-    );
-
-    let payload = omni_types::WirePayloadV1::VerificationChallenge(challenge.clone());
-    let mut outgoing = prepare_encrypted_payload_for_established_session(
-        storage,
-        &AccountId(remote_bundle.account.account_id.clone()),
-        dialog_key,
-        &payload,
-        SecurityPayloadKind::VerificationChallenge,
-    )?;
-    storage.store_session_record(&mut outgoing.updated_session)?;
-    transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)?;
-    clear_verification_challenge_ready(&db_path, dialog_key, peer_id);
-    let _ = storage.record_contact_presence_activity(&contact.contact_id, now);
-    Ok(())
-}
-
-fn maybe_send_verification_challenge(
-    storage: &Storage,
-    transport_handle: &Arc<Mutex<Option<TransportManager>>>,
-    receive_context: &ReceivedChatContext,
-) -> OmniResult<()> {
-    let Some(transport) = clone_active_transport(transport_handle)? else {
-        return Ok(());
-    };
-    maybe_send_verification_challenge_for_receive_context(storage, &transport, receive_context)
 }
 
 fn handle_incoming_attachment_transfer_frame(
@@ -4710,195 +4406,37 @@ fn handle_incoming_attachment_transfer_frame(
     }
 }
 
-pub(crate) fn maybe_send_verification_challenge_for_active_transport(
+/// An approved contact whose message opened in its session is verified. The session is made only with a
+/// device its account's master key certifies, and the account id is the hash of that key
+/// (`verify_inbound_session_bootstrap`, `verify_prekey_bundle_device_certificate`), so the message
+/// itself proves the account — on every message, with nothing of its own to lose on the way. There used
+/// to be a separate question and answer, sent once per acquaintance: one lost frame left the contact
+/// unverified for good (docs/bugs/automatic-key-check-asked-once.md). That the account belongs to the
+/// person one has in mind is what comparing the keys by hand is for.
+fn note_contact_proven_by_session(
     storage: &Storage,
-    transport: &TransportManager,
+    receive_context: &ReceivedChatContext,
+    session: &omni_crypto::SessionRecord,
 ) -> OmniResult<()> {
-    send_verification_challenge_for_active_transport(storage, transport, false)
-}
-
-fn send_verification_challenge_for_active_transport(
-    storage: &Storage,
-    transport: &TransportManager,
-    allow_existing_pending: bool,
-) -> OmniResult<()> {
-    let Some(remote_bundle) = transport.active_remote_prekey_bundle() else {
+    let Some(contact) = resolve_transport_contact_for_receive_context(storage, receive_context)? else {
         return Ok(());
     };
-    if !storage.is_profile_signed_in()? {
-        return Ok(());
-    }
-    let Some(contact) = storage
-        .find_contact_by_remote_account_id(&AccountId(remote_bundle.account.account_id.clone()))?
-    else {
-        return Ok(());
-    };
-    if contact.relationship_state != ContactRelationshipState::Approved {
-        return Ok(());
-    }
-
-    let snapshot = transport.snapshot();
-    let Some(dialog_key) = snapshot.dialog_key.clone() else {
-        return Ok(());
-    };
-    let Some(peer_id) = snapshot.peer_id.clone() else {
-        return Ok(());
-    };
-
-    let now = current_unix_ms();
-    let db_path = storage.db_path().to_string_lossy().to_string();
-    if !verification_challenge_is_ready(&db_path, &dialog_key, &peer_id) {
-        return Ok(());
-    }
-    if challenge_already_pending(&db_path, &dialog_key, &peer_id, now) {
-        if allow_existing_pending {
-            clear_pending_verification_challenges_for_session(
-                &db_path,
-                &dialog_key,
-                &peer_id,
-            );
-        } else {
-            clear_verification_challenge_ready(&db_path, &dialog_key, &peer_id);
-            return Ok(());
-        }
-    }
-
-    let challenge_id = format!("challenge-{}-{}", now, hex::encode(random_bytes(8)?));
-    let nonce_hex = hex::encode(random_bytes(16)?);
-    let expires_at = now + 5 * 60 * 1000;
-    let challenge = omni_types::VerificationChallengeV1 {
-        version: omni_types::OMNI_PROTOCOL_VERSION_V1,
-        challenge_id: challenge_id.clone(),
-        nonce_hex,
-        issued_at_unix_ms: now,
-        expires_at_unix_ms: expires_at,
-        remote_instance_id: snapshot.remote_instance_id.clone(),
-        remote_account_id: Some(remote_bundle.account.account_id.clone()),
-    };
-    let challenge_bytes = verification_challenge_signing_bytes(&challenge)?;
-
-    register_pending_verification_challenge(
-        &db_path,
-        challenge_id.clone(),
-        PendingVerificationChallenge {
-            dialog_key: dialog_key.clone(),
-            peer_id: peer_id.clone(),
-            remote_instance_id: snapshot.remote_instance_id.clone(),
-            remote_account_id: Some(remote_bundle.account.account_id.clone()),
-            challenge_bytes,
-            expires_at_unix_ms: expires_at,
-        },
-    );
-
-    let payload = omni_types::WirePayloadV1::VerificationChallenge(challenge.clone());
-    let mut outgoing = match prepare_encrypted_payload_for_established_session(
-        storage,
-        &AccountId(remote_bundle.account.account_id.clone()),
-        &dialog_key,
-        &payload,
-        SecurityPayloadKind::VerificationChallenge,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            if error
-                .to_string()
-                .contains("no established session is available")
-                || error
-                    .to_string()
-                    .contains("session is not fully established yet")
-            {
-                clear_pending_verification_challenge(&db_path, &challenge_id);
-                return Ok(());
-            }
-            clear_pending_verification_challenge(&db_path, &challenge_id);
-            return Err(error);
-        }
-    };
-    storage.store_session_record(&mut outgoing.updated_session)?;
-    if let Err(error) = transport.send_wire_envelope_for_dialog_key(&dialog_key, &outgoing.envelope)
+    if contact.relationship_state != ContactRelationshipState::Approved
+        || contact.remote_account_id.as_ref() != Some(&session.session_address.remote_account_id)
     {
-        if error
-            .to_string()
-            .contains("no established session is available")
-            || error
-                .to_string()
-                .contains("session is not fully established yet")
-        {
-            clear_pending_verification_challenge(&db_path, &challenge_id);
-            return Ok(());
-        }
-        clear_pending_verification_challenge(&db_path, &challenge_id);
-        return Err(error);
+        return Ok(());
     }
-
-    clear_verification_challenge_ready(&db_path, &dialog_key, &peer_id);
-    let _ = storage.record_contact_presence_activity(&contact.contact_id, now);
-    let _ = touch_runtime_chat_session_interaction(
-        &db_path,
-        &dialog_key,
-        omni_types::ChatSessionInteractionKind::Verification,
-        now,
-    );
-
+    if !matches!(
+        storage.get_contact_card(&contact.contact_id)?.trust_state,
+        omni_identity::TrustState::Unverified | omni_identity::TrustState::ReverifyNeeded
+    ) {
+        return Ok(());
+    }
+    storage.verify_contact(&contact.contact_id, VerificationMethod::ChallengeResponse, current_unix_ms())?;
     Ok(())
 }
 
-pub(crate) fn schedule_verification_challenge_retry_for_active_transport(
-    storage: &Storage,
-    transport_handle: Arc<Mutex<Option<TransportManager>>>,
-    session_lock: Arc<Mutex<()>>,
-    contact_id: &ContactId,
-    dialog_key: &str,
-    peer_id: &str,
-) {
-    let db_path = storage.db_path().to_path_buf();
-    let contact_id = contact_id.clone();
-    let dialog_key = dialog_key.to_string();
-    let peer_id = peer_id.to_string();
-
-    let _ = thread::Builder::new()
-        .name("omni-verification-retry".to_string())
-        .spawn(move || {
-            for delay_ms in VERIFICATION_CHALLENGE_RETRY_DELAYS_MS {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-
-                let Ok(storage) = Storage::open(&db_path) else {
-                    continue;
-                };
-                let Ok(contact_card) = storage.get_contact_card(&contact_id) else {
-                    continue;
-                };
-                if contact_card.trust_state == omni_identity::TrustState::Verified {
-                    return;
-                }
-                if contact_card.contact.relationship_state != ContactRelationshipState::Approved {
-                    return;
-                }
-                let Ok(Some(transport)) = clone_active_transport(&transport_handle) else {
-                    return;
-                };
-
-                mark_verification_challenge_ready(
-                    &db_path.to_string_lossy(),
-                    &dialog_key,
-                    &peer_id,
-                );
-                let Ok(_session_guard) = lock_app_session_guard(&session_lock) else {
-                    return;
-                };
-                let _ =
-                    send_verification_challenge_for_active_transport(&storage, &transport, true);
-                if !verification_challenge_is_ready(
-                    &db_path.to_string_lossy(),
-                    &dialog_key,
-                    &peer_id,
-                ) {
-                    return;
-                }
-            }
-        });
-}
-
+/// Builds before 0.3.0-alpha still ask; without an answer they never trust this device.
 fn handle_incoming_verification_challenge(
     storage: &Storage,
     transport_handle: &Arc<Mutex<Option<TransportManager>>>,
@@ -5008,259 +4546,6 @@ fn handle_incoming_verification_challenge(
         &receive_context.dialog_key,
         omni_types::ChatSessionInteractionKind::Verification,
         current_unix_ms(),
-    );
-
-    Ok(())
-}
-
-fn handle_incoming_verification_challenge_response(
-    storage: &Storage,
-    transport_handle: &Arc<Mutex<Option<TransportManager>>>,
-    _session_lock: &Arc<Mutex<()>>,
-    response: &omni_types::VerificationChallengeResponseV1,
-    _received_encrypted: bool,
-    receive_context: &ReceivedChatContext,
-) -> OmniResult<()> {
-    if !storage.is_profile_signed_in()? {
-        return Ok(());
-    }
-
-    let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(pending) = take_pending_verification_challenge(&db_path, &response.challenge_id)
-    else {
-        return Ok(());
-    };
-    let now = current_unix_ms();
-    if now > pending.expires_at_unix_ms {
-        return fail_closed_verification_challenge_response(
-            storage,
-            transport_handle,
-            &db_path,
-            &pending,
-            receive_context,
-            "verification response arrived after the challenge expired",
-        );
-    }
-    if pending.peer_id != receive_context.peer_id {
-        return fail_closed_verification_challenge_response(
-            storage,
-            transport_handle,
-            &db_path,
-            &pending,
-            receive_context,
-            "verification response came from a different session peer",
-        );
-    }
-
-    let payload: MyVerificationPayloadV1 =
-        match serde_json::from_str(&response.verification_payload_json) {
-            Ok(payload) => payload,
-            Err(error) => {
-                return fail_closed_verification_challenge_response(
-                    storage,
-                    transport_handle,
-                    &db_path,
-                    &pending,
-                    receive_context,
-                    format!("failed to parse verification response payload: {error}"),
-                );
-            }
-        };
-    if let Err(error) = omni_protocol::validate_my_verification_payload_v1(&payload) {
-        return fail_closed_verification_challenge_response(
-            storage,
-            transport_handle,
-            &db_path,
-            &pending,
-            receive_context,
-            format!("verification response payload was invalid: {error}"),
-        );
-    }
-
-    if let Some(expected_remote_account_id) = pending.remote_account_id.as_deref() {
-        let contact = match storage
-            .find_contact_by_remote_account_id(&AccountId(expected_remote_account_id.to_string()))
-        {
-            Ok(Some(contact)) => contact,
-            Ok(None) => {
-                return fail_closed_verification_challenge_response(
-                    storage,
-                    transport_handle,
-                    &db_path,
-                    &pending,
-                    receive_context,
-                    "verification response referenced an unknown remote account",
-                );
-            }
-            Err(error) => {
-                return fail_closed_verification_challenge_response(
-                    storage,
-                    transport_handle,
-                    &db_path,
-                    &pending,
-                    receive_context,
-                    format!("verification response could not load the remote contact: {error}"),
-                );
-            }
-        };
-        if contact.relationship_state != ContactRelationshipState::Approved {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                "verification response arrived for a non-approved contact",
-            );
-        }
-    }
-
-    if let Some(expected_remote_account_id) = pending.remote_account_id.as_deref() {
-        if payload.account.account_id != expected_remote_account_id {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                "verification response account_id did not match the pending challenge",
-            );
-        }
-    }
-    if let Some(expected_remote_instance_id) = pending.remote_instance_id.as_deref() {
-        if expected_remote_instance_id != receive_context.remote_instance_id {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                "verification response instance_id did not match the active session",
-            );
-        }
-    }
-
-    let remote_bundle = match receive_context.remote_prekey_bundle.as_ref() {
-        Some(bundle) => bundle,
-        None => {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                "received verification response without a remote prekey bundle",
-            );
-        }
-    };
-    let remote_signing_public_key = match identity_signing_public_key_from_wire(
-        &remote_bundle.account.identity_signing_public_key,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                format!(
-                    "received verification response with an invalid remote signing key: {error}"
-                ),
-            );
-        }
-    };
-    let signature = match signature_from_wire(&response.signature_r, &response.signature_s) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                format!("verification response signature could not be parsed: {error}"),
-            );
-        }
-    };
-    if let Err(error) = verify_signature(
-        &remote_signing_public_key,
-        &pending.challenge_bytes,
-        &signature,
-    ) {
-        return fail_closed_verification_challenge_response(
-            storage,
-            transport_handle,
-            &db_path,
-            &pending,
-            receive_context,
-            format!("verification response signature could not be validated: {error}"),
-        );
-    }
-
-    let contact_payload = match omni_protocol::contact_payload_from_my_payload(&payload) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                format!("verification response payload could not be converted: {error}"),
-            );
-        }
-    };
-    let observation = observation_from_verification_payload(&contact_payload);
-    let contact = match storage.add_contact(
-        &AddContactInput {
-            petname: payload.account.display_name.clone(),
-            remote_account_id: Some(AccountId(payload.account.account_id.clone())),
-            public_display_name: Some(payload.account.display_name.clone()),
-            remote_instance_id: Some(receive_context.remote_instance_id.clone()),
-            primary_dialog_key: Some(receive_context.dialog_key.clone()),
-            initial_observation: Some(observation),
-        },
-        now,
-    ) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_closed_verification_challenge_response(
-                storage,
-                transport_handle,
-                &db_path,
-                &pending,
-                receive_context,
-                format!("verification response could not update the contact: {error}"),
-            );
-        }
-    };
-    if let Err(error) = storage.verify_contact(
-        &contact.contact_id,
-        VerificationMethod::ChallengeResponse,
-        now,
-    ) {
-        return fail_closed_verification_challenge_response(
-            storage,
-            transport_handle,
-            &db_path,
-            &pending,
-            receive_context,
-            format!("verification response could not verify the contact: {error}"),
-        );
-    }
-    let _ = clear_verification_challenges_for_contact(storage, &contact);
-    let _ = storage.mark_contact_met(&contact.contact_id, now);
-
-    let Some(transport) = clone_active_transport(transport_handle)? else {
-        return Ok(());
-    };
-    process_pending_for_active_dialog(storage, &transport, &receive_context.dialog_key)?;
-    let _ = touch_runtime_chat_session_interaction(
-        &db_path,
-        &receive_context.dialog_key,
-        omni_types::ChatSessionInteractionKind::Verification,
-        now,
     );
 
     Ok(())

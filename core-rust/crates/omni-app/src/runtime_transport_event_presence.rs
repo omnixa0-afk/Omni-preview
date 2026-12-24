@@ -44,7 +44,6 @@ fn persist_contact_presence(
 fn persist_contact_presence_ping(
     storage: &Storage,
     transport_handle: &Arc<Mutex<Option<TransportManager>>>,
-    session_lock: &Arc<Mutex<()>>,
     ping: &omni_types::ContactPresencePingV1,
     receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
@@ -207,18 +206,6 @@ fn persist_contact_presence_ping(
             .send_wire_envelope_for_dialog_key(&receive_context.dialog_key, &outgoing.envelope)?;
     }
     let _ = storage.record_contact_presence_activity(&contact.contact_id, current_unix_ms());
-    if request_signal_received
-        && contact_for_receive_context_needs_verification(storage, receive_context)?
-    {
-        schedule_verification_challenge_retry_for_active_transport(
-            storage,
-            Arc::clone(transport_handle),
-            Arc::clone(session_lock),
-            &contact.contact_id,
-            &receive_context.dialog_key,
-            &receive_context.peer_id,
-        );
-    }
     let _ = set_runtime_chat_session_confirmed_keepalive_at(
         &db_path,
         &receive_context.dialog_key,
@@ -410,14 +397,6 @@ fn persist_contact_presence_pong(
         }
     }
     if approval_signal_received {
-        mark_verification_challenge_ready(
-            &db_path,
-            &receive_context.dialog_key,
-            &receive_context.peer_id,
-        );
-        if contact_for_receive_context_needs_verification(storage, receive_context)? {
-            let _ = maybe_send_verification_challenge(storage, transport_handle, receive_context);
-        }
         if let Some(transport) = clone_active_transport(transport_handle)? {
             if let Ok(session) = load_receive_session(storage, receive_context) {
                 let _ = force_send_current_public_profile_sync_for_session(

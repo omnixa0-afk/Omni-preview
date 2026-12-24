@@ -648,7 +648,6 @@ pub(crate) fn clear_profile_registries(storage: &omni_storage::Storage) {
     crate::app_media_stream::close_media_streams_for_profile(&db_path);
     crate::app_nat_class::clear_nat_class_for_profile(&db_path);
     clear_realtime_media_negotiation_for_profile(&db_path);
-    clear_verification_challenges_for_profile(&db_path);
     clear_public_profile_syncs_for_profile(&db_path);
     clear_attachment_buffers_for_profile(&db_path);
     clear_pending_contact_rate_limits_for_profile(&db_path);

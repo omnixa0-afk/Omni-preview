@@ -139,7 +139,7 @@ public sealed partial class MainWindow
     {
         if (!verified && (access?.GrantedMode is null))
         {
-            return Loc.T("Чтобы разрешить управление, сначала проверьте контакт в разделе «Безопасность».");
+            return Loc.T("Можно будет включить, когда контакт выйдет на связь.");
         }
 
         if (access?.GrantedMode == RemoteAccessModeUnattended)

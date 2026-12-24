@@ -170,7 +170,6 @@ fn handle_incoming_contact_sync(
 /// A contact a merge removed leaves no runtime state behind (its sessions went with the merge).
 fn forget_runtime_state_of_removed_contacts(storage: &Storage, removed: &[ContactSnapshot]) {
     for contact in removed {
-        let _ = clear_verification_challenges_for_contact(storage, contact);
         let _ = clear_runtime_chat_session_for_contact(storage, contact);
     }
     if !removed.is_empty() {

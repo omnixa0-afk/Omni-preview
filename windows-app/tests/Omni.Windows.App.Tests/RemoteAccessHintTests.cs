@@ -15,10 +15,10 @@ public sealed class RemoteAccessHintTests
         [.. each.Select((c, i) => new RemoteComputer($"d{i}", c.Label, c.Mode, c.Online))];
 
     [Fact]
-    public void An_unverified_contact_without_a_grant_is_pointed_to_verification()
+    public void A_contact_never_heard_from_is_waited_for()
     {
         string hint = MainWindow.BuildRemoteAccessHint(verified: false, access: null);
-        Assert.Contains("проверьте контакт", hint);
+        Assert.Contains("выйдет на связь", hint);
     }
 
     [Fact]

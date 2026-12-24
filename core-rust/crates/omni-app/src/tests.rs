@@ -7985,121 +7985,6 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     }
 
     #[test]
-    fn invalid_verification_response_drops_the_session() {
-        let _guard = network_test_guard();
-        let server = create_stage5_peer("challenge-fail-server", "Server", "Server PC");
-        let client = create_stage5_peer("challenge-fail-client", "Client", "Client PC");
-        link_stage5_contact(&server.app, &client, "Client");
-        link_stage5_contact(&client.app, &server, "Server");
-
-        link_stage5_peers_over_mesh(&client, &server);
-
-        let prime = client
-            .app
-            .send_text(server.dialog_key.as_str(), "prime verification session")
-            .unwrap();
-        assert!(matches!(
-            prime.status,
-            MessageStatus::Sent
-                | MessageStatus::Queued
-                | MessageStatus::Retrying
-                | MessageStatus::Delivered
-        ));
-        wait_for_message_count(&server.app, client.dialog_key.as_str(), 1);
-
-        assert!(
-            server
-                .app
-                .storage
-                .get_latest_session_for_remote_account(&client.account.descriptor.account_id)
-                .unwrap()
-                .is_some(),
-            "the server holds a session with the client before the bad response"
-        );
-        let server_context = server
-            .app
-            .transport_handle
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("server transport is up")
-            .received_context_for_dialog_key(client.dialog_key.as_str());
-        // A forged response to OUR challenge drops the session. Each new activation of the session
-        // (another hello: the symmetric reply, a second link the LAN multicast brought up) issues a
-        // fresh challenge and supersedes the pending ones — a response to a superseded one is
-        // ignored, by design. So the forgery is retried on a challenge that was superseded first.
-        let session_gone = || {
-            server
-                .app
-                .storage
-                .get_latest_session_for_remote_account(&client.account.descriptor.account_id)
-                .ok()
-                .flatten()
-                .is_none()
-        };
-        for attempt in 0..3 {
-            let challenge_id = format!("challenge-fail-{attempt}-{}", unique_suffix());
-            let db_path = server.app.storage.db_path().to_string_lossy().to_string();
-            super::register_pending_verification_challenge_for_test(
-                &db_path,
-                challenge_id.clone(),
-                client.dialog_key.clone(),
-                server_context.peer_id.clone(),
-                Some(client.instance_id.clone()),
-                Some(client.account.descriptor.account_id.0.clone()),
-                b"bogus-challenge-bytes".to_vec(),
-                current_unix_ms() + 60_000,
-            );
-
-            let verification_payload_json =
-                serde_json::to_string(&client.app.get_my_verification_payload().unwrap()).unwrap();
-            let invalid_response = omni_types::VerificationChallengeResponseV1 {
-                version: omni_types::OMNI_PROTOCOL_VERSION_V1,
-                challenge_id,
-                verification_payload_json,
-                signature_r: "not-a-valid-signature".to_string(),
-                signature_s: "still-not-valid".to_string(),
-                responded_at_unix_ms: current_unix_ms(),
-            };
-
-            let client_session = client
-                .app
-                .storage
-                .get_latest_session_for_remote_account(&server.account.descriptor.account_id)
-                .unwrap()
-                .expect("client session should exist before sending the invalid response");
-            let outgoing = omni_messaging::build_encrypted_wire_envelope(
-                &client_session,
-                &omni_types::WirePayloadV1::VerificationChallengeResponse(invalid_response.clone()),
-                SecurityPayloadKind::VerificationChallengeResponse,
-                current_unix_ms(),
-            )
-            .unwrap();
-
-            let transport = client
-                .app
-                .transport_handle
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("client transport should still be available");
-            transport
-                .send_wire_envelope_for_dialog_key(server.dialog_key.as_str(), &outgoing.envelope)
-                .unwrap();
-
-            // A forged challenge response tears the server's session with the sender down.
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while std::time::Instant::now() < deadline && !session_gone() {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            if session_gone() {
-                return;
-            }
-        }
-        panic!("a forged verification response never dropped the session (3 attempts)");
-    }
-
-    #[test]
     fn two_node_session_bootstrap_and_encrypted_message_delivery() {
         let _guard = network_test_guard();
         let server = create_stage5_peer("two-node-server", "Server", "Server PC");
@@ -12435,6 +12320,40 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         let client_history = reopened.list_messages(server.dialog_key.as_str()).unwrap();
         assert_eq!(client_history.messages.len(), 2);
+    }
+
+    /// The automatic key check was a question sent once per acquaintance: a frame lost on the way left
+    /// the contact unverified for good, and remote access refused it. Two people paired by an invite;
+    /// one side's result is taken away, as if it had never come. Any next message of the contact, here
+    /// its answer to a presence probe, proves it again.
+    #[test]
+    fn any_message_of_an_approved_contact_verifies_it() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("lost-check-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("lost-check-bob", "Bob", "Bob PC");
+        alice.app.start_mesh().expect("alice mesh starts");
+        bob.app.start_mesh().expect("bob mesh starts");
+        let invite = bob.app.generate_mesh_pairing_invite().expect("bob invites");
+        alice.app.register_mesh_pairing_invite(&invite).expect("alice takes the invite");
+        link_apps_over_mesh(&alice.app, &bob.app);
+
+        let trust = || {
+            let contact = alice.app.storage.find_contact_by_remote_account_id(&bob.account.descriptor.account_id).ok()??;
+            let card = alice.app.get_contact_card(&contact.contact_id).ok()?;
+            Some((contact, card.trust_state))
+        };
+        wait_for_condition(Duration::from_secs(30), || trust().is_some_and(|(_, state)| state == TrustState::Verified));
+
+        {
+            let _session = super::lock_app_session_guard(&alice.app.session_lock).unwrap();
+            let (contact, _) = trust().unwrap();
+            alice.app.storage.connection_for_mls_engine()
+                .execute("DELETE FROM contact_verifications WHERE contact_id = ?1", [&contact.contact_id.0])
+                .unwrap();
+        }
+        assert_eq!(trust().unwrap().1, TrustState::Unverified, "the check is lost");
+
+        wait_for_condition(Duration::from_secs(40), || trust().is_some_and(|(_, state)| state == TrustState::Verified));
     }
 
     #[test]
