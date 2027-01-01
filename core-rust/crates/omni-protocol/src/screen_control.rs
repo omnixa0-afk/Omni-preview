@@ -258,7 +258,9 @@ pub const SCREEN_CONTROL_REDUNDANCY_MS: i64 = 1_000;
 /// The viewer's keep-alive cadence while controlling, even with nothing new to say.
 pub const SCREEN_CONTROL_KEEPALIVE_MS: i64 = 100;
 
-/// The viewer's per-sharer send state: the batch counter and the redundancy window.
+/// The viewer's per-sharer send state: the batch counter and the redundancy window. Both numberings
+/// begin at the clock: a viewer that came back begins a new outbox, while the sharer still has the
+/// numbers of the old one and would drop everything not past them (audit 2026-12-29).
 #[derive(Debug, Default, Clone)]
 pub struct ScreenControlOutbox {
     counter: u64,
@@ -270,7 +272,15 @@ pub struct ScreenControlOutbox {
 impl ScreenControlOutbox {
     /// The next batch: `events` are numbered and join the window, events older than
     /// [`SCREEN_CONTROL_REDUNDANCY_MS`] (or beyond [`SCREEN_CONTROL_MAX_EVENTS`]) leave it.
-    pub fn batch(&mut self, now_ms: i64, pointer: Option<(u16, u16)>, events: &[ScreenInputEvent]) -> ScreenControlBatch {
+    pub fn batch(
+        &mut self,
+        now_ms: i64,
+        pointer: Option<(u16, u16)>,
+        events: &[ScreenInputEvent],
+    ) -> ScreenControlBatch {
+        if self.counter == 0 {
+            self.next_seq = now_ms as u32;
+        }
         for event in events {
             self.window.push_back((self.next_seq, now_ms, *event));
             self.next_seq = self.next_seq.wrapping_add(1);
@@ -280,7 +290,7 @@ impl ScreenControlOutbox {
         {
             self.window.pop_front();
         }
-        self.counter += 1;
+        self.counter = (self.counter + 1).max(now_ms.max(0) as u64);
         ScreenControlBatch {
             counter: self.counter,
             pointer,
@@ -461,12 +471,18 @@ mod tests {
         let mut out = ScreenControlOutbox::default();
         let (a, b) = (key(1, true), key(1, false));
         let first = out.batch(1_000, Some((1, 2)), &[a]);
-        assert_eq!((first.counter, first.first_seq, first.events.clone()), (1, 0, vec![a]));
+        assert_eq!(
+            (first.counter, first.first_seq, first.events.clone()),
+            (1_000, 1_000, vec![a])
+        );
         let second = out.batch(1_100, None, &[b]);
-        assert_eq!((second.counter, second.first_seq, second.events.clone()), (2, 0, vec![a, b]));
+        assert_eq!(
+            (second.counter, second.first_seq, second.events.clone()),
+            (1_100, 1_000, vec![a, b])
+        );
         // A keep-alive past the window: `a` has aged out, `b` still rides.
         let third = out.batch(1_000 + SCREEN_CONTROL_REDUNDANCY_MS + 1, None, &[]);
-        assert_eq!((third.first_seq, third.events.clone()), (1, vec![b]));
+        assert_eq!((third.first_seq, third.events.clone()), (1_001, vec![b]));
         // Fed to a receiver that lost the second batch, nothing is missed and nothing repeats.
         let mut rx = ScreenControlReceiver::default();
         assert_eq!(rx.accept(&first).unwrap().events, vec![a]);
@@ -475,10 +491,39 @@ mod tests {
         // Negative: an idle outbox sends an empty window numbered where the next event will be, and a
         // burst never exceeds one batch.
         let idle = out.batch(10_000, None, &[]);
-        assert_eq!((idle.first_seq, idle.events.len()), (2, 0));
+        assert_eq!((idle.first_seq, idle.events.len()), (1_002, 0));
         let burst = out.batch(10_001, None, &[key(3, true); SCREEN_CONTROL_MAX_EVENTS + 5]);
         assert_eq!(burst.events.len(), SCREEN_CONTROL_MAX_EVENTS);
         assert!(burst.encode_body().is_some());
+    }
+
+    /// Audit 2026-12-29: a viewer that left the call and came back numbered from the beginning, and the
+    /// sharer, which kept the old numbers, dropped its batches and clicks until they caught up.
+    #[test]
+    fn a_viewer_that_came_back_is_heard_at_once() {
+        let mut rx = ScreenControlReceiver::default();
+        let mut before = ScreenControlOutbox::default();
+        for n in 0..3_000 {
+            let events = if n % 6 == 0 {
+                vec![key(1, true)]
+            } else {
+                Vec::new()
+            };
+            assert!(rx
+                .accept(&before.batch(1_800_000_000_000 + n * 10, None, &events))
+                .is_some());
+        }
+        let step = rx
+            .accept(&ScreenControlOutbox::default().batch(
+                1_800_000_031_000,
+                Some((1, 2)),
+                &[key(5, true)],
+            ))
+            .unwrap();
+        assert_eq!(
+            (step.pointer, step.events),
+            (Some((1, 2)), vec![key(5, true)])
+        );
     }
 
     #[test]

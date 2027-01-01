@@ -105,12 +105,18 @@ public sealed class SettingRow : UserControl
                 // A status line that says nothing yet takes no room (it left a gap under the row).
                 if (element is TextBlock line)
                 {
-                    void Fit() => line.Visibility = string.IsNullOrEmpty(line.Text) ? Visibility.Collapsed : Visibility.Visible;
-                    Fit();
-                    line.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => Fit());
+                    HideWhenEmpty(line);
                 }
             }
         }
+    }
+
+    /// <summary>The line takes room only while it says something.</summary>
+    internal static void HideWhenEmpty(TextBlock line)
+    {
+        void Fit() => line.Visibility = string.IsNullOrEmpty(line.Text) ? Visibility.Collapsed : Visibility.Visible;
+        Fit();
+        line.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => Fit());
     }
 
     private void Replace(ref UIElement? slot, UIElement? value)

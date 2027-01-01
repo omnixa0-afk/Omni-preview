@@ -954,6 +954,7 @@ include!("storage_calls.rs");
 
 include!("storage_history_queue.rs");
 include!("storage_read_marks.rs");
+include!("storage_chat_state.rs");
 
 include!("storage_identity_account.rs");
 include!("storage_account_keys.rs");

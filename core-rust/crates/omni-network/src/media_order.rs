@@ -12,6 +12,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
+/// Streams watched at once. A call has a handful; the other side names the SSRC, so there is a limit,
+/// and at the limit the watch starts over.
+const MAX_STREAMS: usize = 64;
+
+/// Room in `streams` for one more SSRC.
+fn make_room<T>(streams: &mut HashMap<u32, T>, ssrc: u32) {
+    if streams.len() >= MAX_STREAMS && !streams.contains_key(&ssrc) {
+        streams.clear();
+    }
+}
+
 /// Order of one direction: per RTP SSRC, the highest sequence number seen so far.
 #[derive(Default)]
 struct Order {
@@ -33,6 +44,7 @@ const RESTART_DEPTH: u16 = 3_000;
 impl Order {
     fn note(&mut self, ssrc: u32, seq: u16) {
         self.packets += 1;
+        make_room(&mut self.highest, ssrc);
         let Some(highest) = self.highest.get_mut(&ssrc) else {
             self.highest.insert(ssrc, seq);
             return;
@@ -112,6 +124,7 @@ struct Cadence {
 
 impl Cadence {
     fn note(&mut self, ssrc: u32, timestamp: u32, now: std::time::Instant) {
+        make_room(&mut self.streams, ssrc);
         let stream = self.streams.entry(ssrc).or_default();
         let Some((last_ts, last_at)) = stream.last else {
             stream.last = Some((timestamp, now));
@@ -331,6 +344,16 @@ mod tests {
         p[2..4].copy_from_slice(&seq.to_be_bytes());
         p[8..12].copy_from_slice(&ssrc.to_be_bytes());
         p
+    }
+
+    #[test]
+    fn invented_streams_do_not_pile_up() {
+        let (mut order, mut cadence) = (Order::default(), Cadence::default());
+        for ssrc in 0..10_000 {
+            order.note(ssrc, 1);
+            cadence.note(ssrc, 1, std::time::Instant::now());
+        }
+        assert!(order.highest.len() <= MAX_STREAMS && cadence.streams.len() <= MAX_STREAMS);
     }
 
     #[test]

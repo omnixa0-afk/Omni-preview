@@ -22,6 +22,9 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Omni's own new releases (core/Updates.kt). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
@@ -41,6 +44,7 @@
         <service android:name=".CallService" android:exported="false"
             android:foregroundServiceType="phoneCall|microphone|camera" />
         <receiver android:name=".CallReceiver" android:exported="false" />
+        <receiver android:name=".core.UpdateReceiver" android:exported="false" />
         <!-- A task of its own: over the lock screen it shows the call and nothing of the chats. -->
         <activity
             android:name=".CallActivity"

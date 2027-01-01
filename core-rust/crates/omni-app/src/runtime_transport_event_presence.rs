@@ -59,7 +59,9 @@ fn persist_contact_presence_ping(
     session: &omni_crypto::SessionRecord,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let now = current_unix_ms().max(ping.sent_at_unix_ms);
+    // Our clock alone. The sender's time, when ahead, emptied the window that limits strangers'
+    // requests and kept a contact «online» until then (security review 2026-12-29).
+    let now = current_unix_ms();
     let approval_signal_received = is_contact_approval_signal_ping_id(&ping.ping_id);
     let request_signal_received = is_contact_request_signal_ping_id(&ping.ping_id);
     if is_session_resync_signal_ping_id(&ping.ping_id) {
@@ -212,8 +214,8 @@ fn persist_contact_presence_ping(
             current_unix_ms(),
         )?;
         storage.store_session_record(&mut outgoing.updated_session)?;
-        transport
-            .send_wire_envelope_for_dialog_key(&receive_context.dialog_key, &outgoing.envelope)?;
+        // An answer is worth something only now: held for later, it would only take room.
+        transport.send_wire_envelope_now_or_never(&receive_context.dialog_key, &outgoing.envelope)?;
         // Our own probe, due in a few seconds anyway, goes with the answer: one radio wake for both
         // directions instead of one each. docs/bugs/idle-cost-2026-12.md.
         if own_probe_joins_theirs(contact.presence_last_sent_at_unix_ms, current_unix_ms()) {

@@ -11,12 +11,19 @@ import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.omni.android.core.AvatarSource
+import org.omni.android.core.Contact
+import org.omni.android.core.Presence
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -30,6 +37,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -140,6 +149,7 @@ internal fun ScreenHeader(
     title: String,
     onBack: (() -> Unit)? = null,
     subtitle: String? = null,
+    shortSubtitle: String? = null,
     onTitle: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
@@ -161,13 +171,23 @@ internal fun ScreenHeader(
                 style = if (onBack != null) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            if (subtitle != null) Text(
-                subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (subtitle != null) FittingLine(subtitle, shortSubtitle ?: subtitle)
         }
         trailing()
+    }
+}
+
+/** One small line: [full] where it fits whole, else [short]. Read aloud, it is always the full one. */
+@Composable
+private fun FittingLine(full: String, short: String) {
+    val style = MaterialTheme.typography.bodySmall
+    val measurer = rememberTextMeasurer()
+    BoxWithConstraints {
+        val fits = remember(full, style, constraints.maxWidth, measurer) {
+            measurer.measure(full, style, maxLines = 1, softWrap = false).size.width <= constraints.maxWidth
+        }
+        Text(if (fits) full else short, Modifier.clearAndSetSemantics { contentDescription = full }, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -177,6 +197,38 @@ internal class AvatarImages(val read: suspend (String) -> ByteArray?) {
 }
 
 internal val LocalAvatars = staticCompositionLocalOf<AvatarImages> { error("Missing avatar cache") }
+
+/** The dot of [contact] now: a live link first, else whether it was heard lately. */
+internal fun UiState.presence(contact: Contact?): Presence = when {
+    contact == null || contact.pending -> Presence.NONE
+    else -> online[contact.accountId] ?: if (contact.recent) Presence.RECENT else Presence.NONE
+}
+
+internal fun presenceText(presence: Presence) = when (presence) {
+    Presence.DIRECT, Presence.ROUTED -> tr("В сети")
+    Presence.RECENT -> tr("Недавно в сети")
+    Presence.NONE -> tr("Не в сети")
+}
+
+/** Green — directly, blue — through other nodes, amber — was here minutes ago; the same on Windows. */
+private fun presenceColor(presence: Presence) = when (presence) {
+    Presence.DIRECT -> Color(0xFF2FA96B)
+    Presence.ROUTED -> Color(0xFF3B8EEA)
+    else -> Color(0xFFE5A50A)
+}
+
+/** The photo with its dot. The ring around the dot is cut out of the photo, so it suits any background. */
+@Composable
+internal fun Avatar(name: String, seed: String?, size: Dp = 48.dp, source: AvatarSource? = null, presence: Presence) {
+    if (presence == Presence.NONE) return Avatar(name, seed, size, source)
+    Box(Modifier.size(size).graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithContent {
+        drawContent()
+        val dot = maxOf(5.dp.toPx(), this.size.width * .13f)
+        val center = Offset(this.size.width - dot - 1.dp.toPx(), this.size.height - dot - 1.dp.toPx())
+        drawCircle(Color.Black, dot + 2.dp.toPx(), center, blendMode = BlendMode.Clear)
+        drawCircle(presenceColor(presence), dot, center)
+    }) { Avatar(name, seed, size, source) }
+}
 
 /** [seed]: whose colour it is without a photo — the account id, a group's id; null — not known. */
 @Composable

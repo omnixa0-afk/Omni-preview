@@ -128,6 +128,7 @@ fn everyone_decodes_av1_so_a_bare_receiver_still_gets_the_best_codec() {
     assert_eq!(floor.codec, RealtimeVideoCodec::H264);
     assert!(floor.reason.is_empty(), "{}", floor.reason);
     assert!(floor.why.contains("AV1"), "{}", floor.why);
+    assert!(floor.why.contains("HEVC: the receiver does not decode it"), "{}", floor.why);
 }
 
 #[test]

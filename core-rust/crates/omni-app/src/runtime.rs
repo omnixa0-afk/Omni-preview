@@ -27,6 +27,7 @@ include!("runtime_account_mailbox.rs");
 include!("runtime_account_passport.rs");
 
 include!("runtime_history_sync.rs");
+include!("runtime_chat_state.rs");
 
 include!("runtime_revocation_notice.rs");
 

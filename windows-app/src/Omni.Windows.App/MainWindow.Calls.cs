@@ -111,9 +111,7 @@ public sealed partial class MainWindow
 
         try
         {
-            JsonObject document = ReadDevicePreferencesDocument();
-            document["callVideoBitrate"] = CallVideoPreferences.FormatBitratePreference(option.Preference);
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document["callVideoBitrate"] = CallVideoPreferences.FormatBitratePreference(option.Preference));
             await callVideoService.ApplyBitratePreferenceAsync(option.Preference);
             SetActionStatus(Loc.F("Трафик видео: {0}.", option.DisplayName));
             RenderCurrentChatCallSummary();
@@ -341,9 +339,7 @@ public sealed partial class MainWindow
 
     private void SaveDevicePreference(string key, JsonNode value)
     {
-        JsonObject document = ReadDevicePreferencesDocument();
-        document[key] = value;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document => document[key] = value);
     }
 
     private const string ShareSoundPreferenceKey = "shareSound";
@@ -436,9 +432,7 @@ public sealed partial class MainWindow
             callVideoService.PreferredSpeakerId = option.DeviceId;
         }
 
-        JsonObject document = ReadDevicePreferencesDocument();
-        document[microphone ? MicrophonePreferenceKey : SpeakerPreferenceKey] = option.DeviceId;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document => document[microphone ? MicrophonePreferenceKey : SpeakerPreferenceKey] = option.DeviceId);
 
         string what = microphone ? Loc.T("Микрофон") : Loc.T("Динамики");
         SetActionStatus(option.DeviceId is null
@@ -576,43 +570,41 @@ public sealed partial class MainWindow
 
     private void SaveDevicePreferenceKeys(string encodeKey, string decodeKey)
     {
-        JsonObject document = ReadDevicePreferencesDocument();
-        document["encodeDevice"] = encodeKey;
-        document["decodeDevice"] = decodeKey;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document =>
+        {
+            document["encodeDevice"] = encodeKey;
+            document["decodeDevice"] = decodeKey;
+        });
     }
 
     private string GetDevicePreferencesPath()
         => Path.Combine(rustBridge.AppDirectory, "device-preferences.json");
 
-    // Read-modify-write so camera and encode/decode keys never clobber each other.
+    /// What is kept, for reading one value; empty when there is nothing to read.
     private JsonObject ReadDevicePreferencesDocument()
     {
         try
         {
-            string path = GetDevicePreferencesPath();
-            if (File.Exists(path) && JsonNode.Parse(File.ReadAllText(path)) is JsonObject existing)
-            {
-                return existing;
-            }
+            return DevicePreferencesFile.Read(GetDevicePreferencesPath());
         }
-        catch
+        catch (Exception ex)
         {
-            // Corrupt/unreadable file: start fresh rather than fail the preference write.
+            AppTrace.Write("app/preferences", $"read: {ex.Message}");
+            return new JsonObject();
         }
-
-        return new JsonObject();
     }
 
-    private void WriteDevicePreferencesDocument(JsonObject document)
+    /// Changes some of the values; the rest of the file stays.
+    private void SaveDevicePreferences(Action<JsonObject> change)
     {
         try
         {
-            File.WriteAllText(GetDevicePreferencesPath(), document.ToJsonString());
+            DevicePreferencesFile.Change(GetDevicePreferencesPath(), change);
         }
-        catch
+        catch (Exception ex)
         {
-            // Best-effort: if the app dir is unwritable the choice simply isn't sticky.
+            // The choice holds until the app is closed.
+            AppTrace.Write("app/preferences", $"write: {ex.Message}");
         }
     }
 
@@ -638,10 +630,7 @@ public sealed partial class MainWindow
 
     private void SavePreferredCameraId(string? deviceId)
     {
-        // Read-modify-write so we keep the encode/decode device keys in the same file.
-        JsonObject document = ReadDevicePreferencesDocument();
-        document["cameraDeviceId"] = deviceId;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document => document["cameraDeviceId"] = deviceId);
     }
 
     private void RefreshCallInbox()
@@ -663,6 +652,30 @@ public sealed partial class MainWindow
         {
             // Keep the last rendered call state if a transient refresh fails.
         }
+    }
+
+    /// The profile is left with a call on or ringing: the microphone, the camera, the ringtone and the
+    /// incoming call's window go with it. Nothing reads the calls of a profile no longer open.
+    private void DropCallsOfLeftProfile()
+    {
+        currentCallInboxSnapshot = null;
+        currentChatCallSummary = null;
+        lastGroupCalls = Array.Empty<GroupCallNotice>();
+        SyncRemoteControlSession();
+        RenderIncomingCallBanner();
+        RenderCurrentChatCallSummary();
+        UpdateCallSurfaces();
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await callVideoService.StopAsync("profile-left");
+            }
+            catch (Exception ex)
+            {
+                callVideoService.TraceStopRequest("profile-left", $"failed error={ex.GetType().Name}");
+            }
+        });
     }
 
     private void ApplyCallInboxRefreshPayload(CallInboxRefreshPayload payload)
@@ -1152,10 +1165,11 @@ public sealed partial class MainWindow
                 codecOption.Preference,
                 currentResolution,
                 frameRateOption.Preference);
-            JsonObject document = ReadDevicePreferencesDocument();
-            document["callVideoCodec"] = CallVideoPreferences.FormatCodecPreference(codecOption.Preference);
-            document["callVideoFrameRate"] = CallVideoPreferences.FormatFrameRatePreference(frameRateOption.Preference);
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document =>
+            {
+                document["callVideoCodec"] = CallVideoPreferences.FormatCodecPreference(codecOption.Preference);
+                document["callVideoFrameRate"] = CallVideoPreferences.FormatFrameRatePreference(frameRateOption.Preference);
+            });
             SetActionStatus(Loc.F("Формат видео: {0}, {1}.", frameRateOption.DisplayName, codecOption.DisplayName));
             RenderCurrentChatCallSummary();
             UpdateControlStates();

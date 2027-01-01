@@ -13,6 +13,11 @@
 // through its window and re-aims at the new address. The finder knocks again when its own address
 // moves.
 //
+// When nothing direct works, the finder knocks without an address: the knock's key exchange gives both a
+// secret of their own, and they meet by it as the two sides of an invite do — by ordinary beacons,
+// and on a public relay if it comes to that (app_meeting_relay.rs). The device names the relay, so a
+// device that is off costs no relay anything.
+//
 // Anyone who has the Omni-ID can knock, so what a knock can make the device do is bounded: a window
 // only towards a public address, a limited number of new windows an hour, and a republished beacon at
 // most once a minute and never to the metered ntfy.
@@ -47,10 +52,10 @@ fn own_omni_id(storage: &Storage) -> Option<[u8; 20]> {
     Some(omni_crypto::omni_id_bytes(&keys.master_public_key))
 }
 
-/// The subscription on our own knock topic: while we are findable by ID and have a punch address to
-/// publish — exactly when our identity beacon carries a knock key.
-pub(crate) fn own_knock_watch(storage: &Storage, runtime: &MeshRuntime) -> Option<BeaconWatchTarget> {
-    if !load_discoverability_mode(storage).is_public() || runtime.tcp_punch_endpoint().is_none() {
+/// The subscription on our own knock topic: while we are findable by ID — exactly when our identity
+/// beacon carries a knock key.
+pub(crate) fn own_knock_watch(storage: &Storage) -> Option<BeaconWatchTarget> {
+    if !load_discoverability_mode(storage).is_public() {
         return None;
     }
     let omni_id = own_omni_id(storage)?;
@@ -156,8 +161,129 @@ pub(crate) fn on_knock(
     });
 }
 
-/// Our knock: our punch address `own`, sealed on `omni_id`'s knock topic to the found device's
-/// `knock_key` with a key of its own (nothing ties two knocks of ours together). Posted to Nostr
+/// How long the two sides of a knock look for each other by its secret.
+const KNOCK_MEETING_FOR: std::time::Duration = std::time::Duration::from_secs(150);
+/// A found device that did not come is called again after this, doubled each time up to an hour.
+const KNOCK_MEETING_AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const KNOCK_MEETING_AGAIN_MAX: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A knock without an address: the finder `node` could not reach us directly. Meet it by `secret`,
+/// within the same [`KnockLimit`].
+pub(crate) fn on_meeting_knock(
+    runtime: &Arc<MeshRuntime>,
+    db_path: &str,
+    limit: &mut KnockLimit,
+    node: [u8; 20],
+    secret: [u8; 32],
+) {
+    let peer = MeshNodeAddress::from_bytes(node);
+    let now = std::time::Instant::now();
+    if runtime.has_link(&peer) || !load_connection_privacy_mode(db_path).uses_intermediaries() {
+        return;
+    }
+    if !limit.may_start_window(now) {
+        omni_app_trace_log("rendezvous/knock", &format!("meeting from={peer} refused: too many knocks this hour"));
+        return;
+    }
+    limit.window_started(now);
+    omni_app_trace_log("rendezvous/knock", &format!("meeting from={peer}"));
+    let (runtime, db_path) = (Arc::clone(runtime), db_path.to_string());
+    let _ = std::thread::Builder::new()
+        .name("omni-knock-meeting".to_string())
+        .spawn(move || meet_by_knock(&runtime, &db_path, &secret, peer));
+}
+
+/// Whether the found device `node` may be called now; notes that it is.
+fn meeting_knock_due(node: MeshNodeAddress, now: std::time::Instant) -> bool {
+    type Called = std::collections::HashMap<MeshNodeAddress, (std::time::Instant, std::time::Duration)>;
+    static CALLED: std::sync::OnceLock<Mutex<Called>> = std::sync::OnceLock::new();
+    let mut called =
+        CALLED.get_or_init(Default::default).lock().unwrap_or_else(|poison| poison.into_inner());
+    let pause = match called.get(&node) {
+        Some((at, pause)) if now.saturating_duration_since(*at) < *pause => return false,
+        Some((_, pause)) => (*pause * 2).min(KNOCK_MEETING_AGAIN_MAX),
+        None => KNOCK_MEETING_AGAIN,
+    };
+    called.insert(node, (now, pause));
+    true
+}
+
+/// The finder's side when nothing direct reached the found device: knock without an address and meet it
+/// by the knock's secret. `hello` is pushed once the two are linked — it carries the request.
+pub(crate) fn meet_found_device(
+    runtime: &Arc<MeshRuntime>,
+    db_path: &str,
+    beacon: &omni_rendezvous::IdentityBeacon,
+    node: MeshNodeAddress,
+    hello: &[u8],
+) {
+    let Some(knock_key) = beacon.knock_key else {
+        return;
+    };
+    if !load_connection_privacy_mode(db_path).uses_intermediaries()
+        || !meeting_knock_due(node, std::time::Instant::now())
+    {
+        return;
+    }
+    let (runtime, db_path, omni_id, hello) = (Arc::clone(runtime), db_path.to_string(), beacon.omni_id, hello.to_vec());
+    let _ = std::thread::Builder::new().name("omni-knock-meeting".to_string()).spawn(move || {
+        let Ok(Ok(own)) = omni_crypto::random_bytes(32).map(<[u8; 32]>::try_from) else {
+            return;
+        };
+        let (Ok(rendezvous), Some(secret)) =
+            (profile_rendezvous_runtime(&db_path), omni_rendezvous::knock_meeting_secret(&own, &knock_key))
+        else {
+            return;
+        };
+        let my_node = *runtime.node_address().as_bytes();
+        let taken = post_knock(rendezvous.helper.as_ref(), &omni_id, &knock_key, my_node, None, &own);
+        omni_app_trace_log("find_by_id/meeting", &format!("node={node} knocked={taken}"));
+        if taken && meet_by_knock(&runtime, &db_path, &secret, node) && !hello.is_empty() {
+            let _ = runtime.send_wire(node, &hello);
+        }
+    });
+}
+
+/// Both sides: publish and read ordinary beacons on the topic of `secret` until linked. Whether we are.
+fn meet_by_knock(runtime: &Arc<MeshRuntime>, db_path: &str, secret: &[u8; 32], peer: MeshNodeAddress) -> bool {
+    let Ok(rendezvous) = profile_rendezvous_runtime(db_path) else {
+        return false;
+    };
+    let my_node = *runtime.node_address().as_bytes();
+    let until = std::time::Instant::now() + KNOCK_MEETING_FOR;
+    while !runtime.has_link(&peer) && std::time::Instant::now() < until {
+        let _ = rendezvous_dial_with(
+            rendezvous.helper.as_ref(),
+            &PairCouriers::default(),
+            runtime.as_ref(),
+            secret,
+            my_node,
+            &[],
+            InviteSeal::None,
+            None,
+            None,
+            None,
+            db_path,
+        );
+        if runtime.has_link(&peer) {
+            break;
+        }
+        let topics: Vec<String> =
+            rendezvous_topics(secret, current_unix_ms() as u64).iter().map(|topic| topic.id()).collect();
+        let started = std::time::Instant::now();
+        match rendezvous.helper.watch(&topics, KNOCK_FOLLOW_WAIT) {
+            Ok(blobs) if !beacon_watch_needs_pause(&blobs, started.elapsed()) => {}
+            _ => std::thread::sleep(KNOCK_FOLLOW_RETRY_AFTER),
+        }
+    }
+    let linked = runtime.has_link(&peer);
+    omni_app_trace_log("rendezvous/knock", &format!("meeting with={peer} linked={linked}"));
+    linked
+}
+
+/// Our knock: our punch address `own`, if it is for a punch, sealed on `omni_id`'s knock topic to the
+/// found device's `knock_key` with the key `ephemeral` (a fresh one each time: nothing ties two knocks
+/// of ours together). Posted to Nostr
 /// only — the courier that delivers at once to a held subscription; a knock that arrives minutes late
 /// is worth nothing, and ntfy's daily quota is not spent on it. Returns whether a courier took it.
 fn post_knock(
@@ -165,23 +291,18 @@ fn post_knock(
     omni_id: &[u8; 20],
     knock_key: &[u8; 32],
     my_node: [u8; 20],
-    own: std::net::SocketAddr,
+    own: Option<std::net::SocketAddr>,
+    ephemeral: &[u8; 32],
 ) -> bool {
-    let Ok(ephemeral) = omni_crypto::random_bytes(32).map(|bytes| <[u8; 32]>::try_from(bytes.as_slice())) else {
-        return false;
-    };
-    let Ok(ephemeral) = ephemeral else {
-        return false;
-    };
     let now = current_unix_ms() as u64;
     let secret = omni_rendezvous::knock_secret(omni_id);
     let mut knock = build_self_beacon(my_node, Vec::new(), NatType::Unknown, None);
-    knock.tcp_punch = Some(own.to_string());
+    knock.tcp_punch = own.map(|own| own.to_string());
     knock.ttl_secs = KNOCK_TTL_SECS;
     let Some((topic, dht_key)) = omni_rendezvous::rendezvous_topics_with_keys(&secret, now).into_iter().next() else {
         return false;
     };
-    let Some(wire) = omni_rendezvous::seal_beacon_to(&secret, &topic, &knock, &ephemeral, knock_key) else {
+    let Some(wire) = omni_rendezvous::seal_beacon_to(&secret, &topic, &knock, ephemeral, knock_key) else {
         return false;
     };
     let route = PublishRoute {
@@ -277,7 +398,12 @@ fn knock_and_follow(
         // While a window runs our published address is the NAT's current one.
         match runtime.tcp_punch_endpoint() {
             Some(own) if Some(own) != knocked && knocks < KNOCKS_PER_WINDOW => {
-                let taken = post_knock(rendezvous.helper.as_ref(), &omni_id, &knock_key, my_node, own);
+                let taken = match omni_crypto::random_bytes(32).map(<[u8; 32]>::try_from) {
+                    Ok(Ok(once)) => {
+                        post_knock(rendezvous.helper.as_ref(), &omni_id, &knock_key, my_node, Some(own), &once)
+                    }
+                    _ => false,
+                };
                 omni_app_trace_log("find_by_id/knock", &format!("node={node} own={own} posted={taken}"));
                 if taken {
                     knocked = Some(own);
@@ -342,6 +468,18 @@ mod tcp_knock_tests {
         assert!(limit.may_republish(start));
         assert!(!limit.may_republish(start + std::time::Duration::from_secs(30)));
         assert!(limit.may_republish(start + KNOCK_REPUBLISH_EVERY));
+    }
+
+    /// A device that does not come is called ever more seldom.
+    #[test]
+    fn a_found_device_that_is_off_is_called_ever_more_seldom() {
+        let node = MeshNodeAddress::from_bytes([0xCAu8; 20]);
+        let start = std::time::Instant::now();
+        assert!(meeting_knock_due(node, start));
+        assert!(!meeting_knock_due(node, start + KNOCK_MEETING_AGAIN / 2));
+        assert!(meeting_knock_due(node, start + KNOCK_MEETING_AGAIN));
+        assert!(!meeting_knock_due(node, start + KNOCK_MEETING_AGAIN * 2));
+        assert!(meeting_knock_due(node, start + KNOCK_MEETING_AGAIN * 3));
     }
 
     /// A knock may aim the punch only at a public address: not at our own network, not at loopback.

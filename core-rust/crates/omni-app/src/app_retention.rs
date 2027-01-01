@@ -15,7 +15,13 @@ impl OmniApp {
     /// What the change would take right away.
     pub fn preview_retention(&self, change: &RetentionChangeV1) -> OmniResult<RetentionPreviewView> {
         let _ = self.ensure_runtime_profile_active("preview_retention")?;
-        let takes = self.storage.retention_takes(&self.changed_retention(change)?, current_unix_ms())?;
+        let settings = self.changed_retention(change)?;
+        let now = current_unix_ms();
+        if matches!(change, RetentionChangeV1::Room { .. } | RetentionChangeV1::LowDisk { .. }) {
+            let files = self.storage.room_takes(room_to_free(&self.storage, &settings)?, now)?;
+            return Ok(RetentionPreviewView { lines: 0, files: files_view(files) });
+        }
+        let takes = self.storage.retention_takes(&settings, now)?;
         Ok(RetentionPreviewView { lines: takes.lines, files: files_view(takes.files) })
     }
 
@@ -26,7 +32,8 @@ impl OmniApp {
         let now = current_unix_ms();
         self.storage.save_retention_settings(&settings, now)?;
         omni_app_trace_log("storage/retention", &format!("set {change:?}"));
-        apply_retention(&self.storage, &settings, now, &|| false)
+        apply_retention(&self.storage, &settings, now, &|| false)?;
+        make_room(&self.storage, &settings, now)
     }
 
     fn changed_retention(&self, change: &RetentionChangeV1) -> OmniResult<RetentionSettings> {
@@ -34,6 +41,8 @@ impl OmniApp {
         match change {
             RetentionChangeV1::History { days } => settings.history_days = *days,
             RetentionChangeV1::Files { days } => settings.files_days = *days,
+            RetentionChangeV1::Room { max_bytes } => settings.max_file_bytes = *max_bytes,
+            RetentionChangeV1::LowDisk { on } => settings.files_on_low_disk = *on,
             RetentionChangeV1::Chat { dialog_key, days } => {
                 let dialog_key = self.stored_dialog_key(dialog_key)?;
                 match days {
@@ -53,6 +62,34 @@ pub(crate) fn files_view(summary: omni_storage::ChatFilesSummary) -> ChatFilesVi
         again_files: summary.again_files,
         lost_files: summary.lost_files,
         lost_bytes: summary.lost_bytes,
+    }
+}
+
+/// How much is to be freed for the room the person set: past their limit, or for the disk's sake.
+fn room_to_free(storage: &Storage, settings: &RetentionSettings) -> OmniResult<u64> {
+    let past_limit = match settings.max_file_bytes {
+        0 => 0,
+        max => storage.kept_files_bytes()?.saturating_sub(max),
+    };
+    let for_the_disk = if settings.files_on_low_disk { crate::app_disk_pressure::missing_bytes(storage) } else { 0 };
+    Ok(past_limit.max(for_the_disk))
+}
+
+/// Delete the oldest received files until the room the person set is there again.
+fn make_room(storage: &Storage, settings: &RetentionSettings, now: i64) -> OmniResult<()> {
+    let bytes = room_to_free(storage, settings)?;
+    if bytes == 0 {
+        return Ok(());
+    }
+    let gone = storage.free_room(bytes, now)?;
+    omni_app_trace_log("storage/room", &format!("to free={}KiB freed={}KiB files={}", bytes / 1024, gone.bytes / 1024, gone.files));
+    Ok(())
+}
+
+/// The housekeeper's pass over the room, after its caches are cleared.
+pub(crate) fn run_room_pass(storage: &Storage) {
+    if let Err(error) = storage.retention_settings().and_then(|settings| make_room(storage, &settings, current_unix_ms())) {
+        omni_app_trace_log("storage/room", &format!("FAILED: {error}"));
     }
 }
 

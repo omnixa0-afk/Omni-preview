@@ -12,9 +12,9 @@ fn identity_export_current_database_backup_impl(
     let result = (|| -> OmniResult<_> {
         let request: ExportCurrentDatabaseBackupRequest =
             parse_json_request(request_json, "export_current_database_backup request")?;
-        require_handle(handle)?
-            .inner
-            .export_current_database_backup(request.destination_path)
+        // The copy of the whole profile is made without the app: only what it needs is taken from it.
+        let backup = require_handle(handle)?.inner.current_backup(request.destination_path, false)?;
+        backup.write()
     })();
 
     to_result_payload(result)
@@ -27,9 +27,8 @@ fn identity_export_current_database_backup_bundle_impl(
     let result = (|| -> OmniResult<_> {
         let request: ExportCurrentDatabaseBackupRequest =
             parse_json_request(request_json, "export_current_database_backup_bundle request")?;
-        require_handle(handle)?
-            .inner
-            .export_current_database_backup_bundle(request.destination_path)
+        let backup = require_handle(handle)?.inner.current_backup(request.destination_path, true)?;
+        backup.write()
     })();
 
     to_result_payload(result)
@@ -82,13 +81,11 @@ fn identity_restore_account_from_input_impl(
     let result = (|| -> OmniResult<_> {
         let request: RestoreAccountFromInputRequest =
             parse_json_request(request_json, "restore_account_from_input request")?;
-        require_handle(handle)?
-            .inner
-            .restore_account_from_mnemonic_sanitized(
-                request.display_name,
-                request.mnemonic,
-                request.device_label,
-            )
+        let app = &require_handle(handle)?.inner;
+        if request.new_account {
+            return app.create_account_from_mnemonic_sanitized(request.display_name, request.mnemonic, request.device_label);
+        }
+        app.restore_account_from_mnemonic_sanitized(request.display_name, request.mnemonic, request.device_label)
     })();
 
     to_result_payload(result)

@@ -315,7 +315,7 @@ fn probe_json_reads_cards_and_verified_encoder_vendors() {
               {"description": "Card B", "vendor_id": 99999999999, "integrated": true},
               "not an object"
             ],
-            "hardware_encoder_vendors": {"H265": 4318, "av1": -1}}"#,
+            "hardware_encoder_vendors": {"H265": [4318, 32902], "av1": [-1]}}"#,
     )
     .expect("valid JSON");
     // The single codec field counts too, as in the shell.
@@ -332,7 +332,7 @@ fn probe_json_reads_cards_and_verified_encoder_vendors() {
         u32::MAX,
         "an oversized vendor id is capped"
     );
-    assert_eq!(probe.hardware_encoder_vendors.get("h265"), Some(&0x10DE));
+    assert_eq!(probe.hardware_encoder_vendors.get("h265"), Some(&vec![0x10DE, 0x8086]));
     assert!(!probe.hardware_encoder_vendors.contains_key("av1"));
     assert!(NativeProbe::from_json("{").is_err());
 }
@@ -944,8 +944,8 @@ fn local_passport_leaves_out_what_broke_in_this_call() {
 #[test]
 fn local_passport_narrows_to_an_explicitly_chosen_cards_codecs() {
     let probe = probe(
-        r#""hardware_codecs": ["h264", "h265"], "hardware_decode_codecs": ["h264", "h265"],
-           "hardware_encoder_vendors": {"h264": 4318, "h265": 4318},
+        r#""hardware_codecs": ["h264", "h265", "av1"], "hardware_decode_codecs": ["h264", "h265"],
+           "hardware_encoder_vendors": {"h264": [4318, 32902], "h265": [4318], "av1": [4318, 32902]},
            "video_devices": [
              {"description": "Discrete GPU", "vendor_id": 4318, "integrated": false, "can_encode_h264": true, "can_decode_h264": true},
              {"description": "Integrated GPU", "vendor_id": 32902, "integrated": true, "can_encode_h264": true, "can_decode_h264": true}]"#,
@@ -967,6 +967,12 @@ fn local_passport_narrows_to_an_explicitly_chosen_cards_codecs() {
     assert_eq!(
         hevc.encode_hardware, None,
         "HEVC was proven on the other card"
+    );
+    assert!(
+        narrowed
+            .iter()
+            .any(|line| line.codec == Av1 && line.encode_hardware == Some(true)),
+        "AV1 was proven on this card too"
     );
 }
 

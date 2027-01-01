@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Omni.Windows.App.Core;
 using Omni.Windows.App.Presentation;
+using Omni.Windows.App.Features.Notifications;
 using Omni.Windows.App.Features.Profiles;
 using Omni.Windows.App.ViewModels;
 using Windows.Storage;
@@ -384,6 +385,18 @@ public sealed partial class MainWindow
         approvedContactItems.Clear();
         declinedContactItems.Clear();
         CloseGroupConversation(clearSelection: true);
+        // What was typed and picked for this profile's chats, and its notifications with their reply boxes.
+        GroupConversation.ForgetDrafts();
+        chatTexts.Clear();
+        unsentRecordings.Clear();
+        ChatComposerBorder.ShowUnsent(null);
+        MessageInputTextBox.Text = string.Empty;
+        ClearPendingAttachmentDraft(preserveStatusText: true);
+        NotificationToasts.RemoveAllChats();
+        // Names this profile gave people, its workspace page, its unsaved proxy rules.
+        ForgetMemberLooks();
+        WorkspacesSectionHost.Forget();
+        ProxySectionHost.Forget();
         ChatsListView.SelectedItem = null;
         FilteredContactsListView.SelectedItem = null;
         selectedContactCard = null;
@@ -421,6 +434,7 @@ public sealed partial class MainWindow
     private void ReturnToInitialShellAfterProfileExit(string statusText)
     {
         StopAuthenticatedRefreshLoop();
+        DropCallsOfLeftProfile();
         TryStopMeshOverlay();
         ReleaseProfileBoundShellResourcesForDelete();
         windowState.CurrentPeerKey = null;

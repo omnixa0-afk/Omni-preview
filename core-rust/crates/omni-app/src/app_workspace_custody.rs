@@ -1059,6 +1059,8 @@ pub struct WorkspacePreviewView {
     pub bytes: u64,
     pub file: Option<String>,
     pub pending: bool,
+    /// Opening it starts a program or a script: the shell asks first (V-18).
+    pub opens_as_program: bool,
 }
 
 /// An STL model drawn: the PNG (base64), or that its content is being fetched.
@@ -1449,6 +1451,11 @@ impl WorkspaceFilesJob {
                     // finishing meanwhile is not overwritten, the acceptance fails instead.
                     let tip = files::with_files_work(&self.db, &group_id, &repo, || {
                         let before = versions::read_ref(path, Ref::Mine)?;
+                        // The accepted line becomes ours: one of ours that waits would be on no line.
+                        // Laid on top of it, it would keep the accepted one from the shared line.
+                        if files::own_waiting_beside(path, &repo, &oid, &|id| current.rejected(&repo, id))?.is_some() {
+                            return Err(forbidden("a version of your own waits for review; decide on it first"));
+                        }
                         let tip = match versions::read_ref(path, Ref::Shared)? {
                             Some(shared)
                                 if !versions::is_ancestor(path, &repo, &shared.id, &oid)?

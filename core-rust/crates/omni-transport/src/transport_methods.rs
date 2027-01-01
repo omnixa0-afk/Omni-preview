@@ -128,6 +128,38 @@ impl TransportManager {
             .unwrap_or(false)
     }
 
+    /// Whether `envelope` can only wait: it is held for the peer of `dialog_key`, and there is no link.
+    pub fn waits_for_peer_to_return(&self, dialog_key: &str, envelope: &WireEnvelopeV1) -> bool {
+        self.peer_carrier_snapshot()
+            .is_some_and(|carrier| !carrier.has_link(dialog_key) && carrier.holds_durable(dialog_key, envelope))
+    }
+
+    /// Whether there is a link to the peer of `dialog_key` right now.
+    pub fn has_link_for_dialog_key(&self, dialog_key: &str) -> bool {
+        self.peer_carrier_snapshot().is_some_and(|carrier| carrier.has_link(dialog_key))
+    }
+
+    /// Send what is worth something only now (a presence probe, the answer to one): over the link or
+    /// not at all, never held for later. `false` when there is no link.
+    pub fn send_wire_envelope_now_or_never(
+        &self,
+        dialog_key: &str,
+        envelope: &WireEnvelopeV1,
+    ) -> OmniResult<bool> {
+        validate_wire_envelope_v1(envelope)?;
+        let Some(carrier) = self.peer_carrier_snapshot() else {
+            return Ok(false);
+        };
+        match carrier.try_send_wire_envelope(dialog_key, envelope) {
+            PeerCarrierOutcome::Sent | PeerCarrierOutcome::SentUnconfirmed => Ok(true),
+            PeerCarrierOutcome::NotConnected => Ok(false),
+            PeerCarrierOutcome::Failed(error) => {
+                self.set_last_error(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
     pub fn send_wire_envelope_for_dialog_key(
         &self,
         dialog_key: &str,

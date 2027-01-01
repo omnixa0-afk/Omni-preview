@@ -240,6 +240,32 @@ public sealed partial class MainWindow
                     ? $"ok {SettingsPinnedRelayInfoBar.Severity} {SettingsPinnedRelayInfoBar.Title} | {SettingsPinnedRelayInfoBar.Message}"
                     : "ok none";
 
+            // New releases (MainWindow.Updates.cs), from a stand's own place: OMNI_UPDATE_STAND.
+            case "update.check":
+                await CheckForUpdateAsync(asked: true);
+                return UpdateStateForTests();
+            case "update.mode":
+                SettingsUpdateModeComboBox.SelectedItem = SettingsUpdateModeComboBox.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == args[0]);
+                return UpdateStateForTests();
+            case "update.show":
+                ShowUpdateFlyout();
+                return UpdateStateForTests();
+            case "update.do":
+                _ = FetchUpdateAsync(asked: true);
+                return UpdateStateForTests();
+            case "update.unseen":
+                // All that «nobody sees it» asks for but the quarter of an hour at rest.
+                InstallUpdate(hidden: true);
+                return UpdateStateForTests();
+            case "update.state":
+                return UpdateStateForTests();
+
+            case "relay.offer":
+                RelayOfferNavigationItem.Visibility = Visibility.Visible;
+                await Task.Delay(200); // laid out before anything hangs on it
+                ShowRelayOffer();
+                return "ok";
+
             case "relays.find":
                 await FindPublicRelaysAsync();
                 return $"ok {SettingsFindRelaysStatusTextBlock.Text} rows={SettingsPublicRelaysListPanel.Children.Count}";
@@ -1808,7 +1834,11 @@ public sealed partial class MainWindow
                 // No system picker: an automated pass has no human to click it. Primary
                 // monitor, always — the picker stays the path for interactive sharing.
                 // `screen.on 1080` — the size from the menu by its height; without it, the default.
-                var monitor = ScreenShareCaptureSource.CreateForPrimaryMonitor();
+                // `screen.on window <title>` — that window alone, not the person's screen.
+                bool window = args.Count > 1 && args[0] == "window";
+                var monitor = window
+                    ? ScreenShareCaptureSource.CreateForWindowTitled(string.Join(' ', args.Skip(1)))
+                    : ScreenShareCaptureSource.CreateForPrimaryMonitor();
                 CallVideoResolutionOption? size = null;
                 if (args.Count > 0 && int.TryParse(args[0], out int height))
                 {
@@ -2234,4 +2264,7 @@ public sealed partial class MainWindow
         }
         return null;
     }
+
+    private string UpdateStateForTests()
+        => $"ok\nversion={AppUpdate.CurrentVersion}\nmode={updateMode}\nstage={updateStage}\noffer={updateOffer?.Version}\ninstalled={updateInstalled?.Version}\nstatus={UpdateStatusText()}\nrail={UpdateNavigationItem.Visibility} {UpdateNavigationItem.Label}\nwindow={AppWindow.IsVisible}\nown={AppUpdate.OwnFile} can={CanInstallUpdates}";
 }

@@ -1637,6 +1637,14 @@ const DATA_FRAME_OVERHEAD: usize = 1 + 20 + 20 + 1 + 8 + 4;
 /// so this bounds that path too.
 pub const MAX_DATA_PAYLOAD: usize = MAX_WIRE_FRAME - DATA_FRAME_OVERHEAD;
 
+/// What a DurableData frame adds to its ciphertext: kind, to, from, feed, seq, message id, lifetime,
+/// time sent, length, signature length, public key and signature.
+const DURABLE_FRAME_OVERHEAD: usize = 1 + 20 + 20 + 16 + 8 + 8 + 4 + 8 + 4 + 2 + 96;
+
+/// Max ciphertext bytes in one DurableData frame. A longer one is refused for good
+/// (`Network::send_durable`): whoever queues for the durable layer checks before queuing.
+pub const MAX_DURABLE_PAYLOAD: usize = MAX_WIRE_FRAME - DURABLE_FRAME_OVERHEAD;
+
 /// `Err(InvalidInput)` for a frame no hop would take whole.
 pub(crate) fn check_wire_frame_size(frame: &[u8]) -> std::io::Result<()> {
     if frame.len() > MAX_WIRE_FRAME {
@@ -2037,6 +2045,25 @@ mod tests {
         .encode_to_wire();
         assert_eq!(frame.len(), MAX_WIRE_FRAME);
         assert!(matches!(NetworkFrame::decode_from_wire(&frame), Ok(NetworkFrame::Data(data)) if data.payload.len() == MAX_DATA_PAYLOAD));
+    }
+
+    /// The largest durable ciphertext, signed, makes a frame of exactly the hop limit, and decodes back.
+    #[test]
+    fn the_largest_durable_payload_fills_a_hop_frame_exactly() {
+        let frame = NetworkFrame::DurableData(DurableDataFrame {
+            to: NodeAddress::from_bytes([1; 20]),
+            from: NodeAddress::from_bytes([2; 20]),
+            feed_id: [3; 16],
+            seq: 1,
+            msg_id: 1,
+            ttl_secs: 1,
+            sent_at_unix_secs: 1,
+            ciphertext: vec![5; MAX_DURABLE_PAYLOAD],
+            signature: vec![6; 96],
+        })
+        .encode_to_wire();
+        assert_eq!(frame.len(), MAX_WIRE_FRAME);
+        assert!(matches!(NetworkFrame::decode_from_wire(&frame), Ok(NetworkFrame::DurableData(d)) if d.ciphertext.len() == MAX_DURABLE_PAYLOAD));
     }
 
     #[test]

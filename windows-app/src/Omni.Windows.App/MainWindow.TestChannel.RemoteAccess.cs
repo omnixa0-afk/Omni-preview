@@ -133,6 +133,7 @@ public sealed partial class MainWindow
 
                 if (args.Count > 0 && args[0] == "couriers")
                 {
+                    SettingsProvidersExpander.IsExpanded = true;
                     SettingsRendezvousProvidersCard.StartBringIntoView(new Microsoft.UI.Xaml.BringIntoViewOptions { VerticalAlignmentRatio = 0.05 });
                 }
 

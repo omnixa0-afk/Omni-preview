@@ -734,6 +734,12 @@ impl Storage {
             );
             ",
         )?;
+        // Removals no device wrote: a restore from the phrase made them until 2026-12-29 of a holder an old
+        // passport did not name, and they beat its approval. A record still true is written anew.
+        self.execute_migration_batch(
+            "drop_contact_sync_records_without_a_writer",
+            "DELETE FROM contact_sync_records WHERE state_writer = '' OR petname_writer = '';",
+        )?;
         // Where the devices we talk to post and look (courier-metadata-and-quota.md, step 6).
         self.execute_migration_batch(
             "create_peer_courier_sets",
@@ -1882,6 +1888,19 @@ impl Storage {
         )?;
         // The inviter's key importers seal their beacons to (docs/bugs/an-invite-importer-dialed-another-importer.md).
         self.ensure_table_column("mesh_bootstrap_invites", "inviter_reply_key", "BLOB")?;
+        // Whose invite it is. Rows from before go to the database's only profile; with several, nobody can
+        // say whose — they go (one lives two hours).
+        self.ensure_table_column("mesh_bootstrap_invites", "profile_id", "TEXT")?;
+        self.execute_migration_batch(
+            "mesh_bootstrap_invites_of_a_profile",
+            "
+            UPDATE mesh_bootstrap_invites
+            SET profile_id = (SELECT profile_id FROM profile_registry)
+            WHERE profile_id IS NULL AND (SELECT COUNT(*) FROM profile_registry) = 1;
+            DELETE FROM mesh_bootstrap_invites WHERE profile_id IS NULL;
+            ",
+        )?;
+        self.rebuild_table_with_primary_key("mesh_bootstrap_invites", &["profile_id", "nonce_hex"])?;
 
         // Groups on MLS (docs/decisions/group-crypto-mls.md): membership and keys live in the OpenMLS
         // tables (created by `omni-group-mls`); these are the app's rows around them. The pre-MLS
@@ -1956,6 +1975,17 @@ impl Storage {
                 mls BLOB NOT NULL,
                 received_at_unix_ms INTEGER NOT NULL,
                 PRIMARY KEY (profile_id, group_id, mls)
+            );
+
+            CREATE TABLE IF NOT EXISTS group_opened_lines (
+                profile_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                frame_hash TEXT NOT NULL,
+                sender_json TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                tries INTEGER NOT NULL DEFAULT 0,
+                kept_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY (profile_id, group_id, frame_hash)
             );
 
             CREATE TABLE IF NOT EXISTS group_outbox (
@@ -2466,6 +2496,38 @@ impl Storage {
             ",
         )?;
 
+        // What our other devices are still to be told about chats (docs/decisions/own-devices-chat-state.md).
+        // What a chat held before this table existed goes to them too.
+        if !self.table_exists("chat_state_changes")? {
+            self.execute_migration_batch(
+                "create_chat_state_changes",
+                "
+                CREATE TABLE chat_state_changes (
+                    profile_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    item TEXT NOT NULL,
+                    reactor TEXT NOT NULL DEFAULT '',
+                    seq INTEGER NOT NULL,
+                    PRIMARY KEY (profile_id, kind, item, reactor)
+                );
+                CREATE INDEX chat_state_changes_by_seq ON chat_state_changes (profile_id, seq);
+                INSERT INTO chat_state_changes (profile_id, kind, item, reactor, seq)
+                SELECT profile_id, kind, item, reactor, ROW_NUMBER() OVER (PARTITION BY profile_id ORDER BY at_unix_ms)
+                FROM (
+                    SELECT profile_id, 'deletion' AS kind, message_id AS item, '' AS reactor, at_unix_ms FROM message_deletions
+                    UNION ALL
+                    SELECT profile_id, 'pin', message_id, '', at_unix_ms FROM message_pins WHERE dialog_key NOT LIKE 'group:%'
+                    UNION ALL
+                    SELECT r.profile_id, 'reaction', r.message_id, r.reactor, r.at_unix_ms
+                    FROM message_reactions r JOIN messages m ON m.id = r.message_id AND m.profile_id = r.profile_id
+                    WHERE m.dialog_key NOT LIKE 'group:%'
+                    UNION ALL
+                    SELECT profile_id, 'read', dialog_key, '', updated_at_unix_ms FROM dialog_read_marks
+                ) WHERE profile_id IS NOT NULL;
+                ",
+            )?;
+        }
+
         self.purge_legacy_contact_artifacts()?;
         self.move_legacy_profile_meta()?;
 
@@ -2828,6 +2890,20 @@ impl Storage {
                 [],
             )
             .map_err(map_sqlite_error)?;
+
+        // Every receipt, file request and profile update once left a row here, as if it were a message.
+        // Nobody read them, and each made an open chat reload whole. (`;` is the character after `:`.)
+        for kind in [
+            "receipt", "bootstrap", "attachment-request", "attachment-failed", "attachment-downloaded",
+            "attachment-revoked", "public-profile-descriptor", "public-profile-avatar",
+        ] {
+            self.connection
+                .execute(
+                    "DELETE FROM message_security_metadata WHERE message_id >= ?1 AND message_id < ?2",
+                    rusqlite::params![format!("{kind}::"), format!("{kind}:;")],
+                )
+                .map_err(map_sqlite_error)?;
+        }
 
         Ok(())
     }

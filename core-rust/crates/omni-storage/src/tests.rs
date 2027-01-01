@@ -138,6 +138,15 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert!(loaded.contains(&(vec![10u8, 20, 30], false)));
         assert!(loaded.contains(&(vec![40u8, 50], true)), "the handled mark comes back with the frame");
+        // Only what differs is written: nothing, then one mark.
+        let written = storage.connection.total_changes();
+        storage.replace_durable_frames(&frames).unwrap();
+        assert_eq!(storage.connection.total_changes(), written);
+        let mut marked = frames.clone();
+        marked[0].3 = true;
+        storage.replace_durable_frames(&marked).unwrap();
+        assert_eq!(storage.connection.total_changes(), written + 1);
+        assert_eq!(storage.durable_frame_sources().unwrap(), [("01".repeat(8), 1, 3), ("02".repeat(8), 1, 2)]);
 
         // Replace clears the previous set.
         assert_eq!(
@@ -763,6 +772,8 @@ mod tests {
             .join(format!("{}", unique_suffix())).join("omni.db");
         let storage = Storage::open(&db_path).expect("storage should open");
         storage.migrate().expect("migrations should succeed");
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        let alice = storage.get_active_profile_id().unwrap().unwrap();
 
         let node = [0x7Au8; 20];
         // Importer-side invite (knows the inviter node) + an inviter-side one (node = None).
@@ -808,6 +819,15 @@ mod tests {
         let left = reopened.list_active_bootstrap_invites(1_000).unwrap();
         assert_eq!(left.len(), 1, "another inviter's invite stays");
         assert_eq!(left[0].inviter_node, Some(other));
+
+        // Another profile of the database neither answers it nor spends it.
+        reopened.set_active_profile_id(None).unwrap();
+        reopened.create_local_account("Bob", "Office PC", 2_000).unwrap();
+        assert_ne!(reopened.get_active_profile_id().unwrap(), Some(alice.clone()));
+        assert!(reopened.list_active_bootstrap_invites(1_000).unwrap().is_empty());
+        assert_eq!(reopened.remove_bootstrap_invites_for_inviter(&other).unwrap(), 0);
+        reopened.set_active_profile_id(Some(&alice)).unwrap();
+        assert_eq!(reopened.list_active_bootstrap_invites(1_000).unwrap().len(), 1);
     }
 
     #[test]
@@ -1187,6 +1207,9 @@ mod tests {
         storage.migrate().unwrap();
         storage.create_local_account("Alice", "Desktop", 1_000).unwrap();
         storage.update_local_public_profile("Alice Desk", None, false, 1_500).unwrap();
+        // Set back after it ran ahead, the clock does not make the next change older than the last one.
+        other.update_local_public_profile("Alice Back", None, false, 1_700).unwrap();
+        assert_eq!(other.get_local_public_profile_state().unwrap().updated_at_unix_ms, 2_001);
 
         assert!(!storage.adopt_public_profile_from_own_device(Some("Old"), None, None, None, 1_400).unwrap());
         assert!(!storage.adopt_public_profile_from_own_device(Some("Alice Desk"), None, None, None, 1_500).unwrap());
@@ -1432,7 +1455,7 @@ mod tests {
             storage.insert_outgoing_message(id, &key, id, MessageStatus::Queued, at).unwrap();
         }
         for id in ["1", "2", "3"] {
-            storage.upsert_call_session(&CallSummary {
+            let ended = CallSummary {
                 call_id: id.into(), dialog_key: key.clone(), contact_id: None,
                 direction: CallDirection::Incoming, state: CallState::Ended,
                 outcome: Some(CallOutcome::Missed), decline_reason: None,
@@ -1440,8 +1463,13 @@ mod tests {
                 started_at_unix_ms: 90, ringing_started_at_unix_ms: None, connected_at_unix_ms: None,
                 ended_at_unix_ms: (id != "2").then_some(100), reconnect_deadline_unix_ms: None,
                 updated_at_unix_ms: 100, remote_control: None,
-            }).unwrap();
+            };
+            storage.upsert_call_session(&ended).unwrap();
+            // A change made just before the end and stored after it does not bring the call back.
+            storage.upsert_call_session(&CallSummary { state: CallState::Active, outcome: None, ..ended }).unwrap();
         }
+        let inbox = storage.get_call_inbox_snapshot().unwrap();
+        assert!(inbox.current_call.is_none() && inbox.incoming_calls.is_empty(), "{inbox:?}");
         let full = storage.list_messages_for_dialog(&key).unwrap();
         assert_eq!(full.len(), 7);
         for size in [1, 2, 3, 7, 8] {
@@ -2274,6 +2302,19 @@ mod tests {
     }
 
     /// V-18: a plain copy taken out of our storage — to open it, or «Save as» — carries Windows'
+    /// A time no calendar holds, or far ahead, is stored as one the shells can draw, and a line dated
+    /// ahead does not stay the newest for good (audit 2026-12-25, 09 F2).
+    #[test]
+    fn a_line_with_an_absurd_time_is_stored_with_one_near_ours() {
+        let (_, storage) = review_storage("absurd-time");
+        for (id, named) in [("far", i64::MAX), ("before", i64::MIN), ("zero", 0)] {
+            let stored = storage.insert_incoming_message(id, "dialog:a", "x", named).unwrap().created_at_unix_ms;
+            let latest = crate::current_unix_ms() + crate::PIN_CLOCK_AHEAD_MS;
+            assert!((1..=latest).contains(&stored), "{id}: {stored}");
+        }
+        assert_eq!(storage.insert_incoming_message("plain", "dialog:a", "x", 1_100).unwrap().created_at_unix_ms, 1_100);
+    }
+
     fn review_storage(name: &str) -> (std::path::PathBuf, Storage) {
         let dir = std::env::temp_dir().join("omni-stage-1-storage-tests").join(format!("{name}-{}", unique_suffix()));
         fs::create_dir_all(&dir).unwrap();
@@ -2563,6 +2604,21 @@ mod tests {
 
         let retry = redownload("last");
         fs::write(retry.temp_download_path.unwrap(), "omni attachment incoming copy").unwrap();
+        // The app closed in the last step, the file moved into place or not yet: it goes through it again.
+        let cut_off = || {
+            storage.connection.execute("UPDATE message_attachments SET state = 'verifying', updated_at_unix_ms = 1085", []).unwrap()
+        };
+        let partial = storage.attachment_download_temp_path(id).unwrap().unwrap();
+        assert_eq!(cut_off(), 1);
+        assert!(storage.put_back_cut_off_downloads(1_085, 1_086).unwrap().is_empty(), "this run's own is left alone");
+        assert_eq!(storage.put_back_cut_off_downloads(1_086, 1_086).unwrap(), [id]);
+        fs::remove_file(&requested_save_path).unwrap();
+        fs::rename(&partial, &requested_save_path).unwrap();
+        cut_off();
+        storage.put_back_cut_off_downloads(1_086, 1_087).unwrap();
+        assert!(partial.exists() && !requested_save_path.exists());
+        let waiting = storage.get_attachment_runtime_info(id).unwrap().unwrap().attachment.state;
+        assert_eq!(waiting, omni_types::AttachmentTransferState::WaitingForReconnect);
         let completed = storage.complete_attachment_download_from_temp(id, 1_090).unwrap();
         assert!(completed.requested_save_path.is_none());
         assert_eq!(completed.attachment.local_saved_path.as_deref(), requested_save_path.to_str());
@@ -2868,6 +2924,50 @@ mod tests {
         assert!(storage.message_exists("p-old").unwrap());
         assert_eq!(storage.get_attachment_runtime_info("p-old").unwrap().unwrap().attachment.state, omni_types::AttachmentTransferState::Offered);
         assert_eq!(storage.delete_files_past_retention(cutoff, 10, now).unwrap(), 0);
+    }
+
+    /// Room: the received files kept longest go until enough is free; one that came today, a pinned
+    /// message's and one sent from here stay, and the messages do too. A single file can be deleted.
+    #[test]
+    fn the_oldest_received_files_go_to_make_room() {
+        const DAY: i64 = 24 * 60 * 60 * 1000;
+        let (dir, storage) = storage_for_received_photos("files-room");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let photo = |id: &str, days: u64| {
+            let path = receive_photo(&storage, id, "dialog:a", id, now - 60 * DAY);
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+            path
+        };
+        let (newer, oldest, pinned, today) = (photo("p-newer", 20), photo("p-oldest", 40), photo("p-pinned", 50), photo("p-today", 0));
+        storage.pin_message_here("p-pinned", "dialog:a", true, now, false).unwrap();
+        let source = dir.join("sent.txt");
+        fs::write(&source, "sent, and by far the largest of them all").unwrap();
+        storage.insert_outgoing_message("s-1", "dialog:b", "", omni_types::MessageStatus::Sent, now - 60 * DAY).unwrap();
+        let sent = storage
+            .prepare_outgoing_attachment("s-1", "dialog:b", source.to_str().unwrap(), None, omni_types::AttachmentMediaProtectionMode::E2eeMedia, now - 60 * DAY)
+            .unwrap()
+            .local_blob_path
+            .unwrap();
+
+        let kept = storage.kept_files_bytes().unwrap();
+        assert_eq!(storage.room_takes(0, now).unwrap().files, 0);
+        assert_eq!(storage.room_takes(1, now).unwrap().files, 1);
+        let gone = storage.free_room(1, now).unwrap();
+        assert!(!oldest.exists() && newer.is_file(), "the one kept longest, and no more than needed");
+        assert_eq!(storage.kept_files_bytes().unwrap(), kept - gone.bytes as u64);
+        assert_eq!(storage.free_room(u64::MAX, now).unwrap().files, 1);
+        assert!(!newer.exists() && pinned.is_file() && today.is_file() && sent.is_file());
+        assert!(storage.message_exists("p-oldest").unwrap());
+
+        let largest = storage.largest_kept_files(1, 10).unwrap();
+        assert_eq!(largest.len(), 3);
+        assert_eq!((largest[0].name.as_str(), largest[0].dialog_key.as_str()), ("sent.txt", "dialog:b"));
+        assert_eq!(storage.largest_kept_files(1, 1).unwrap().len(), 1);
+        assert_eq!(storage.kept_file_summary("p-today").unwrap().again_files, 1);
+        assert_eq!(storage.delete_kept_file("p-today", now).unwrap(), 1);
+        assert!(!today.exists() && pinned.is_file());
+        assert_eq!(storage.largest_kept_files(1, 10).unwrap().len(), 2);
     }
 
     /// The terms: kept as set, a chat's own beats the common one, goes with the chat to another key and
@@ -4244,6 +4344,24 @@ mod tests {
         );
     }
 
+    /// Security review 2026-12-29: receipts naming messages that never existed stayed for good.
+    #[test]
+    fn a_receipt_of_an_unknown_message_waits_for_it_and_then_goes() {
+        let db_path = std::env::temp_dir().join("omni-stage-5-tests").join(format!("stray-receipts-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        let dialog = dialog_key_from_instance_id("peer-stray");
+        storage.insert_outgoing_message("ours", &dialog, "body", MessageStatus::Sent, 100).unwrap();
+        for id in ["ours", "never-was"] {
+            storage.record_delivery_receipt(id, &dialog, 120, 121).unwrap();
+            storage.record_message_device_receipt(id, &DeviceId("phone".into()), 120).unwrap();
+        }
+        assert_eq!(storage.remove_receipts_of_unknown_messages(1_000, 5_000).unwrap(), 0, "its message may still come");
+        assert_eq!(storage.remove_receipts_of_unknown_messages(10_000, 5_000).unwrap(), 2);
+        assert_eq!(storage.remove_receipts_of_unknown_messages(10_000, 5_000).unwrap(), 0, "our message keeps its own");
+    }
+
     #[test]
     fn dialogs_with_due_pending_queue_lists_every_chat_with_a_waiting_message() {
         let db_path = std::env::temp_dir()
@@ -5391,6 +5509,39 @@ mod tests {
         assert!(storage.message_reactions("m-x-17").unwrap().is_empty());
     }
 
+    /// Our other device is told every change in order, page by page — not only the newest deletions — each
+    /// as it stands now; a pin of a line that has not come yet waits for it.
+    #[test]
+    fn our_other_device_is_told_every_change_in_chats() {
+        let db_path = std::env::temp_dir().join("omni-stage-10-storage-tests").join(format!("chat-state-{}", unique_suffix())).join("omni.db");
+        let storage = Storage::open(&db_path).unwrap();
+        storage.migrate().unwrap();
+        storage.create_local_account("Alice", "Office PC", 1_000).unwrap();
+        for n in 0..300 {
+            storage.record_message_deletion(&format!("gone-{n}"), "dialog:x", 1_000 + n, false).unwrap();
+        }
+        let (page, first) = storage.chat_state_after(0, 128).unwrap();
+        assert_eq!(first.len(), 128);
+        let (through, rest) = storage.chat_state_after(page, 1_000).unwrap();
+        assert_eq!(rest.len(), 172);
+        // Said again, it is no change.
+        storage.record_message_deletion("gone-1", "dialog:x", 5_000, false).unwrap();
+        assert!(storage.chat_state_after(through, 10).unwrap().1.is_empty());
+
+        let device = DeviceId("other".into());
+        storage.note_chat_state_taken(&device, through).unwrap();
+        storage.note_chat_state_taken(&device, page).unwrap();
+        assert_eq!(storage.chat_state_taken_by(&device).unwrap(), through, "an older answer moves nothing back");
+
+        let pin = omni_types::MessagePinV1 { message_id: "later".into(), pinned: true, at_unix_ms: 2_000 };
+        assert!(storage.take_pin_from_own_device("dialog:x", &pin, 3_000).unwrap());
+        assert!(!storage.message_is_pinned("later").unwrap());
+        storage.insert_incoming_message("later", "dialog:x", "вот она", 1_500).unwrap();
+        assert!(storage.message_is_pinned("later").unwrap());
+        let gone = omni_types::MessagePinV1 { message_id: "gone-1".into(), pinned: true, at_unix_ms: 2_000 };
+        assert!(!storage.take_pin_from_own_device("dialog:x", &gone, 3_000).unwrap(), "deleted here");
+    }
+
     /// Blind audit 2026-11-13, pass 22: tombstones were kept by message id alone — a line a profile
     /// deleted kept the line of the same id out of another profile of the database, and the other
     /// profile's devices were told its deleted ids.
@@ -5411,7 +5562,7 @@ mod tests {
 
         storage.set_active_profile_id(Some(&second)).unwrap();
         assert!(!storage.message_is_deleted("same-001").unwrap(), "another profile's tombstone");
-        assert!(storage.recent_chat_deletions().unwrap().1.is_empty(), "its own devices hear nothing of the other profile");
+        assert!(storage.chat_state_after(0, 10).unwrap().1.is_empty(), "its own devices hear nothing of the other profile");
         assert!(storage.unsent_message_deletions("dialog:x").unwrap().is_empty());
         assert!(storage.take_message_delete_requests("asked-001").unwrap().is_empty());
 
@@ -8775,6 +8926,27 @@ b".to_string()], action: crate::ProxyRuleAction::Block }],
         assert!(!desktop.apply_account_key_move(&key_move, Some(seed), None, 5_300).unwrap().newly_applied);
     }
 
+    /// The greeting comes first on a link: it shows the new certificate before the move is heard.
+    #[test]
+    fn a_kept_device_takes_a_move_whose_certificate_it_has_already_seen() {
+        let (laptop, desktop, laptop_id, desktop_id) =
+            laptop_and_desktop_that_know_each_other("key-move-greeting-first");
+        let (key_move, seed) = laptop
+            .move_local_account_to_new_working_key(std::slice::from_ref(&desktop_id), None, None, 5_000)
+            .unwrap();
+        let greeting = laptop.build_local_prekey_bundle(5_010).unwrap();
+        assert_eq!(greeting.device_certificate_chain.as_ref().unwrap().working.version, 2);
+        desktop.record_remote_prekey_bundle(&greeting, None, Some("Laptop"), 5_050).unwrap();
+        assert_eq!(desktop.get_local_device_certificate_chain().unwrap().unwrap().working.version, 1);
+
+        let outcome = desktop.apply_account_key_move(&key_move, Some(seed), None, 5_100).unwrap();
+        assert!(outcome.newly_applied && outcome.this_device_kept);
+        assert_eq!(desktop.get_local_device_certificate_chain().unwrap().unwrap().working.version, 2);
+        assert!(desktop.latest_own_account_move().unwrap().is_some());
+        assert!(!desktop.is_device_revoked(&key_move.account_id(), &laptop_id).unwrap());
+        assert!(!desktop.apply_account_key_move(&key_move, Some(seed), None, 5_300).unwrap().newly_applied);
+    }
+
     #[test]
     fn a_device_the_move_does_not_keep_is_out_and_cannot_come_back_with_its_old_certificate() {
         let (laptop, desktop, _laptop_id, desktop_id) =
@@ -8899,6 +9071,33 @@ b".to_string()], action: crate::ProxyRuleAction::Block }],
         let newcomer = certified_remote_bundle(CONTACT_ROOT, 2, "dev-new");
         bob.record_remote_prekey_bundle(&newcomer, None, Some("New"), 4_100).unwrap();
         assert!(!bob.is_device_revoked(&account_id, &newcomer.device_id).unwrap());
+    }
+
+    /// A contact's greeting with the new certificate put out all its older devices, those it kept too;
+    /// the move, heard after, brings the kept ones back.
+    #[test]
+    fn a_contacts_kept_device_comes_back_with_the_move_heard_after_the_greeting() {
+        const CONTACT_ROOT: &str = "3434343434343434343434343434343421212121212121212121212121212121";
+        let bob = open_account_key_storage("key-move-contact-greeting-first");
+        bob.create_local_account("Bob", "Bob PC", 1_000).unwrap();
+        let kept = certified_remote_bundle(CONTACT_ROOT, 1, "dev-kept");
+        let left = certified_remote_bundle(CONTACT_ROOT, 1, "dev-left");
+        let account_id = kept.account_id.clone();
+        bob.record_remote_prekey_bundle(&kept, None, Some("Kept"), 2_000).unwrap();
+        bob.record_remote_prekey_bundle(&left, None, Some("Left"), 2_000).unwrap();
+        let mover = certified_remote_bundle(CONTACT_ROOT, 2, "dev-mover");
+        bob.record_remote_prekey_bundle(&mover, None, Some("Mover"), 3_000).unwrap();
+        assert!(bob.is_device_revoked(&account_id, &kept.device_id).unwrap());
+
+        let root = omni_identity::AccountRootSecret(CONTACT_ROOT.to_string());
+        let master = omni_crypto::AccountMasterKey::derive(&root).unwrap();
+        let named = [kept.device_certificate_chain.clone().unwrap(), mover.device_certificate_chain.clone().unwrap()];
+        let key_move =
+            omni_crypto::issue_account_key_move(&master, &master.working_key(2).unwrap(), &named, 3_000).unwrap();
+        bob.apply_account_key_move(&key_move, None, None, 3_100).unwrap();
+        assert!(!bob.is_device_revoked(&account_id, &kept.device_id).unwrap());
+        assert!(!bob.is_device_revoked(&account_id, &mover.device_id).unwrap());
+        assert!(bob.is_device_revoked(&account_id, &left.device_id).unwrap());
     }
 
     #[test]
@@ -9404,7 +9603,21 @@ b".to_string()], action: crate::ProxyRuleAction::Block }],
         let tombstone = contact_sync_record(&laptop, "acc-bob");
         assert_eq!((tombstone.state, tombstone.state_version), (crate::ContactSyncState::Removed, 3));
         assert_eq!(laptop.list_contact_sync_records_after(0, u64::MAX).unwrap().len(), 1, "the tombstone stays");
-        assert_eq!(laptop.refresh_contact_sync_records(&laptop_id, 3_600).unwrap(), 0);
+        assert_eq!(laptop.refresh_contact_sync_records(&laptop_id, 3_500).unwrap(), 0);
+
+        // An account id standing in for a name loses to any name given, whoever wrote it.
+        laptop.add_contact(&contact_input("acc-dave", "acc-dave"), 3_600).unwrap();
+        laptop.refresh_contact_sync_records(&laptop_id, 3_600).unwrap();
+        let placeholder = contact_sync_record(&laptop, "acc-dave");
+        assert_eq!(placeholder.petname_version, 0);
+        let named = crate::ContactSyncRecord {
+            petname: "Dave".into(),
+            petname_version: 1,
+            petname_writer: String::new(),
+            ..placeholder
+        };
+        let merged = laptop.merge_contact_sync_record(&named, 3_700).unwrap().unwrap();
+        assert_eq!(merged.petname.as_deref(), Some("Dave"));
     }
 
     #[test]

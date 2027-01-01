@@ -289,6 +289,11 @@ pub fn validate_encrypted_payload_v1(payload: &EncryptedPayloadV1) -> OmniResult
 
 pub fn validate_delivery_receipt_v1(receipt: &DeliveryReceiptV1) -> OmniResult<()> {
     validate_non_empty_field("delivery receipt message_id", &receipt.message_id)?;
+    validate_max_utf8_len(
+        "delivery receipt message_id",
+        &receipt.message_id,
+        CHAT_MESSAGE_ID_MAX_BYTES,
+    )?;
     Ok(())
 }
 
@@ -576,14 +581,14 @@ pub fn validate_logical_event_envelope_v1(event: &LogicalEventEnvelopeV1) -> Omn
                 validate_non_empty_field("contact sync account_id", &entry.account_id)?;
                 validate_non_empty_field("contact sync state_writer", &entry.state_writer)?;
                 validate_non_empty_field("contact sync petname_writer", &entry.petname_writer)?;
-                validate_max_utf8_len("contact sync petname", &entry.petname, 1024)?;
+                validate_max_utf8_len("contact sync petname", &entry.petname, CONTACT_PETNAME_MAX_BYTES)?;
                 if !matches!(entry.state.as_str(), "approved" | "blocked" | "removed") {
                     return Err(OmniError::InvalidInput(format!(
                         "contact sync state '{}' is unknown",
                         entry.state
                     )));
                 }
-                if entry.bundles_json.len() > 32 {
+                if entry.bundles_json.len() > CONTACT_SYNC_MAX_BUNDLES {
                     return Err(OmniError::InvalidInput(
                         "contact sync entry carries too many device bundles".to_string(),
                     ));
@@ -796,6 +801,10 @@ pub fn validate_account_passport_message_v1(message: &omni_types::AccountPasspor
     }
 }
 
+/// The name the user gave a contact, as our devices tell it one another.
+pub const CONTACT_PETNAME_MAX_BYTES: usize = 1024;
+/// Device bundles of one contact in a contact sync.
+pub const CONTACT_SYNC_MAX_BUNDLES: usize = 32;
 /// Chats per summary, lines per frame — what a sender batches to; the caps only stop a flood.
 pub const HISTORY_SYNC_MAX_CHATS: usize = 512;
 pub const HISTORY_SYNC_MAX_LINES: usize = 1024;
@@ -838,6 +847,18 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
             }
             Ok(())
         }
+        omni_types::HistorySyncMessageV1::State { items, through_seq } => {
+            if items.len() > HISTORY_SYNC_MAX_LINES || *through_seq <= 0 {
+                return Err(OmniError::InvalidInput("chat state must carry up to 1024 items and a positive place".to_string()));
+            }
+            items.iter().try_for_each(validate_chat_state_item_v1)
+        }
+        omni_types::HistorySyncMessageV1::StateTaken { through_seq } => {
+            if *through_seq <= 0 {
+                return Err(OmniError::InvalidInput("chat state must be taken up to a positive place".to_string()));
+            }
+            Ok(())
+        }
         omni_types::HistorySyncMessageV1::Deleted { message_ids } => {
             if message_ids.is_empty() || message_ids.len() > HISTORY_SYNC_MAX_LINES {
                 return Err(OmniError::InvalidInput("history deletions must name between 1 and 1024 lines".to_string()));
@@ -848,7 +869,7 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
             }
             Ok(())
         }
-        omni_types::HistorySyncMessageV1::Lines { chat_account_id, lines } => {
+        omni_types::HistorySyncMessageV1::Lines { chat_account_id, lines, .. } => {
             account("history chat account", chat_account_id)?;
             if lines.is_empty() || lines.len() > HISTORY_SYNC_MAX_LINES {
                 return Err(OmniError::InvalidInput("history lines must carry between 1 and 1024 lines".to_string()));
@@ -858,12 +879,43 @@ pub fn validate_history_sync_message_v1(message: &omni_types::HistorySyncMessage
                 validate_max_utf8_len("history line id", &line.message_id, CHAT_MESSAGE_ID_MAX_BYTES)?;
                 account("history line author", &line.author_account_id)?;
                 validate_max_utf8_len("history line body", &line.body, CHAT_BODY_MAX_BYTES)?;
+                if let Some(reply_to) = &line.reply_to {
+                    validate_max_utf8_len("history line reply_to", reply_to, CHAT_MESSAGE_ID_MAX_BYTES)?;
+                }
                 if let Some(offer) = &line.attachment {
                     validate_attachment_offer_v1(offer)?;
                     if offer.message_id != line.message_id {
                         return Err(OmniError::InvalidInput("a history line carries another message's file".to_string()));
                     }
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn validate_chat_state_item_v1(item: &omni_types::ChatStateItemV1) -> OmniResult<()> {
+    use omni_types::ChatStateItemV1 as Item;
+    fn named(field: &str, value: &str) -> OmniResult<()> {
+        validate_non_empty_field(field, value)?;
+        validate_max_utf8_len(field, value, 256)
+    }
+    match item {
+        Item::Deleted(event) => validate_message_delete_v1(event),
+        Item::Pin { chat_account_id, pin } => {
+            named("chat state account", chat_account_id)?;
+            validate_message_pin_v1(pin)
+        }
+        Item::Reaction { reactor_account_id, reaction } => {
+            named("chat state reactor", reactor_account_id)?;
+            validate_reaction_v1(reaction)
+        }
+        Item::ClearedForBoth { chat_account_id: chat, up_to_unix_ms: at }
+        | Item::Read { chat, through_unix_ms: at }
+        | Item::Group { group_id: chat, at_unix_ms: at, .. } => {
+            named("chat state chat", chat)?;
+            if *at <= 0 {
+                return Err(OmniError::InvalidInput("chat state time must be positive".to_string()));
             }
             Ok(())
         }

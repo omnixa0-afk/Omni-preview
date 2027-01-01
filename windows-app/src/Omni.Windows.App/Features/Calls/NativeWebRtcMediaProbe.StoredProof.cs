@@ -222,10 +222,18 @@ internal static partial class NativeWebRtcMediaProbe
             {
                 foreach (JsonProperty entry in encoders.EnumerateObject())
                 {
-                    string? name = entry.Value.ValueKind == JsonValueKind.String ? entry.Value.GetString() : null;
-                    if (!string.IsNullOrWhiteSpace(name))
+                    if (entry.Value.ValueKind != JsonValueKind.Array)
                     {
-                        verified.Add((entry.Name, name));
+                        continue;
+                    }
+
+                    foreach (JsonElement item in entry.Value.EnumerateArray())
+                    {
+                        string? name = item.ValueKind == JsonValueKind.String ? item.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            verified.Add((entry.Name, name));
+                        }
                     }
                 }
             }

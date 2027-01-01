@@ -150,7 +150,7 @@
       "platform": "windows"
     },
     {
-      "name": "Chromium LowLatencyVideoRendererAlgorithm (omni_low_latency_renderer.h)",
+      "name": "Chromium LowLatencyVideoRendererAlgorithm (omni_low_latency_renderer.h) and HEVC decoder (third_party/chromium/hevc)",
       "license": "BSD-3-Clause",
       "licenseFiles": ["native/omni-webrtc-media/third_party/chromium/LICENSE"]
     },

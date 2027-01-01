@@ -2,7 +2,7 @@
 //! own, the files of one album carry the same `AttachmentAlbumV1` and the chat draws them as one.
 //! Photos and files go as separate albums; each album has at most `ATTACHMENT_ALBUM_MAX_FILES`.
 
-use omni_types::{AttachmentAlbumV1, OmniError, OmniResult, ATTACHMENT_ALBUM_MAX_FILES};
+use omni_types::{AttachmentAlbumV1, OmniError, OmniResult, SendAttachmentsOutcome, SendAttachmentsStop, ATTACHMENT_ALBUM_MAX_FILES};
 
 /// The most files one call sends; past it the person sends again. Bounds the work one call does
 /// (each file is read and hashed) — ten full albums.
@@ -62,9 +62,55 @@ pub(crate) fn check_files_to_send(paths: &[&str]) -> OmniResult<()> {
     Ok(())
 }
 
+/// Sends the files album by album: `send` gets a file's place, whether it is the first (the caption and the
+/// answer go with it) and its album. The first that fails stops the rest; what went stays, and the caller
+/// is told which ones, or a second press would send them again.
+pub(crate) fn send_in_albums(
+    shown: &[bool],
+    mut send: impl FnMut(usize, bool, Option<&AttachmentAlbumV1>) -> OmniResult<()>,
+) -> OmniResult<SendAttachmentsOutcome> {
+    let mut sent = Vec::with_capacity(shown.len());
+    for planned in plan_albums(shown) {
+        let marks = album_marks(planned.len());
+        for (index, album) in planned.into_iter().zip(marks) {
+            match send(index, sent.is_empty(), album.as_ref()) {
+                Ok(()) => sent.push(index),
+                Err(error) if sent.is_empty() => return Err(error),
+                Err(error) => return Ok(SendAttachmentsOutcome { sent, stopped: Some(SendAttachmentsStop { file: index, reason: error }) }),
+            }
+        }
+    }
+    Ok(SendAttachmentsOutcome { sent, stopped: None })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_fails_stops_the_rest_and_the_ones_that_went_are_named() {
+        let send = |fails: usize| {
+            let mut firsts = Vec::new();
+            let outcome = send_in_albums(&[false, true, false, true], |index, first, _| {
+                if index == fails {
+                    return Err(OmniError::InvalidInput("bad picture".into()));
+                }
+                if first {
+                    firsts.push(index);
+                }
+                Ok(())
+            });
+            (outcome, firsts)
+        };
+        // Files go before photos here: 0, 2, 1, 3.
+        let (outcome, firsts) = send(1);
+        let outcome = outcome.unwrap();
+        assert_eq!((outcome.sent, firsts), (vec![0, 2], vec![0]));
+        let reason = OmniError::InvalidInput("bad picture".into());
+        assert_eq!(outcome.stopped, Some(SendAttachmentsStop { file: 1, reason }));
+        assert!(send(0).0.is_err(), "nothing went: an ordinary failure");
+        assert_eq!(send(9).0.unwrap(), SendAttachmentsOutcome { sent: vec![0, 2, 1, 3], stopped: None });
+    }
 
     #[test]
     fn photos_and_files_go_as_separate_albums_in_the_order_each_kind_first_appears() {

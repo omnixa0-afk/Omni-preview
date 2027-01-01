@@ -143,30 +143,23 @@ pub(crate) fn clear_revocation_notices_for_profile(db_path: &str) {
     }
 }
 
-/// The notice for the pair with a device of `account_id` (a contact's, or our own): our account's
-/// revocations of the last week that this account may not have heard of — a contact we have seen live
-/// since a revocation was told it then (`tell_contacts_about_revocations`). `None` when there is none.
+/// The notice for the pair with a device of a contact, or our own: our account's revocations of the last
+/// week but those this very device was told by us over a live link ([`note_revocation_told`]). Its account
+/// seen since is not enough: that was another device of it, or another of ours that knew. `None` when
+/// there is none.
 pub(crate) fn revocation_notice_for(
     storage: &Storage,
-    account_id: &AccountId,
+    device_id: &DeviceId,
     now_unix_ms: i64,
 ) -> Option<RevocationNotice> {
     let own_account_id = storage.get_local_account().ok().flatten()?.descriptor.account_id;
-    let seen_live_at = if *account_id == own_account_id {
-        None
-    } else {
-        storage
-            .find_contact_by_remote_account_id(account_id)
-            .ok()
-            .flatten()
-            .and_then(|contact| contact.presence_last_seen_at_unix_ms)
-    };
+    let told = revocations_told(storage, device_id);
     let mut revocations: Vec<omni_crypto::DeviceRevocationV1> = storage
         .list_device_revocations_under_current_key(&own_account_id)
         .unwrap_or_default()
         .into_iter()
         .filter(|revocation| now_unix_ms - revocation.revoked_at_unix_ms <= REVOCATION_NOTICE_KEEP_MS)
-        .filter(|revocation| seen_live_at.is_none_or(|seen| seen < revocation.revoked_at_unix_ms))
+        .filter(|revocation| !told.contains(&revocation.device_id.0))
         .collect();
     revocations.sort_by_key(|revocation| std::cmp::Reverse(revocation.revoked_at_unix_ms));
     // As many as fit, newest first: the newest is the one a contact is least likely to have heard.
@@ -180,6 +173,30 @@ pub(crate) fn revocation_notice_for(
     }
     let mark_ms = kept.first()?.revoked_at_unix_ms.max(0) as u64;
     Some(RevocationNotice { mark_ms, content: serde_json::to_vec(&kept).ok()? })
+}
+
+const REVOCATIONS_TOLD_PREFIX: &str = "revocations_told::";
+
+/// The devices of ours whose revocation `device_id` was told over a live link.
+fn revocations_told(storage: &Storage, device_id: &DeviceId) -> Vec<String> {
+    storage
+        .get_profile_meta(&format!("{REVOCATIONS_TOLD_PREFIX}{}", device_id.0))
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// `device_id` was told over a live link that `revoked` is no longer ours.
+pub(crate) fn note_revocation_told(storage: &Storage, device_id: &DeviceId, revoked: &DeviceId) {
+    let mut told = revocations_told(storage, device_id);
+    if told.contains(&revoked.0) {
+        return;
+    }
+    told.push(revoked.0.clone());
+    if let Ok(json) = serde_json::to_string(&told) {
+        let _ = storage.upsert_profile_meta(&format!("{REVOCATIONS_TOLD_PREFIX}{}", device_id.0), &json);
+    }
 }
 
 /// Post the pair's notice if it changed or the republish floor passed. Runs on the dial worker.

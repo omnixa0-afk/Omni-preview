@@ -114,10 +114,9 @@ pub fn software_selectable(direction: MediaDirection) -> bool {
     direction == MediaDirection::Decode
 }
 
-/// The codecs a card encodes in hardware, best compression last. H.264 comes from the card's own
-/// test encode; HEVC and AV1 are tested once per machine on whichever encoder sets up first, so a
-/// card is credited with them only when that verified encoder is its vendor's
-/// (`verified_encoder_vendors`: codec name -> PCI vendor, the probe's `hardware_encoder_vendors`).
+/// The codecs a card encodes in hardware, best compression last: those whose test its own encoder
+/// passed (`verified_encoder_vendors`: codec name -> PCI vendors, the probe's
+/// `hardware_encoder_vendors`).
 ///
 /// Why (live): one card chosen explicitly, the passport still offered AV1 proven on the other
 /// card, the peer picked AV1 and the other card encoded it — the choice ignored without a word. An
@@ -125,7 +124,7 @@ pub fn software_selectable(direction: MediaDirection) -> bool {
 pub fn hardware_encode_codecs(
     vendor_id: u32,
     can_encode_h264: bool,
-    verified_encoder_vendors: Option<&HashMap<String, u32>>,
+    verified_encoder_vendors: Option<&HashMap<String, Vec<u32>>>,
 ) -> Vec<RealtimeVideoCodec> {
     let mut codecs = Vec::new();
     if can_encode_h264 {
@@ -134,7 +133,7 @@ pub fn hardware_encode_codecs(
     for codec in [RealtimeVideoCodec::H265, RealtimeVideoCodec::Av1] {
         let verified = verified_encoder_vendors
             .and_then(|vendors| vendors.get(crate::passport::codec_name(codec)))
-            .is_some_and(|vendor| *vendor == vendor_id);
+            .is_some_and(|proven| proven.contains(&vendor_id));
         if vendor_id != 0 && verified {
             codecs.push(codec);
         }
@@ -147,7 +146,7 @@ pub fn hardware_encode_codecs(
 pub fn device_options(
     direction: MediaDirection,
     devices: &[VideoDevice],
-    verified_encoder_vendors: Option<&HashMap<String, u32>>,
+    verified_encoder_vendors: Option<&HashMap<String, Vec<u32>>>,
 ) -> Vec<DeviceOption> {
     let mut options = vec![DeviceOption::Auto];
     if software_selectable(direction) {

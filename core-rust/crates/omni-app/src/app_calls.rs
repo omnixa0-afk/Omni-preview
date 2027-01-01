@@ -545,6 +545,26 @@ impl OmniApp {
         Ok(ended)
     }
 
+    /// A profile being left or deleted ends its call first, 1:1 or group. Once it is locked, the word to
+    /// the others can no longer be sent, and they waited 17 s for the link to be given up.
+    pub(crate) fn end_call_of_leaving_profile(&self, profile_id: &omni_identity::LocalProfileId) {
+        if !matches!(self.get_active_profile_id(), Ok(Some(active)) if &active == profile_id) {
+            return;
+        }
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        let ended = match current_call_runtime(&db_path) {
+            Ok(Some(runtime)) => self.end_call_with_account(&runtime.remote_account_id),
+            Ok(None) => match crate::app_group_calls::group_call_in_progress(&db_path) {
+                Some(group_id) => self.leave_group_call(&group_id),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ended {
+            omni_app_trace_log("call/profile-left", &format!("the call was not ended: {error}"));
+        }
+    }
+
     /// End the 1:1 call with `account`, ringing or going on: blocking, declining or forgetting a
     /// contact leaves no call with them — its media keys go with it, so not a packet more goes
     /// either way (F2, audit 2026-11-09 #5). Said to the peer while the session still stands; ended
@@ -787,7 +807,7 @@ impl OmniApp {
         let now_unix_ms = current_unix_ms();
         let db_path = self.storage.db_path().to_string_lossy().to_string();
 
-        let mut runtime = current_call_runtime(&db_path)?.ok_or_else(|| {
+        let runtime = current_call_runtime(&db_path)?.ok_or_else(|| {
             OmniError::InvalidInput("there is no incoming call to accept".to_string())
         })?;
         if runtime.summary.call_id != call_id.as_ref() {
@@ -842,18 +862,20 @@ impl OmniApp {
             ));
         }
 
-        runtime.summary.state = CallState::Active;
-        if runtime.summary.connected_at_unix_ms.is_none() {
-            runtime.summary.connected_at_unix_ms = Some(now_unix_ms);
-        }
-        // Answering a remote-control request IS the owner's "allow this time".
-        approve_remote_control(&self.storage, &mut runtime.summary, now_unix_ms);
-        runtime.summary.network_quality = Some(CallNetworkQuality::Good);
-        runtime.summary.reconnect_deadline_unix_ms = None;
-        runtime.summary.updated_at_unix_ms = now_unix_ms;
-        upsert_call_and_wake_shell(&self.storage, &runtime.summary)?;
-        let summary = runtime.summary.clone();
-        set_current_call_runtime(&db_path, Some(runtime))?;
+        let summary = change_current_call(&self.storage, call_id.as_ref(), |runtime| {
+            runtime.summary.state = CallState::Active;
+            if runtime.summary.connected_at_unix_ms.is_none() {
+                runtime.summary.connected_at_unix_ms = Some(now_unix_ms);
+            }
+            // Answering a remote-control request IS the owner's "allow this time".
+            approve_remote_control(&mut runtime.summary);
+            runtime.summary.network_quality = Some(CallNetworkQuality::Good);
+            runtime.summary.reconnect_deadline_unix_ms = None;
+            runtime.summary.updated_at_unix_ms = now_unix_ms;
+            Ok(())
+        })?
+        .ok_or_else(|| OmniError::InvalidInput("the call is over".to_string()))?;
+        note_remote_control_session(&self.storage, &summary, now_unix_ms);
         Ok(summary)
     }
 
@@ -864,29 +886,17 @@ impl OmniApp {
     ) -> OmniResult<CallSummary> {
         let _ = self.ensure_runtime_profile_active("set_local_mic_muted")?;
         let now_unix_ms = current_unix_ms();
-        let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let mut runtime = current_call_runtime(&db_path)?.ok_or_else(|| {
-            OmniError::InvalidInput("there is no active call to update".to_string())
-        })?;
-        if runtime.summary.call_id != call_id.as_ref() {
-            return Err(OmniError::InvalidInput(
-                "requested call does not match the current call".to_string(),
-            ));
-        }
-
-        runtime.summary.local_mic_muted = is_muted;
-        runtime.summary.updated_at_unix_ms = now_unix_ms;
-        if let Some(local_participant) = runtime
-            .summary
-            .participants
-            .iter_mut()
-            .find(|participant| participant.is_local)
-        {
-            local_participant.is_muted = is_muted;
-        }
-        upsert_call_and_wake_shell(&self.storage, &runtime.summary)?;
-        set_current_call_runtime(&db_path, Some(runtime.clone()))?;
-        Ok(runtime.summary)
+        change_current_call(&self.storage, call_id.as_ref(), |runtime| {
+            runtime.summary.local_mic_muted = is_muted;
+            runtime.summary.updated_at_unix_ms = now_unix_ms;
+            if let Some(local_participant) =
+                runtime.summary.participants.iter_mut().find(|participant| participant.is_local)
+            {
+                local_participant.is_muted = is_muted;
+            }
+            Ok(())
+        })?
+        .ok_or_else(|| OmniError::InvalidInput("there is no such call to update".to_string()))
     }
 
     pub fn get_call_inbox_snapshot(&self) -> OmniResult<CallInboxSnapshot> {
@@ -929,6 +939,34 @@ fn current_call_runtime(db_path: &str) -> OmniResult<Option<ActiveCallRuntime>> 
         .and_then(|entry| entry.current_call.clone()))
 }
 
+/// Change the call in progress where it stands, then store it. Never by writing a copy back: the media
+/// threads seal and open datagrams meanwhile, and a copy put back rolled their counter to an earlier
+/// value — the same key and nonce a second time — and undid what another thread had changed (a mute, a
+/// lowered access level, the end of the call). `None`: the call is over or another one is on.
+fn change_current_call(
+    storage: &Storage,
+    call_id: &str,
+    change: impl FnOnce(&mut ActiveCallRuntime) -> OmniResult<()>,
+) -> OmniResult<Option<CallSummary>> {
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    let summary = {
+        let mut registry = lock_call_runtime_registry()?;
+        let Some(runtime) = registry
+            .get_mut(&db_path)
+            .and_then(|entry| entry.current_call.as_mut())
+            .filter(|runtime| runtime.summary.call_id == call_id)
+        else {
+            return Ok(None);
+        };
+        change(runtime)?;
+        runtime.summary.clone()
+    };
+    crate::maintenance::interactive();
+    upsert_call_and_wake_shell(storage, &summary)?;
+    Ok(Some(summary))
+}
+
+/// Start a call (`Some`) or drop it. A call already going is changed by [`change_current_call`] only.
 fn set_current_call_runtime(
     db_path: &str,
     runtime: Option<ActiveCallRuntime>,
@@ -1205,6 +1243,8 @@ fn end_runtime_call(
     let mut runtime = current_call_runtime(db_path)?.ok_or_else(|| {
         OmniError::InvalidInput("there is no active call to end".to_string())
     })?;
+    // The other side may name it: it becomes the time of the call's line in the chat.
+    let ended_at_unix_ms = omni_storage::shown_time(ended_at_unix_ms, current_unix_ms());
     runtime.summary.state = CallState::Ended;
     runtime.summary.outcome = Some(outcome);
     runtime.summary.decline_reason = decline_reason;
@@ -1318,6 +1358,7 @@ fn tick_call_runtime(storage: &Storage, transport: Option<&TransportManager>) ->
         return Ok(());
     };
 
+    // Judged on a copy; what came of it goes to the call itself.
     let mut changed = false;
     let health = call_link_health(
         call_peer_last_activity(storage, &runtime.summary.dialog_key),
@@ -1411,8 +1452,14 @@ fn tick_call_runtime(storage: &Storage, transport: Option<&TransportManager>) ->
     }
 
     if changed {
-        upsert_call_and_wake_shell(storage, &runtime.summary)?;
-        set_current_call_runtime(&db_path, Some(runtime))?;
+        let judged = runtime.summary;
+        change_current_call(storage, &judged.call_id, |runtime| {
+            runtime.summary.state = judged.state;
+            runtime.summary.network_quality = judged.network_quality;
+            runtime.summary.reconnect_deadline_unix_ms = judged.reconnect_deadline_unix_ms;
+            runtime.summary.updated_at_unix_ms = now_unix_ms;
+            Ok(())
+        })?;
     }
 
     Ok(())
@@ -1665,7 +1712,7 @@ fn handle_incoming_call_ringing(
     from: &omni_crypto::SessionAddress,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(mut runtime) = current_call_runtime(&db_path)? else {
+    let Some(runtime) = current_call_runtime(&db_path)? else {
         return Ok(());
     };
     if runtime.summary.call_id != ringing.call_id || runtime.summary.direction != CallDirection::Outgoing {
@@ -1690,11 +1737,13 @@ fn handle_incoming_call_ringing(
         );
         return Ok(());
     }
-    runtime.summary.state = CallState::Ringing;
-    runtime.summary.ringing_started_at_unix_ms = Some(ringing.ringing_at_unix_ms);
-    runtime.summary.updated_at_unix_ms = current_unix_ms();
-    upsert_call_and_wake_shell(storage, &runtime.summary)?;
-    set_current_call_runtime(&db_path, Some(runtime))
+    change_current_call(storage, &ringing.call_id, |runtime| {
+        runtime.summary.state = CallState::Ringing;
+        runtime.summary.ringing_started_at_unix_ms = Some(ringing.ringing_at_unix_ms);
+        runtime.summary.updated_at_unix_ms = current_unix_ms();
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// Stop the devices that rang but did not take the call ("answered on another device").
@@ -1757,7 +1806,7 @@ fn handle_incoming_call_accept(
     session: &omni_crypto::SessionRecord,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(mut runtime) = current_call_runtime(&db_path)? else {
+    let Some(runtime) = current_call_runtime(&db_path)? else {
         trace_call_in("accept", &accept.call_id, "ignored: no call is running here");
         return Ok(());
     };
@@ -1777,28 +1826,37 @@ fn handle_incoming_call_accept(
         return Ok(());
     }
     trace_call_in("accept", &accept.call_id, "applied: call is active");
-    if !runtime.invited_devices.is_empty() {
-        // The device that answered is the call's device: its dialog carries the media from now on.
-        let answering_device = session.session_address.remote_device_id.clone();
-        runtime.remote_device_id = answering_device.clone();
-        runtime.summary.dialog_key = normalize_dialog_key(&receive_context.dialog_key);
-        for participant in &mut runtime.summary.participants {
-            if !participant.is_local {
-                participant.device_id = answering_device.0.clone();
-            }
-        }
-        cancel_other_invited_devices(storage, transport, &runtime, &answering_device, current_unix_ms());
-        runtime.invited_devices.clear();
+    let now_unix_ms = current_unix_ms();
+    let answering_device = session.session_address.remote_device_id.clone();
+    let several_rang = !runtime.invited_devices.is_empty();
+    if several_rang {
+        cancel_other_invited_devices(storage, transport, &runtime, &answering_device, now_unix_ms);
     }
-    install_call_media_keys(&mut runtime, &accept.media_key_share, true)?;
-    runtime.summary.state = CallState::Active;
-    approve_remote_control(storage, &mut runtime.summary, current_unix_ms());
-    runtime.summary.connected_at_unix_ms = Some(accept.accepted_at_unix_ms);
-    runtime.summary.network_quality = Some(CallNetworkQuality::Good);
-    runtime.summary.reconnect_deadline_unix_ms = None;
-    runtime.summary.updated_at_unix_ms = current_unix_ms();
-    upsert_call_and_wake_shell(storage, &runtime.summary)?;
-    set_current_call_runtime(&db_path, Some(runtime))
+    let summary = change_current_call(storage, &accept.call_id, |runtime| {
+        install_call_media_keys(runtime, &accept.media_key_share, true)?;
+        if several_rang {
+            // The device that answered is the call's device: its dialog carries the media from now on.
+            runtime.remote_device_id = answering_device.clone();
+            runtime.summary.dialog_key = normalize_dialog_key(&receive_context.dialog_key);
+            for participant in &mut runtime.summary.participants {
+                if !participant.is_local {
+                    participant.device_id = answering_device.0.clone();
+                }
+            }
+            runtime.invited_devices.clear();
+        }
+        runtime.summary.state = CallState::Active;
+        approve_remote_control(&mut runtime.summary);
+        runtime.summary.connected_at_unix_ms = Some(omni_storage::shown_time(accept.accepted_at_unix_ms, now_unix_ms));
+        runtime.summary.network_quality = Some(CallNetworkQuality::Good);
+        runtime.summary.reconnect_deadline_unix_ms = None;
+        runtime.summary.updated_at_unix_ms = now_unix_ms;
+        Ok(())
+    })?;
+    if let Some(summary) = summary {
+        note_remote_control_session(storage, &summary, now_unix_ms);
+    }
+    Ok(())
 }
 
 fn handle_incoming_call_decline_or_busy(
@@ -1847,19 +1905,26 @@ fn handle_incoming_call_reconnect(
     from: &omni_crypto::SessionAddress,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(mut runtime) = current_call_runtime(&db_path)? else {
+    let Some(runtime) = current_call_runtime(&db_path)? else {
         return Ok(());
     };
     if runtime.summary.call_id != reconnect.call_id || !call_event_is_from_its_peer(&runtime, from) {
         return Ok(());
     }
-    runtime.summary.state = CallState::Reconnecting;
-    runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
-    runtime.summary.reconnect_deadline_unix_ms =
-        Some(reconnect.reconnecting_at_unix_ms + CALL_RECONNECT_GRACE_MS);
-    runtime.summary.updated_at_unix_ms = current_unix_ms();
-    upsert_call_and_wake_shell(storage, &runtime.summary)?;
-    set_current_call_runtime(&db_path, Some(runtime))
+    // Nothing to reconnect before an answer: the way back from here is `Active`, and the shells open
+    // the microphone on that (security review 2026-12-29).
+    if runtime.summary.connected_at_unix_ms.is_none() {
+        return Ok(());
+    }
+    change_current_call(storage, &reconnect.call_id, |runtime| {
+        runtime.summary.state = CallState::Reconnecting;
+        runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
+        runtime.summary.reconnect_deadline_unix_ms =
+            Some(omni_storage::shown_time(reconnect.reconnecting_at_unix_ms, current_unix_ms()) + CALL_RECONNECT_GRACE_MS);
+        runtime.summary.updated_at_unix_ms = current_unix_ms();
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 fn handle_call_session_activated(
@@ -1867,21 +1932,23 @@ fn handle_call_session_activated(
     receive_context: &ReceivedChatContext,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(mut runtime) = current_call_runtime(&db_path)? else {
+    let Some(runtime) = current_call_runtime(&db_path)? else {
         return Ok(());
     };
     if normalize_dialog_key(&runtime.summary.dialog_key) != normalize_dialog_key(&receive_context.dialog_key) {
         return Ok(());
     }
-    if runtime.summary.state != CallState::Reconnecting {
+    if runtime.summary.state != CallState::Reconnecting || runtime.summary.connected_at_unix_ms.is_none() {
         return Ok(());
     }
-    runtime.summary.state = CallState::Active;
-    runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
-    runtime.summary.reconnect_deadline_unix_ms = None;
-    runtime.summary.updated_at_unix_ms = current_unix_ms();
-    upsert_call_and_wake_shell(storage, &runtime.summary)?;
-    set_current_call_runtime(&db_path, Some(runtime))
+    change_current_call(storage, &runtime.summary.call_id, |runtime| {
+        runtime.summary.state = CallState::Active;
+        runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
+        runtime.summary.reconnect_deadline_unix_ms = None;
+        runtime.summary.updated_at_unix_ms = current_unix_ms();
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 fn handle_call_session_closed(
@@ -1889,7 +1956,7 @@ fn handle_call_session_closed(
     receive_context: &ReceivedChatContext,
 ) -> OmniResult<()> {
     let db_path = storage.db_path().to_string_lossy().to_string();
-    let Some(mut runtime) = current_call_runtime(&db_path)? else {
+    let Some(runtime) = current_call_runtime(&db_path)? else {
         return Ok(());
     };
     if normalize_dialog_key(&runtime.summary.dialog_key) != normalize_dialog_key(&receive_context.dialog_key) {
@@ -1913,12 +1980,13 @@ fn handle_call_session_closed(
             .reconnect_deadline_unix_ms
             .map(|existing| existing.max(extended_deadline))
             .unwrap_or(extended_deadline);
-        runtime.summary.state = CallState::Reconnecting;
-        runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
-        runtime.summary.reconnect_deadline_unix_ms = Some(new_deadline);
-        runtime.summary.updated_at_unix_ms = now_unix_ms;
-        upsert_call_and_wake_shell(storage, &runtime.summary)?;
-        set_current_call_runtime(&db_path, Some(runtime))?;
+        change_current_call(storage, &runtime.summary.call_id, |runtime| {
+            runtime.summary.state = CallState::Reconnecting;
+            runtime.summary.network_quality = Some(CallNetworkQuality::Recovering);
+            runtime.summary.reconnect_deadline_unix_ms = Some(new_deadline);
+            runtime.summary.updated_at_unix_ms = now_unix_ms;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1929,14 +1997,20 @@ const REMOTE_CONTROL_ANSWER_MS: i64 = 30_000;
 /// CallTimeout) normally decides how it ended.
 const REMOTE_CONTROL_INVITE_TTL_MS: i64 = REMOTE_CONTROL_ANSWER_MS + 5_000;
 
-/// The call went live with the owner's consent: the session is approved on this side. Records the
-/// session time for the contact card («Последний сеанс»). An ordinary call is left alone.
-fn approve_remote_control(storage: &Storage, summary: &mut CallSummary, now_unix_ms: i64) {
-    let Some(session) = summary.remote_control.as_mut() else {
+/// The call went live with the owner's consent: the session is approved on this side. An ordinary
+/// call is left alone.
+fn approve_remote_control(summary: &mut CallSummary) {
+    if let Some(session) = summary.remote_control.as_mut() {
+        session.phase = omni_types::RemoteControlPhase::Approved;
+        session.answer_deadline_unix_ms = None;
+    }
+}
+
+/// The session's time for the contact card («Последний сеанс»); nothing for an ordinary call.
+fn note_remote_control_session(storage: &Storage, summary: &CallSummary, now_unix_ms: i64) {
+    if summary.remote_control.is_none() {
         return;
-    };
-    session.phase = omni_types::RemoteControlPhase::Approved;
-    session.answer_deadline_unix_ms = None;
+    }
     if let Some(contact_id) = summary.contact_id.as_ref() {
         let _ = storage.note_contact_remote_access_session(&ContactId(contact_id.clone()), now_unix_ms);
     }
@@ -1987,7 +2061,8 @@ fn start_unattended_remote_control(
         trace_call_in("invite", &invite.call_id, "remote control: acceptance not delivered, dropped");
         return Ok(());
     }
-    approve_remote_control(storage, &mut runtime.summary, now_unix_ms);
+    approve_remote_control(&mut runtime.summary);
+    note_remote_control_session(storage, &runtime.summary, now_unix_ms);
     upsert_call_and_wake_shell(storage, &runtime.summary)?;
     set_current_call_runtime(&db_path, Some(runtime))?;
     trace_call_in("invite", &invite.call_id, "applied: unattended remote control, session live");

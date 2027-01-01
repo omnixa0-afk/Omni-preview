@@ -301,7 +301,7 @@ impl PrekeyBundle {
         let suite_version = u16::from_le_bytes(reader.array()?);
         let prekey_id = u32::from_le_bytes(reader.array()?);
         let public_key = PrekeyPublicKey(reader.array()?);
-        let signature = Signature { bytes: reader.short_bytes()?.to_vec() };
+        let signature = Signature { bytes: reader.short_bytes().filter(|bytes| bytes.len() == 64)?.to_vec() };
         let expires_at_unix_ms = match reader.take(1)?[0] {
             0 => None,
             1 => Some(i64::from_le_bytes(reader.array()?)),
@@ -736,6 +736,10 @@ mod account_key_tests {
         assert_eq!(back, bundle);
         verify_prekey_bundle(&back).unwrap();
         assert!(PrekeyBundle::from_compact(&compact[..compact.len() - 1], &chain).is_none());
+        // A stranger's bundle: its signature is written to the wire before anything verifies it.
+        bundle.signed_prekey.signature.bytes.truncate(10);
+        assert!(PrekeyBundle::from_compact(&bundle.to_compact(), &chain).is_none());
+        assert_eq!(crate::signature_to_wire(bundle.signed_prekey.signature).1, "");
     }
 
     #[test]

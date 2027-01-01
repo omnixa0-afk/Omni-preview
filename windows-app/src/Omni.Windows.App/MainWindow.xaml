@@ -344,6 +344,27 @@
               </StackPanel>
               <!-- The rare ones at the bottom, then who is signed in. -->
               <StackPanel Grid.Row="1" Padding="0,0,0,8" Spacing="4">
+                <!-- Asked once: may this computer be a relay (MainWindow.RelayOffer.cs). -->
+                <shared:ShellRailItem
+                  x:Name="RelayOfferNavigationItem"
+                  AutomationProperties.AutomationId="RelayOfferNavigationItem"
+                  Label="{l:Tr Text='Релей'}"
+                  OpensSection="False"
+                  Visibility="Collapsed">
+                  <shared:ShellRailItem.Icon>
+                    <FontIcon Glyph="&#xE774;" />
+                  </shared:ShellRailItem.Icon>
+                </shared:ShellRailItem>
+                <!-- A new release, or the one just installed (MainWindow.Updates.cs); mostly not here. -->
+                <shared:ShellRailItem
+                  x:Name="UpdateNavigationItem"
+                  AutomationProperties.AutomationId="UpdateNavigationItem"
+                  OpensSection="False"
+                  Visibility="Collapsed">
+                  <shared:ShellRailItem.Icon>
+                    <FontIcon x:Name="UpdateNavigationIcon" Glyph="&#xE896;" />
+                  </shared:ShellRailItem.Icon>
+                </shared:ShellRailItem>
                 <shared:ShellRailItem
                   x:Name="SettingsNavigationItem"
                   Label="{l:Tr Text='Настройки'}"

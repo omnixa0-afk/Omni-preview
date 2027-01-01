@@ -30,16 +30,19 @@ fn contact_sync_entry(storage: &Storage, record: &ContactSyncRecord) -> omni_typ
                 bundle.one_time_prekey = None;
                 serde_json::to_string(&bundle).ok()
             })
+            .take(omni_protocol::CONTACT_SYNC_MAX_BUNDLES)
             .collect()
     } else {
         Vec::new()
     };
+    // A name past the limit goes cut: refused whole, the batch would hold every contact after it.
+    let petname = &record.petname[..record.petname.floor_char_boundary(omni_protocol::CONTACT_PETNAME_MAX_BYTES)];
     omni_types::ContactSyncEntryV1 {
         account_id: record.account_id.0.clone(),
         state: record.state.as_str().to_string(),
         state_version: record.state_version,
         state_writer: record.state_writer.clone(),
-        petname: record.petname.clone(),
+        petname: petname.to_string(),
         petname_version: record.petname_version,
         petname_writer: record.petname_writer.clone(),
         display_name: record.display_name.clone(),
@@ -254,7 +257,7 @@ fn apply_contact_sync_entry(
         match merge.state {
             Some(ContactSyncState::Removed) => {
                 if let Some(contact) = existing {
-                    let removed = storage.forget_contact(&contact.contact_id, now_unix_ms)?;
+                    let removed = forget_contact_and_its_relays(storage, &contact.contact_id, now_unix_ms)?;
                     storage.delete_session_state_for_remote_account(&account_id)?;
                     return Ok(Some(removed));
                 }

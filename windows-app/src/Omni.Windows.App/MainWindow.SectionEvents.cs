@@ -71,7 +71,7 @@ public sealed partial class MainWindow
             windowRoot.SizeChanged += (_, e) => Features.Shared.VideoNoteSizing.Instance.WindowHeightChanged(e.NewSize.Height);
         }
 
-        Features.Shared.MessageActions.LinkedAccounts = CurrentlyLinkedAccountIds;
+        Features.Shared.MessageActions.LinkedAccounts = CurrentlyLinkedAccounts;
         // Every avatar showing a picture opens it as a photo, wherever it is (AvatarView).
         Features.Shared.AvatarView.PictureRequested += (path, title) => OpenAvatarViewer(path, title);
         ChatContactInfoCloseButton.Click += (_, _) => CloseChatContactInfo();
@@ -111,6 +111,8 @@ public sealed partial class MainWindow
         ChatComposerBorder.DraftFileRemoveRequested += (_, index) => RemoveOneFromAttachmentDraft(index);
         ChatComposerBorder.VoiceRecorded += OnChatVoiceRecorded;
         ChatComposerBorder.VideoNoteRecorded += OnChatVideoNoteRecorded;
+        ChatComposerBorder.UnsentRetryRequested += OnUnsentRecordingRetried;
+        ChatComposerBorder.UnsentDropRequested += OnUnsentRecordingDropped;
         Features.Shared.VideoNoteRecorder.CameraId = () => callVideoService.PreferredCameraId;
         ChatComposerBorder.VoiceFailed += (_, why) => SetActionStatus(why);
         Features.Shared.VoiceRecorder.CallIsOn = () => currentCallInboxSnapshot?.CurrentCall is { } call && Presentation.CallOverlayPresenter.IsLiveCallState(call);

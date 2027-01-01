@@ -146,7 +146,7 @@ public sealed partial class MainWindow
             {
                 ReleaseProfileBoundShellResourcesForDelete();
                 ReleaseActiveProfileAvatarResourcesForDelete();
-                rustBridge.ConfirmDeleteLocalProfile(profileId, confirmationToken);
+                await Task.Run(() => rustBridge.ConfirmDeleteLocalProfile(profileId, confirmationToken));
                 deleteCompleted = true;
             }
             catch when (IsDeletedProfileExitComplete(profileId))
@@ -369,18 +369,15 @@ public sealed partial class MainWindow
     {
         LocalAccountSnapshot? accountSnapshot = windowState.Onboarding.LocalAccount;
         RecoveryPhraseV2? recoveryPhraseV2 = windowState.Onboarding.PendingRecoveryPhraseV2;
-        if (recoveryPhraseV2 is null)
-        {
-            recoveryPhraseV2 = await PromptForRecoveryPhraseAsync(showRecoveryDialog: false);
-        }
-
-        if (recoveryPhraseV2 is null)
-        {
-            return;
-        }
-
         try
         {
+            // Throws on a wrong password.
+            recoveryPhraseV2 ??= await PromptForRecoveryPhraseAsync(showRecoveryDialog: false);
+            if (recoveryPhraseV2 is null)
+            {
+                return;
+            }
+
             string recoveryDirectory = GetRecoveryDirectory();
             Directory.CreateDirectory(recoveryDirectory);
 
@@ -507,7 +504,14 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            ImportAccountStatusTextBlock.Text = Loc.F("Не удалось восстановить резервную копию: {0}", NormalizeUserError(ex));
+            string problem = Loc.F("Не удалось восстановить резервную копию: {0}", NormalizeUserError(ex));
+            if (!rustBridge.IsInitialized)
+            {
+                // The core was closed for the replacement and put the old data back: without it no profile opens.
+                await BootAsync();
+                OnboardingStatusTextBlock.Text = problem;
+            }
+            ImportAccountStatusTextBlock.Text = problem;
         }
         finally
         {

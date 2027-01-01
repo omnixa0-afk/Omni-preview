@@ -58,8 +58,8 @@ pub struct Timings {
     /// How long a start waits for the peer's capabilities, polling every `negotiation_poll_ms`.
     pub negotiation_wait_ms: i64,
     pub negotiation_poll_ms: i64,
-    /// A call into a receiver this long is a hung decoder.
-    pub hung_decoder_ms: i64,
+    /// A call into a receiver this long never comes back: the receiver is given up.
+    pub stuck_receiver_ms: i64,
     /// How long a session being let go may stay busy before it is abandoned.
     pub retire_gate_ms: u64,
     /// A path down at least this long gets a keyframe when it is back.
@@ -86,9 +86,8 @@ impl Default for Timings {
             publish_max_ms: 60_000,
             negotiation_wait_ms: 5_000,
             negotiation_poll_ms: 100,
-            // A decode + present tick takes milliseconds; one stuck this long never returns
-            // (docs/bugs/hung-decoder-froze-the-app.md).
-            hung_decoder_ms: 3_000,
+            // A draw takes milliseconds; one stuck this long never returns.
+            stuck_receiver_ms: 3_000,
             retire_gate_ms: 3_000,
             // What the receiver lost before the call was told (up to a second) is older than NACK
             // can bring back; shorter gaps are left to NACK and the receiver's own PLI.
@@ -1510,10 +1509,17 @@ negotiated={}x{}@{} {}kbps rtcp={} pathRtt={}\npath={}\npassport={}\nerror={}{}{
         // The loops are gone; a receiver build or a shell call may still be inside a router
         // change, and the router outlives it.
         // Every router change re-reads the router from the state under the ops lock, and the
-        // stop took it from there: taking that lock once waits out the last one in flight.
+        // stop took it from there: taking that lock once waits out the last one in flight. A mute
+        // on the shell's thread, still calling into the microphone it read before the grab, too.
         drop(self.ops());
         if let Some(router) = grabbed.router {
             self.engine.router_destroy(router);
+        }
+        // The microphone before everything that waits for the graphics driver (the sessions below):
+        // whatever holds those up, it is not left open after the hang-up. A capture joins its thread,
+        // so this is outside the ops lock.
+        for capture in grabbed.capture.into_iter().chain(grabbed.stranded) {
+            self.engine.capture_destroy(capture);
         }
         if let Some(hub) = &grabbed.hub {
             hub.destroy();
@@ -1540,13 +1546,6 @@ negotiated={}x{}@{} {}kbps rtcp={} pathRtt={}\npath={}\npassport={}\nerror={}{}{
         let retiring = std::mem::take(&mut self.lock().retiring);
         for handle in retiring {
             join_unless_current(handle);
-        }
-        // A mute in flight on the shell's thread may still be calling into the microphone it read
-        // before the grab, under the ops lock: taking that lock once waits it out. The destroys
-        // themselves (a capture joins its thread) run outside it.
-        drop(self.ops());
-        for capture in grabbed.capture.into_iter().chain(grabbed.stranded) {
-            self.engine.capture_destroy(capture);
         }
         for audio in group_audio {
             self.engine.playback_destroy(audio);

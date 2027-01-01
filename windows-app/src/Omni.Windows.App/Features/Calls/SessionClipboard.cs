@@ -60,7 +60,7 @@ internal sealed partial class SessionClipboard
     /// The running display of how far our dropped files were read (UI thread).
     private DispatcherQueueTimer? sendingWatch;
 
-    /// Watch the clipboard for the length of a session with control granted either way.
+    /// Watch the clipboard while our person lets the peer control, or controls it.
     internal void SetActive(bool on)
     {
         if (on == active)
@@ -218,21 +218,19 @@ internal sealed partial class SessionClipboard
 
             appliedSeq = change.Seq;
             AppTrace.Write(TraceCategory, $"change seq={change.Seq} content={change.Content ?? "text"} offer={(change.OfferId is null ? "none" : "yes")} drop_at={(change.DropAt is { Length: 2 } ? "yes" : "no")}");
-            switch (change)
+            if (change is { Content: "files", OfferId: { } drop, DropAt: [ushort x, ushort y] })
             {
-                case { Text: { } text }:
-                    SetText(text, change.Seq);
-                    break;
-                case { Content: "files", OfferId: { } offer, DropAt: [ushort x, ushort y] }:
-                    TakeDrop(offer, x, y, change.Seq);
-                    break;
-                case { Content: "files", OfferId: { } offer }:
-                    OfferFiles(offer, change.Seq);
-                    break;
-                case { OfferId: { } offer, Content: { } content }:
-                    FetchWhole(offer, content, change.Size, change.Seq);
-                    break;
+                TakeDrop(drop, x, y, change.Seq); // once: made again, it could write the files twice
+                return;
             }
+
+            Put(change.Seq, tried: 0, change switch
+            {
+                { Text: { } text } => again => SetText(text, change.Seq, again),
+                { Content: "files", OfferId: { } offer } => again => OfferFiles(offer, change.Seq, again),
+                { OfferId: { } offer, Content: { } content } => again => FetchWhole(offer, content, change.Size, change.Seq, again),
+                _ => _ => { },
+            });
         }
         catch (Exception ex)
         {
@@ -240,20 +238,67 @@ internal sealed partial class SessionClipboard
         }
     }
 
-    private void SetText(string text, ulong seq)
+    /// How many more times a clipboard held open by another program is tried: about 13 seconds in all.
+    private const int PutRetries = 7;
+
+    /// Put a change of the peer's in our clipboard, and try again for some seconds while it does not go
+    /// in: another program may hold the clipboard open, and the core tells of a change only once.
+    /// `put` calls its argument when it failed (any thread). UI thread.
+    private void Put(ulong seq, int tried, Action<Action<Exception>> put)
+    {
+        void Again(Exception failed) => ui.TryEnqueue(async () =>
+        {
+            Fail($"put the peer's change in the clipboard, try {tried + 1}", failed);
+            if (tried == PutRetries)
+            {
+                return;
+            }
+
+            await Task.Delay(Math.Min(200 << tried, 3_000));
+            if (active && Interlocked.Read(ref appliedSeq) == seq)
+            {
+                Put(seq, tried + 1, put);
+            }
+        });
+
+        try
+        {
+            put(Again);
+        }
+        catch (Exception ex)
+        {
+            Again(ex);
+        }
+    }
+
+    private void SetText(string text, ulong seq, Action<Exception> failed)
     {
         DataPackage package = new();
         package.SetText(text);
-        PutAndConfirm(package, seq);
+        PutAndConfirm(package, seq, failed);
     }
 
-    private void PutAndConfirm(DataPackage package, ulong seq)
+    private void PutAndConfirm(DataPackage package, ulong seq, Action<Exception> failed)
     {
-        Clipboard.SetContent(package);
-        Clipboard.Flush(); // the data itself, not a promise only Omni could keep
-        lock (ownWriteLock)
+        try
         {
-            ownWriteSequence = GetClipboardSequenceNumber();
+            Clipboard.SetContent(package);
+            try
+            {
+                Clipboard.Flush(); // the data itself, not a promise only Omni could keep
+            }
+            finally
+            {
+                lock (ownWriteLock)
+                {
+                    ownWriteSequence = GetClipboardSequenceNumber();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            failed(ex);
+            return;
         }
 
         Received++;
@@ -273,7 +318,7 @@ internal sealed partial class SessionClipboard
     });
 
     /// A long text or a picture: read whole over the stream, then into the clipboard.
-    private void FetchWhole(string offer, string content, ulong size, ulong seq)
+    private void FetchWhole(string offer, string content, ulong size, ulong seq, Action<Exception> failed)
     {
         ulong limit = content == "png" ? PngMaxBytes : TextMaxBytes;
         if (size > limit)
@@ -297,7 +342,7 @@ internal sealed partial class SessionClipboard
                     {
                         if (content == "text")
                         {
-                            SetText(System.Text.Encoding.UTF8.GetString(bytes), seq);
+                            SetText(System.Text.Encoding.UTF8.GetString(bytes), seq, failed);
                             return;
                         }
 
@@ -306,17 +351,17 @@ internal sealed partial class SessionClipboard
                         stream.Seek(0);
                         DataPackage package = new();
                         package.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
-                        PutAndConfirm(package, seq);
+                        PutAndConfirm(package, seq, failed);
                     }
                     catch (Exception ex)
                     {
-                        Fail("put the peer's change in the clipboard", ex);
+                        failed(ex);
                     }
                 });
             }
             catch (Exception ex)
             {
-                ui.TryEnqueue(() => Fail("read the peer's clipboard change", ex));
+                failed(ex);
             }
         });
     }
@@ -350,7 +395,7 @@ internal sealed partial class SessionClipboard
     }
 
     /// The peer copied files: their listing goes on our clipboard as virtual files.
-    private void OfferFiles(string offer, ulong seq)
+    private void OfferFiles(string offer, ulong seq, Action<Exception> failed)
     {
         ThreadPool.QueueUserWorkItem(_ =>
         {
@@ -406,7 +451,7 @@ internal sealed partial class SessionClipboard
             }
             catch (Exception ex)
             {
-                ui.TryEnqueue(() => Fail("put the peer's files in the clipboard", ex));
+                failed(ex);
             }
         });
     }
@@ -533,11 +578,29 @@ internal sealed partial class SessionClipboard
         Func<ulong>? send;
         try
         {
-            send = await ReadAsync(Clipboard.GetContent());
+            uint changed = GetClipboardSequenceNumber();
+            for (int tried = 0; ; tried++)
+            {
+                try
+                {
+                    send = await ReadAsync(Clipboard.GetContent());
+                    break;
+                }
+                catch (Exception ex) when (tried < PutRetries)
+                {
+                    Fail($"read the clipboard, try {tried + 1}", ex); // another program holds it open
+                }
+
+                await Task.Delay(Math.Min(200 << tried, 3_000));
+                if (!active || GetClipboardSequenceNumber() != changed)
+                {
+                    return; // a newer change has its own event
+                }
+            }
         }
         catch (Exception ex)
         {
-            Fail("read the clipboard", ex); // another program holds the clipboard open: this change is lost
+            Fail("read the clipboard", ex);
             return;
         }
 

@@ -12,8 +12,8 @@ namespace Omni.Windows.App.Features.Notifications;
 internal static class ChatNotificationMenu
 {
     /// <summary>Fill <paramref name="items"/> for a chat; <paramref name="changed"/> runs after a change
-    /// (the list redraws its mark).</summary>
-    internal static void Fill(System.Collections.Generic.IList<MenuFlyoutItemBase> items, RustBridge bridge, string dialogKey, Action changed)
+    /// (the list redraws its mark), <paramref name="failed"/> when it was refused.</summary>
+    internal static void Fill(System.Collections.Generic.IList<MenuFlyoutItemBase> items, RustBridge bridge, string dialogKey, Action changed, Action<string> failed)
     {
         ChatNotificationRecord chat;
         try
@@ -36,6 +36,7 @@ internal static class ChatNotificationMenu
             catch (Exception ex)
             {
                 AppTrace.Write("notify/menu", ex.Message);
+                failed(ex.Message);
             }
         }
 
@@ -71,6 +72,7 @@ internal static class ChatNotificationMenu
             catch (Exception ex)
             {
                 AppTrace.Write("notify/menu", ex.Message);
+                failed(ex.Message);
             }
         }
 

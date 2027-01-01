@@ -25,8 +25,9 @@ public sealed partial class MainWindow
         public string? lpstrCustomFilter;
         public int nMaxCustFilter;
         public int nFilterIndex;
-        [MarshalAs(UnmanagedType.LPWStr)]
-        public string lpstrFile = string.Empty;
+        // A buffer of our own, not a string: a string comes back cut at the first zero, and the answer for
+        // several files is the folder and the names with zeros between.
+        public nint lpstrFile;
         public int nMaxFile;
         [MarshalAs(UnmanagedType.LPWStr)]
         public string? lpstrFileTitle;
@@ -98,6 +99,26 @@ public sealed partial class MainWindow
             ? initialDirectory
             : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 
+    private const int OneFileChars = 1024;
+
+    /// Runs the dialog with a buffer of `chars` that starts as `suggested`: the whole buffer as it came back,
+    /// null when the dialog was cancelled or failed.
+    private static string? RunFileDialog(OpenFileName dialog, Func<OpenFileName, bool> show, string suggested, int chars)
+    {
+        nint buffer = Marshal.AllocHGlobal(chars * sizeof(char));
+        try
+        {
+            Marshal.Copy(suggested.PadRight(chars, '\0').ToCharArray(0, chars), 0, buffer, chars);
+            dialog.lpstrFile = buffer;
+            dialog.nMaxFile = chars;
+            return show(dialog) ? Marshal.PtrToStringUni(buffer, chars) : null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
     private static string FinalizeDialogResult(string fileBuffer)
     {
         string result = fileBuffer.TrimEnd('\0');
@@ -119,15 +140,13 @@ public sealed partial class MainWindow
             lStructSize = Marshal.SizeOf<OpenFileName>(),
             hwndOwner = GetRequiredWindowHandle(),
             lpstrFilter = BuildDialogFilter(filters),
-            lpstrFile = new string('\0', 1024),
-            nMaxFile = 1024,
             lpstrInitialDir = NormalizeInitialDirectory(initialDirectory),
             lpstrTitle = title,
             Flags = OfnExplorer | OfnHideReadOnly | OfnNoChangeDir | OfnPathMustExist | OfnFileMustExist,
         };
 
-        return GetOpenFileName(dialog)
-            ? FinalizeDialogResult(dialog.lpstrFile)
+        return RunFileDialog(dialog, GetOpenFileName, string.Empty, OneFileChars) is { } picked
+            ? FinalizeDialogResult(picked)
             : CommDlgExtendedError() == 0
                 ? null
                 : throw new InvalidOperationException(
@@ -147,14 +166,12 @@ public sealed partial class MainWindow
             lStructSize = Marshal.SizeOf<OpenFileName>(),
             hwndOwner = GetRequiredWindowHandle(),
             lpstrFilter = BuildDialogFilter(filters),
-            lpstrFile = new string('\0', bufferChars),
-            nMaxFile = bufferChars,
             lpstrInitialDir = NormalizeInitialDirectory(initialDirectory),
             lpstrTitle = title,
             Flags = OfnExplorer | OfnHideReadOnly | OfnNoChangeDir | OfnPathMustExist | OfnFileMustExist | OfnAllowMultiSelect,
         };
 
-        if (!GetOpenFileName(dialog))
+        if (RunFileDialog(dialog, GetOpenFileName, string.Empty, bufferChars) is not { } picked)
         {
             return CommDlgExtendedError() == 0
                 ? Array.Empty<string>()
@@ -162,7 +179,7 @@ public sealed partial class MainWindow
                     Loc.F("Диалог выбора файла завершился с кодом ошибки 0x{0:X4}.", CommDlgExtendedError()));
         }
 
-        return SplitMultiSelectResult(dialog.lpstrFile);
+        return SplitMultiSelectResult(picked);
     }
 
     /// The multi-select answer: one full path, or the folder followed by the names, `\0` apart.
@@ -191,8 +208,6 @@ public sealed partial class MainWindow
             lStructSize = Marshal.SizeOf<OpenFileName>(),
             hwndOwner = GetRequiredWindowHandle(),
             lpstrFilter = BuildDialogFilter(filters),
-            lpstrFile = Path.Combine(initialDir, suggestedFileName).PadRight(1024, '\0'),
-            nMaxFile = 1024,
             lpstrInitialDir = initialDir,
             lpstrTitle = title,
             lpstrDefExt = string.IsNullOrWhiteSpace(defaultExtension)
@@ -201,8 +216,8 @@ public sealed partial class MainWindow
             Flags = OfnExplorer | OfnHideReadOnly | OfnNoChangeDir | OfnPathMustExist | OfnOverwritePrompt,
         };
 
-        return GetSaveFileName(dialog)
-            ? FinalizeDialogResult(dialog.lpstrFile)
+        return RunFileDialog(dialog, GetSaveFileName, Path.Combine(initialDir, suggestedFileName), OneFileChars) is { } picked
+            ? FinalizeDialogResult(picked)
             : CommDlgExtendedError() == 0
                 ? null
                 : throw new InvalidOperationException(

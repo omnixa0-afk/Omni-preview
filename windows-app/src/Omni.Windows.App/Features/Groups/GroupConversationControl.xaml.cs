@@ -214,9 +214,16 @@ public sealed partial class GroupConversationControl : UserControl
         GroupComposer.SendRequested += (_, _) => SendMessage();
         GroupComposer.AttachRequested += (_, _) =>
         {
-            if (PickFiles?.Invoke() is { Count: > 0 } paths)
+            try
             {
-                AddToDraft(paths);
+                if (PickFiles?.Invoke() is { Count: > 0 } paths)
+                {
+                    AddToDraft(paths);
+                }
+            }
+            catch (Exception ex)
+            {
+                SetStatus(Loc.F("Не удалось прикрепить файл: {0}", ex.Message));
             }
         };
         GroupComposer.DraftFileRemoveRequested += (_, index) =>
@@ -228,6 +235,8 @@ public sealed partial class GroupConversationControl : UserControl
         GroupComposer.DraftRemoveRequested += (_, _) => ClearDraft();
         GroupComposer.VoiceRecorded += OnVoiceRecorded;
         GroupComposer.VideoNoteRecorded += OnVideoNoteRecorded;
+        GroupComposer.UnsentRetryRequested += OnUnsentRecordingRetried;
+        GroupComposer.UnsentDropRequested += OnUnsentRecordingDropped;
         GroupComposer.VoiceFailed += (_, why) => SetStatus(why);
         GroupComposer.DraftAsMediaChanged += (_, asMedia) =>
         {
@@ -299,7 +308,9 @@ public sealed partial class GroupConversationControl : UserControl
             pinnedToBottom = true;
             lastThreadMark = string.Empty;
             messages.Clear();
-            GroupMessageInputTextBox.Text = string.Empty;
+            // The text waits for its own group; the files leave, as in the 1:1 chat.
+            ClearDraft();
+            GroupMessageInputTextBox.Text = texts.Open(groupId, GroupMessageInputTextBox.Text ?? string.Empty);
             GroupManagePanel.Visibility = Visibility.Collapsed;
             SetStatus(null);
         }
@@ -311,6 +322,7 @@ public sealed partial class GroupConversationControl : UserControl
             return;
         }
 
+        ShowUnsentRecording();
         callActive = TryGetCallActive(group.GroupId);
         Refresh();
         refreshTimer.Start();
@@ -645,7 +657,7 @@ public sealed partial class GroupConversationControl : UserControl
     }
 
     private static DateTime DayOf(GroupMessageView view)
-        => DateTimeOffset.FromUnixTimeMilliseconds(view.CreatedAtUnixMs).ToLocalTime().Date;
+        => UnixTime.Local(view.CreatedAtUnixMs).Date;
 
     private static bool SameRun(GroupMessageView a, GroupMessageView b)
         => a.Kind != "system" && b.Kind != "system" && a.IsMine == b.IsMine && a.SenderPub == b.SenderPub;
@@ -819,6 +831,26 @@ public sealed partial class GroupConversationControl : UserControl
         UpdateSendEnabled();
     }
 
+    /// Text typed and not sent, by group.
+    private readonly Features.Shared.ChatTextDrafts texts = new();
+
+    internal bool HasUnsent => texts.HasUnsent(GroupMessageInputTextBox.Text ?? string.Empty);
+
+
+    /// Goes up with every profile left: what was being sent then does not come back into the next one.
+    private int profilesLeft;
+
+    /// The profile is left: nothing typed or picked under it may show in the next one.
+    internal void ForgetDrafts()
+    {
+        profilesLeft++;
+        texts.Clear();
+        unsentRecordings.Clear();
+        GroupComposer.ShowUnsent(null);
+        GroupMessageInputTextBox.Text = string.Empty;
+        ClearDraft();
+    }
+
     private void ClearDraft()
     {
         draft.Clear();
@@ -919,57 +951,77 @@ public sealed partial class GroupConversationControl : UserControl
     }
 
 
-    /// A voice message from the composer: it answers what the text would have answered.
-    private async void OnVoiceRecorded(object? sender, Features.Shared.VoiceRecording recording)
+    /// Recordings that did not go wait over the field of their group.
+    private readonly Features.Shared.UnsentRecordings unsentRecordings = new();
+
+    private void ShowUnsentRecording() => GroupComposer.ShowUnsent(unsentRecordings.First(group?.GroupId));
+
+    /// A voice or a video message from the composer: it answers what the text would have answered.
+    private void OnVoiceRecorded(object? sender, Features.Shared.VoiceRecording recording)
+        => _ = SendRecordingAsync(new(recording, null, replyTo?.MessageId));
+
+    private void OnVideoNoteRecorded(object? sender, Features.Shared.VideoNoteRecording recording)
+        => _ = SendRecordingAsync(new(null, recording, replyTo?.MessageId));
+
+    private void OnUnsentRecordingRetried(object? sender, EventArgs e)
+    {
+        if (unsentRecordings.Take(group?.GroupId) is { } recording)
+        {
+            _ = SendRecordingAsync(recording);
+        }
+    }
+
+    private void OnUnsentRecordingDropped(object? sender, EventArgs e)
+    {
+        _ = unsentRecordings.Take(group?.GroupId);
+        ShowUnsentRecording();
+    }
+
+    private async Task SendRecordingAsync(Features.Shared.UnsentRecording recording)
     {
         if (bridge is not { } core || group is not { } here)
         {
             return;
         }
 
-        string? answering = replyTo?.MessageId;
+        int profile = profilesLeft;
+        ShowUnsentRecording();
         try
         {
             await Task.Run(() =>
             {
-                string file = core.StageVoiceRecording(recording.Packets, recording.Waveform);
-                core.SendGroupAttachment(here.GroupId, string.Empty, file, null, false, answering, asVoice: true);
+                string file = recording.Voice is { } voice
+                    ? core.StageVoiceRecording(voice.Packets, voice.Waveform)
+                    : core.StageVideoNote(recording.Video!.Video, recording.Video.Preview);
+                core.SendGroupAttachment(here.GroupId, string.Empty, file, null, false, recording.ReplyTo,
+                    asVoice: recording.Voice is not null, asVideoNote: recording.Video is not null);
             });
-            SetReply(null);
+            if (group?.GroupId != here.GroupId)
+            {
+                return;
+            }
+
+            if (replyTo?.MessageId == recording.ReplyTo)
+            {
+                SetReply(null);
+            }
             SetStatus(null);
             RefreshMessages();
         }
         catch (Exception ex)
         {
-            SetStatus(Loc.F("Голосовое не отправилось: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)));
-        }
-    }
-
-    /// A video message from the composer: it answers what the text would have answered.
-    private async void OnVideoNoteRecorded(object? sender, Features.Shared.VideoNoteRecording recording)
-    {
-        if (bridge is not { } core || group is not { } here)
-        {
-            return;
-        }
-
-        string? answering = replyTo?.MessageId;
-        try
-        {
-            await Task.Run(() =>
+            // The profile was left meanwhile: nothing of it waits in the next one.
+            if (profile == profilesLeft)
             {
-                string file = core.StageVideoNote(recording.Video, recording.Preview);
-                core.SendGroupAttachment(here.GroupId, string.Empty, file, null, false, answering, asVideoNote: true);
-            });
-            SetReply(null);
-            SetStatus(null);
-            RefreshMessages();
-        }
-        catch (Exception ex)
-        {
-            SetStatus(Loc.F("Видеосообщение не отправилось: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)));
+                unsentRecordings.Keep(here.GroupId, recording with { Why = WorkspaceErrorText.ForCoreMessage(ex.Message) });
+                ShowUnsentRecording();
+            }
         }
     }
+
+    /// An answer typed in a notification that did not go waits in its group's field.
+    internal void ReturnText(string groupId, string text)
+        => GroupMessageInputTextBox.Text = texts.Returned(groupId, text, GroupMessageInputTextBox.Text ?? string.Empty);
 
     private bool sendingDraft;
 
@@ -990,29 +1042,44 @@ public sealed partial class GroupConversationControl : UserControl
         sendingDraft = true;
         RustBridge core = bridge;
         string groupId = group.GroupId;
+        string? answering = replyTo?.MessageId;
+        string? notAll = null;
         try
         {
             if (!draft.IsEmpty)
             {
                 // The text goes as the caption of the first file, as in the 1:1 chat; several files go
                 // as albums of up to 12, photos and videos apart from files.
-                string? answering = replyTo?.MessageId;
                 List<OutgoingFile> files = await draft.ToOutgoingAsync();
-                core.SendGroupAttachments(groupId, body, files, answering);
+                RustBridge.SendAttachmentsOutcome went = await Task.Run(() => core.SendGroupAttachments(groupId, body, files, answering));
+                notAll = went.Partly(files, "groups_send_attachments");
                 if (group?.GroupId != groupId)
                 {
+                    texts.Sent(groupId, body, string.Empty);
                     return; // Another group is open: its composer is its own.
                 }
 
-                ClearDraft();
+                // Files added while these went stay, and so do those that did not go.
+                HashSet<string> sent = went.PathsOf(files).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                for (int index = draft.Files.Count - 1; index >= 0; index--)
+                {
+                    if (sent.Contains(draft.Files[index].Path))
+                    {
+                        draft.RemoveAt(index);
+                    }
+                }
+                ShowDraftState();
             }
             else
             {
-                core.SendGroupText(groupId, body, replyTo?.MessageId, GroupComposer.TakeMentions());
+                core.SendGroupText(groupId, body, answering, GroupComposer.TakeMentions());
             }
-            GroupMessageInputTextBox.Text = string.Empty;
-            SetReply(null);
-            SetStatus(null);
+            GroupMessageInputTextBox.Text = texts.Sent(groupId, body, GroupMessageInputTextBox.Text ?? string.Empty);
+            if (replyTo?.MessageId == answering)
+            {
+                SetReply(null);
+            }
+            SetStatus(notAll);
             RefreshMessages();
         }
         catch (Exception ex)
@@ -1175,12 +1242,13 @@ public sealed partial class GroupConversationControl : UserControl
 
         try
         {
-            IReadOnlyList<string>? dialogKeys = await PickPeople(group.GroupId, group.Name);
+            string groupId = group.GroupId; // a pressed notification can open another group under the dialog
+            IReadOnlyList<string>? dialogKeys = await PickPeople(groupId, group.Name);
             if (dialogKeys is null || dialogKeys.Count == 0)
             {
                 return;
             }
-            bridge.InviteToGroup(group.GroupId, dialogKeys);
+            bridge.InviteToGroup(groupId, dialogKeys);
             // The thread gets "Вы пригласили: …" and the panel lists them under "Приглашены".
             SetStatus(null);
             Refresh();
@@ -1270,15 +1338,16 @@ public sealed partial class GroupConversationControl : UserControl
         }
 
         string name = group.Name;
+        string groupId = group.GroupId;
         bool confirmed = await ConfirmAsync(
             active ? Loc.T("Выйти из группы?") : Loc.T("Удалить чат?"),
             active
-                ? Loc.F("Вы выйдете из «{0}», и её переписка удалится с этого устройства. Вернуться можно только по новому приглашению.{1}", name, ProjectsLeaveText(group.GroupId, forEveryone: false))
+                ? Loc.F("Вы выйдете из «{0}» на всех своих устройствах, и её переписка с них удалится. Вернуться можно только по новому приглашению.{1}", name, ProjectsLeaveText(group.GroupId, forEveryone: false))
                 : Loc.F("Переписка «{0}» удалится с этого устройства.", name),
             active ? Loc.T("Выйти и удалить чат") : Loc.T("Удалить"));
         if (confirmed)
         {
-            await RunAndCloseAsync(id => bridge.LeaveGroup(id), active ? Loc.T("выйти из группы") : Loc.T("удалить чат"));
+            await RunAndCloseAsync(groupId, id => bridge.LeaveGroup(id), active ? Loc.T("выйти из группы") : Loc.T("удалить чат"));
         }
     }
 
@@ -1301,13 +1370,14 @@ public sealed partial class GroupConversationControl : UserControl
             return;
         }
 
+        string groupId = group.GroupId;
         bool confirmed = await ConfirmAsync(
             Loc.T("Удалить группу для всех?"),
             Loc.F("«{0}» перестанет работать у всех участников: писать и звонить в неё больше нельзя. У вас чат удалится сразу, у остальных останется до тех пор, пока они его не удалят.{1}", group.Name, ProjectsLeaveText(group.GroupId, forEveryone: true)),
             Loc.T("Удалить для всех"));
         if (confirmed)
         {
-            await RunAndCloseAsync(id => bridge.DeleteGroupForEveryone(id), Loc.T("удалить группу"));
+            await RunAndCloseAsync(groupId, id => bridge.DeleteGroupForEveryone(id), Loc.T("удалить группу"));
         }
     }
 
@@ -1362,22 +1432,21 @@ public sealed partial class GroupConversationControl : UserControl
         return await confirm.ShowAsync() == ContentDialogResult.Primary;
     }
 
-    /// Leave the call first if we are in it, run the action, close the conversation.
-    private async Task RunAndCloseAsync(Action<string> action, string what)
+    /// Leave the call first if we are in it, run the action, close the conversation. `groupId` is the group
+    /// the question was about: another may be open by now (a pressed notification), and it stays.
+    private async Task RunAndCloseAsync(string groupId, Action<string> action, string what)
     {
-        if (group is null)
-        {
-            return;
-        }
-
-        string groupId = group.GroupId;
         try
         {
-            if (callActive)
+            if (callActive && group?.GroupId == groupId)
             {
                 await LeaveCallAsync();
             }
             action(groupId);
+            if (group?.GroupId != groupId)
+            {
+                return;
+            }
             refreshTimer.Stop();
             group = null;
             GroupLeft?.Invoke(groupId);
@@ -1509,6 +1578,7 @@ public sealed partial class GroupConversationControl : UserControl
             return;
         }
 
+        string groupId = group.GroupId; // another group may be open once the picture is picked
         string? path;
         try
         {
@@ -1522,7 +1592,7 @@ public sealed partial class GroupConversationControl : UserControl
 
         if (path is { Length: > 0 })
         {
-            RunGroupAvatarChange(path);
+            RunGroupAvatarChange(groupId, path);
             try
             {
                 File.Delete(path);
@@ -1534,7 +1604,13 @@ public sealed partial class GroupConversationControl : UserControl
         }
     }
 
-    private void OnClearGroupAvatarClicked(object sender, RoutedEventArgs e) => RunGroupAvatarChange(null);
+    private void OnClearGroupAvatarClicked(object sender, RoutedEventArgs e)
+    {
+        if (group is not null)
+        {
+            RunGroupAvatarChange(group.GroupId, null);
+        }
+    }
 
     private void OnNewcomerHistoryClicked(object sender, RoutedEventArgs e)
     {
@@ -1557,16 +1633,16 @@ public sealed partial class GroupConversationControl : UserControl
         }
     }
 
-    private void RunGroupAvatarChange(string? path)
+    private void RunGroupAvatarChange(string groupId, string? path)
     {
-        if (bridge is null || group is null)
+        if (bridge is null)
         {
             return;
         }
 
         try
         {
-            bridge.SetGroupAvatar(group.GroupId, path);
+            bridge.SetGroupAvatar(groupId, path);
             SetStatus(null);
             Refresh();
         }

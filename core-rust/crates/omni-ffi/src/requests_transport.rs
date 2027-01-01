@@ -74,6 +74,9 @@ pub(crate) struct ChatFilesRequest {
     pub(crate) up_to_unix_ms: Option<i64>,
     #[serde(default)]
     pub(crate) at_least_bytes: Option<i64>,
+    /// Only this message's file: then the rest is not looked at.
+    #[serde(default)]
+    pub(crate) message_id: Option<String>,
 }
 
 impl ChatFilesRequest {

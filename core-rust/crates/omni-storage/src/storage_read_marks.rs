@@ -5,20 +5,20 @@
 impl Storage {
     /// The chat was read up to its newest line: the shell calls it while the chat is on screen.
     pub fn mark_dialog_read(&self, dialog_key: &str) -> OmniResult<()> {
-        let profile_id = self.resolve_transition_profile_id()?;
-        let dialog_key = normalize_dialog_key(dialog_key);
-        let newest: Option<i64> = self
-            .connection
-            .query_row(
-                "SELECT MAX(created_at_unix_ms) FROM messages WHERE profile_id = ?1 AND dialog_key = ?2",
-                params![profile_id.0, dialog_key],
-                |row| row.get(0),
-            )
-            .map_err(map_sqlite_error)?;
-        match newest {
-            Some(newest) => self.mark_dialog_read_through(&dialog_key, newest),
+        match self.newest_message_at(dialog_key)? {
+            Some(newest) => self.mark_dialog_read_through(dialog_key, newest),
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn newest_message_at(&self, dialog_key: &str) -> OmniResult<Option<i64>> {
+        self.connection
+            .query_row(
+                "SELECT MAX(created_at_unix_ms) FROM messages WHERE profile_id = ?1 AND dialog_key = ?2",
+                params![self.resolve_transition_profile_id()?.0, normalize_dialog_key(dialog_key)],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)
     }
 
     /// Lines up to `through_unix_ms` count as read: our own line (we saw the chat to write it), and
@@ -26,9 +26,10 @@ impl Storage {
     pub fn mark_dialog_read_through(&self, dialog_key: &str, through_unix_ms: i64) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
         let dialog_key = normalize_dialog_key(dialog_key);
-        // `updated_at` is the chat list's change signal, so it must move on every update even when two
-        // land in the same millisecond: never below the profile's last value + 1.
-        self.connection
+        let moved = self
+            .connection
+            // `updated_at` is the chat list's change signal, so it must move on every update even when two
+            // land in the same millisecond: never below the profile's last value + 1.
             .execute(
                 "
                 INSERT INTO dialog_read_marks (profile_id, dialog_key, read_through_unix_ms, updated_at_unix_ms)
@@ -42,7 +43,24 @@ impl Storage {
                 params![profile_id.0, dialog_key, through_unix_ms, current_unix_ms()],
             )
             .map_err(map_sqlite_error)?;
+        if moved > 0 {
+            self.note_chat_state_change(CHANGED_READ, &dialog_key, "")?;
+        }
         Ok(())
+    }
+
+    /// Up to where the chat is read here (0: nothing).
+    pub fn read_through(&self, dialog_key: &str) -> OmniResult<i64> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT read_through_unix_ms FROM dialog_read_marks WHERE profile_id = ?1 AND dialog_key = ?2",
+                params![self.resolve_transition_profile_id()?.0, normalize_dialog_key(dialog_key)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .unwrap_or(0))
     }
 
     /// A line handed over by a sync (`line_id`, authored at `through_unix_ms`) counts as read — unless an

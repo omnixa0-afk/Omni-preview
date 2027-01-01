@@ -32,9 +32,11 @@ internal static class ChatCleanupDialogs
         CheckBox forBoth = new() { Content = Loc.F("Попросить «{0}» тоже очистить у себя", name) };
         StackPanel body = new() { Spacing = 12 };
         body.Children.Add(what);
-        body.Children.Add(Text(isGroup
+        string onlyHere = isGroup
             ? Loc.T("Сообщения и файлы удалятся с этого устройства. У участников и на других ваших устройствах они останутся.")
-            : Loc.T("Сообщения и файлы удалятся с этого устройства. На других ваших устройствах они останутся.")));
+            : Loc.T("Сообщения и файлы удалятся с этого устройства. На других ваших устройствах они останутся.");
+        TextBlock where = Text(onlyHere);
+        body.Children.Add(where);
         body.Children.Add(files);
         if (!isGroup)
         {
@@ -42,8 +44,13 @@ internal static class ChatCleanupDialogs
             TextBlock asked = Note(Loc.T("Проверить, удалил ли собеседник историю, нельзя."));
             asked.Margin = new Thickness(28, 0, 0, 0);
             asked.Visibility = Visibility.Collapsed;
-            forBoth.Checked += (_, _) => asked.Visibility = Visibility.Visible;
-            forBoth.Unchecked += (_, _) => asked.Visibility = Visibility.Collapsed;
+            void TellWhere(bool both)
+            {
+                asked.Visibility = both ? Visibility.Visible : Visibility.Collapsed;
+                where.Text = both ? Loc.T("Сообщения и файлы удалятся со всех ваших устройств.") : onlyHere;
+            }
+            forBoth.Checked += (_, _) => TellWhere(true);
+            forBoth.Unchecked += (_, _) => TellWhere(false);
             body.Children.Add(new StackPanel { Children = { forBoth, asked } });
         }
 
@@ -120,15 +127,105 @@ internal static class ChatCleanupDialogs
             });
     }
 
-    /// <summary>How long things may be kept: days for the core, the name in a list, and in a question.</summary>
-    internal static (int Days, string Name, string Asked)[] Terms() =>
-    [
-        (0, Loc.T("Всегда"), string.Empty),
-        (30, Loc.T("Месяц"), Loc.T("месяц")),
-        (90, Loc.T("3 месяца"), Loc.T("3 месяца")),
-        (180, Loc.T("6 месяцев"), Loc.T("6 месяцев")),
-        (365, Loc.T("Год"), Loc.T("год")),
-    ];
+    /// <summary>Ask, then delete one file; its message stays. True when it was deleted.</summary>
+    internal static async Task<bool> DeleteFileAsync(RustBridge bridge, KeptFileView file, XamlRoot root)
+    {
+        TextBlock told = Text(string.Empty);
+        StackPanel body = new() { Spacing = 12, Children = { Text(file.Name), told } };
+        return await AskAsync(
+            Loc.T("Удалить файл?"),
+            Loc.T("Удалить"),
+            body,
+            told,
+            root,
+            dialog =>
+            {
+                ChatFilesView view = bridge.GetChatFilesSummary(file.DialogKey, null, null, file.MessageId);
+                told.Text = view.Files == 0 ? Loc.T("Файла здесь уже нет.")
+                    : view.AgainFiles > 0 ? Loc.T("Сообщение останется. Скачать снова можно, пока файл есть у отправителя.")
+                    : view.LostFiles > 0 ? Loc.T("Сообщение останется. Вернуть файл не получится.")
+                    : Loc.T("Сообщение останется, и ваш исходный файл тоже.");
+                dialog.IsPrimaryButtonEnabled = view.Files > 0;
+            },
+            () => Task.Run(() => bridge.DeleteChatFiles(file.DialogKey, null, null, file.MessageId)));
+    }
+
+    /// <summary>
+    /// Change how much room files may take, or whether they make room for the disk. Asked about first, with
+    /// what goes now, unless it deletes nothing (<paramref name="harmless"/>). True when it was changed.
+    /// </summary>
+    internal static async Task<bool> SetRoomAsync(RustBridge bridge, RetentionChange change, bool harmless, string title, XamlRoot root)
+    {
+        if (harmless)
+        {
+            return await TakeAsync(bridge, change, root);
+        }
+
+        TextBlock now = Note();
+        StackPanel body = new() { Spacing = 12 };
+        body.Children.Add(Text(change.What == "room"
+            ? Loc.T("Когда файлы займут больше, самые старые полученные удалятся сами.")
+            : Loc.T("Когда места станет мало, самые старые полученные файлы удалятся сами.")));
+        body.Children.Add(Text(Loc.T("Сообщения, голосовые, закреплённое и отправленное вами останутся.")));
+        body.Children.Add(now);
+        return await AskAsync(
+            title,
+            Loc.T("Включить"),
+            body,
+            now,
+            root,
+            _ =>
+            {
+                ChatFilesView files = bridge.PreviewRetention(change).Files;
+                now.Text = files.Files > 0 ? Describe(files) : Loc.T("Сейчас удалять нечего.");
+            },
+            () => Task.Run(() => bridge.SetRetention(change)));
+    }
+
+    private static async Task<bool> TakeAsync(RustBridge bridge, RetentionChange change, XamlRoot root)
+    {
+        try
+        {
+            await Task.Run(() => bridge.SetRetention(change));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            await TellFailureAsync(ex, root);
+            return false;
+        }
+    }
+
+    /// <summary>A term as a value: «Неделя»; 0 is «Всегда».</summary>
+    internal static string TermName(int days) => days switch
+    {
+        0 => Loc.T("Всегда"),
+        1 => Loc.T("1 день"),
+        3 => Loc.T("3 дня"),
+        7 => Loc.T("Неделя"),
+        14 => Loc.T("2 недели"),
+        21 => Loc.T("3 недели"),
+        30 => Loc.T("Месяц"),
+        60 => Loc.T("2 месяца"),
+        90 => Loc.T("3 месяца"),
+        120 => Loc.T("4 месяца"),
+        150 => Loc.T("5 месяцев"),
+        180 => Loc.T("6 месяцев"),
+        270 => Loc.T("9 месяцев"),
+        365 => Loc.T("Год"),
+        730 => Loc.T("2 года"),
+        1095 => Loc.T("3 года"),
+        _ => Loc.F("{0} дн", days),
+    };
+
+    /// <summary>The same inside a sentence: «Хранить сообщения неделю?».</summary>
+    internal static string TermAsked(int days) => days switch
+    {
+        7 => Loc.T("неделю"),
+        30 => Loc.T("месяц"),
+        365 => Loc.T("год"),
+        _ => TermName(days),
+    };
 
     /// <summary>
     /// Change how long things are kept. A shorter term deletes, so it is asked about first, with what goes
@@ -141,19 +238,10 @@ internal static class ChatCleanupDialogs
     {
         if (becomes == 0 || (was != 0 && becomes >= was))
         {
-            try
-            {
-                await Task.Run(() => bridge.SetRetention(change));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                await TellFailureAsync(ex, root);
-                return false;
-            }
+            return await TakeAsync(bridge, change, root);
         }
 
-        string term = Terms().FirstOrDefault(known => known.Days == becomes).Asked ?? string.Empty;
+        string term = TermAsked(becomes);
         bool files = change.What == "files";
         TextBlock now = Note();
         StackPanel body = new() { Spacing = 12 };

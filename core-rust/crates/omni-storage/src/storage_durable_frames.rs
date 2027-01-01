@@ -13,27 +13,52 @@
 impl Storage {
     /// Replace all persisted durable frames with `frames` — a list of
     /// `(feed_id, seq, wire, handled)`. Matches the network layer's snapshot seam
-    /// (`export_durable` → replace). Clear-then-insert so deleted/expired/
-    /// delivered frames don't linger across restart. Returns the count stored.
+    /// (`export_durable` → replace): deleted, expired and delivered frames don't linger across restart.
+    /// Only what differs is written: this runs up to twice a minute, and one new frame used to write
+    /// the thousands held again, megabytes each time. Returns the count stored.
     pub fn replace_durable_frames(&self, frames: &[(Vec<u8>, i64, Vec<u8>, bool)]) -> OmniResult<usize> {
         // One transaction: this now runs periodically (not only on mesh stop), and thousands of
         // autocommitted inserts would each pay an fsync.
         self.with_immediate_transaction("replace_durable_frames", |storage| {
-            storage
+            let mut gone: std::collections::HashSet<(Vec<u8>, i64)> = {
+                let mut held = storage.connection.prepare("SELECT feed_id, seq FROM durable_frames").map_err(map_sqlite_error)?;
+                let rows = held.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).map_err(map_sqlite_error)?;
+                rows.collect::<Result<_, _>>().map_err(map_sqlite_error)?
+            };
+            let mut store = storage
                 .connection
-                .execute("DELETE FROM durable_frames", [])
+                .prepare(
+                    "INSERT INTO durable_frames (feed_id, seq, wire, handled) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (feed_id, seq) DO UPDATE SET wire = excluded.wire, handled = excluded.handled
+                     WHERE durable_frames.wire IS NOT excluded.wire OR durable_frames.handled IS NOT excluded.handled",
+                )
                 .map_err(map_sqlite_error)?;
             for (feed_id, seq, wire, handled) in frames {
-                storage
-                    .connection
-                    .execute(
-                        "INSERT INTO durable_frames (feed_id, seq, wire, handled) VALUES (?1, ?2, ?3, ?4)",
-                        params![feed_id, seq, wire, handled],
-                    )
-                    .map_err(map_sqlite_error)?;
+                store.execute(params![feed_id, seq, wire, handled]).map_err(map_sqlite_error)?;
+                gone.remove(&(feed_id.clone(), *seq));
+            }
+            let mut remove = storage
+                .connection
+                .prepare("DELETE FROM durable_frames WHERE feed_id = ?1 AND seq = ?2")
+                .map_err(map_sqlite_error)?;
+            for (feed_id, seq) in gone {
+                remove.execute(params![feed_id, seq]).map_err(map_sqlite_error)?;
             }
             Ok(frames.len())
         })
+    }
+
+    /// Whose frames are held, the most first: (the sender node's address prefix in hex, frames, bytes).
+    pub fn durable_frame_sources(&self) -> OmniResult<Vec<(String, i64, i64)>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT LOWER(HEX(SUBSTR(feed_id, 1, 8))), COUNT(*), SUM(LENGTH(wire)) FROM durable_frames
+                 GROUP BY 1 ORDER BY 2 DESC, 1",
+            )
+            .map_err(map_sqlite_error)?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(map_sqlite_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
 
     /// Replace the remembered handled frames that are no longer held, `(feed_id, seq, expires_at)`
@@ -86,6 +111,13 @@ impl Storage {
                 |row| row.get::<_, i64>(0),
             )
             .map_err(map_sqlite_error)
+    }
+
+    /// A profile put back from a copy has old counters: the numbers since are used, and a frame under one
+    /// of them would pass for had. Go on far past them.
+    pub fn skip_used_durable_seqs(&self) -> OmniResult<()> {
+        self.connection.execute("UPDATE durable_feed_seq SET seq = seq + 1000000", []).map_err(map_sqlite_error)?;
+        Ok(())
     }
 
     /// Load all persisted durable-frame wire-blobs with their handled marks (to

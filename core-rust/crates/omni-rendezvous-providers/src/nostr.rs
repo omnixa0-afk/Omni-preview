@@ -323,6 +323,7 @@ mod tests {
             ttl_secs: 300,
             relay_bundle: None,
             revoked_through_ms: None,
+            meeting: None,
         };
         let blob = seal_beacon(&secret, &topic, &beacon).to_wire();
 

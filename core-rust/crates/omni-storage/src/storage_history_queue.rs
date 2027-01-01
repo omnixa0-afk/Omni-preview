@@ -195,6 +195,7 @@ impl Storage {
         body: &str,
         created_at_unix_ms: i64,
     ) -> OmniResult<ChatMessageRecord> {
+        let created_at_unix_ms = crate::shown_time(created_at_unix_ms, current_unix_ms());
         let profile_id = self.resolve_transition_profile_id()?;
         // Arrives on a device's dialog, belongs to the contact's chat (multi-device-equal-nodes.md).
         let dialog_key = self.chat_dialog_key_for(dialog_key)?;

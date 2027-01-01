@@ -144,11 +144,17 @@ fn read_database_key_file(path: &Path) -> OmniResult<Option<DbKeyFile>> {
     }
 }
 
-/// Write the key file through a temporary sibling and a rename, so a crash never leaves half a file.
+/// Write the key file through a temporary sibling and a rename, so a crash never leaves half a file. The
+/// sibling is on the disk before the rename: after a power cut the rename could stand without the bytes,
+/// and nothing else opens the database, the recovery phrase included.
 fn write_database_key_file(path: &Path, file: &DbKeyFile) -> OmniResult<()> {
     let json = serde_json::to_vec_pretty(file).map_err(map_serde_error_to_storage)?;
     let temporary = database_key_sidecar(path, ".tmp")?;
-    fs::write(&temporary, json).map_err(|error| {
+    let written = fs::File::create(&temporary).and_then(|mut out| {
+        std::io::Write::write_all(&mut out, &json)?;
+        out.sync_all()
+    });
+    written.map_err(|error| {
         OmniError::Storage(format!("failed to write database key file '{}': {error}", temporary.display()))
     })?;
     fs::rename(&temporary, path).map_err(|error| {

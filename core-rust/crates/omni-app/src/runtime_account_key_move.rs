@@ -223,6 +223,7 @@ fn handle_incoming_account_key_move(
         ),
     );
     if outcome.newly_applied && outcome.own_account {
+        republish_hello_bundle(storage, transport);
         // Our contacts may not have heard either; the key itself goes to nobody but our devices.
         let mut told = std::collections::HashSet::new();
         let _ = tell_contacts_about_key_move(
@@ -233,6 +234,20 @@ fn handle_incoming_account_key_move(
         );
     }
     Ok(())
+}
+
+/// The bundle our greeting carries, made anew. With the old certificate in it, contacts that had heard of
+/// a move refused every link of ours until Omni was restarted.
+fn republish_hello_bundle(storage: &Storage, transport: &TransportManager) {
+    let Some(device) = storage.get_local_device().ok().flatten() else {
+        return;
+    };
+    let Ok(bundle) = storage.build_local_prekey_bundle(current_unix_ms()) else {
+        return;
+    };
+    if let Ok(json) = serde_json::to_string(&prekey_bundle_v1_from_raw(&bundle, device.device_label)) {
+        transport.set_local_prekey_bundle_json(Some(json));
+    }
 }
 
 /// What a move did, for the caller.
@@ -263,6 +278,7 @@ impl OmniApp {
             password,
             current_unix_ms(),
         )?;
+        republish_hello_bundle(&self.storage, &self.transport);
         // Kept devices of ours: the move and the new key now, the rest on the reconcile pass.
         let mut backoff = std::collections::HashMap::new();
         tell_kept_own_devices_of_key_move(&self.storage, &self.transport, &mut backoff, current_unix_ms());

@@ -1,6 +1,6 @@
 //! Little room left on the profile's disk (docs/decisions/storage-growth.md, §3.5). Below the mark Omni
 //! clears its own leavings, stops fetching photos and videos by itself and tells the person, once a
-//! day. What the person keeps is never deleted for it.
+//! day. What the person keeps is deleted for it only if they turned that on (`app_retention::make_room`).
 
 use std::time::Duration;
 
@@ -20,8 +20,17 @@ const TOLD_AT_KEY: &str = "disk_low_told_at_unix_ms";
 /// A copy made to open a file in another program is left alone this long: it may be open there.
 const OPEN_COPY_KEPT_FOR: Duration = Duration::from_secs(60 * 60);
 
+fn low_mark(space: DiskSpace) -> u64 {
+    (space.total_bytes / 100 * DISK_LOW_PERCENT).clamp(DISK_LOW_AT_LEAST_BYTES, DISK_LOW_AT_MOST_BYTES)
+}
+
 fn is_low(space: DiskSpace) -> bool {
-    space.free_bytes < (space.total_bytes / 100 * DISK_LOW_PERCENT).clamp(DISK_LOW_AT_LEAST_BYTES, DISK_LOW_AT_MOST_BYTES)
+    space.free_bytes < low_mark(space)
+}
+
+/// How much is missing to the mark (0: nothing, or the platform does not tell).
+pub(crate) fn missing_bytes(storage: &Storage) -> u64 {
+    disk_space(storage).map_or(0, |space| low_mark(space).saturating_sub(space.free_bytes))
 }
 
 /// The room on the profile's disk; `None` where the platform does not tell.
@@ -49,18 +58,25 @@ pub(crate) fn may_fetch_by_itself(storage: &Storage, kind: AttachmentPresentatio
 
 /// The housekeeper's pass.
 pub(crate) fn run_disk_pressure_pass(storage: &Storage) {
+    if let Some(free_bytes) = low_disk_free_bytes(storage) {
+        clear_own_leavings(storage, free_bytes);
+    }
+    crate::app_retention::run_room_pass(storage);
     let Some(free_bytes) = low_disk_free_bytes(storage) else {
         return;
     };
-    let copies = crate::remove_old_open_copies(storage.db_path(), OPEN_COPY_KEPT_FOR);
-    let orphans = storage.remove_orphaned_shown_files().unwrap_or(0);
-    let pages = storage.release_free_pages(i64::from(i32::MAX)).unwrap_or(0);
-    omni_app_trace_log("storage/low-disk", &format!("free={free_bytes} removed: open_copies={copies} orphans={orphans} pages={pages}"));
     match tell_once_a_day(storage, current_unix_ms()) {
         Ok(true) => crate::app_notifications::note_low_disk(&storage.db_path().to_string_lossy(), free_bytes),
         Ok(false) => {}
         Err(error) => omni_app_trace_log("storage/low-disk", &format!("FAILED: {error}")),
     }
+}
+
+fn clear_own_leavings(storage: &Storage, free_bytes: u64) {
+    let copies = crate::remove_old_open_copies(storage.db_path(), OPEN_COPY_KEPT_FOR);
+    let orphans = storage.remove_orphaned_shown_files().unwrap_or(0);
+    let pages = storage.release_free_pages(i64::from(i32::MAX)).unwrap_or(0);
+    omni_app_trace_log("storage/low-disk", &format!("free={free_bytes} removed: open_copies={copies} orphans={orphans} pages={pages}"));
 }
 
 /// Kept in the database: a restart does not tell again.

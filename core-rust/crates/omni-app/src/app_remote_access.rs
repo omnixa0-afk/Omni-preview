@@ -166,10 +166,10 @@ impl OmniApp {
 
     fn lower_running_session_of(&self, contact_id: &ContactId) -> OmniResult<()> {
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let Some(mut runtime) = crate::current_call_runtime(&db_path)? else {
+        let Some(runtime) = crate::current_call_runtime(&db_path)? else {
             return Ok(());
         };
-        let Some(session) = runtime.summary.remote_control.as_mut() else {
+        let Some(session) = runtime.summary.remote_control.as_ref() else {
             return Ok(());
         };
         if session.role != omni_types::RemoteControlRole::Owner
@@ -178,9 +178,13 @@ impl OmniApp {
         {
             return Ok(());
         }
-        session.level = omni_types::RemoteAccessLevel::Limited;
-        crate::upsert_call_and_wake_shell(&self.storage, &runtime.summary)?;
-        crate::set_current_call_runtime(&db_path, Some(runtime))
+        crate::change_current_call(&self.storage, &runtime.summary.call_id, |runtime| {
+            if let Some(session) = runtime.summary.remote_control.as_mut() {
+                session.level = omni_types::RemoteAccessLevel::Limited;
+            }
+            Ok(())
+        })
+        .map(|_| ())
     }
 
     /// Start controlling this contact's computer: a call of its own kind (no microphone, no camera)

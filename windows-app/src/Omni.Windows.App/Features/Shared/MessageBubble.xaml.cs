@@ -394,9 +394,7 @@ public sealed partial class MessageBubble : UserControl
             return;
         }
 
-        DataPackage package = new();
-        package.SetText(text);
-        Clipboard.SetContent(package);
+        ClipboardText.Set(text);
     }
 
     private void OnQuoteClicked(object sender, RoutedEventArgs e)

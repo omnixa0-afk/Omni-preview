@@ -20,17 +20,32 @@ public sealed partial class MainWindow
     // A non-contact member's name from its group card.
     private readonly Dictionary<string, string> memberCardNames = new(StringComparer.Ordinal);
 
+    private void ForgetMemberLooks()
+    {
+        memberPhotos.Clear();
+        memberNames.Clear();
+        contactAccounts.Clear();
+        memberCardNames.Clear();
+    }
+
     /// Take the contacts' photos and names from a chat-list refresh; tell the open group when one changed.
     private void NoteContactPhotos(IEnumerable<ContactSnapshot> contacts)
     {
         bool changed = false;
-        foreach (ContactSnapshot contact in contacts)
+        List<ContactSnapshot> current = contacts
+            .Where(contact => !contact.RemovedAtUnixMs.HasValue && !string.IsNullOrWhiteSpace(contact.RemoteAccountId))
+            .ToList();
+        // Not a contact any more: the person's own card in the group shows again.
+        foreach (string gone in contactAccounts.Except(current.Select(contact => contact.RemoteAccountId!)).ToList())
         {
-            if (contact.RemovedAtUnixMs.HasValue || string.IsNullOrWhiteSpace(contact.RemoteAccountId))
-            {
-                continue;
-            }
+            contactAccounts.Remove(gone);
+            memberNames.Remove(gone);
+            memberPhotos.Remove(gone);
+            changed = true;
+        }
 
+        foreach (ContactSnapshot contact in current)
+        {
             string accountId = contact.RemoteAccountId!;
             contactAccounts.Add(accountId);
             changed |= NoteMemberPhoto(accountId, contact.PublicAvatarImagePath, BuildContactAvatarVersionToken(contact));

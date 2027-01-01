@@ -191,8 +191,6 @@ public sealed partial class MainWindow
 
     private void SavePersistedCongestionMode(string mode)
     {
-        JsonObject document = ReadDevicePreferencesDocument();
-        document["congestionControl"] = mode;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document => document["congestionControl"] = mode);
     }
 }

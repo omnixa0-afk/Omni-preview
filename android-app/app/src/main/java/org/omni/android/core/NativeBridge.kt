@@ -9,6 +9,10 @@ internal object NativeBridge {
 
     external fun open(key: ByteArray, config: ByteArray): Long
     external fun close(handle: Long)
+    external fun updateCheck(request: ByteArray): ByteArray
+    external fun updateFetch(request: ByteArray): ByteArray
+    external fun updateProgress(): Long
+    external fun updateStop()
     external fun notifications(handle: Long, request: ByteArray): ByteArray
     external fun findByOmniId(handle: Long, request: ByteArray): ByteArray
     external fun updateProfile(handle: Long, request: ByteArray): ByteArray

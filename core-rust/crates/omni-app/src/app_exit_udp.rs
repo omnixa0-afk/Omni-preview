@@ -405,14 +405,27 @@ async fn carry_exit_udp(
     let socket = match &outbound {
         Outbound::Direct(socket) | Outbound::Socks5 { socket, .. } => socket,
     };
+    // One reading goes on over the turns of the loop: begun anew each turn, it lost the part of a frame
+    // it had whenever an answer came meanwhile, and the stream with it.
+    async fn next(
+        recv: &mut ExitRecv,
+    ) -> (
+        std::io::Result<Option<(ExitTarget, u16, Vec<u8>)>>,
+        &mut ExitRecv,
+    ) {
+        (read_frame(recv).await, recv)
+    }
+    let reading = next(recv);
+    tokio::pin!(reading);
     loop {
         tokio::select! {
             biased;
             () = fired(&mut cancel) => break,
             () = fired(&mut registration.stop) => break,
             () = &mut idle => break,
-            frame = read_frame(recv) => {
+            (frame, recv) = &mut reading => {
                 let Ok(Some((target, port, payload))) = frame else { break };
+                reading.set(next(recv));
                 idle.as_mut().reset(tokio::time::Instant::now() + UDP_IDLE);
                 if refuses_name(&target, serving) || port == 0 {
                     continue;
@@ -550,6 +563,74 @@ async fn socks5_udp_associate(upstream: SocketAddr) -> Result<Outbound, ExitAnsw
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit 2026-12-29: an answer that came while a frame was read in part broke the stream.
+    #[test]
+    fn an_answer_in_the_middle_of_a_frame_does_not_lose_the_frame() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut buffer = [0_u8; 2_000];
+                while let Ok((len, from)) = echo.recv_from(&mut buffer).await {
+                    let _ = echo.send_to(&buffer[..len], from).await;
+                }
+            });
+            let serving = ExitServing {
+                policy: crate::app_exit_proxy::live_policy(ExitWay::Direct),
+                admit: std::sync::Arc::new(|_, _| Admission::Allow),
+                allow_loopback: true,
+                resolve: crate::app_exit_proxy::system_resolve(),
+                standing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                loop_guard: std::sync::Arc::new(std::sync::atomic::AtomicU16::new(0)),
+                active: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            };
+            let registration = ActiveRegistration::new(&serving);
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (far_recv, far_send) = tokio::io::split(far);
+            let (mut recv, mut send): (ExitRecv, ExitSend) =
+                (Box::new(far_recv), Box::new(far_send));
+            let (_stop, cancel) = watch::channel(false);
+            let carry = tokio::spawn(async move {
+                carry_exit_udp(
+                    &mut send,
+                    &mut recv,
+                    &serving,
+                    cancel,
+                    registration,
+                    Outbound::Direct(dual_stack_socket().unwrap()),
+                )
+                .await
+            });
+            let (mut answers, mut asks) = tokio::io::split(near);
+            let to = ExitTarget::Address("127.0.0.1".parse().unwrap());
+            let frame = |n: u8| encode_frame(&to, port, &[n; 1_300]).unwrap();
+            let second = frame(2);
+            asks.write_all(&[frame(1), second[..700].to_vec()].concat())
+                .await
+                .unwrap();
+            for n in 1..=3 {
+                let answer =
+                    tokio::time::timeout(Duration::from_secs(10), read_frame(&mut answers))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(answer.2, vec![n; 1_300]);
+                match n {
+                    1 => asks.write_all(&second[700..]).await.unwrap(),
+                    2 => asks.write_all(&frame(3)).await.unwrap(),
+                    _ => {}
+                }
+            }
+            drop((answers, asks));
+            carry.await.unwrap();
+        });
+    }
 
     /// A frame survives its encoding, names and both families; the end of the stream between frames
     /// is a clean end; a SOCKS5 UDP header with a fragment is refused.

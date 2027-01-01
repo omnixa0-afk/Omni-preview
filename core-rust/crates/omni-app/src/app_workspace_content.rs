@@ -357,8 +357,10 @@ pub(crate) fn sweep_abandoned_parts(temp_dir: &Path) {
 /// Room on the disk for `bytes` more of a project's content, leaving [`CONTENT_KEEP_FREE_BYTES`]:
 /// what a version names is fetched whole, and a member's version may name objects bigger than the
 /// disk holds — it must not fill it.
-fn ensure_room_for(dir: &Path, bytes: u64) -> OmniResult<()> {
-    let probe = std::iter::successors(Some(dir), |d| d.parent()).find(|d| d.exists()).unwrap_or(dir);
+pub(crate) fn ensure_room_for(dir: &Path, bytes: u64) -> OmniResult<()> {
+    let probe = std::iter::successors(Some(dir), |d| d.parent())
+        .find(|d| d.exists())
+        .unwrap_or(dir);
     let Some(available) = omni_storage::available_space_bytes(probe)? else {
         return Ok(());
     };

@@ -522,7 +522,7 @@ impl OmniApp {
         let _ = self.ensure_runtime_profile_active("forget_contact")?;
         self.end_call_with_contact(contact_id)?;
         let _session_guard = lock_app_session_guard(&self.session_lock)?;
-        let removed = self.storage.forget_contact(contact_id, current_unix_ms())?;
+        let removed = forget_contact_and_its_relays(&self.storage, contact_id, current_unix_ms())?;
         if let Some(remote_account_id) = removed.remote_account_id.as_ref() {
             self.storage
                 .delete_session_state_for_remote_account(remote_account_id)?;
@@ -552,7 +552,7 @@ impl OmniApp {
         }
         reset_transport_for_contact(self, &contact, &dialog_keys, &active_snapshot)?;
 
-        let removed = self.storage.forget_contact(contact_id, current_unix_ms())?;
+        let removed = forget_contact_and_its_relays(&self.storage, contact_id, current_unix_ms())?;
         if let Some(remote_account_id) = removed.remote_account_id.as_ref() {
             self.storage
                 .delete_session_state_for_remote_account(remote_account_id)?;

@@ -1,3 +1,4 @@
+using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Storage.Streams;
 
 namespace Omni.Windows.App.Core;
@@ -67,6 +68,36 @@ internal static class MediaFiles
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
         {
             // The picture went from the disk, or another program holds the clipboard: nothing copied.
+        }
+    }
+
+    /// <summary>The picture decoded <paramref name="width"/> px wide, or null when it cannot be: a picture
+    /// is never worth the app, and a contact chooses what is in it.</summary>
+    internal static async Task<BitmapImage?> DecodeAsync(byte[] bytes, int width)
+    {
+        try
+        {
+            using InMemoryRandomAccessStream stream = await ToStreamAsync(bytes);
+            try
+            {
+                BitmapImage image = new() { DecodePixelWidth = width };
+                await image.SetSourceAsync(stream);
+                return image;
+            }
+            catch (ArgumentException)
+            {
+                // A strip (3000×4) comes out less than a pixel high at that width, which Windows refuses.
+                // At its own size it is small for the same reason.
+                BitmapImage image = new();
+                stream.Seek(0);
+                await image.SetSourceAsync(stream);
+                return image;
+            }
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ArgumentException)
+        {
+            AppTrace.Write("ui/picture", $"not drawn: 0x{ex.HResult:x8}, {bytes.Length} bytes at {width} px");
+            return null;
         }
     }
 

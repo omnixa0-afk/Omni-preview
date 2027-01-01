@@ -471,6 +471,100 @@ mod tests {
         omni_app_free(handle);
     }
 
+    /// While a large file was taken in, saved out or packed into a backup, every other call into the
+    /// core waited: a call did not ring (docs/bugs/a-large-copy-stopped-the-core.md).
+    #[test]
+    fn the_core_answers_while_a_large_file_is_copied() {
+        /// A document from a slow provider: gives nothing until it is let go.
+        struct Slow(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>, usize);
+        impl std::io::Read for Slow {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.2 == BIG {
+                    self.0.send(()).unwrap();
+                    self.1.recv().unwrap();
+                }
+                let given = buffer.len().min(self.2);
+                self.2 -= given;
+                Ok(given)
+            }
+        }
+        const BIG: usize = 4 * 1024 * 1024;
+
+        let folder = std::env::temp_dir().join("omni-ffi-copy-tests").join(format!("{}", unique_suffix()));
+        let config = CString::new(format!(
+            r#"{{"db_path":"{}"}}"#,
+            escape_json_string(&folder.join("omni.db").to_string_lossy())
+        ))
+        .unwrap();
+        let handle = omni_app_init(config.as_ptr());
+        assert!(!handle.is_null());
+        crate::require_handle(handle).unwrap().inner.create_account("Alice", "Laptop").unwrap();
+        let address = handle as usize;
+        let text = |payload: *mut std::os::raw::c_char| {
+            let text = unsafe { CStr::from_ptr(payload) }.to_str().unwrap().to_owned();
+            omni_string_free(payload);
+            text
+        };
+
+        let (reading_tx, reading) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        let staging = thread::spawn(move || {
+            let request = CString::new(r#"{"kind":"file"}"#).unwrap();
+            crate::stage_from(address as *mut crate::OmniAppHandle, request.as_ptr(), Slow(reading_tx, go_rx, BIG))
+        });
+        reading.recv().unwrap();
+        // The file waits for its provider; the core does not.
+        let (answered_tx, answered) = std::sync::mpsc::channel();
+        let asking = thread::spawn(move || {
+            let inbox = crate::omni_calls_get_inbox_snapshot(address as *mut crate::OmniAppHandle);
+            omni_string_free(inbox);
+            let _ = answered_tx.send(());
+        });
+        let in_time = answered.recv_timeout(Duration::from_secs(5)).is_ok();
+        go.send(()).unwrap();
+        asking.join().unwrap();
+        let staged = staging.join().unwrap().expect("the file was taken in").path;
+        assert!(in_time, "the core did not answer while the file was being taken in");
+
+        // How long the longest call took while `copy` ran, and the copy itself.
+        let longest_beside = |copy: Box<dyn FnOnce() + Send>| {
+            let copying = thread::spawn(move || {
+                let started = Instant::now();
+                copy();
+                started.elapsed()
+            });
+            let mut longest = Duration::ZERO;
+            while !copying.is_finished() {
+                let asked = Instant::now();
+                omni_string_free(crate::omni_calls_get_inbox_snapshot(handle));
+                longest = longest.max(asked.elapsed());
+                thread::sleep(Duration::from_millis(1));
+            }
+            (longest, copying.join().unwrap())
+        };
+        let request = CString::new(format!(r#"{{"path":"{}","file_name":"big.bin"}}"#, escape_json_string(&staged))).unwrap();
+        let (longest, copy) = longest_beside(Box::new(move || {
+            let reply = text(crate::omni_media_open_copy(address as *mut crate::OmniAppHandle, request.as_ptr()));
+            assert!(reply.contains("big.bin"), "{reply}");
+        }));
+        assert!(longest < copy / 2, "a call waited {longest:?} beside a copy of {copy:?}");
+
+        let backup = folder.join("saved").join("alice.omnibackup");
+        let request =
+            CString::new(format!(r#"{{"destination_path":"{}"}}"#, escape_json_string(&backup.to_string_lossy()))).unwrap();
+        let (longest, copy) = longest_beside(Box::new(move || {
+            let reply = text(crate::omni_identity_export_current_database_backup_bundle(
+                address as *mut crate::OmniAppHandle,
+                request.as_ptr(),
+            ));
+            assert_eq!(reply, "null");
+        }));
+        assert!(backup.is_file());
+        assert!(longest < copy / 2, "a call waited {longest:?} beside a backup of {copy:?}");
+        omni_app_free(handle);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     #[test]
     fn a_media_send_after_the_app_is_freed_reads_nothing_freed() {
         // Code audit 2026-11-09, OMNI-01: the engine's thread had the target in hand (an Arc taken
@@ -1915,6 +2009,47 @@ mod tests {
             })));
         assert!(delta_value["cursor"]["latest_message_id"].as_str().is_some());
 
+        omni_app_free(handle);
+    }
+
+    /// «Быть релеем для всех» through the FFI: the limit on strangers' traffic is kept, taken off when it
+    /// is not named, and a zero one is refused.
+    #[test]
+    fn ffi_relay_role_carries_the_limit() {
+        let db_path = std::env::temp_dir()
+            .join("omni-stage-1-ffi-tests")
+            .join(format!("relay-role-{}", unique_suffix())).join("omni.db");
+        let config = CString::new(format!(r#"{{"db_path":"{}"}}"#, escape_json_string(&db_path.to_string_lossy()))).unwrap();
+        let handle = omni_app_init(config.as_ptr());
+        assert!(!handle.is_null());
+        let create = CString::new(
+            serde_json::to_string(&CreateAccountRequest {
+                display_name: "FFI Relay".to_string(),
+                device_label: "FFI Relay Device".to_string(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        omni_string_free(omni_identity_create_account(handle, create.as_ptr()));
+        let read = |ptr: *mut std::ffi::c_char| -> String {
+            let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+            omni_string_free(ptr);
+            text
+        };
+        let set = |request: serde_json::Value| {
+            let text = CString::new(request.to_string()).unwrap();
+            read(crate::omni_relay_directory_set_role(handle, text.as_ptr()))
+        };
+        let role = || -> serde_json::Value { serde_json::from_str(&read(crate::omni_relay_directory_get_role(handle))).unwrap() };
+
+        assert_eq!(role()["limit_mbit"], serde_json::Value::Null, "no limit by default");
+        set(serde_json::json!({ "on": false, "name": "home", "limit_mbit": 20 }));
+        assert_eq!((&role()["limit_mbit"], &role()["name"]), (&serde_json::json!(20), &serde_json::json!("home")));
+        let refused = set(serde_json::json!({ "on": false, "name": "home", "limit_mbit": 0 }));
+        assert!(refused.contains("at least 1"), "{refused}");
+        assert_eq!(role()["limit_mbit"], 20, "the old one stays");
+        set(serde_json::json!({ "on": false, "name": "home" }));
+        assert_eq!(role()["limit_mbit"], serde_json::Value::Null);
         omni_app_free(handle);
     }
 

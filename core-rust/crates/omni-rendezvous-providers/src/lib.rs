@@ -65,7 +65,7 @@ impl NtfyChannel {
     pub fn with_base(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
-            agent: agent(Duration::from_secs(8), false, None),
+            agent: request_agent(false, None),
             public_only: false,
             proxy: None,
             allowance: Mutex::new(None),
@@ -77,7 +77,7 @@ impl NtfyChannel {
     /// that later resolves into the LAN is refused too) and without redirects: for a courier a
     /// contact named, which must not make us reach into our own network (V-13).
     pub fn public_only(mut self) -> Self {
-        self.agent = agent(Duration::from_secs(8), true, self.proxy.as_ref());
+        self.agent = request_agent(true, self.proxy.as_ref());
         self.public_only = true;
         self
     }
@@ -86,7 +86,7 @@ impl NtfyChannel {
     /// connection). The name is then resolved at the far end, where the friend lets out to public
     /// addresses only.
     pub fn via_proxy(mut self, proxy: EgressProxy) -> Self {
-        self.agent = agent(Duration::from_secs(8), self.public_only, Some(&proxy));
+        self.agent = request_agent(self.public_only, Some(&proxy));
         self.proxy = Some(proxy);
         self
     }
@@ -138,6 +138,42 @@ mod allowance_tests {
     }
 }
 
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    /// A connection that failed is no quota, whatever digits the topic in its URL has.
+    #[test]
+    fn a_failed_connection_is_not_a_quota() {
+        // A port nobody listens on: taken and let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let failed = request_agent(false, None).get(&format!("http://127.0.0.1:{port}/ab429cd/json")).call().unwrap_err();
+        let error = channel_error("ntfy fetch", failed);
+        assert!(!error.is_quota_exhausted() && !error.0.contains("ab429cd"), "{error:?}");
+        assert!(error.0.len() > "ntfy fetch: ".len(), "still says what happened: {error:?}");
+    }
+
+    /// A server that sends a byte now and then is left when the whole request has taken too long.
+    #[test]
+    fn a_dripping_server_is_left() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n");
+            while stream.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let agent = agent_builder(Duration::from_secs(8), false, None).timeout(Duration::from_millis(700)).build();
+        let began = Instant::now();
+        assert!(agent.get(&url).call().unwrap().into_string().is_err());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+}
+
 impl Default for NtfyChannel {
     fn default() -> Self {
         Self::new()
@@ -154,8 +190,23 @@ impl Default for NtfyChannel {
 fn channel_error(context: &str, error: ureq::Error) -> ChannelError {
     match error {
         ureq::Error::Status(code, _) => ChannelError(format!("{context}: status {code}")),
-        other => ChannelError(format!("{context}: {other}")),
+        // Without the URL ureq puts first: it holds the topics, and «429» among their digits read as a quota.
+        ureq::Error::Transport(transport) => {
+            let detail = transport.message().map(str::to_string).or_else(|| {
+                std::error::Error::source(&transport).map(|source| source.to_string())
+            });
+            ChannelError(format!("{context}: {}: {}", transport.kind(), detail.unwrap_or_default()))
+        }
     }
+}
+
+/// The longest one request may take in all. A read has its own limit, but a server that sends a byte every
+/// few seconds never meets that one.
+const REQUEST_LONGEST: Duration = Duration::from_secs(20);
+
+/// An agent for requests that end; a subscription takes [`agent`], held open for hours.
+fn request_agent(public_only: bool, proxy: Option<&EgressProxy>) -> ureq::Agent {
+    agent_builder(Duration::from_secs(8), public_only, proxy).timeout(REQUEST_LONGEST).build()
 }
 
 impl RendezvousChannel for NtfyChannel {
@@ -229,15 +280,19 @@ fn watch_key(topics: &[Topic]) -> String {
 /// a loopback address; the broker's name is resolved by the friend, which lets out to public
 /// addresses only), so only the redirect half of `public_only` applies.
 fn agent(read_timeout: Duration, public_only: bool, proxy: Option<&EgressProxy>) -> ureq::Agent {
+    agent_builder(read_timeout, public_only, proxy).build()
+}
+
+fn agent_builder(read_timeout: Duration, public_only: bool, proxy: Option<&EgressProxy>) -> ureq::AgentBuilder {
     let builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(8)).timeout_read(read_timeout);
     if let Some(proxy) = proxy.and_then(|proxy| ureq::Proxy::new(proxy.url()).ok()) {
         let builder = builder.proxy(proxy);
-        return if public_only { builder.redirects(0).build() } else { builder.build() };
+        return if public_only { builder.redirects(0) } else { builder };
     }
     if public_only {
-        builder.redirects(0).resolver(|netloc: &str| resolve_public(netloc)).build()
+        builder.redirects(0).resolver(|netloc: &str| resolve_public(netloc))
     } else {
-        builder.build()
+        builder
     }
 }
 
@@ -365,6 +420,7 @@ mod tests {
             nat_type: NatType::Symmetric,
             relay_bundle: None,
             revoked_through_ms: None,
+            meeting: None,
             ts_ms: now,
             ttl_secs: 300,
         };

@@ -6,11 +6,13 @@ using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace Omni.Windows.App.Presentation;
 
-/// <summary>Что показывает точка присутствия: живой линк, недавняя активность, ничего.</summary>
+/// <summary>Что показывает точка присутствия: живой линк напрямую, живой линк через другие узлы,
+/// недавняя активность, ничего.</summary>
 internal enum ContactPresenceDotKind
 {
     None,
     Recent,
+    Routed,
     Live,
 }
 
@@ -26,14 +28,14 @@ internal static partial class MainWindowPresentation
         };
 
     public static string FormatTimestamp(long unixMs)
-        => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().ToString("dd.MM.yyyy HH:mm:ss");
+        => UnixTime.Local(unixMs).ToString("dd.MM.yyyy HH:mm:ss");
 
 
     /// A date as a person says it: «сегодня в 23:17», «вчера в 9:05», «12 октября», «3 марта 2025».
     /// For what people read; FormatTimestamp (with seconds) stays for Diagnostics.
     public static string FormatHumanDate(long unixMs, DateTimeOffset? now = null)
     {
-        DateTimeOffset at = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime();
+        DateTimeOffset at = UnixTime.Local(unixMs);
         DateTime today = (now ?? DateTimeOffset.Now).ToLocalTime().Date;
         if (at.Date == today)
         {
@@ -52,7 +54,7 @@ internal static partial class MainWindowPresentation
     // (The full "dd.MM.yyyy HH:mm:ss" from FormatTimestamp reads as diagnostic noise inside a bubble.)
     public static string FormatMessageTime(long unixMs)
     {
-        DateTimeOffset ts = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime();
+        DateTimeOffset ts = UnixTime.Local(unixMs);
         return ts.Date == DateTimeOffset.Now.ToLocalTime().Date
             ? ts.ToString("HH:mm")
             : ts.ToString("dd.MM HH:mm");
@@ -60,12 +62,12 @@ internal static partial class MainWindowPresentation
 
     /// The time under a bubble: the day is said by the transcript's day headers.
     public static string FormatBubbleTime(long unixMs)
-        => DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().ToString("HH:mm");
+        => UnixTime.Local(unixMs).ToString("HH:mm");
 
     /// The header over the first message of a day: «Сегодня», «Вчера», «8 октября», «8 октября 2025».
     public static string FormatDayHeader(long unixMs, DateTime today)
     {
-        DateTime day = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).ToLocalTime().Date;
+        DateTime day = UnixTime.Local(unixMs).Date;
         if (day == today.Date)
         {
             return Loc.T("Сегодня");
@@ -164,7 +166,7 @@ internal static partial class MainWindowPresentation
     public static string BuildContactStatus(
         ContactSnapshot contact,
         long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds,
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts,
         ContactConnectionDto? connection = null)
     {
         string relationship = MapRelationshipState(contact.RelationshipState);
@@ -191,7 +193,7 @@ internal static partial class MainWindowPresentation
             return Loc.T("Ещё не встречались");
         }
 
-        return MapContactPresenceState(contact, nowUnixMs, linkedAccountIds);
+        return MapContactPresenceState(contact, nowUnixMs, linkedAccounts);
     }
 
     /// <summary>
@@ -240,14 +242,14 @@ internal static partial class MainWindowPresentation
     public static ContactListItem ToContactItem(
         ContactSnapshot contact,
         long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds,
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts,
         IReadOnlyDictionary<string, ContactConnectionDto>? connections = null)
     {
         string title = ContactTitle(contact);
         ContactConnectionDto? connection = contact.RemoteAccountId is { } accountId
             ? connections?.GetValueOrDefault(accountId)
             : null;
-        string status = BuildCompactContactStatus(contact, nowUnixMs, linkedAccountIds, connection);
+        string status = BuildCompactContactStatus(contact, nowUnixMs, linkedAccounts, connection);
         string badge = BuildContactBadgeText(contact);
         string avatarText = BuildAvatarText(title);
         BitmapImage? avatarImage = BuildAvatarImage(
@@ -257,7 +259,7 @@ internal static partial class MainWindowPresentation
             contact.PublicAvatarHashHex ??
             contact.PublicProfileUpdatedAtUnixMs?.ToString());
         bool isAvatarLoading = !string.IsNullOrWhiteSpace(contact.PublicAvatarPendingHashHex);
-        ContactPresenceDotKind presenceDotKind = MapContactPresenceDotKind(contact, nowUnixMs, linkedAccountIds);
+        ContactPresenceDotKind presenceDotKind = MapContactPresenceDotKind(contact, nowUnixMs, linkedAccounts);
         (Visibility presenceDotVisibility, Brush presenceDotBrush) = MapContactPresenceDot(presenceDotKind);
 
         return new ContactListItem(
@@ -375,8 +377,7 @@ internal static partial class MainWindowPresentation
         // One quiet line. The account id is the core's, not the person's: their address is the Omni-ID
         // («Приватность»), and the id itself is in the data for manual checking (Diagnostics →
         // «Инструменты») — owner, 2026-10-13: settings remade by a UI/UX pass.
-        DateTime createdAt = DateTimeOffset.FromUnixTimeMilliseconds(account.CreatedAtUnixMs)
-            .ToLocalTime()
+        DateTime createdAt = UnixTime.Local(account.CreatedAtUnixMs)
             .DateTime;
         string created = Loc.DayMonth(createdAt, withYear: true);
         return Loc.F("Профиль «{0}» создан {1}.", account.Descriptor.DisplayName, created);
@@ -423,7 +424,7 @@ internal static partial class MainWindowPresentation
     private static string BuildCompactContactStatus(
         ContactSnapshot contact,
         long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds,
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts,
         ContactConnectionDto? connection)
     {
         string relationshipState = contact.RelationshipState?.Trim().ToLowerInvariant() ?? string.Empty;
@@ -449,7 +450,7 @@ internal static partial class MainWindowPresentation
             return Loc.T("Ещё не встречались");
         }
 
-        return MapContactPresenceState(contact, nowUnixMs, linkedAccountIds);
+        return MapContactPresenceState(contact, nowUnixMs, linkedAccounts);
     }
 
     private static string BuildContactBadgeText(ContactSnapshot contact)
@@ -465,21 +466,20 @@ internal static partial class MainWindowPresentation
         return string.Join(" • ", parts);
     }
 
-    // The avatar presence dot: green = a LIVE mesh link is up right now, amber = recently online (no
+    // The same blue as on the phone; the accent colour would not do — the user may have made it green.
+    private static readonly global::Windows.UI.Color RoutedDot = global::Windows.UI.Color.FromArgb(255, 0x3B, 0x8E, 0xEA);
+
+    // The avatar presence dot: green = a LIVE direct mesh link is up right now, blue = a live one through
+    // other nodes, amber = recently online (no
     // live link), hidden otherwise. Only for a real met+approved contact (pending/declined/local-only
-    // have no online state). `linkedAccountIds` = account-ids we currently hold a link to (from the
+    // have no online state). `linkedAccounts` = account-ids we currently hold a link to, Live or Routed (from the
     // honest connection-state DTO) — so green means actually-reachable-now, NOT a stale announced
     // presence that lags a peer going offline (the green-dot-but-actually-reconnecting bug).
-    internal static (Visibility Visibility, Brush Brush) MapContactPresenceDot(
-        ContactSnapshot contact,
-        long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds)
-        => MapContactPresenceDot(MapContactPresenceDotKind(contact, nowUnixMs, linkedAccountIds));
-
     internal static (Visibility Visibility, Brush Brush) MapContactPresenceDot(ContactPresenceDotKind kind)
         => kind switch
         {
             ContactPresenceDotKind.Live => (Visibility.Visible, PresenceBrush("SystemFillColorSuccessBrush")),
+            ContactPresenceDotKind.Routed => (Visibility.Visible, new SolidColorBrush(RoutedDot)),
             ContactPresenceDotKind.Recent => (Visibility.Visible, PresenceBrush("SystemFillColorCautionBrush")),
             _ => (Visibility.Collapsed, PresenceBrush("SystemFillColorNeutralBrush")),
         };
@@ -492,7 +492,7 @@ internal static partial class MainWindowPresentation
     internal static ContactPresenceDotKind MapContactPresenceDotKind(
         ContactSnapshot contact,
         long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds)
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts)
     {
         bool presenceApplies =
             contact.RelationshipState.Equals("approved", StringComparison.OrdinalIgnoreCase) &&
@@ -503,11 +503,10 @@ internal static partial class MainWindowPresentation
             return ContactPresenceDotKind.None;
         }
 
-        // GREEN strictly when we hold a live link now — the single source of truth for "online".
-        bool linkedNow = contact.RemoteAccountId is string acct && linkedAccountIds.Contains(acct);
-        if (linkedNow)
+        // GREEN or BLUE strictly when we hold a live link now — the single source of truth for "online".
+        if (contact.RemoteAccountId is string acct && linkedAccounts.TryGetValue(acct, out ContactPresenceDotKind link))
         {
-            return ContactPresenceDotKind.Live;
+            return link;
         }
 
         // No live link → at most "recently online" (amber) by announced presence / recency, never green.
@@ -572,7 +571,7 @@ internal static partial class MainWindowPresentation
 
         return kind switch
         {
-            ContactPresenceDotKind.Live => Loc.T("В сети"),
+            ContactPresenceDotKind.Live or ContactPresenceDotKind.Routed => Loc.T("В сети"),
             ContactPresenceDotKind.Recent => Loc.T("Недавно в сети"),
             _ => Loc.T("Не в сети"),
         };
@@ -581,10 +580,10 @@ internal static partial class MainWindowPresentation
     private static string MapContactPresenceState(
         ContactSnapshot contact,
         long nowUnixMs,
-        IReadOnlySet<string> linkedAccountIds)
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts)
         => MapContactPresenceText(
             contact,
-            MapContactPresenceDotKind(contact, nowUnixMs, linkedAccountIds));
+            MapContactPresenceDotKind(contact, nowUnixMs, linkedAccounts));
 
     public static string MapRelationshipState(string? relationshipState)
         => relationshipState?.Trim().ToLowerInvariant() switch

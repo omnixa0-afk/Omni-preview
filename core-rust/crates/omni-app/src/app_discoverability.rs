@@ -461,6 +461,9 @@ fn dial_identity_beacon_target(
 
     // Announce-routed / multi-hop / relay fallback. No-op if a direct dial above already linked us.
     let _ = runtime.dial(node);
+    if !runtime.has_link(&node) {
+        meet_found_device(runtime, db_path, beacon, node, hello_bytes);
+    }
     omni_app_trace_log(
         "find_by_id/result",
         &format!("node={node} linked_now={}", runtime.has_link(&node)),

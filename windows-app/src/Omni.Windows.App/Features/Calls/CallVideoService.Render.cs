@@ -204,8 +204,8 @@ internal sealed partial class CallVideoService
     //
     // What still runs on the UI thread: binding the swapchain to the panel, and unbinding it. The
     // attach, the resize and the present are the presenter's (CallVideoService.CoreCall.cs): the
-    // present goes into a third-party decoder, and one that never returns (Media Foundation HEVC,
-    // live 2026-10-17) must not take the window down with it — the core gives such a receiver up.
+    // present goes into the graphics driver, and one that never returns must not take the window
+    // down with it — the core gives such a receiver up.
     //
     // See docs/decisions/video-presentation-thread.md, docs/bugs/hung-decoder-froze-the-app.md.
 

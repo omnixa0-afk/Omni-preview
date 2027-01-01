@@ -56,7 +56,7 @@ internal class Recording(private val context: Context, private val audio: ChatAu
     var video by mutableStateOf(prefs.getBoolean("video", false))
         private set
     /** The recording goes on without the finger. */
-    var locked by mutableStateOf(false)
+    var locked by mutableStateOf(audio.recording)
         private set
     /** Where the finger is from where it went down; never right or down. */
     var drag by mutableStateOf(Offset.Zero)

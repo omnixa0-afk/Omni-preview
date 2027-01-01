@@ -145,11 +145,38 @@ impl Storage {
         Ok(account)
     }
 
+    /// A device joins the account of this phrase. The name typed here is a placeholder, not an edit:
+    /// stamped "never", so the account's real profile — from another device of ours or the passport — wins
+    /// over it, instead of this one taking the photo off them (live 2026-10-13: a phrase restore on the PC
+    /// wiped the photo on the laptop and in every group card).
     pub fn restore_local_account_from_mnemonic(
         &self,
         display_name: &str,
         mnemonic: &str,
         device_label: &str,
+        now_unix_ms: i64,
+    ) -> OmniResult<LocalAccountSnapshot> {
+        self.add_local_account_from_mnemonic(display_name, mnemonic, device_label, 0, now_unix_ms)
+    }
+
+    /// A new account by a phrase just made for it (the phone shows the phrase before the account exists):
+    /// the name typed is the real one.
+    pub fn create_local_account_from_mnemonic(
+        &self,
+        display_name: &str,
+        mnemonic: &str,
+        device_label: &str,
+        now_unix_ms: i64,
+    ) -> OmniResult<LocalAccountSnapshot> {
+        self.add_local_account_from_mnemonic(display_name, mnemonic, device_label, now_unix_ms, now_unix_ms)
+    }
+
+    fn add_local_account_from_mnemonic(
+        &self,
+        display_name: &str,
+        mnemonic: &str,
+        device_label: &str,
+        profile_updated_at_unix_ms: i64,
         now_unix_ms: i64,
     ) -> OmniResult<LocalAccountSnapshot> {
         let recovery_preview =
@@ -166,11 +193,7 @@ impl Storage {
             device_label,
             now_unix_ms,
         )?;
-        // The name typed at restore is a placeholder, not an edit: stamped "never", so the account's
-        // real profile — from another device of ours or the passport — wins over it, instead of this
-        // one taking the photo off them (live 2026-10-13: a phrase restore on the PC wiped the photo
-        // on the laptop and in every group card).
-        account.public_profile_updated_at_unix_ms = Some(0);
+        account.public_profile_updated_at_unix_ms = Some(profile_updated_at_unix_ms);
         self.persist_local_account_and_device(&account, &device, Some(&representation_v2))?;
         // The new profile's phrase can open this database on another machine from now on.
         self.ensure_database_key_wraps()?;

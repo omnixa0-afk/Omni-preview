@@ -27,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.omni.android.R
 import org.omni.android.core.AvatarSource
+import org.omni.android.core.Presence
 import org.omni.android.core.Chat
 import org.omni.android.core.Contact
 import java.time.Instant
@@ -65,7 +66,7 @@ internal fun Home(state: UiState, actions: UiActions) {
     }
     when {
         state.dialogKey != null -> key(state.dialogKey) { Conversation(state, actions) }
-        state.card != null -> ContactCard(state.card, state.busy, actions)
+        state.card != null -> ContactCard(state.card, state.busy, actions, state.presence(state.card.contact))
         grouping -> NewGroupScreen(state.contacts, state.busy, { name, keys -> grouping = false; actions.createGroup(name, keys) }) {
             grouping = false
         }
@@ -105,7 +106,10 @@ internal fun Home(state: UiState, actions: UiActions) {
                     IconButton(onClick = { query = null }) { Icon(Icons.Default.Close, tr("Закрыть поиск")) }
                 }
             }
-            if (tab == Tab.CHATS && query == null) BackgroundCard()
+            if (tab == Tab.CHATS && query == null) {
+                UpdateCard()
+                BackgroundCard()
+            }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 val filter = query.orEmpty().trim()
                 when (tab) {
@@ -129,7 +133,7 @@ internal fun Home(state: UiState, actions: UiActions) {
                                     GroupInviteRow(invite, state.busy) { actions.answerGroupInvite(invite, it) }
                                 }
                                 items(chats, key = { it.dialogKey }) { chat ->
-                                    ChatRow(chat, !state.busy) { actions.openChat(chat) }
+                                    ChatRow(chat, state.presence(chat.contact), !state.busy) { actions.openChat(chat) }
                                 }
                             }
                         }
@@ -148,7 +152,7 @@ internal fun Home(state: UiState, actions: UiActions) {
                             )
                             else -> LazyColumn(state = contactsScroll, modifier = Modifier.fillMaxSize()) {
                                 items(contacts, key = { it.id }) { contact ->
-                                    ContactRow(contact, contact.accountId in state.online, state.busy, actions)
+                                    ContactRow(contact, state.presence(contact), state.busy, actions)
                                 }
                             }
                         }
@@ -219,7 +223,7 @@ internal fun CountBadge(count: Int) {
 /** A line of «Чаты» and of «Контакты»: one shape, so nothing moves between the tabs. */
 @Composable
 private fun PersonRow(
-    name: String, seed: String, avatar: AvatarSource?, enabled: Boolean, onClick: () -> Unit,
+    name: String, seed: String, avatar: AvatarSource?, presence: Presence, enabled: Boolean, onClick: () -> Unit,
     aside: (@Composable () -> Unit)? = null, trailing: (@Composable () -> Unit)? = null,
     second: @Composable RowScope.() -> Unit,
 ) {
@@ -228,7 +232,7 @@ private fun PersonRow(
             .padding(start = 18.dp, end = if (trailing == null) 18.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(name, seed, source = avatar)
+        Avatar(name, seed, source = avatar, presence = presence)
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -242,8 +246,8 @@ private fun PersonRow(
 }
 
 @Composable
-private fun ChatRow(chat: Chat, enabled: Boolean, onClick: () -> Unit) {
-    PersonRow(chat.name, chat.seed, chat.contact?.avatar ?: chat.group?.avatar, enabled, onClick, aside = {
+private fun ChatRow(chat: Chat, presence: Presence, enabled: Boolean, onClick: () -> Unit) {
+    PersonRow(chat.name, chat.seed, chat.contact?.avatar ?: chat.group?.avatar, presence, enabled, onClick, aside = {
         if (chat.time > 0) Text(
             dateLabel(chat.time, true), Modifier.padding(start = 8.dp),
             color = if (chat.unread > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -261,19 +265,18 @@ private fun ChatRow(chat: Chat, enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ContactRow(contact: Contact, online: Boolean, busy: Boolean, actions: UiActions) {
+private fun ContactRow(contact: Contact, presence: Presence, busy: Boolean, actions: UiActions) {
     Column {
-        PersonRow(contact.name, contact.seed, contact.avatar, !busy && !contact.pending, { actions.startChat(contact) }, trailing = {
+        PersonRow(contact.name, contact.seed, contact.avatar, presence, !busy && !contact.pending, { actions.startChat(contact) }, trailing = {
             if (!contact.pending) IconButton(onClick = { actions.openCard(contact.id) }, enabled = !busy) {
                 Icon(Icons.Default.Info, tr("О контакте"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }) {
             Text(when {
                 contact.pending -> if (contact.outgoing) tr("Заявка отправлена") else tr("Заявка в контакты")
-                online -> tr("В сети")
-                else -> tr("Не в сети")
+                else -> presenceText(presence)
             }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, color =
-                if (online && !contact.pending) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                if (presence.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (contact.pending && !contact.outgoing) {
             var confirming by remember { mutableStateOf(false) }

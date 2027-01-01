@@ -599,7 +599,9 @@ mod udp_recovery_tests {
 
         let cut = PathImpairment { loss: LossModel::Random(1.0), ..PathImpairment::CLEAN };
         forwarder.set_impairment(cut, cut);
-        let fallback = timeout(Duration::from_secs(6), client.accept()).await.unwrap().unwrap();
+        // A path is given up after max(1.2 s, 3 PTO), and the PTO follows the measured round trip: on a
+        // loaded machine the handshake alone took 0.85 s, and that is 7 s of patience.
+        let fallback = timeout(Duration::from_secs(30), client.accept()).await.unwrap().unwrap();
         assert!(client.peer_on_tcp_listener(&peer));
         assert!(client.udp_upgrade_not_before(&peer).is_some());
         fallback.send(b"during the cut").await.unwrap();

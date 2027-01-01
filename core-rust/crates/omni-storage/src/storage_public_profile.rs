@@ -398,7 +398,10 @@ impl Storage {
             avatar_bytes,
             updated_at_unix_ms: account
                 .public_profile_updated_at_unix_ms
-                .unwrap_or(account.updated_at_unix_ms),
+                .unwrap_or(account.updated_at_unix_ms)
+                // A placeholder (stamped "never") is shown to others as the oldest profile there is: a zero
+                // time they refuse, and the person stayed without a name.
+                .max(1),
         })
     }
 
@@ -495,7 +498,9 @@ impl Storage {
                 &normalized_display_name,
                 next_avatar_hash_hex.as_deref(),
                 next_avatar_mime_type.as_deref(),
-                updated_at_unix_ms,
+                // Above the last one whatever the clock says: set back after it ran ahead, it gave each change
+                // a lower version than the one before, and contacts and our other devices dropped it.
+                updated_at_unix_ms.max(current.public_profile_updated_at_unix_ms.unwrap_or_default().saturating_add(1)),
             )
         });
 

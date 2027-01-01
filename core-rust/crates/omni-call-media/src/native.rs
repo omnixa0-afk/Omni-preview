@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
 /// The ABI this table is written against (`OMNI_WEBRTC_MEDIA_ABI_VERSION`).
-pub const ABI_VERSION: u32 = 39;
+pub const ABI_VERSION: u32 = 40;
 
 pub type Status = c_int;
 pub const STATUS_OK: Status = 0;

@@ -57,6 +57,9 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include "d3d11_video_renderer.h"
 #include "nvenc_session.h"
+#include "omni_d3d11_hevc_decoder.h"
+#include "omni_d3d12_av1_encode.h"
+#include "omni_leavable_thread.h"
 #endif
 #if defined(__ANDROID__)
 #include <dlfcn.h>
@@ -170,9 +173,11 @@
 #include "rtc_base/logging.h"
 #include "api/video/render_resolution.h"
 #if defined(_WIN32)
+#include "omni_dav1d_decoder.h"
 #include "omni_native_video_frame.h"
 #elif defined(__ANDROID__)
 #include "omni_android_video.h"
+#include "omni_dav1d_decoder.h"
 #endif
 #include "api/task_queue/task_queue_base.h"
 #include "api/task_queue/task_queue_factory.h"
@@ -1619,6 +1624,16 @@ constexpr bool HardwareEncoderQpTrusted(NativeVideoCodec codec)
     return codec != NativeVideoCodec::H264;
 }
 
+/// Is a camera's frame size led by what the link allows (OmniTargetBitrateResource, upstream's table)
+/// rather than by QP? H.264 has no QP to trust. H.265 has one on NVIDIA, but the start of a call codes
+/// at QP 51 and took a step down, and the encoder then settles at QP ~31, between upstream's
+/// thresholds (24/37): the picture stayed small for the rest of the call on a link with room. Intel's
+/// H.265 repeats the same few numbers at any rate. AV1's QP does tell, and it keeps upstream's scaler.
+constexpr bool FrameSizeFollowsLink(NativeVideoCodec codec)
+{
+    return codec != NativeVideoCodec::Av1;
+}
+
 bool HasSoftwareVideoCodec(NativeVideoCodec codec)
 {
     return codec == NativeVideoCodec::Av1;
@@ -1964,11 +1979,16 @@ webrtc::Clock* RealOrOffsetClock()
 /// (that is how the stand machine is, see RunCaptureStepsFollowPushesSmoke). Every session and
 /// receiver that reads the clock for its media holds one, so the clock is a millisecond clock
 /// exactly while media runs, whatever else runs.
+///
+/// Windows 11 stops honouring that request once the process's windows are minimised or covered, which
+/// is how a call with a shared or controlled screen usually runs. Every wait then rounds up to 15.6 ms,
+/// and the pacer drops a bandwidth probe whose next packet is over 10 ms late
+/// (docs/bugs/a-hidden-window-lost-the-millisecond-timer.md). `HonourTimerRequests` turns that off.
 class ScopedMillisecondTimer {
 public:
     ScopedMillisecondTimer()
 #if defined(_WIN32)
-        : raised_(timeBeginPeriod(1) == TIMERR_NOERROR)
+        : raised_(HonourTimerRequests() && timeBeginPeriod(1) == TIMERR_NOERROR)
 #endif
     {
     }
@@ -1994,6 +2014,21 @@ public:
 
 private:
 #if defined(_WIN32)
+    /// Once per process, and for good: it changes nothing while no request is held. A Windows that does
+    /// not know the setting (before 11) honours the requests anyway, so a failure is no failure.
+    static bool HonourTimerRequests()
+    {
+        static const bool asked = [] {
+            PROCESS_POWER_THROTTLING_STATE state{};
+            state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            state.StateMask = 0;
+            (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+            return true;
+        }();
+        return asked;
+    }
+
     const bool raised_;
 #endif
 };
@@ -2262,6 +2297,132 @@ private:
     HANDLE handle_ = nullptr;
 };
 
+/// Keeps a call on a device that exists: says when the opened one is gone or is no longer the one the
+/// call should use, and lets the worker open the right one. The worker's own: it also holds COM for
+/// the thread.
+///
+/// A WASAPI client whose device went away (a headset unplugged, its battery dead) fails for ever, and
+/// Windows says so: AUDCLNT_E_DEVICE_INVALIDATED. The worker went on asking the same client, and the
+/// speaker or the microphone stayed silent until the call ended
+/// (docs/bugs/a-lost-headset-silenced-the-call.md). Windows also tells of a device that appears or a
+/// new default one (IMMNotificationClient), so a headset plugged back in is taken up again.
+class OmniCallEndpoint {
+public:
+    OmniCallEndpoint(EDataFlow flow, std::wstring preferred_id)
+        : flow_(flow), preferred_id_(std::move(preferred_id)), com_(::CoInitializeEx(nullptr, COINIT_MULTITHREADED))
+    {
+        if (SUCCEEDED(::CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                         reinterpret_cast<void**>(enumerator_.GetAddressOf())))) {
+            watch_ = Microsoft::WRL::Make<Watch>();
+            if (watch_ != nullptr && FAILED(enumerator_->RegisterEndpointNotificationCallback(watch_.Get()))) {
+                watch_.Reset();
+            }
+        }
+    }
+    ~OmniCallEndpoint()
+    {
+        if (watch_ != nullptr) {
+            enumerator_->UnregisterEndpointNotificationCallback(watch_.Get());
+        }
+        watch_.Reset();
+        enumerator_.Reset();
+        if (SUCCEEDED(com_)) {
+            ::CoUninitialize();
+        }
+    }
+    OmniCallEndpoint(const OmniCallEndpoint&) = delete;
+    OmniCallEndpoint& operator=(const OmniCallEndpoint&) = delete;
+
+    /// The device to open now.
+    HRESULT Find(IMMDevice** device) const
+    {
+        return enumerator_ == nullptr ? E_NOINTERFACE
+                                      : OpenAudioEndpoint(enumerator_.Get(), flow_, preferred_id_, device);
+    }
+
+    /// Whether the call should be on another device than `open_id`. Asks Windows only after it told of
+    /// a change: the question may take longer than the audio in the device lasts.
+    bool Moved(const std::wstring& open_id) const
+    {
+        if (watch_ == nullptr || !watch_->changed.exchange(false, std::memory_order_acq_rel)) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<IMMDevice> device;
+        const std::wstring id = SUCCEEDED(Find(device.GetAddressOf())) ? IdOf(device.Get()) : std::wstring{};
+        return !id.empty() && id != open_id;
+    }
+
+    /// Whether the client that answered `hr` is of no more use. A failure Windows does not call final
+    /// is waited out, up to `kFailuresInARow`.
+    bool Lost(HRESULT hr, int& failures) const
+    {
+        if (TestLoss(flow_).exchange(false, std::memory_order_relaxed)) {
+            return true;
+        }
+        if (SUCCEEDED(hr)) {
+            failures = 0;
+            return false;
+        }
+        constexpr int kFailuresInARow = 10;  // about a second of the worker's waits
+        return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED ||
+               hr == AUDCLNT_E_SERVICE_NOT_RUNNING || ++failures >= kFailuresInARow;
+    }
+
+    /// Set by the smoke test (`test_lose_device`): the next answer of a device of this kind counts as its
+    /// loss. Unplugging one is not for a test.
+    static std::atomic<bool>& TestLoss(EDataFlow flow)
+    {
+        static std::atomic<bool> loss[2]{};
+        return loss[flow == eCapture ? 1 : 0];
+    }
+
+    /// How often a call's device of this kind was opened again since Omni started, for the diagnostics.
+    static std::atomic<uint32_t>& Reopened(EDataFlow flow)
+    {
+        static std::atomic<uint32_t> times[2]{};
+        return times[flow == eCapture ? 1 : 0];
+    }
+
+    static std::wstring IdOf(IMMDevice* device)
+    {
+        LPWSTR id = nullptr;
+        if (FAILED(device->GetId(&id)) || id == nullptr) {
+            return {};
+        }
+        std::wstring result(id);
+        ::CoTaskMemFree(id);
+        return result;
+    }
+
+    /// Between two tries to open a device, while there is none.
+    static constexpr auto kRetry = std::chrono::milliseconds(500);
+
+private:
+    class Watch : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+                                                      IMMNotificationClient> {
+    public:
+        std::atomic<bool> changed{false};
+        STDMETHOD(OnDeviceStateChanged)(LPCWSTR, DWORD) override { return Note(); }
+        STDMETHOD(OnDeviceAdded)(LPCWSTR) override { return Note(); }
+        STDMETHOD(OnDeviceRemoved)(LPCWSTR) override { return Note(); }
+        STDMETHOD(OnDefaultDeviceChanged)(EDataFlow, ERole, LPCWSTR) override { return Note(); }
+        STDMETHOD(OnPropertyValueChanged)(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+    private:
+        HRESULT Note()
+        {
+            changed.store(true, std::memory_order_release);
+            return S_OK;
+        }
+    };
+
+    const EDataFlow flow_;
+    const std::wstring preferred_id_;
+    const HRESULT com_;
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator_;
+    Microsoft::WRL::ComPtr<Watch> watch_;
+};
+
 class OmniWasapiCapture {
 public:
     using FrameCallback = std::function<void(const int16_t* samples, size_t sample_count)>;
@@ -2278,7 +2439,11 @@ public:
     OmniWasapiCapture() = default;
 
     /// Имя открытого устройства ввода. Пусто = ещё не открывали.
-    const std::string& DeviceName() const { return device_name_; }
+    std::string DeviceName() const
+    {
+        std::lock_guard<std::mutex> lock(name_mutex_);
+        return device_name_;
+    }
     ~OmniWasapiCapture() { Stop(); }
 
     OmniWasapiCapture(const OmniWasapiCapture&) = delete;
@@ -2303,6 +2468,7 @@ private:
         }
 
         callback_ = std::move(callback);
+        device_id_ = device_id;
         HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         co_initialized_ = SUCCEEDED(hr) && hr != S_FALSE;
 
@@ -2317,15 +2483,28 @@ private:
 
         Microsoft::WRL::ComPtr<IMMDevice> device;
         hr = OpenAudioEndpoint(enumerator.Get(), eCapture, device_id, device.GetAddressOf());
-        if (FAILED(hr)) { return TeardownOnError(hr); }
-        device_name_ = ReadAudioEndpointName(device.Get());
+        if (FAILED(hr) || FAILED(hr = OpenClient(device.Get()))) { return TeardownOnError(hr); }
 
-        hr = device->Activate(
+        running_.store(true, std::memory_order_release);
+        stop_requested_.store(false, std::memory_order_release);
+        worker_ = std::thread(&OmniWasapiCapture::WorkerLoop, this);
+        return S_OK;
+    }
+
+    /// Opens and starts `device`; what is left of a failure the caller drops.
+    HRESULT OpenClient(IMMDevice* device)
+    {
+        open_id_ = OmniCallEndpoint::IdOf(device);
+        {
+            std::lock_guard<std::mutex> lock(name_mutex_);
+            device_name_ = ReadAudioEndpointName(device);
+        }
+        HRESULT hr = device->Activate(
             __uuidof(IAudioClient),
             CLSCTX_ALL,
             nullptr,
             reinterpret_cast<void**>(audio_client_.GetAddressOf()));
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         WAVEFORMATEX desired{};
         desired.wFormatTag = WAVE_FORMAT_PCM;
@@ -2350,30 +2529,43 @@ private:
             /*Periodicity=*/0,
             &effective,
             /*AudioSessionGuid=*/nullptr);
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         device_event_.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!device_event_ || FAILED(hr = audio_client_->SetEventHandle(device_event_.get()))) {
-            return TeardownOnError(device_event_ ? hr : HRESULT_FROM_WIN32(::GetLastError()));
+            return device_event_ ? hr : HRESULT_FROM_WIN32(::GetLastError());
         }
 
         hr = audio_client_->GetService(
             __uuidof(IAudioCaptureClient),
             reinterpret_cast<void**>(capture_client_.GetAddressOf()));
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         effective_format_ = effective;
-        running_.store(true, std::memory_order_release);
-        stop_requested_.store(false, std::memory_order_release);
+        return audio_client_->Start();
+    }
 
-        hr = audio_client_->Start();
-        if (FAILED(hr)) {
-            running_.store(false, std::memory_order_release);
-            return TeardownOnError(hr);
+    /// Worker. Lets the lost device go and opens the one the call should use now; there may be none for
+    /// a while. False = the call ended first.
+    bool Reopen(const OmniCallEndpoint& endpoint)
+    {
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            CloseClient();
+            Microsoft::WRL::ComPtr<IMMDevice> device;
+            if (SUCCEEDED(endpoint.Find(device.GetAddressOf())) && SUCCEEDED(OpenClient(device.Get()))) {
+                OmniCallEndpoint::Reopened(eCapture).fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            std::this_thread::sleep_for(OmniCallEndpoint::kRetry);
         }
+        return false;
+    }
 
-        worker_ = std::thread(&OmniWasapiCapture::WorkerLoop, this);
-        return S_OK;
+    void CloseClient()
+    {
+        if (audio_client_) { audio_client_->Stop(); }
+        capture_client_.Reset();
+        audio_client_.Reset();
     }
 
 public:
@@ -2383,9 +2575,6 @@ public:
         if (!running_.load(std::memory_order_acquire)) { return; }
         stop_requested_.store(true, std::memory_order_release);
         if (worker_.joinable()) { worker_.join(); }
-        if (audio_client_) { audio_client_->Stop(); }
-        capture_client_.Reset();
-        audio_client_.Reset();
         running_.store(false, std::memory_order_release);
         if (co_initialized_) {
             ::CoUninitialize();
@@ -2409,10 +2598,17 @@ private:
     /// audio_device_core_win), and drains everything there is.
     void WorkerLoop()
     {
+        const OmniCallEndpoint endpoint(eCapture, device_id_);
         const OmniMmcssThread mmcss;
+        int failures = 0;
         while (!stop_requested_.load(std::memory_order_acquire)) {
             UINT32 packet_frames = 0;
             HRESULT hr = capture_client_->GetNextPacketSize(&packet_frames);
+            if (endpoint.Lost(hr, failures) || endpoint.Moved(open_id_)) {
+                if (!Reopen(endpoint)) { break; }
+                failures = 0;
+                continue;
+            }
             if (FAILED(hr) || packet_frames == 0) {
                 // Also wakes for stop: the device signals every period while it runs.
                 ::WaitForSingleObject(device_event_.get(), kDeviceWaitMs);
@@ -2449,6 +2645,7 @@ private:
 
             capture_client_->ReleaseBuffer(frame_count);
         }
+        CloseClient();  // here, while this thread still holds COM
     }
 
     /// Worker. How much the device gave against the wall clock: a capture that loses audio sends
@@ -2482,7 +2679,8 @@ public:
         std::ostringstream out;
         out << "capture=" << captured_frames_.load(std::memory_order_relaxed) / (kSampleRate / 1000) << '/'
             << wall_ms_.load(std::memory_order_relaxed) << "ms disc=" << discontinuities_.load(std::memory_order_relaxed)
-            << " gap_max=" << gap_max_ms_.exchange(0, std::memory_order_relaxed) << "ms";
+            << " gap_max=" << gap_max_ms_.exchange(0, std::memory_order_relaxed)
+            << "ms reopened=" << OmniCallEndpoint::Reopened(eCapture).load(std::memory_order_relaxed);
         return out.str();
     }
 
@@ -2504,6 +2702,9 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
     bool co_initialized_ = false;
+    std::wstring device_id_;  // the chosen one; set by Start, before the worker
+    std::wstring open_id_;    // the opened one; Start's, then the worker's
+    mutable std::mutex name_mutex_;
     /// Имя открытого устройства — см. ReadAudioEndpointName.
     std::string device_name_;
 };
@@ -2934,6 +3135,7 @@ private:
             return S_FALSE;
         }
         short_buffer_ = short_buffer;
+        device_id_ = device_id;
 
         HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         co_initialized_ = SUCCEEDED(hr) && hr != S_FALSE;
@@ -2949,16 +3151,25 @@ private:
 
         Microsoft::WRL::ComPtr<IMMDevice> device;
         hr = OpenAudioEndpoint(enumerator.Get(), eRender, device_id, device.GetAddressOf());
-        if (FAILED(hr)) { return TeardownOnError(hr); }
-        device_name_ = ReadAudioEndpointName(device.Get());
-        OmniPublishRenderDeviceName(device_name_);
+        if (FAILED(hr) || FAILED(hr = OpenClient(device.Get()))) { return TeardownOnError(hr); }
 
-        hr = device->Activate(
+        running_.store(true, std::memory_order_release);
+        stop_requested_.store(false, std::memory_order_release);
+        worker_ = std::thread(&OmniWasapiRender::WorkerLoop, this);
+        return S_OK;
+    }
+
+    /// Opens and starts `device`; what is left of a failure the caller drops.
+    HRESULT OpenClient(IMMDevice* device)
+    {
+        open_id_ = OmniCallEndpoint::IdOf(device);
+        OmniPublishRenderDeviceName(ReadAudioEndpointName(device));
+        HRESULT hr = device->Activate(
             __uuidof(IAudioClient),
             CLSCTX_ALL,
             nullptr,
             reinterpret_cast<void**>(audio_client_.GetAddressOf()));
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         WAVEFORMATEX desired{};
         desired.wFormatTag = WAVE_FORMAT_PCM;
@@ -2986,30 +3197,43 @@ private:
             /*Periodicity=*/0,
             &effective,
             /*AudioSessionGuid=*/nullptr);
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         device_event_.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!device_event_ || FAILED(hr = audio_client_->SetEventHandle(device_event_.get()))) {
-            return TeardownOnError(device_event_ ? hr : HRESULT_FROM_WIN32(::GetLastError()));
+            return device_event_ ? hr : HRESULT_FROM_WIN32(::GetLastError());
         }
 
         hr = audio_client_->GetService(
             __uuidof(IAudioRenderClient),
             reinterpret_cast<void**>(render_client_.GetAddressOf()));
-        if (FAILED(hr)) { return TeardownOnError(hr); }
+        if (FAILED(hr)) { return hr; }
 
         effective_format_ = effective;
-        running_.store(true, std::memory_order_release);
-        stop_requested_.store(false, std::memory_order_release);
+        return audio_client_->Start();
+    }
 
-        hr = audio_client_->Start();
-        if (FAILED(hr)) {
-            running_.store(false, std::memory_order_release);
-            return TeardownOnError(hr);
+    /// Worker. Lets the lost device go and opens the one the call should use now; there may be none for
+    /// a while. False = the call ended first.
+    bool Reopen(const OmniCallEndpoint& endpoint)
+    {
+        while (!stop_requested_.load(std::memory_order_acquire)) {
+            CloseClient();
+            Microsoft::WRL::ComPtr<IMMDevice> device;
+            if (SUCCEEDED(endpoint.Find(device.GetAddressOf())) && SUCCEEDED(OpenClient(device.Get()))) {
+                OmniCallEndpoint::Reopened(eRender).fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            std::this_thread::sleep_for(OmniCallEndpoint::kRetry);
         }
+        return false;
+    }
 
-        worker_ = std::thread(&OmniWasapiRender::WorkerLoop, this);
-        return S_OK;
+    void CloseClient()
+    {
+        if (audio_client_) { audio_client_->Stop(); }
+        render_client_.Reset();
+        audio_client_.Reset();
     }
 
 public:
@@ -3019,9 +3243,6 @@ public:
         if (!running_.load(std::memory_order_acquire)) { return; }
         stop_requested_.store(true, std::memory_order_release);
         if (worker_.joinable()) { worker_.join(); }
-        if (audio_client_) { audio_client_->Stop(); }
-        render_client_.Reset();
-        audio_client_.Reset();
         running_.store(false, std::memory_order_release);
         if (co_initialized_) {
             ::CoUninitialize();
@@ -3096,8 +3317,21 @@ private:
 
     void WorkerLoop()
     {
+        const OmniCallEndpoint endpoint(eRender, device_id_);
+        const OmniMmcssThread mmcss;
+        do {
+            PlayUntilLost(endpoint);
+        } while (Reopen(endpoint));
+        CloseClient();  // here, while this thread still holds COM
+    }
+
+    /// Feeds the open device until it is lost, or another one is the call's, or the call ends.
+    void PlayUntilLost(const OmniCallEndpoint& endpoint)
+    {
+        fed_ = false;
         UINT32 total_frames = 0;
         if (FAILED(audio_client_->GetBufferSize(&total_frames)) || total_frames == 0) {
+            std::this_thread::sleep_for(OmniCallEndpoint::kRetry);
             return;
         }
         buffer_ms_.store(total_frames * 1000 / kSampleRate, std::memory_order_relaxed);
@@ -3111,14 +3345,17 @@ private:
                 uint64_t{period_us_.load(std::memory_order_relaxed)} * 2 * kSampleRate / 1'000'000);
             total_frames = std::min(total_frames, std::max(two_periods, kSampleRate / 50));
         }
-        const OmniMmcssThread mmcss;
         if (REFERENCE_TIME latency = 0; SUCCEEDED(audio_client_->GetStreamLatency(&latency))) {
             stream_latency_ms_.store(static_cast<uint32_t>(latency / 10'000), std::memory_order_relaxed);
         }
 
+        int failures = 0;
         while (!stop_requested_.load(std::memory_order_acquire)) {
             UINT32 padding = 0;
             HRESULT hr = audio_client_->GetCurrentPadding(&padding);
+            if (endpoint.Lost(hr, failures) || endpoint.Moved(open_id_)) {
+                return;
+            }
             if (SUCCEEDED(hr)) {
                 NoteQueued(padding);
             }
@@ -3230,8 +3467,8 @@ private:
     std::atomic<uint32_t> queued_ms_{0};
     std::atomic<uint32_t> stream_latency_ms_{0};
     bool co_initialized_ = false;
-    /// Имя открытого устройства — см. ReadAudioEndpointName.
-    std::string device_name_;
+    std::wstring device_id_;  // the chosen one; set by Start, before the worker
+    std::wstring open_id_;    // the opened one; Start's, then the worker's
 };
 using OmniMicrophone = OmniWasapiCapture;
 using OmniSpeaker = OmniWasapiRender;
@@ -3550,27 +3787,78 @@ struct OmniEncoderIoStats
 // устройство, а работало другое. Теперь процесс помнит, какой MFT прошёл проверку для кодека, и
 // пробует его первым; остальные — следом, как раньше. См. docs/bugs/a-stuck-encoder-was-never-struck.md.
 std::mutex g_verified_hardware_encoders_mutex;
-std::map<int, std::string> g_verified_hardware_encoders;
+// Every card's own proven encoder, the one a call takes when no card is asked for first (2026-12-27: one
+// name per codec left the second card of a laptop with H.264 only, whatever it really encodes).
+std::map<int, std::vector<std::string>> g_verified_hardware_encoders;
+/// Codecs whose last proof left some card out: the probe tries those again with nothing beside them.
+std::set<int> g_encoder_proof_left_a_card_out;
 
-void ForgetVerifiedHardwareEncoder(NativeVideoCodec codec)
+UINT VendorIdFromFriendlyName(const std::string& name);
+
+void ForgetVerifiedHardwareEncoders(NativeVideoCodec codec)
 {
     std::lock_guard<std::mutex> lock(g_verified_hardware_encoders_mutex);
     g_verified_hardware_encoders.erase(static_cast<int>(codec));
 }
 
+/// Adds a proven encoder after the ones already known for the codec.
 void RememberVerifiedHardwareEncoder(NativeVideoCodec codec, const std::string& name)
 {
     std::lock_guard<std::mutex> lock(g_verified_hardware_encoders_mutex);
-    g_verified_hardware_encoders[static_cast<int>(codec)] = name;
+    std::vector<std::string>& names = g_verified_hardware_encoders[static_cast<int>(codec)];
+    if (std::find(names.begin(), names.end(), name) == names.end()) {
+        names.push_back(name);
+    }
 }
 
 bool NvencEncodes(NativeVideoCodec codec);
 
-std::string VerifiedHardwareEncoder(NativeVideoCodec codec)
+std::vector<std::string> VerifiedHardwareEncoders(NativeVideoCodec codec)
 {
     std::lock_guard<std::mutex> lock(g_verified_hardware_encoders_mutex);
     const auto found = g_verified_hardware_encoders.find(static_cast<int>(codec));
-    return found == g_verified_hardware_encoders.end() ? std::string() : found->second;
+    return found == g_verified_hardware_encoders.end() ? std::vector<std::string>() : found->second;
+}
+
+void NoteEncoderProofLeftACardOut(NativeVideoCodec codec, bool left_out)
+{
+    std::lock_guard<std::mutex> lock(g_verified_hardware_encoders_mutex);
+    if (left_out) {
+        g_encoder_proof_left_a_card_out.insert(static_cast<int>(codec));
+    } else {
+        g_encoder_proof_left_a_card_out.erase(static_cast<int>(codec));
+    }
+}
+
+bool EncoderProofLeftACardOut(NativeVideoCodec codec)
+{
+    std::lock_guard<std::mutex> lock(g_verified_hardware_encoders_mutex);
+    return g_encoder_proof_left_a_card_out.count(static_cast<int>(codec)) != 0;
+}
+
+/// The proven encoder of this vendor's card (0: the first proven one); empty when it has none.
+std::string VerifiedHardwareEncoder(NativeVideoCodec codec, UINT vendor_id = 0)
+{
+    for (const std::string& name : VerifiedHardwareEncoders(codec)) {
+        if (vendor_id == 0 || VendorIdFromFriendlyName(name) == vendor_id) {
+            return name;
+        }
+    }
+    return {};
+}
+
+/// Opens a hardware encoder MFT; Intel's one at a time in this process. Its driver crashes the process
+/// when two of its encoders are opened side by side (2026-12-27, reproduced without Omni; encoding at
+/// the same time is fine): docs/bugs/the-second-card-was-left-with-h264.md. The other vendors do not
+/// wait for it.
+HRESULT OpenEncoderMft(const std::string& name, IMFActivate* activate, IMFTransform** transform)
+{
+    static std::mutex one_at_a_time;
+    std::unique_lock<std::mutex> lock(one_at_a_time, std::defer_lock);
+    if (VendorIdFromFriendlyName(name) == 0x8086u) {
+        lock.lock();
+    }
+    return activate->ActivateObject(IID_PPV_ARGS(transform));
 }
 
 // Best-effort PCI vendor id from a HW encoder MFT's friendly name. MF does not expose a
@@ -3594,6 +3882,13 @@ UINT VendorIdFromFriendlyName(const std::string& name)
         return 0x1002u;
     }
     return 0u;
+}
+
+/// An AV1 encoder that says it is hardware on a card without the block for it (omni_d3d12_av1_encode.h).
+bool IsHybridAv1Encoder(const std::string& name)
+{
+    const UINT vendor = VendorIdFromFriendlyName(name);
+    return vendor != 0 && omni_media::VendorLacksAv1EncodeBlock(vendor);
 }
 
 // MFT, ВЗЯТЫЙ ЧЕРЕЗ ActivateObject, ОСВОБОЖДАЕТ ТОЛЬКО ShutdownObject (2026-12-02).
@@ -3643,51 +3938,52 @@ void ShutDownActivatedMft(
     }
 }
 
-// ЧЬЯ КАРТА КОДИРУЕТ КАЖДЫЙ КОДЕК — ДЛЯ ЯВНОГО ВЫБОРА В НАСТРОЙКАХ (2026-10-30).
+// ЧЬИ КАРТЫ КОДИРУЮТ КАЖДЫЙ КОДЕК — ДЛЯ ЯВНОГО ВЫБОРА В НАСТРОЙКАХ (2026-10-30, все карты — 2026-12-27).
 //
-// Проба H.264 идёт по каждому адаптеру (`video_devices`), а HEVC и AV1 — одним прогоном без
-// фильтра: проверяется тот MFT, что настроился первым. Оболочка, где человек явно выбрал карту,
-// должна знать, умеет ли ЭТА карта кодек, иначе паспорт обещает HEVC, а кодирует другая карта
-// (живьём: выбран Intel UHD, звонок AV1 шёл на RTX 4060). Вендор — проверенного кодировщика.
+// Оболочка, где человек явно выбрал карту, должна знать, умеет ли ЭТА карта кодек, иначе паспорт
+// обещает HEVC, а кодирует другая карта (живьём: выбран Intel UHD, звонок AV1 шёл на RTX 4060).
+// Вендоры — проверенных кодировщиков, первый — тот, что берёт звонок без выбора.
 // КАКОЙ MFT ПРОВЕРЕН ДЛЯ КАЖДОГО КОДЕКА — ИМЕНЕМ, ЧТОБЫ ОБОЛОЧКА МОГЛА ВЕРНУТЬ ЭТО ЗНАНИЕ
 // (2026-11-29). Звонок пробует проверенный MFT первым (см. выше). Оболочка хранит доказательство
 // между запусками и, взяв его из хранилища, пробу не гоняет — тогда этот процесс не узнал бы, какой
 // MFT проверен, и звонок взял бы первый попавшийся (тот самый Intel HEVC, что встаёт). Поэтому имена
 // едут в JSON пробы и возвращаются через omni_webrtc_media_remember_verified_encoder.
-std::string VerifiedHardwareEncodersJson(const std::set<std::string>& hardware_codecs)
+/// `{"h264":[…],…}`: one entry per proven encoder of each codec the hardware encodes.
+template <typename Entry>
+std::string PerVerifiedEncoderJson(const std::set<std::string>& hardware_codecs, const Entry& entry)
 {
     std::ostringstream json;
     json << '{';
     bool first = true;
     for (const NativeVideoCodec codec : {NativeVideoCodec::H264, NativeVideoCodec::H265, NativeVideoCodec::Av1}) {
         const std::string name(NativeVideoCodecName(codec));
-        const std::string verified = VerifiedHardwareEncoder(codec);
+        const std::vector<std::string> verified = VerifiedHardwareEncoders(codec);
         if (hardware_codecs.count(name) == 0 || verified.empty()) {
             continue;
         }
-        json << (first ? "" : ",") << '"' << name << "\":\"" << JsonEscape(verified) << '"';
+        json << (first ? "" : ",") << '"' << name << "\":[";
+        for (size_t i = 0; i < verified.size(); ++i) {
+            json << (i == 0 ? "" : ",") << entry(verified[i]);
+        }
+        json << ']';
         first = false;
     }
     json << '}';
     return json.str();
 }
 
+std::string VerifiedHardwareEncodersJson(const std::set<std::string>& hardware_codecs)
+{
+    return PerVerifiedEncoderJson(hardware_codecs, [](const std::string& encoder) {
+        return '"' + JsonEscape(encoder) + '"';
+    });
+}
+
 std::string HardwareEncoderVendorsJson(const std::set<std::string>& hardware_codecs)
 {
-    std::ostringstream json;
-    json << '{';
-    bool first = true;
-    for (const NativeVideoCodec codec : {NativeVideoCodec::H264, NativeVideoCodec::H265, NativeVideoCodec::Av1}) {
-        const std::string name(NativeVideoCodecName(codec));
-        const std::string verified = VerifiedHardwareEncoder(codec);
-        if (hardware_codecs.count(name) == 0 || verified.empty()) {
-            continue;
-        }
-        json << (first ? "" : ",") << '"' << name << "\":" << VendorIdFromFriendlyName(verified);
-        first = false;
-    }
-    json << '}';
-    return json.str();
+    return PerVerifiedEncoderJson(hardware_codecs, [](const std::string& encoder) {
+        return std::to_string(VendorIdFromFriendlyName(encoder));
+    });
 }
 
 #if defined(OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
@@ -3835,7 +4131,13 @@ public:
         //
         // Не дождались — это НЕ ошибка. Кодировщик занят, кадр пропускаем: у живого видео
         // пропущенный кадр дешевле, чем сорванная сессия. Выход при этом всё равно выбираем.
-        if (async_ && !TakeAsyncEvent(METransformNeedInput, std::chrono::milliseconds(100))) {
+        const bool ready = !async_ || TakeAsyncEvent(METransformNeedInput, std::chrono::milliseconds(100));
+        if (stream_failed_) {
+            last_error_ = name_ + " reported an error of its stream (" + selection_note_ + ")";
+            ++encode_failures_;
+            return OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR;
+        }
+        if (!ready) {
             DrainAvailableOutputs(rtp_timestamp);
             if (!pending_outputs_.empty()) {
                 encoded = std::move(pending_outputs_.front());
@@ -3905,11 +4207,9 @@ public:
         } else {
             rates_need_refresh_ = false;
         }
-        // Peak and VBV: a driver can reject either and still apply the mean, so a refusal here does
-        // not block the rate. But the buffer size is NOT optional where it is accepted: without it
-        // Intel's MFT does not follow the rate at all (see RateBufferBits).
+        // The peak: a driver can reject it and still apply the mean, so a refusal does not block the
+        // rate. The buffer size stays as it was created: see ConfigureCodecPropertiesBeforeTypeSet.
         (void)SetCodecUInt32(CODECAPI_AVEncCommonMaxBitRate, static_cast<uint32_t>(bitrate_bps_));
-        (void)SetCodecUInt32(CODECAPI_AVEncCommonBufferSize, RateBufferBits());
 
         // Битрейт МЕНЯЕТСЯ ВМЕСТЕ С РАЗРЕШЕНИЕМ, а не отдельно от него. MFT на IsModifiable
         // отвечает, что на живом потоке битрейт не меняется, и здесь стояла моя пересборка типов
@@ -4190,21 +4490,17 @@ private:
         for (UINT32 index = 0; index < activate_count; ++index) {
             order[index] = index;
         }
-        const std::string verified = VerifiedHardwareEncoder(codec_);
-        // ВЕНДОР «АВТО» ВЫБРАН ПО H.264, А НЕ ПО ЭТОМУ КОДЕКУ.
-        //
-        // Оболочка в режиме «Авто» отдаёт кодирование встроенной графике ради энергии
-        // (CallVideoDeviceSelection: iGPU, если она КОДИРУЕТ H.264). Фильтр вендора приходил сюда и
-        // для HEVC/AV1: перебор сужался до Intel, NVIDIA не рассматривался вовсе, и звонок брал
-        // Intel HEVC MFT, который у нас встаёт (стенд, 2026-10-14: «tried Intel ... (of 3)»).
-        // Фильтр вендора для кодека, отличного от H.264, действует, только если у этого вендора
-        // и есть проверенный кодировщик этого кодека; иначе — проверенный.
-        //
-        // Явный выбор карты сюда с чужим кодеком не доходит: оболочка заявляет в паспорте только
-        // кодеки выбранной карты (`hardware_encoder_vendors` в пробе, CallVideoDeviceSelection).
-        if (required_vendor_id != 0 && codec_ != NativeVideoCodec::H264 && !verified.empty() &&
-            VendorIdFromFriendlyName(verified) != required_vendor_id) {
-            required_vendor_id = 0;
+        // Карта выбрана, а этот кодек на ней не проверен — берётся проверенный на другой (стенд,
+        // 2026-10-14: перебор сужался до Intel, и звонок брал Intel HEVC MFT, который вставал).
+        // H.264 просят у карты всегда как есть: его «Авто» и выбирает карту. Явный выбор карты с
+        // непроверенным кодеком сюда не доходит: паспорт заявляет только проверенное на ней
+        // (`hardware_encoder_vendors`, omni-call-media device_selection.rs).
+        std::string verified = VerifiedHardwareEncoder(codec_, required_vendor_id);
+        if (required_vendor_id != 0 && codec_ != NativeVideoCodec::H264 && verified.empty()) {
+            verified = VerifiedHardwareEncoder(codec_);
+            if (!verified.empty()) {
+                required_vendor_id = 0;
+            }
         }
         if (!verified.empty()) {
             std::stable_partition(order.begin(), order.end(), [&](UINT32 index) {
@@ -4226,13 +4522,18 @@ private:
             if (VendorIdFromFriendlyName(name_) == 0x10DEu && NvencEncodes(codec_)) {
                 continue;
             }
+            // Not even as a spare in a call: it would encode on the processor.
+            if (codec_ == NativeVideoCodec::Av1 && IsHybridAv1Encoder(name_)) {
+                last_error = FriendlyNameForDiagnostics() + " has no AV1 encoding block behind it";
+                continue;
+            }
             if (required_vendor_id != 0 && VendorIdFromFriendlyName(name_) != required_vendor_id) {
                 // Capability probe is asking specifically about another vendor's adapter.
                 continue;
             }
             tried += (tried.empty() ? "" : " | ") + name_;
             Microsoft::WRL::ComPtr<IMFTransform> candidate;
-            const HRESULT activate_hr = activate->ActivateObject(IID_PPV_ARGS(&candidate));
+            const HRESULT activate_hr = OpenEncoderMft(name_, activate.Get(), candidate.GetAddressOf());
             if (FAILED(activate_hr) || !candidate) {
                 last_error = FriendlyNameForDiagnostics() +
                     " ActivateObject failed: " + HResultString(activate_hr);
@@ -4445,6 +4746,7 @@ private:
             pending_need_input_ = 0;
             pending_have_output_ = 0;
         }
+        stream_failed_ = false;
     }
 
 public:
@@ -4575,26 +4877,24 @@ private:
         }
     }
 
-    /// THE RATE BUFFER MOVES WITH THE BITRATE.
-    ///
-    /// Intel's H.264 MFT (2026-11-30, a laptop on its built-in GPU) says the mean bitrate may change
-    /// on a live stream, takes the new value and reads it back — and keeps encoding at the old rate:
-    /// target 150 kbit/s, 1.72 Mbit/s on the wire (abr-follow). It holds the rate by the size of its
-    /// buffer (VBV), which it otherwise sizes once, from the bitrate it was created with. Given the
-    /// buffer along with the mean, it follows: 1.72 -> 0.45 Mbit/s at 1280x720. One second of the
-    /// current bitrate — the usual size; half a second gave the same.
-    uint32_t RateBufferBits() const
-    {
-        return static_cast<uint32_t>(bitrate_bps_);
-    }
-
     void ConfigureCodecPropertiesBeforeTypeSet()
     {
         SetCodecUInt32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
         active_mean_bitrate_bps_ = 0;
         (void)SetMeanBitrate(bitrate_bps_);
         SetCodecUInt32(CODECAPI_AVEncCommonMaxBitRate, static_cast<uint32_t>(bitrate_bps_));
-        SetCodecUInt32(CODECAPI_AVEncCommonBufferSize, RateBufferBits());
+        // THE RATE BUFFER (VBV) IS SET HERE, ONE SECOND OF THE BITRATE, AND NOT TOUCHED LATER.
+        //
+        // Without it Intel's H.264 MFT held the rate it was created with, whatever the mean said
+        // later (2026-11-30: target 150 kbit/s, 1.72 Mbit/s on the wire). It was then also set
+        // with every new rate, and that restarted the stream with a key frame, even for the same
+        // value; after one such change H.264 answered every later step of the mean with a key frame
+        // too. libwebrtc nudges the rate about once a second, so the picture was built anew each
+        // time: a scrolled document at 2 Mbit/s came out at 25 dB in H.264 and 29 in H.265, against
+        // 58 and 62 with the buffer left alone. An encoder created for 3 Mbit/s and told 300 kbit/s
+        // sends as much as one created for 300, with no bigger frames when the scene changes
+        // (2026-12-27, docs/bugs/intel-key-frame-on-every-rate-step.md).
+        SetCodecUInt32(CODECAPI_AVEncCommonBufferSize, static_cast<uint32_t>(bitrate_bps_));
         // Keyframes ON DEMAND, not on a timer.
         //
         // This was fps*2 — an IDR every two seconds, for a 1:1 call that has NACK retransmission
@@ -4730,6 +5030,12 @@ private:
     bool SetMeanBitrate(int bitrate_bps)
     {
         if (bitrate_bps == active_mean_bitrate_bps_) return true;
+        // Intel's AV1 MFT answers any new mean with a key frame. A step of up to a tenth is not worth
+        // one; the regulator sees what the encoder really gives and asks for more if it matters.
+        if (codec_ == NativeVideoCodec::Av1 && active_mean_bitrate_bps_ != 0 &&
+            std::abs(bitrate_bps - active_mean_bitrate_bps_) <= active_mean_bitrate_bps_ / 10) {
+            return true;
+        }
         if (!SetCodecUInt32(CODECAPI_AVEncCommonMeanBitRate, static_cast<uint32_t>(bitrate_bps))) return false;
         active_mean_bitrate_bps_ = bitrate_bps;
         return true;
@@ -4916,8 +5222,18 @@ private:
             const bool keyframe = codec_ == NativeVideoCodec::H265
                 ? FinishH265Frame(encoded.data, clean_point != 0)
                 : FinishAv1Frame(encoded.data, clean_point != 0);
-            // H.265 QP is parsed by libwebrtc itself (QpParser); AV1 has no such parser there.
-            if (codec_ == NativeVideoCodec::Av1) {
+            // The MFT's own QP first. Intel's H.265 holds the rate block by block and writes the same QP
+            // (26) in every slice header; the attribute gives three numbers in turn, which can stand for a
+            // whole call whatever the frames weigh (2026-12-28). It is for the statistics alone: H.265 is
+            // not sized by QP (FrameSizeFollowsLink). NVIDIA leaves it unset: there H.265 is parsed by libwebrtc, and AV1, which has no parser there,
+            // by ours.
+            constexpr UINT64 kMaxH265Qp = 51;
+            UINT64 reported_qp = 0;
+            if (codec_ == NativeVideoCodec::H265 &&
+                SUCCEEDED(output_sample->GetUINT64(MFSampleExtension_VideoEncodeQP, &reported_qp)) &&
+                (reported_qp & 0xFFFF) <= kMaxH265Qp) {
+                encoded.qp = static_cast<uint8_t>(reported_qp & 0xFFFF);
+            } else if (codec_ == NativeVideoCodec::Av1) {
                 const std::optional<int> qp = av1_qp_parser_.Parse(encoded.data.data(), encoded.data.size());
                 if (qp.has_value()) {
                     encoded.qp = static_cast<uint8_t>(*qp);
@@ -4988,6 +5304,10 @@ private:
                 ++pending_need_input_;
             } else if (type == METransformHaveOutput) {
                 ++pending_have_output_;
+            } else if (type == MEError) {
+                // It takes and gives nothing after this: waiting for it held each frame for 350 ms and
+                // left the picture dead with no fallback.
+                stream_failed_ = true;
             }
         }
     }
@@ -5009,7 +5329,7 @@ private:
                 --*counter;
                 return true;
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (stream_failed_ || std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -5428,6 +5748,8 @@ private:
     bool sweep_reject_max_write_ = false;
 #endif
     bool last_input_was_keyframe_ = false;
+    /// The MFT reported MEError for the current stream.
+    bool stream_failed_ = false;
     double media_type_fps_ = 30;
     int max_mean_bitrate_bps_ = kOmniMaxBitrateBps;
     // Atomic counters for MF hardware encoder. Mutated from caller's push
@@ -5481,14 +5803,13 @@ private:
 #endif
 
 #if defined(OMNI_MEDIA_DEVICES)
-/// How upstream judges a hardware encoder's frame size: by its QP where that tells how coarse the
-/// picture is (see OmniHardwareH264Encoder::GetEncoderInfo), with upstream's thresholds for these
-/// scales — AV1 base_q_idx 145/205 (libaom_av1_encoder); H.265 on H.264's 0..51 scale, 24/37
-/// (h264_encoder_impl). H.264 stays on the bitrate table.
+/// How upstream judges a hardware encoder's frame size: AV1's by its QP, with libaom's thresholds
+/// (base_q_idx 145/205, libaom_av1_encoder). H.264 and H.265 are sized by us (FrameSizeFollowsLink).
+/// H.265 gives no thresholds: with them the QP scaler runs even where the config does not allow
+/// quality scaling (abr-follow stand 2026-12-28). Its QP stays trusted, since an untrusted one makes
+/// upstream cap the rate by frame size, for a screen too.
 void SetHardwareEncoderQpRules(NativeVideoCodec codec, webrtc::VideoEncoder::EncoderInfo& info)
 {
-    constexpr int kH265LowQp = 24;
-    constexpr int kH265HighQp = 37;
     constexpr int kAv1LowQIndex = 145;
     constexpr int kAv1HighQIndex = 205;
     if (!HardwareEncoderQpTrusted(codec)) {
@@ -5496,9 +5817,9 @@ void SetHardwareEncoderQpRules(NativeVideoCodec codec, webrtc::VideoEncoder::Enc
         return;
     }
     info.is_qp_trusted = true;
-    info.scaling_settings = codec == NativeVideoCodec::Av1
-        ? webrtc::VideoEncoder::ScalingSettings(kAv1LowQIndex, kAv1HighQIndex)
-        : webrtc::VideoEncoder::ScalingSettings(kH265LowQp, kH265HighQp);
+    info.scaling_settings = FrameSizeFollowsLink(codec)
+        ? webrtc::VideoEncoder::ScalingSettings::kOff
+        : webrtc::VideoEncoder::ScalingSettings(kAv1LowQIndex, kAv1HighQIndex);
 }
 
 /// One Encode call of a hardware encoder in the shared counters: how long it took (the call is
@@ -6031,9 +6352,8 @@ public:
         //
         // QP говорит, насколько грубо закодирована картинка, а не сколько бит ушло. H.265
         // libwebrtc разбирает сам (VideoStreamEncoder: qp_ < 0 → QpParser), AV1 — Av1QpParser в
-        // TryProcessOutput. Пороги — апстримовские для этих шкал: AV1 base_q_idx 145/205
-        // (libaom_av1_encoder); у H.265 шкала та же, что у H.264 (0..51), своих порогов апстрим не
-        // держит — берём H.264-ные 24/37 (h264_encoder_impl).
+        // TryProcessOutput. Размер кадра по QP судится только у AV1 (base_q_idx 145/205,
+        // libaom_av1_encoder); у H.265 — по каналу, как у H.264 (FrameSizeFollowsLink).
         //
         // H.264 ОСТАЁТСЯ НА ТАБЛИЦЕ. Аппаратный H.264 цели не слушается (см. класс: переливает), и
         // его QP не растёт, когда полосы мало: smoke abr-follow — цель 150 кбит/с, QP 24, выход
@@ -6292,9 +6612,9 @@ private:
 // было уже некому. У апстрима на это есть VideoEncoderSoftwareFallbackWrapper — он держит оба
 // кодировщика и переключается на программный по факту отказа, в любой момент.
 // Reports persistent overshoot to WebRTC's stream adapter for both capture modes.
-// H.264 camera video is sized by the resolution table here alone (upstream's bandwidth quality
-// scaler is off for it, see BuildEncoderConfigUnsafe); its untrusted QP also disables WebRTC's
-// InitialFrameDropper.
+// H.264 and H.265 camera video is sized by the resolution table here alone (upstream's quality
+// scalers are off for them, see BuildEncoderConfigUnsafe); H.264's untrusted QP also disables
+// WebRTC's InitialFrameDropper.
 class OmniTargetBitrateResource : public webrtc::Resource {
 public:
     struct CaptureLimits {
@@ -6308,6 +6628,8 @@ public:
         uint64_t encoded_bytes;
         CaptureLimits capture;
         int table_target_bps;
+        /// Whose table: upstream has one for H.264 and one for H.265, which needs less.
+        webrtc::VideoCodecType table_codec;
         int encoded_pixels;
         bool can_step_down;
     };
@@ -6359,7 +6681,7 @@ public:
     void Check(const Measurement& sample)
     {
         const auto limit = sample.table_target_bps > 0 && sample.encoded_pixels > 0
-            ? LimitFor(sample.encoded_pixels) : std::nullopt;
+            ? LimitFor(sample.encoded_pixels, sample.table_codec) : std::nullopt;
         const bool table_down = limit && sample.table_target_bps < limit->min_start_bitrate_bps * 8 / 10;
         const bool handling_overshoot = CheckOvershoot(sample, table_down);
         if (!limit) return;
@@ -6459,7 +6781,7 @@ private:
     void CheckTableUp(const Measurement& sample, const webrtc::VideoEncoder::ResolutionBitrateLimits& limit)
     {
         // Require room for the next resolution on consecutive ABR ticks.
-        const auto limit_up = LimitFor(sample.encoded_pixels * 5 / 3);
+        const auto limit_up = LimitFor(sample.encoded_pixels * 5 / 3, sample.table_codec);
         const bool room_up = sample.table_target_bps > limit.max_bitrate_bps &&
                              (!limit_up || sample.table_target_bps >= limit_up->min_start_bitrate_bps);
         up_ticks_ = room_up ? up_ticks_ + 1 : 0;
@@ -6523,7 +6845,7 @@ private:
             // start of a call (key frames, the rate control settling) then held the table's steps up
             // to the end of the call: 576x320 on a 1.7 Mbit/s link (B2, lossy stand 2026-12-15). If the
             // size it goes back to overshoots again, the reversal doubles the wait (OnAdaptationBy).
-            const auto back_limit = overshoot_recovery_ ? LimitFor(overshoot_recovery_->limits.pixels) : std::nullopt;
+            const auto back_limit = overshoot_recovery_ ? LimitFor(overshoot_recovery_->limits.pixels, sample.table_codec) : std::nullopt;
             const bool link_carries_back = sample.table_target_bps > 0 && back_limit &&
                 sample.table_target_bps >= back_limit->min_start_bitrate_bps;
             const bool fits_back = overshoot_recovery_ && output_millibits < budget_millibits_ * 3 / 5 &&
@@ -6571,12 +6893,11 @@ private:
         }
     }
 
-    static std::optional<webrtc::VideoEncoder::ResolutionBitrateLimits> LimitFor(int pixels)
+    static std::optional<webrtc::VideoEncoder::ResolutionBitrateLimits> LimitFor(int pixels, webrtc::VideoCodecType codec)
     {
         return webrtc::EncoderInfoSettings::GetSinglecastBitrateLimitForResolutionWhenQpIsUntrusted(
             pixels,
-            webrtc::EncoderInfoSettings::GetDefaultSinglecastBitrateLimitsWhenQpIsUntrusted(
-                webrtc::kVideoCodecH264));
+            webrtc::EncoderInfoSettings::GetDefaultSinglecastBitrateLimitsWhenQpIsUntrusted(codec));
     }
 
     static constexpr int64_t kRepeatAfterMs = 2'000;
@@ -6647,6 +6968,9 @@ bool UseNvenc(NativeVideoCodec codec, UINT required_vendor_id)
     }
     if (required_vendor_id == 0x10DEu) {
         return true;
+    }
+    if (required_vendor_id != 0 && !VerifiedHardwareEncoder(codec, required_vendor_id).empty()) {
+        return false;  // the other card asked for has proven this codec itself
     }
     const std::string verified = VerifiedHardwareEncoder(codec);
     if (verified.empty()) {
@@ -7232,7 +7556,8 @@ public:
             kind.has_value() && HasSoftwareVideoCodec(*kind) ? builtin_->Create(env, format) : nullptr;
 #if defined(_WIN32)
         // The hardware MFT first, software behind it when there is one (AV1: libaom). H.264 and
-        // HEVC have no software encoder: the hardware one alone.
+        // HEVC have no software encoder: the hardware one alone. When it breaks for good the core makes
+        // a new session, and then goes to another codec (omni-call-media, codec_health.rs).
         if (allow_hardware_ && kind.has_value()) {
             // NVIDIA's encoder is NVENC, every other vendor's the MFT (docs/decisions/nvenc-direct.md).
             std::unique_ptr<webrtc::VideoEncoder> hardware;
@@ -7453,15 +7778,13 @@ private:
 // decoded frame stays a GPU surface and feeds D3D11VideoRenderer with no CPU round-trip
 // (pairs with the GPU render path to make receive fully zero-copy). Vendor-neutral:
 // MFTEnumEx(VIDEO_DECODER, HARDWARE) — the driver/MF map to NVDEC/QSV/etc. Create() returns
-// null when no such decoder MFT exists. The build has no software H.264 or HEVC decoder, so for
-// those two the caller has nothing behind it (the passport offers them only where this opens);
+// null when no such decoder MFT exists. The build has no software H.264 decoder, so for it the
+// caller has nothing behind this (the passport offers it only where this opens);
 // AV1 has dav1d. The caller's device MUST be created with D3D11_CREATE_DEVICE_VIDEO_SUPPORT +
 // ID3D10Multithread protection.
 class MediaFoundationH264Decoder {
 public:
-    // `codec`: H.264 or HEVC — the same DXVA decoder MFT contract, another input subtype. HEVC has
-    // no software decoder in the build, so for it this decoder is the only way in
-    // (docs/decisions/per-pair-video-codec-selection.md §9, phase 3).
+    // `codec`: H.264 or AV1. HEVC is decoded without Media Foundation (omni_d3d11_hevc_decoder.h).
     static std::unique_ptr<MediaFoundationH264Decoder> Create(
         ID3D11Device* device, int width, int height, std::string& error,
         NativeVideoCodec codec = NativeVideoCodec::H264)
@@ -7554,9 +7877,10 @@ public:
             ++not_accepting_;
             // Decoder is holding output — drain it, then retry the input once.
             const OmniWebRtcMediaStatus drained = DrainOneOutput(out_nv12, out_subresource, produced);
-            if (drained != OMNI_WEBRTC_MEDIA_STATUS_OK || produced) {
-                return drained;  // surfaced a frame (input retried on the next Decode call)
+            if (drained != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return drained;
             }
+            // Retried whether or not a picture came out: an input left out breaks every frame after it.
             hr = transform_->ProcessInput(0, input_sample.Get(), 0);
         }
         if (FAILED(hr)) {
@@ -7565,38 +7889,50 @@ public:
             return OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR;
         }
 
-        const OmniWebRtcMediaStatus status = DrainOneOutput(out_nv12, out_subresource, produced);
-        if (status != OMNI_WEBRTC_MEDIA_STATUS_OK || async_) {
-            return status;
+        bool held = false;
+#if defined(OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
+        held = std::exchange(sweep_hold_next_picture_, false);
+#endif
+        if (!held) {
+            const OmniWebRtcMediaStatus status = TakeNewestPicture(out_nv12, out_subresource, produced);
+            if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+                return status;
+            }
         }
-        return TakeHeldPicture(out_nv12, out_subresource, produced);
+        const bool this_picture_is_out =
+            produced && decoded_input_index_ && *decoded_input_index_ + 1 >= samples_fed_;
+        if (this_picture_is_out || async_ || !DrainKeepsReferences(codec_) ||
+            FAILED(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) {
+            return OMNI_WEBRTC_MEDIA_STATUS_OK;
+        }
+        ++drains_;
+        return TakeNewestPicture(out_nv12, out_subresource, produced);
     }
 
-    /// THE PICTURE OF THIS INPUT COMES OUT NOW, NOT WITH THE NEXT ONE (2026-12-08).
+    /// WHO MAY BE DRAINED FOR THE PICTURE IT HOLDS.
     ///
     /// A synchronous decoder may keep the picture of the input it was just given and hand it over
-    /// only when the next input arrives (DXVA pipelining), whatever MF_LOW_LATENCY says: the AV1
-    /// decoder (AV1VideoExtension on Intel) did it to 544 of 573 pictures in a stand call — every
+    /// only when the next input arrives (DXVA pipelining), whatever MF_LOW_LATENCY says. The AV1
+    /// decoder (AV1VideoExtension on Intel) did it to 544 of 573 pictures in a stand call: every
     /// picture a whole frame interval late (33 ms at 30 fps, 100 ms at 10), for an output that was
-    /// ready in under a millisecond. Draining hands over what it holds; the decoder then takes the
-    /// next input as before (a drain is not a flush: the reference pictures stay). Only when this
-    /// input's picture did not come out, so a decoder that does not hold pays nothing.
-    OmniWebRtcMediaStatus TakeHeldPicture(
+    /// ready in under a millisecond. Draining hands it over, and the AV1 decoder goes on from there.
+    ///
+    /// The H.264 decoder does not: after a drain it gives nothing until the next key frame, each time,
+    /// on NVIDIA and Intel alike. It holds a picture once in hundreds or thousands of
+    /// frames, by chance, and the drain made a frozen picture of that one late frame
+    /// (docs/bugs/a-drained-decoder-waited-for-a-key-frame.md). There the held one comes with the
+    /// next input.
+    static constexpr bool DrainKeepsReferences(NativeVideoCodec codec)
+    {
+        return codec == NativeVideoCodec::Av1;
+    }
+
+    /// Everything the decoder has ready; the newest picture wins, an older one is superseded by it.
+    OmniWebRtcMediaStatus TakeNewestPicture(
         Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_nv12,
         UINT& out_subresource,
         bool& produced)
     {
-        const size_t this_input = static_cast<size_t>(samples_fed_ - 1);
-        if (produced && decoded_input_index_ && *decoded_input_index_ >= this_input) {
-            return OMNI_WEBRTC_MEDIA_STATUS_OK;
-        }
-        const HRESULT hr = transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        if (FAILED(hr)) {
-            return OMNI_WEBRTC_MEDIA_STATUS_OK;  // keep what we have; the picture comes next time
-        }
-        ++drains_;
-        // Until the decoder says it needs input: the drain is over then, and it takes input again.
-        // The newest picture wins; an older one that came out first is superseded by it.
         for (int i = 0; i < 4; ++i) {
             Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12;
             UINT subresource = 0;
@@ -7612,9 +7948,18 @@ public:
             out_nv12 = nv12;
             out_subresource = subresource;
             produced = true;
+            // This input's own picture is the last there can be.
+            if (async_ || (decoded_input_index_ && *decoded_input_index_ + 1 >= samples_fed_)) {
+                break;
+            }
         }
         return OMNI_WEBRTC_MEDIA_STATUS_OK;
     }
+
+#if defined(OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
+    /// The next picture is left inside the decoder, as DXVA does now and then.
+    void SweepHoldNextPicture() { sweep_hold_next_picture_ = true; }
+#endif
 
     const std::string& Name() const { return name_; }
     const std::string& LastError() const { return last_error_; }
@@ -7705,14 +8050,7 @@ private:
 
     static GUID InputSubtypeOf(NativeVideoCodec codec)
     {
-        switch (codec) {
-        case NativeVideoCodec::H265:
-            return MFVideoFormat_HEVC;
-        case NativeVideoCodec::Av1:
-            return MFVideoFormat_AV1;
-        default:
-            return MFVideoFormat_H264;
-        }
+        return codec == NativeVideoCodec::Av1 ? MFVideoFormat_AV1 : MFVideoFormat_H264;
     }
 
     bool Initialize(ID3D11Device* device, int width, int height, std::string& error)
@@ -8103,7 +8441,10 @@ private:
     uint64_t decode_failures_ = 0;
     uint64_t inputs_ = 0;
     uint64_t need_more_input_ = 0;
-    uint64_t drains_ = 0;  // drains that took a held picture out (TakeHeldPicture)
+    uint64_t drains_ = 0;  // drains for a held picture (DrainKeepsReferences)
+#if defined(OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
+    bool sweep_hold_next_picture_ = false;
+#endif
     uint64_t superseded_ = 0;  // pictures replaced by a newer one from the same drain (never shown)
     uint64_t not_accepting_ = 0;
     uint64_t stream_changes_ = 0;
@@ -8113,6 +8454,132 @@ private:
 
     GUID InputSubtype() const { return InputSubtypeOf(codec_); }
 };
+
+/// The card's decoder on a thread of its own, which its user can leave: HEVC straight through Direct3D
+/// (omni_d3d11_hevc_decoder.h), H.264 and AV1 through Media Foundation.
+///
+/// Why: the call's decode queue used to be the thread inside the MFT. When the MFT does not come back
+/// (docs/bugs/hung-decoder-froze-the-app.md), stopping the stream waits for that queue without a limit,
+/// on the Call's worker, and with it everything that ends or changes the call. Everything that touches
+/// the MFT, its creation and its end included, runs here instead.
+class LeavableHardwareDecoder {
+public:
+    struct Picture {
+        OmniWebRtcMediaStatus status = OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR;
+        /// Valid until the next Decode; null when the decoder kept the input for later.
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12;
+        UINT subresource = 0;
+        std::optional<size_t> input_index;
+        std::optional<MediaFoundationH264Decoder::VisibleRect> visible;
+        bool async = false;
+        uint64_t drains = 0;
+        uint64_t superseded = 0;
+    };
+
+    /// nullptr when there is no such decoder; `hung` then tells one that did not come back.
+    static std::unique_ptr<LeavableHardwareDecoder> Create(
+        Microsoft::WRL::ComPtr<ID3D11Device> device, int width, int height, NativeVideoCodec codec, bool& hung)
+    {
+        std::unique_ptr<LeavableHardwareDecoder> decoder(new LeavableHardwareDecoder());
+        std::optional<std::string> name = decoder->thread_.Run(kCreateLimit, [=](Engine& engine) {
+            std::string error;
+            if (codec == NativeVideoCodec::H265) {
+                engine.hevc = omni_media::D3D11HevcDecoder::Create(device.Get(), error);
+                return std::string(engine.hevc ? "D3D11 HEVC" : "");
+            }
+            engine.mft = MediaFoundationH264Decoder::Create(device.Get(), width, height, error, codec);
+            return engine.mft ? engine.mft->Name() : std::string();
+        });
+        hung = !name.has_value();
+        if (hung || name->empty()) {
+            return nullptr;
+        }
+        decoder->name_ = std::move(*name);
+        return decoder;
+    }
+
+    /// The access unit is copied: a decoder that is left may still be reading it.
+    Picture Decode(const uint8_t* data, size_t size)
+    {
+        ++samples_fed_;
+        std::optional<Picture> picture = thread_.Run(
+            kDecodeLimit, [unit = std::vector<uint8_t>(data, data + size), index = samples_fed_ - 1,
+                           hang = std::exchange(test_hang_, false)](Engine& engine) {
+                if (hang) {
+                    ::Sleep(INFINITE);
+                }
+                Picture out;
+                if (engine.hevc) {
+                    std::optional<omni_media::D3D11HevcDecoder::Picture> decoded;
+                    if (!engine.hevc->Decode(unit.data(), unit.size(), decoded)) {
+                        RTC_LOG(LS_WARNING) << "D3D11 HEVC decoder: " << engine.hevc->LastError();
+                        return out;
+                    }
+                    out.status = OMNI_WEBRTC_MEDIA_STATUS_OK;
+                    if (decoded) {
+                        out.nv12 = decoded->texture;
+                        out.subresource = decoded->subresource;
+                        out.input_index = index;
+                        const media::HevcRect& rect = decoded->visible;
+                        out.visible = MediaFoundationH264Decoder::VisibleRect{rect.x, rect.y, rect.width, rect.height};
+                    }
+                    return out;
+                }
+                const Mft& mft = engine.mft;
+                bool produced = false;
+                out.status = mft->Decode(unit.data(), unit.size(), out.nv12, out.subresource, produced);
+                if (!produced) {
+                    out.nv12.Reset();
+                }
+                out.input_index = mft->DecodedInputIndex();
+                out.visible = out.nv12 ? mft->OutputVisibleRect() : std::nullopt;
+                out.async = mft->IsAsync();
+                out.drains = mft->Drains();
+                out.superseded = mft->Superseded();
+                return out;
+            });
+        return picture ? std::move(*picture) : Picture{};
+    }
+
+    void MarkBroken(MftBrokenReason reason)
+    {
+        (void)thread_.Run(kDecodeLimit, [reason](Engine& engine) {
+            if (engine.mft) {
+                engine.mft->MarkBroken(reason);
+            }
+            return true;
+        });
+    }
+
+    /// It did not come back from a call: this decoder is of no more use, and the device it was made
+    /// on may be held by it.
+    bool Hung() const { return thread_.Left(); }
+    const std::string& Name() const { return name_; }
+    /// Inputs fed so far; the next Decode call takes this value as its index.
+    uint64_t SamplesFed() const { return samples_fed_; }
+    /// STANDS ONLY: the next Decode never returns.
+    void HangForStandOnly() { test_hang_ = true; }
+
+private:
+    using Mft = std::unique_ptr<MediaFoundationH264Decoder>;
+    /// One of the two.
+    struct Engine {
+        Mft mft;
+        std::unique_ptr<omni_media::D3D11HevcDecoder> hevc;
+    };
+
+    // A picture takes milliseconds; 3 s is a decoder that will not answer.
+    static constexpr std::chrono::milliseconds kDecodeLimit{3'000};
+    // The first AV1 decoder loads its extension from the disk.
+    static constexpr std::chrono::milliseconds kCreateLimit{10'000};
+
+    LeavableHardwareDecoder() = default;
+
+    omni_media::LeavableThread<Engine> thread_{L"omni-video-decoder", kDecodeLimit};
+    std::string name_;
+    uint64_t samples_fed_ = 0;
+    bool test_hang_ = false;
+};
 #endif
 
 #if defined(OMNI_WEBRTC_MEDIA_WITH_LIBWEBRTC)
@@ -8120,6 +8587,7 @@ private:
 struct OmniHardwareDecoderStats {
     std::atomic<uint64_t> decoder_creates{0};
     std::atomic<uint64_t> decoder_create_failures{0};
+    std::atomic<uint64_t> decoder_hangs{0};    // decoders left because they did not come back
     std::atomic<uint64_t> decoded{0};          // pictures delivered to the callback
     std::atomic<uint64_t> buffered{0};         // inputs the MFT took and kept for a later output
     std::atomic<uint64_t> decode_errors{0};    // Decode calls that returned an error to the stream
@@ -8143,9 +8611,10 @@ struct OmniHardwareDecoderStats {
 ///
 /// Threads: the stream creates, configures, feeds and releases a decoder on ITS decode queue only
 /// (VideoReceiveStream2::DecodeFrame → CreateAndRegisterExternalDecoder → VCMGenericDecoder), and the
-/// decoded frame goes to the callback from inside Decode on that same queue. So the MFT, its COM and
-/// Media Foundation start-up, the copy into the pool slot and the device-loss recovery all run on one
-/// sequence, which the checker enforces. The presenter on the shell thread sees only the frames.
+/// decoded frame goes to the callback from inside Decode on that same queue. So the copy into the pool
+/// slot and the device-loss recovery run on one sequence, which the checker enforces; the MFT itself is
+/// on a thread the queue waits for and can leave (LeavableHardwareDecoder). The presenter on the shell
+/// thread sees only the frames.
 ///
 /// INPUT. The stream hands Annex-B access units, and this wrapper converts nothing: upstream puts the
 /// start codes and parameter sets in before the frame reaches a decoder (revision
@@ -8168,12 +8637,14 @@ public:
         NativeVideoCodec codec,
         std::shared_ptr<omni_media::OmniNativeFrameStats> frame_stats,
         std::shared_ptr<OmniHardwareDecoderStats> stats,
-        int test_fail_after_frames = 0)
+        int test_fail_after_frames = 0,
+        int test_hang_every_frames = 0)
         : device_(std::move(device)),
           codec_(codec),
           frame_stats_(std::move(frame_stats)),
           stats_(std::move(stats)),
-          test_fail_after_frames_(test_fail_after_frames)
+          test_fail_after_frames_(test_fail_after_frames),
+          test_hang_every_frames_(test_hang_every_frames)
     {
         sequence_.Detach();
     }
@@ -8216,6 +8687,9 @@ public:
             pending_.clear();
             return Unrecoverable();
         }
+        if (test_hang_every_frames_ > 0 && ++test_hang_feeds_ % test_hang_every_frames_ == 0) {
+            decoder_->HangForStandOnly();
+        }
         history_.Note(key_frame, image.data(), image.size());
         if (Feed(image.data(), image.size(), image.RtpTimestamp(), /*deliver=*/true)) {
             return WEBRTC_VIDEO_CODEC_OK;
@@ -8251,6 +8725,9 @@ public:
 
 private:
     static constexpr size_t kMaxPending = 64;
+    // Of one session: each hang costs a thread and a decoder until the process ends, and three seconds
+    // of a still picture.
+    static constexpr uint64_t kMaxHangs = 3;
 
     struct PendingInput {
         uint64_t index;
@@ -8259,24 +8736,30 @@ private:
 
     bool CreateDecoder()
     {
+        if (stats_->decoder_hangs.load(std::memory_order_relaxed) >= kMaxHangs) {
+            return false;
+        }
         omni_media::OmniD3D11Device::Current current = device_->current();
-        if (device_->Lost()) {
+        if (device_->Lost() || current.generation == held_generation_) {
             // A recovery that could not replace the device (the adapter was still resetting) or whose
             // new device died during the replay left a dead one here. Ask again on each key frame:
             // otherwise every later decoder would be made on the dead device and the picture would
-            // never come back.
+            // never come back. The same for a device a hung decoder may hold.
             if (!device_->Replace(current.generation)) {
                 stats_->decoder_create_failures.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
             current = device_->current();
         }
-        std::string error;
+        bool hung = false;
         decoder_ = current.device
-            ? MediaFoundationH264Decoder::Create(current.device.Get(), width_, height_, error, codec_)
+            ? LeavableHardwareDecoder::Create(current.device, width_, height_, codec_, hung)
             : nullptr;
         pool_.reset();
         pending_.clear();
+        if (hung) {
+            LeaveHungDecoder(current.generation);
+        }
         if (!decoder_) {
             stats_->decoder_create_failures.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -8297,11 +8780,8 @@ private:
         if (pending_.size() > kMaxPending) {
             pending_.pop_front();
         }
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12;
-        UINT subresource = 0;
-        bool produced = false;
         const auto started = std::chrono::steady_clock::now();
-        const OmniWebRtcMediaStatus decoded = decoder_->Decode(data, size, nv12, subresource, produced);
+        const LeavableHardwareDecoder::Picture picture = decoder_->Decode(data, size);
         const uint64_t took_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count());
         stats_->decode_calls.fetch_add(1, std::memory_order_relaxed);
@@ -8309,34 +8789,33 @@ private:
         uint64_t longest = stats_->decode_us_max.load(std::memory_order_relaxed);
         while (took_us > longest && !stats_->decode_us_max.compare_exchange_weak(longest, took_us)) {
         }
-        if (decoded != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+        if (picture.status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
             return false;
         }
-        if (!produced || !nv12) {
+        if (!picture.nv12) {
             stats_->buffered.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
-        if (const std::optional<size_t> from = decoder_->DecodedInputIndex(); from && *from < index) {
+        if (picture.input_index && *picture.input_index < index) {
             stats_->late_outputs.fetch_add(1, std::memory_order_relaxed);
         }
-        stats_->async.store(decoder_->IsAsync() ? 1 : 0, std::memory_order_relaxed);
-        stats_->drains.store(decoder_->Drains(), std::memory_order_relaxed);
-        stats_->superseded.store(decoder_->Superseded(), std::memory_order_relaxed);
-        const uint32_t output_timestamp = TimestampOfOutput(rtp_timestamp);
+        stats_->async.store(picture.async ? 1 : 0, std::memory_order_relaxed);
+        stats_->drains.store(picture.drains, std::memory_order_relaxed);
+        stats_->superseded.store(picture.superseded, std::memory_order_relaxed);
+        const uint32_t output_timestamp = TimestampOfOutput(picture.input_index, rtp_timestamp);
         if (!deliver) {
             // Still the copy-out's device check: a replay on a device that dies again must fail.
             return !device_->Lost();
         }
-        return Deliver(nv12.Get(), subresource, output_timestamp);
+        return Deliver(picture, output_timestamp);
     }
 
     /// The RTP timestamp of the input the MFT's last output came from. The MFT carries the sample
     /// time through (this decoder stamps its own input index there); with it, a decoder that holds
     /// frames back still labels each picture with its own access unit. Without a readable time the
     /// outputs are taken in order.
-    uint32_t TimestampOfOutput(uint32_t fallback)
+    uint32_t TimestampOfOutput(std::optional<size_t> index, uint32_t fallback)
     {
-        const std::optional<size_t> index = decoder_->DecodedInputIndex();
         while (!pending_.empty() && index.has_value() && pending_.front().index < *index) {
             pending_.pop_front();
         }
@@ -8348,17 +8827,19 @@ private:
         return timestamp;
     }
 
-    bool Deliver(ID3D11Texture2D* nv12, UINT subresource, uint32_t rtp_timestamp)
+    bool Deliver(const LeavableHardwareDecoder::Picture& picture, uint32_t rtp_timestamp)
     {
         // A removed device still hands out textures; the copy would be zeros.
         if (device_->Lost()) {
             return false;
         }
-        const std::optional<MediaFoundationH264Decoder::VisibleRect> visible = decoder_->OutputVisibleRect();
         const MediaFoundationH264Decoder::VisibleRect rect =
-            visible ? *visible : MediaFoundationH264Decoder::VisibleRect{0, 0, width_, height_};
+            picture.visible ? *picture.visible : MediaFoundationH264Decoder::VisibleRect{0, 0, width_, height_};
         const int width = rect.width;
         const int height = rect.height;
+        if (codec_ == NativeVideoCodec::Av1 && int64_t{width} * height > omni_media::kMaxAv1PicturePixels) {
+            return false;  // dav1d, next in line, refuses it as well
+        }
         if (!pool_ || pool_->width() != width || pool_->height() != height) {
             // The stream changed size (or this is its first picture): textures of the new size. Frames
             // of the old size still out there keep the old pool alive until they are gone.
@@ -8374,7 +8855,7 @@ private:
         if (!slot.has_value()) {
             return true;  // every slot is held downstream: this picture is dropped (and counted), never waited for
         }
-        pool_->CopyInto(*slot, nv12, subresource, rect.x, rect.y);
+        pool_->CopyInto(*slot, picture.nv12.Get(), picture.subresource, rect.x, rect.y);
         webrtc::VideoFrame frame =
             webrtc::VideoFrame::Builder()
                 .set_video_frame_buffer(webrtc::make_ref_counted<omni_media::OmniNativeVideoFrameBuffer>(pool_, *slot))
@@ -8392,6 +8873,11 @@ private:
     /// kMaxFrames, the new device or MFT refuses — the stream is told to ask for a key frame.
     int32_t Recover(uint32_t rtp_timestamp)
     {
+        if (decoder_->Hung()) {
+            // Nothing is replayed: the access unit it hung on would be among it.
+            LeaveHungDecoder(generation_);
+            return Unrecoverable();
+        }
         const uint64_t failed_generation = generation_;
         // Another decoder of the session may have replaced the device first: this one's MFT is on the
         // dead device all the same, and it rebuilds on the new one (Replace finds it already made).
@@ -8425,11 +8911,28 @@ private:
                     stats_->device_rebuilds.fetch_add(1, std::memory_order_relaxed);
                     return WEBRTC_VIDEO_CODEC_OK;
                 }
+                if (decoder_->Hung()) {
+                    LeaveHungDecoder(generation_);
+                }
                 decoder_.reset();
                 pool_.reset();
             }
         }
         return Unrecoverable();
+    }
+
+    /// The decoder did not come back from the MFT. Its thread stays in there with it, and with
+    /// everything it may hold of the device: the session gets another one.
+    void LeaveHungDecoder(uint64_t generation)
+    {
+        const uint64_t hangs = stats_->decoder_hangs.fetch_add(1, std::memory_order_relaxed) + 1;
+        RTC_LOG(LS_ERROR) << "OmniHardwareVideoDecoder: the decoder does not return, hang " << hangs
+                          << " of the session, device generation " << generation;
+        decoder_.reset();
+        pool_.reset();
+        pending_.clear();
+        held_generation_ = generation;
+        (void)device_->Replace(generation);  // refused: asked again for the next decoder
     }
 
     /// The hardware decoder cannot go on. AV1 has dav1d behind it: FALLBACK_SOFTWARE is what upstream's
@@ -8451,10 +8954,13 @@ private:
     const std::shared_ptr<OmniHardwareDecoderStats> stats_;
     const int test_fail_after_frames_;  // STANDS ONLY; 0 = never
     int test_feeds_ = 0;
+    const int test_hang_every_frames_;  // STANDS ONLY; 0 = never
+    int test_hang_feeds_ = 0;
     webrtc::DecodedImageCallback* callback_ = nullptr;
-    std::unique_ptr<MediaFoundationH264Decoder> decoder_;
+    std::unique_ptr<LeavableHardwareDecoder> decoder_;
     std::shared_ptr<omni_media::OmniTexturePool> pool_;
     uint64_t generation_ = 0;  // of the device decoder_ and pool_ are on
+    uint64_t held_generation_ = 0;  // of the device a hung decoder may hold; 0 = none
     int width_ = 1280;
     int height_ = 720;
     HardwareDecodeHistory history_;
@@ -8464,20 +8970,24 @@ private:
 #endif
 
 #if defined(OMNI_MEDIA_DEVICES)
-/// Is there a decoder of the platform's for the codec? On a phone any MediaCodec one for H.264 and HEVC,
+/// Is there a decoder of the platform's for the codec? HEVC on Windows is the card's own answer. On a phone any MediaCodec one for H.264 and HEVC,
 /// which have nothing else, and only the maker's for AV1: dav1d is as good as Google's.
+#if defined(_WIN32)
+bool PlatformDecodes(NativeVideoCodec codec, ID3D11Device* device)
+{
+    return codec == NativeVideoCodec::H265 ? omni_media::D3D11DecodesHevc(device)
+                                           : MediaFoundationH264Decoder::Available(codec);
+}
+#else
 bool PlatformDecodes(NativeVideoCodec codec)
 {
-#if defined(_WIN32)
-    return MediaFoundationH264Decoder::Available(codec);
-#else
     const omni_media::AndroidCodecInfo found =
         omni_media::AndroidCodecFor(NativeVideoCodecType(codec), /*encoder=*/false);
     return found.hardware || (!found.name.empty() && !HasSoftwareVideoCodec(codec));
-#endif
 }
+#endif
 
-/// The decoders of one receive session: the hardware wrapper where a Media Foundation decoder exists
+/// The decoders of one receive session: the hardware wrapper where the platform has a decoder
 /// for the codec, dav1d for AV1 where it does not, and nothing for H.264 and HEVC without hardware
 /// (the build has no software decoder for them, as today). `allow_hardware` = false is the user's
 /// "decode in software" choice. Create runs on the stream's decode queue.
@@ -8486,11 +8996,13 @@ public:
     /// `test_fail_after_frames` is the stands' forced hardware refusal (0 = never); the product passes 0.
 #if defined(_WIN32)
     OmniVideoDecoderFactory(
-        std::shared_ptr<omni_media::OmniD3D11Device> device, bool allow_hardware, int test_fail_after_frames = 0)
+        std::shared_ptr<omni_media::OmniD3D11Device> device, bool allow_hardware, int test_fail_after_frames = 0,
+        int test_hang_every_frames = 0, int64_t max_av1_pixels = omni_media::kMaxAv1PicturePixels)
         : device_(std::move(device)),
           allow_hardware_(allow_hardware && device_ != nullptr),
           test_fail_after_frames_(test_fail_after_frames),
-          builtin_(webrtc::CreateBuiltinVideoDecoderFactory()),
+          test_hang_every_frames_(test_hang_every_frames),
+          max_av1_pixels_(max_av1_pixels),
           frame_stats_(std::make_shared<omni_media::OmniNativeFrameStats>()),
           stats_(std::make_shared<OmniHardwareDecoderStats>())
     {
@@ -8498,7 +9010,6 @@ public:
 #else
     explicit OmniVideoDecoderFactory(bool allow_hardware)
         : allow_hardware_(allow_hardware),
-          builtin_(webrtc::CreateBuiltinVideoDecoderFactory()),
           stats_(std::make_shared<OmniHardwareDecoderStats>())
     {
     }
@@ -8523,10 +9034,10 @@ public:
         if (!kind.has_value()) {
             return nullptr;
         }
-        if (allow_hardware_ && PlatformDecodes(*kind)) {
+        if (allow_hardware_ && Decodes(*kind)) {
 #if defined(_WIN32)
             auto hardware = std::make_unique<OmniHardwareVideoDecoder>(
-                device_, *kind, frame_stats_, stats_, test_fail_after_frames_);
+                device_, *kind, frame_stats_, stats_, test_fail_after_frames_, test_hang_every_frames_);
 #else
             auto hardware = std::make_unique<omni_media::OmniAndroidDecoder>(
                 NativeVideoCodecType(*kind),
@@ -8535,19 +9046,16 @@ public:
                                                       stats_->decode_us_total, stats_->decode_us_max},
                 stats_);
 #endif
-            if (HasSoftwareVideoCodec(*kind) && builtin_) {
+            if (HasSoftwareVideoCodec(*kind)) {
                 // AV1: dav1d behind the hardware decoder, as in the legacy session. Upstream's wrapper
                 // falls back at once when Configure fails or Decode says FALLBACK_SOFTWARE.
-                std::unique_ptr<webrtc::VideoDecoder> software = builtin_->Create(env, format);
-                if (software) {
-                    return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
-                        env, std::move(software), std::move(hardware));
-                }
+                return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(
+                    env, SoftwareDecoder(), std::move(hardware));
             }
             return hardware;
         }
-        if (HasSoftwareVideoCodec(*kind) && builtin_) {
-            return builtin_->Create(env, format);
+        if (HasSoftwareVideoCodec(*kind)) {
+            return SoftwareDecoder();
         }
         return nullptr;
     }
@@ -8558,10 +9066,28 @@ public:
     const std::shared_ptr<OmniHardwareDecoderStats>& stats() const { return stats_; }
 
 private:
+    bool Decodes(NativeVideoCodec codec) const
+    {
+#if defined(_WIN32)
+        return PlatformDecodes(codec, device_->current().device.Get());
+#else
+        return PlatformDecodes(codec);
+#endif
+    }
+
     bool Supports(NativeVideoCodec codec) const
     {
-        return (allow_hardware_ && PlatformDecodes(codec)) ||
-            (HasSoftwareVideoCodec(codec) && builtin_ != nullptr);
+        return (allow_hardware_ && Decodes(codec)) || HasSoftwareVideoCodec(codec);
+    }
+
+    /// AV1's, the only one there is (HasSoftwareVideoCodec).
+    std::unique_ptr<webrtc::VideoDecoder> SoftwareDecoder() const
+    {
+#if defined(_WIN32)
+        return std::make_unique<omni_media::OmniDav1dDecoder>(max_av1_pixels_);
+#else
+        return std::make_unique<omni_media::OmniDav1dDecoder>();
+#endif
     }
 
 public:
@@ -8587,8 +9113,9 @@ private:
     const bool allow_hardware_;
 #if defined(_WIN32)
     const int test_fail_after_frames_;
+    const int test_hang_every_frames_;
+    const int64_t max_av1_pixels_;
 #endif
-    const std::unique_ptr<webrtc::VideoDecoderFactory> builtin_;
 #if defined(_WIN32)
     const std::shared_ptr<omni_media::OmniNativeFrameStats> frame_stats_;
 #endif
@@ -10792,7 +11319,7 @@ public:
             }
             call_decoder_factory_ =
                 std::make_unique<OmniVideoDecoderFactory>(call_video_device_, !force_software_decode_,
-                                                          test_hw_decode_fail_after_);
+                                                          test_hw_decode_fail_after_, test_hw_decode_hang_every_);
             call_video_sink_ = std::make_unique<omni_media::OmniVideoFrameSink>(
                 call_video_device_, &video_renderer_, &env_.clock(),
                 call_hub_ != nullptr ? call_hub_->picture_age() : nullptr);
@@ -10856,6 +11383,8 @@ public:
     const OmniCallHub* SharedCallHub() const { return call_hub_shared_ ? call_hub_.get() : nullptr; }
     /// Whether this session's stream in a Call is the receive stream.
     bool ReceivesThroughCall() const { return call_receives_; }
+    /// The payload type of the codec this session was made for.
+    uint8_t VideoPayloadType() const { return NativeVideoCodecPayloadType(codec_kind_); }
 
     /// Returns whether the session has its stream in `hub` now.
     bool JoinSharedCall(const OmniCallHub* hub)
@@ -11607,6 +12136,8 @@ public:
              // (each one a frame the picture waits for).
              << R"(,"call_hw_decoder_creates":)"
              << (call_decoder_factory_ ? call_decoder_factory_->stats()->decoder_creates.load(std::memory_order_relaxed) : 0)
+             << R"(,"call_hw_decoder_hangs":)"
+             << (call_decoder_factory_ ? call_decoder_factory_->stats()->decoder_hangs.load(std::memory_order_relaxed) : 0)
              << R"(,"call_hw_device_losses":)"
              << (call_decoder_factory_ ? call_decoder_factory_->stats()->device_losses.load(std::memory_order_relaxed) : 0)
              << R"(,"call_hw_decoded":)"
@@ -12073,6 +12604,8 @@ private:
         // decoder that gives up mid-stream is reproduced (the AV1 hand-over to dav1d).
         test_hw_decode_fail_after_ =
             std::max(0, FindJsonInt(config_json, "test_hw_decode_fail_after").value_or(0));
+        test_hw_decode_hang_every_ =
+            std::max(0, FindJsonInt(config_json, "test_hw_decode_hang_every").value_or(0));
         // ДЕМОНСТРАЦИЯ ЭКРАНА — ДРУГОЙ РАЗМЕН, И РЕШАЕТ ЕГО ПРИЛОЖЕНИЕ (#61, шаг D3).
         //
         // У камеры под нехваткой полосы правильно шагать И размером, И частотой: лицо остаётся
@@ -12334,7 +12867,7 @@ private:
         // MAINTAIN_RESOLUTION): scaled text loses its exact motion vectors, and the same scroll at
         // 1472x832 cost QP 39 at 3.4 Mbit/s against QP 13 at 0.84 Mbit/s at 1080p.
         const bool can_step_down = !screen_content_;
-        const bool use_table = !screen_content_ && !HardwareEncoderQpTrusted(codec_kind_);
+        const bool use_table = !screen_content_ && FrameSizeFollowsLink(codec_kind_);
         const OmniTargetBitrateResource::Measurement sample{
             .now_ms = NowMs(),
             .budget_bps = target_bps,
@@ -12347,6 +12880,7 @@ private:
                 link_rtp_bps_.load(std::memory_order_relaxed) > 0 ? link_rtp_bps_.load(std::memory_order_relaxed)
                                                                  : abr_target_bitrate_bps_,
                 std::numeric_limits<int>::max())) : 0,
+            .table_codec = codec_kind_ == NativeVideoCodec::H265 ? webrtc::kVideoCodecH265 : webrtc::kVideoCodecH264,
             .encoded_pixels = encoded_pixels,
             .can_step_down = can_step_down,
         };
@@ -12962,14 +13496,14 @@ public:
         // демонстрация экрана и ровно один активный поток. У нас потоков всегда один; про
         // демонстрацию экрана мы говорим прямо — см. screen_content_.
         //
-        // Not for hardware H.264 (untrusted QP): there upstream would put up
+        // Not for H.264 and H.265 (FrameSizeFollowsLink). For H.264's untrusted QP upstream would put up
         // BandwidthQualityScalerResource, and only that resource may undo its own steps
         // (ResourceAdaptationProcessor: "not the most limited resource"). It lets go only when the
         // encoder fills ~95 % of the current size's maximum, which a low size on a recovered link
         // does not do, so an early collapse held the call at 320x176-432x240 to the end (B2,
         // 2-3 directions of 8 on the lossy stand). Its size is led by OmniTargetBitrateResource, by
         // the same table, both ways, against the link instead of the encoder's output.
-        config.is_quality_scaling_allowed = !screen_content_ && HardwareEncoderQpTrusted(codec_kind_);
+        config.is_quality_scaling_allowed = !screen_content_ && !FrameSizeFollowsLink(codec_kind_);
         // AV1: THE SAME PERMISSION, ALSO GIVEN TO THE ENCODER ITSELF. libaom turns its own scaling
         // settings off once initialised unless `automatic_resize_on` is set
         // (LibaomAv1Encoder::GetEncoderInfo), and upstream's media engine is what sets it
@@ -13075,6 +13609,7 @@ private:
     uint32_t preferred_encode_vendor_id_ = 0;
     int test_hw_encode_fail_after_ = 0;
     int test_hw_decode_fail_after_ = 0;
+    int test_hw_decode_hang_every_ = 0;
     /// Согласованный предел одного RTP-пакета, байт. См. kDefaultMaxRtpPacketBytes.
     size_t max_rtp_packet_bytes_ = kDefaultMaxRtpPacketBytes;
     int transport_overhead_bytes_ = OmniQuicRtpOverheadBytes(6);
@@ -13683,8 +14218,8 @@ std::string HardwareH264ProbeJson(const HardwareH264ProbeResult& result)
 
 // One real GPU (DXGI adapter) and what it can actually do for H.264, both directions. Decode is a
 // genuine D3D11 video-device profile check (this is also what fixes the phantom dec:0 the old
-// HARDWARE-flag MFT enumeration reported). Encode is a *functional* test: the same production
-// encoder is created with a vendor filter and asked to encode a frame — so e.g. Intel QSV, which
+// HARDWARE-flag MFT enumeration reported). Encode is a *functional* test (the
+// h264_hardware stage): the production encoder of that vendor encodes frames — so e.g. Intel QSV, which
 // configures but fails ProcessOutput (0x8000ffff), is honestly reported as can_encode=false.
 struct VideoDeviceCapability {
     std::string description;
@@ -13695,39 +14230,6 @@ struct VideoDeviceCapability {
 };
 
 #if defined(_WIN32)
-bool ProbeAdapterCanEncodeH264(UINT vendor_id)
-{
-    // NVIDIA encodes through NVENC, not its MFT (docs/decisions/nvenc-direct.md).
-    if (vendor_id == 0x10DEu && NvencEncodes(NativeVideoCodec::H264)) {
-        return true;
-    }
-    std::string error;
-    std::unique_ptr<MediaFoundationH264Encoder> encoder =
-        MediaFoundationH264Encoder::Create(320, 240, 30, 1'000'000, error, vendor_id);
-    if (!encoder) {
-        return false;
-    }
-
-    constexpr int kWidth = 320;
-    constexpr int kHeight = 240;
-    std::vector<uint8_t> y(static_cast<size_t>(kWidth) * kHeight, 16);          // black luma
-    std::vector<uint8_t> uv(static_cast<size_t>(kWidth) * (kHeight / 2), 128);  // neutral chroma
-    for (int i = 0; i < 24; ++i) {
-        EncodedFrame encoded;
-        const OmniWebRtcMediaStatus status = encoder->EncodeNv12(
-            y.data(), kWidth, uv.data(), kWidth,
-            static_cast<int64_t>(i) * 33'000, i == 0,
-            static_cast<uint32_t>(i) * 3000u, encoded);
-        if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-            return false;  // e.g. QSV ProcessOutput 0x8000ffff — not actually functional
-        }
-        if (!encoded.data.empty()) {
-            return true;  // produced a real encoded frame — this adapter can HW-encode H.264
-        }
-    }
-    return false;  // never emitted a frame within the warm-up window
-}
-
 bool AdapterCanDecodeH264(IDXGIAdapter1* adapter)
 {
     Microsoft::WRL::ComPtr<ID3D11Device> device;
@@ -13764,7 +14266,7 @@ bool AdapterCanDecodeH264(IDXGIAdapter1* adapter)
     return false;
 }
 
-std::vector<VideoDeviceCapability> ProbeVideoDevices(uint32_t verified_h264_vendor)
+std::vector<VideoDeviceCapability> ProbeVideoDevices()
 {
     std::vector<VideoDeviceCapability> devices;
     Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
@@ -13790,21 +14292,16 @@ std::vector<VideoDeviceCapability> ProbeVideoDevices(uint32_t verified_h264_vend
         // iGPUs share system RAM (little/no dedicated VRAM); a dGPU like the RTX 4060 reports GBs.
         cap.integrated = desc.DedicatedVideoMemory < (512ull * 1024 * 1024);
         cap.can_decode_h264 = AdapterCanDecodeH264(adapter.Get());
-        // ПРОВЕРЕННОЕ НЕ ПРОВЕРЯЕТСЯ ВТОРОЙ РАЗ (2026-11-29). Кодировщик H.264, прошедший
-        // h264_hardware (RunMediaFoundationH264RoundTripSmoke, полный smoke), — MFT этого вендора;
-        // ProbeAdapterCanEncodeH264 с тем же фильтром вендора создал бы тот же MFT ещё раз (~0.5 с
-        // активации) и проверил бы меньше. Фильтр — по вендору, не по адаптеру, так что и для
-        // второй карты того же вендора ответ тот же.
-        cap.can_encode_h264 =
-            (verified_h264_vendor != 0 && desc.VendorId == verified_h264_vendor) ||
-            ProbeAdapterCanEncodeH264(desc.VendorId);
+        // The h264_hardware stage has tried every vendor's encoder on a call's own frame. By vendor,
+        // not by adapter: a second card of the same vendor has the same answer.
+        cap.can_encode_h264 = !VerifiedHardwareEncoder(NativeVideoCodec::H264, desc.VendorId).empty();
         devices.push_back(std::move(cap));
     }
 
     return devices;
 }
 #else
-std::vector<VideoDeviceCapability> ProbeVideoDevices(uint32_t /*verified_h264_vendor*/)
+std::vector<VideoDeviceCapability> ProbeVideoDevices()
 {
     return {};
 }
@@ -13937,6 +14434,9 @@ EncoderSmokeRun SmokeHardwareEncoderOf(NativeVideoCodec codec, UINT vendor_id)
         return run;
     }
     run.name = encoder->Name();
+    // The rate changes as in a call: before the first frame, on the way and after a resize. Intel's HEVC MFT
+    // (driver 31.0.101.4502) ends its stream with MEError at the first change: such an encoder is not offered.
+    (void)encoder->SetRates(2'000'000, 30);
     std::vector<uint8_t> y(static_cast<size_t>(kWidth * kHeight));
     std::vector<uint8_t> uv(static_cast<size_t>(kWidth * kHeight / 2), 128);
     size_t bytes = 0;
@@ -13950,6 +14450,9 @@ EncoderSmokeRun SmokeHardwareEncoderOf(NativeVideoCodec codec, UINT vendor_id)
         if (i == 1) {
             steady_from = std::chrono::steady_clock::now();
         }
+        if (i == 4) {
+            (void)encoder->SetRates(1'500'000, 30);
+        }
         // Resize in place at frame 8, as the call does when quality scaling steps down.
         if (i == 8) {
             std::string resize_error;
@@ -13958,6 +14461,7 @@ EncoderSmokeRun SmokeHardwareEncoderOf(NativeVideoCodec codec, UINT vendor_id)
                 run.note = run.name + " resize failed: " + resize_error;
                 return run;
             }
+            (void)encoder->SetRates(1'200'000, 30);
         }
         for (size_t p = 0; p < y.size(); ++p) {
             y[p] = static_cast<uint8_t>((p + static_cast<size_t>(i) * 7) & 0xFF);
@@ -13967,7 +14471,7 @@ EncoderSmokeRun SmokeHardwareEncoderOf(NativeVideoCodec codec, UINT vendor_id)
             y.data(), width, uv.data(), width, static_cast<int64_t>(i) * 33'333, i == 0 || i == 6,
             static_cast<uint32_t>(i) * 3000, frame);
         if (status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-            run.note = run.name + " encode failed";
+            run.note = run.name + " encode failed: " + encoder->LastError();
             return run;
         }
         bytes += frame.data.size();
@@ -14022,7 +14526,8 @@ EncoderSmokeRun SmokeHardwareEncoderOf(NativeVideoCodec codec, UINT vendor_id)
 bool SmokeHardwareEncoder(NativeVideoCodec codec, std::string& note, size_t* out_bytes)
 {
     // Being proven again: an earlier proof must not steer which one Initialize tries first.
-    ForgetVerifiedHardwareEncoder(codec);
+    ForgetVerifiedHardwareEncoders(codec);
+    NoteEncoderProofLeftACardOut(codec, false);
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO output{MFMediaType_Video,
         codec == NativeVideoCodec::Av1 ? MFVideoFormat_AV1
@@ -14035,6 +14540,11 @@ bool SmokeHardwareEncoder(NativeVideoCodec codec, std::string& note, size_t* out
     // One try per vendor, in Windows' order (the order a call would try them in).
     std::vector<UINT> vendors;
     for (const std::string& name : names) {
+        // Not a card that failed its trial, so nothing to try again: it has no AV1 encoder at all.
+        if (codec == NativeVideoCodec::Av1 && IsHybridAv1Encoder(name)) {
+            note += (note.empty() ? "" : "; ") + name + " has no AV1 encoding block behind it";
+            continue;
+        }
         const UINT vendor = VendorIdFromFriendlyName(name);
         if (vendor != 0 && std::find(vendors.begin(), vendors.end(), vendor) == vendors.end()) {
             vendors.push_back(vendor);
@@ -14044,39 +14554,50 @@ bool SmokeHardwareEncoder(NativeVideoCodec codec, std::string& note, size_t* out
         vendors.insert(vendors.begin(), 0x10DEu);
     }
     if (vendors.empty()) {
+        if (!note.empty()) {
+            return false;
+        }
         vendors.push_back(0);
     }
+    // Every vendor is tried, not only until one passes: a card picked by name encodes only what IT has
+    // proven. Remembered together at the end — a proof already remembered would send the next card's
+    // trial to the proven one (Initialize).
+    std::vector<std::string> proven;
     std::string rejected;
     for (const UINT vendor : vendors) {
         EncoderSmokeRun run = vendor == 0x10DEu && NvencEncodes(codec)
             ? SmokeNvencEncoder(codec)
             : SmokeHardwareEncoderOf(codec, vendor);
         if (run.ok) {
-            note = run.note + (rejected.empty() ? std::string() : "; passed over: " + rejected);
-            if (out_bytes != nullptr) {
+            note += (note.empty() ? "" : "; ") + run.note;
+            if (out_bytes != nullptr && proven.empty()) {
                 *out_bytes = run.bytes;
             }
-            RememberVerifiedHardwareEncoder(codec, run.name);
-            return true;
+            proven.push_back(run.name);
+            continue;
         }
         rejected += (rejected.empty() ? "" : "; ") + run.note;
     }
-    note = rejected;
-    return false;
+    for (const std::string& name : proven) {
+        RememberVerifiedHardwareEncoder(codec, name);
+    }
+    NoteEncoderProofLeftACardOut(codec, !rejected.empty());
+    note += (note.empty() || rejected.empty() ? "" : "; passed over: ") + rejected;
+    return !proven.empty();
 }
 #endif
 
 #if defined(_WIN32)
 /// Does this machine decode the codec in hardware? Asked, not tried: the GPU lists the codec among
-/// its D3D11 video decoder profiles with NV12 output, and Media Foundation has a decoder for it (the
-/// one the call activates; HEVC and AV1 come from Store extensions, so a GPU alone is not enough).
+/// its D3D11 video decoder profiles with NV12 output, and for H.264 and AV1 Media Foundation has a decoder
+/// too (the one the call activates; AV1's comes from a Store extension). HEVC needs the GPU alone.
 /// It used to be tried by decoding a stream our own hardware encoder made, which made the answer
 /// depend on the encoder: on a PC whose NVIDIA encoder MFT does not start (we encode through NVENC
 /// directly) every decoder read "no", and that machine was offered no H.264 or HEVC to receive
 /// (stand 2026-12-20: a group member saw no video, an H.264 ceiling left its incoming video dark).
 bool HardwareDecoderAdvertised(NativeVideoCodec codec, std::string& note)
 {
-    if (!MediaFoundationH264Decoder::Available(codec)) {
+    if (codec != NativeVideoCodec::H265 && !MediaFoundationH264Decoder::Available(codec)) {
         note = "no Media Foundation decoder";
         return false;
     }
@@ -14088,6 +14609,11 @@ bool HardwareDecoderAdvertised(NativeVideoCodec codec, std::string& note)
         note = "no D3D11 video device";
         return false;
     }
+    if (codec == NativeVideoCodec::H265) {
+        const bool decodes = omni_media::D3D11DecodesHevc(device.Get());
+        note = decodes ? "ok" : "the GPU has no decode profile for it";
+        return decodes;
+    }
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device;
     if (FAILED(device.As(&video_device)) || !video_device) {
         note = "no D3D11 video device";
@@ -14096,7 +14622,6 @@ bool HardwareDecoderAdvertised(NativeVideoCodec codec, std::string& note)
     // DXVA decode profile GUIDs, local for the same reason as in AdapterCanDecodeH264 (no dxguid.lib).
     static const GUID kH264VldNoFgt = {0x1b81be68, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
     static const GUID kH264VldFgt = {0x1b81be69, 0xa0c7, 0x11d3, {0xb9, 0x84, 0x00, 0xc0, 0x4f, 0x2e, 0x73, 0xc5}};
-    static const GUID kHevcVldMain = {0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
     static const GUID kAv1VldProfile0 = {0xb8be4ccb, 0xcf53, 0x46ba, {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
     const UINT profile_count = video_device->GetVideoDecoderProfileCount();
     for (UINT i = 0; i < profile_count; ++i) {
@@ -14104,9 +14629,9 @@ bool HardwareDecoderAdvertised(NativeVideoCodec codec, std::string& note)
         if (FAILED(video_device->GetVideoDecoderProfile(i, &profile))) {
             continue;
         }
-        const bool wanted = codec == NativeVideoCodec::H265 ? IsEqualGUID(profile, kHevcVldMain)
-            : codec == NativeVideoCodec::Av1               ? IsEqualGUID(profile, kAv1VldProfile0)
-                                                           : IsEqualGUID(profile, kH264VldNoFgt) || IsEqualGUID(profile, kH264VldFgt);
+        const bool wanted = codec == NativeVideoCodec::Av1
+            ? IsEqualGUID(profile, kAv1VldProfile0)
+            : IsEqualGUID(profile, kH264VldNoFgt) || IsEqualGUID(profile, kH264VldFgt);
         BOOL nv12 = FALSE;
         if (wanted && SUCCEEDED(video_device->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12, &nv12)) && nv12) {
             note = "ok";
@@ -14330,33 +14855,35 @@ std::string BuildLibWebRtcProbeJson()
     std::string h265_hardware_note = "not probed";
     bool av1_hardware_ok = false;
     bool h265_hardware_ok = false;
+    // A card that failed beside the other stages is a failed stage too: it is asked again alone.
+    const auto every_card = [](NativeVideoCodec codec) {
+#if defined(_WIN32)
+        return !EncoderProofLeftACardOut(codec);
+#else
+        (void)codec;
+        return true;
+#endif
+    };
     std::vector<ProbeStage> encoder_wave;
     encoder_wave.push_back({"h264_hardware", [&](std::string& note) {
         hardware_h264_probe = ProbeHardwareH264();
         note = hardware_h264_probe.reason;
-        return hardware_h264_probe.production_session;
+        return hardware_h264_probe.production_session && every_card(NativeVideoCodec::H264);
     }});
 #if defined(OMNI_MEDIA_DEVICES)
     encoder_wave.push_back({"av1_hardware", [&](std::string& note) {
         av1_hardware_ok = SmokeHardwareEncoder(NativeVideoCodec::Av1, note);
-        return av1_hardware_ok;
+        return av1_hardware_ok && every_card(NativeVideoCodec::Av1);
     }});
     encoder_wave.push_back({"h265_hardware", [&](std::string& note) {
         h265_hardware_ok = SmokeHardwareEncoder(NativeVideoCodec::H265, note);
-        return h265_hardware_ok;
+        return h265_hardware_ok && every_card(NativeVideoCodec::H265);
     }});
 #endif
     RunProbeWave(encoder_wave, workers, parallel_retries);
 #if defined(OMNI_MEDIA_DEVICES)
     av1_hardware_note = encoder_wave[1].note;
     h265_hardware_note = encoder_wave[2].note;
-#endif
-#if defined(_WIN32)
-    const uint32_t verified_h264_vendor = hardware_h264_probe.production_session
-        ? VendorIdFromFriendlyName(VerifiedHardwareEncoder(NativeVideoCodec::H264))
-        : 0u;
-#else
-    const uint32_t verified_h264_vendor = 0u;
 #endif
 
     std::vector<VideoDeviceCapability> video_devices;
@@ -14365,15 +14892,15 @@ std::string BuildLibWebRtcProbeJson()
     bool h265_decode_ok = false;
     std::vector<ProbeStage> decoder_wave;
     decoder_wave.push_back({"video_devices", [&](std::string& note) {
-        video_devices = ProbeVideoDevices(verified_h264_vendor);
+        video_devices = ProbeVideoDevices();
         note = std::to_string(video_devices.size()) + " adapters";
         // Never retried as a failure: the answer is a list, and an adapter that cannot encode
         // H.264 is a valid entry of it.
         return true;
     }});
 #if defined(OMNI_MEDIA_DEVICES)
-    // H.264, like HEVC, decodes only through Media Foundation: offered for receiving only where the
-    // GPU and Media Foundation say they decode it. AV1 decodes in software everywhere; the hardware
+    // H.264 and HEVC have no software decoder: offered for receiving only where the GPU decodes them,
+    // and H.264 where Media Foundation does too. AV1 decodes in software everywhere; the hardware
     // decoder is the cheaper way where there is one.
     decoder_wave.push_back({"h264_decode", [&](std::string& note) {
         h264_decode_ok = HardwareDecoderAdvertised(NativeVideoCodec::H264, note);
@@ -14566,8 +15093,7 @@ extern "C" OmniWebRtcMediaStatus omni_webrtc_media_probe_json(
 // only, the same enumeration MediaFoundationH264Encoder::Create makes — the probe and the call never
 // use a software encoder MFT, and listing those (MFT_ENUM_FLAG_ALL pulls in the Store packages'
 // encoders) cost ~0.8 s cold, against ~0.19 s for the hardware ones (measured 2026-11-29).
-// Decoders: all of them (~0.02 s), because the decoder smokes may land on a Store codec package
-// (HEVC / AV1 Video Extensions) that installs or updates without any driver change. Any change of
+// Decoders: all of them (~0.02 s), because AV1's comes from a Store package that installs or updates without any driver change. Any change of
 // these lists invalidates the stored proof — rare, and the safe direction. Nothing is activated.
 void AppendRegisteredMfts(GUID category, UINT32 flags, const char* label, std::vector<std::string>& out)
 {
@@ -14609,8 +15135,9 @@ void AppendRegisteredMfts(GUID category, UINT32 flags, const char* label, std::v
 // build are the shell's to add (it hashes the file it loaded).
 // What the probe checks and how. The stored answer is kept while the fingerprint matches, so a
 // change to the probe's own logic must change this number, or machines keep the old answer until
-// their driver changes. 2 (2026-12-20): hardware decoders are asked, not tried.
-constexpr int kProbeLogicVersion = 2;
+// their driver changes. 2 (2026-12-20): hardware decoders are asked, not tried. 3 (2026-12-29): HEVC
+// needs no Media Foundation decoder.
+constexpr int kProbeLogicVersion = 3;
 
 std::string BuildProbeFingerprintJson()
 {
@@ -15908,9 +16435,11 @@ bool EncodeCallHwInput(
         const int coded_height = (height + 15) & ~15;
         std::vector<uint8_t> coded_y(static_cast<size_t>(width) * coded_height);
         std::vector<uint8_t> coded_uv(static_cast<size_t>(width) * (coded_height / 2));
-        auto encoder = MediaFoundationH264Encoder::Create(width, coded_height, request.fps, 2'500'000, error);
+        auto encoder = MediaFoundationH264Encoder::Create(
+            width, coded_height, request.fps, 2'500'000, error, 0,
+            request.hevc != 0 ? NativeVideoCodec::H265 : NativeVideoCodec::H264);
         if (!encoder) {
-            detail = "no hardware H.264 encoder: " + error;
+            detail = "no hardware encoder: " + error;
             return false;
         }
         for (int i = 0; i < count + 12; ++i) {
@@ -15930,7 +16459,7 @@ bool EncodeCallHwInput(
                                     static_cast<int64_t>(i) * 1'000'000 / request.fps,
                                     i % kCallHwKeyInterval == 0, static_cast<uint32_t>(i * rtp_step),
                                     encoded) != OMNI_WEBRTC_MEDIA_STATUS_OK) {
-                detail = "H.264 encode failed: " + encoder->LastError();
+                detail = "encode failed: " + encoder->LastError();
                 return false;
             }
             if (!encoded.data.empty() && coded_height != height &&
@@ -16037,7 +16566,8 @@ extern "C" OmniWebRtcMediaStatus omni_webrtc_media_smoke_call_hw_decode(
         return status;
     };
     const int scenario = request.scenario;
-    const bool av1_software = scenario == OMNI_CALL_HW_DECODE_AV1_SOFTWARE;
+    const bool av1_too_large = scenario == OMNI_CALL_HW_DECODE_AV1_TOO_LARGE;
+    const bool av1_software = scenario == OMNI_CALL_HW_DECODE_AV1_SOFTWARE || av1_too_large;
     const bool av1_fallback = scenario == OMNI_CALL_HW_DECODE_AV1_HARDWARE_FALLBACK;
     const bool av1 = av1_software || av1_fallback;
     const bool legacy = scenario == OMNI_CALL_HW_DECODE_LEGACY_SHAPE;
@@ -16047,7 +16577,11 @@ extern "C" OmniWebRtcMediaStatus omni_webrtc_media_smoke_call_hw_decode(
     const bool show = !readback && !exhaustion;
     const int rtp_step = 90000 / request.fps;
     const int frame_count = request.duration_ms * request.fps / 1000;
-    if (!av1 && !MediaFoundationH264Decoder::Available(NativeVideoCodec::H264)) {
+    const bool hevc = request.hevc != 0;
+    if (hevc && (av1 || legacy || request.height % 16 != 0)) {
+        return OMNI_WEBRTC_MEDIA_STATUS_INVALID_ARGUMENT;
+    }
+    if (!av1 && !hevc && !MediaFoundationH264Decoder::Available(NativeVideoCodec::H264)) {
         CopyReportDetail(report, "no hardware H.264 decoder");
         return finish(OMNI_WEBRTC_MEDIA_STATUS_NOT_IMPLEMENTED);
     }
@@ -16082,12 +16616,14 @@ extern "C" OmniWebRtcMediaStatus omni_webrtc_media_smoke_call_hw_decode(
             return finish(OMNI_WEBRTC_MEDIA_STATUS_INTERNAL_ERROR);
         }
         factory = std::make_unique<OmniVideoDecoderFactory>(
-            device, /*allow_hardware=*/!av1_software, /*test_fail_after_frames=*/av1_fallback ? 30 : 0);
+            device, /*allow_hardware=*/!av1_software, /*test_fail_after_frames=*/av1_fallback ? 30 : 0,
+            /*test_hang_every_frames=*/0,
+            av1_too_large ? int64_t{request.width} * request.height - 1 : omni_media::kMaxAv1PicturePixels);
         sink = std::make_unique<omni_media::OmniVideoFrameSink>(device, &renderer, webrtc::Clock::GetRealTimeClock(),
                                                                 nullptr);
     }
 
-    const NativeVideoCodec codec = av1 ? NativeVideoCodec::Av1 : NativeVideoCodec::H264;
+    const NativeVideoCodec codec = av1 ? NativeVideoCodec::Av1 : hevc ? NativeVideoCodec::H265 : NativeVideoCodec::H264;
     std::unique_ptr<webrtc::VideoDecoder> decoder;
     if (factory) {
         const std::vector<webrtc::SdpVideoFormat> formats = factory->GetSupportedFormats();
@@ -17392,6 +17928,9 @@ public:
         }
         if (const std::string render_device = OmniRenderDeviceName(); !render_device.empty()) {
             out << " spkdev=\"" << JsonEscape(render_device) << '"';
+#if defined(_WIN32)
+            out << " spk_reopened=" << OmniCallEndpoint::Reopened(eRender).load(std::memory_order_relaxed);
+#endif
         }
         if (stats.echo_return_loss.has_value()) {
             out << " erl=" << std::fixed << std::setprecision(1) << *stats.echo_return_loss;
@@ -17557,6 +18096,11 @@ OmniWebRtcMediaStatus CreateAudioCapture(
     const std::string device_id = FindJsonString(json, "device_id").value_or("");
     // Stands only: a tone instead of the microphone (no device opened).
     const int test_tone_hz = ClampInt(FindJsonInt(json, "test_tone_hz").value_or(0), 0, 20000);
+#if defined(_WIN32)
+    if (FindJsonInt(json, "test_lose_device").value_or(0) != 0) {
+        OmniCallEndpoint::TestLoss(eCapture).store(true, std::memory_order_relaxed);
+    }
+#endif
 
     std::string error;
     std::unique_ptr<OmniAudioCaptureImpl> impl = OmniAudioCaptureImpl::Create(
@@ -18338,6 +18882,11 @@ OmniWebRtcMediaStatus CreateAudioPlayback(
         ? std::string_view("{}")
         : std::string_view(config_json);
     const bool render_enabled = FindJsonInt(json, "render").value_or(1) != 0;
+#if defined(_WIN32)
+    if (FindJsonInt(json, "test_lose_device").value_or(0) != 0) {
+        OmniCallEndpoint::TestLoss(eRender).store(true, std::memory_order_relaxed);
+    }
+#endif
     const std::string device_id = FindJsonString(json, "device_id").value_or("");
     std::string error;
     std::unique_ptr<OmniAudioPlaybackImpl> impl = OmniAudioPlaybackImpl::Create(
@@ -18600,8 +19149,8 @@ struct OmniWebRtcMediaRouter {
         /// its media and RTCP go there.
         webrtc::scoped_refptr<OmniCallHub> hub;
 #endif
-        // The video payload type the receiver was built for (the sender's latest when it was wired;
-        // H.264's when no video had come yet), and the one already re-requested — once per change.
+        // The video payload type the receiver was built for (0: no receiver and no video yet, read as
+        // H.264's), and the one already re-requested — once per change.
         uint8_t wired_pt = 0;
         uint8_t requested_pt = 0;
     };
@@ -19210,11 +19759,23 @@ extern "C" OmniWebRtcMediaStatus omni_webrtc_media_router_set_group_sender(
 #if defined(OMNI_MEDIA_DEVICES)
             wired.hub = participant;
 #endif
-            wired.wired_pt = pt != router->group_sender_video_pt.end() ? pt->second : 0;
-            router->group_senders[tag] = wired;
+            const uint8_t latest = pt != router->group_sender_video_pt.end() ? pt->second : 0;
+            wired.wired_pt = latest;
+#if defined(OMNI_MEDIA_DEVICES)
+            // What the receiver was built for, not what came last: while it was being built the sender
+            // may have gone over to another codec, and then the request for that one stays open.
+            if (receiver != nullptr) {
+                wired.wired_pt = static_cast<LibWebRtcVideoSession*>(receiver->impl)->VideoPayloadType();
+            }
+#endif
             router->group_senders_wanted.erase(
                 std::remove(router->group_senders_wanted.begin(), router->group_senders_wanted.end(), tag),
                 router->group_senders_wanted.end());
+            if (receiver != nullptr && latest != 0 && latest != wired.wired_pt) {
+                wired.requested_pt = latest;
+                router->WantGroupSender(tag);
+            }
+            router->group_senders[tag] = wired;
         }
     }
 #if defined(OMNI_MEDIA_DEVICES)

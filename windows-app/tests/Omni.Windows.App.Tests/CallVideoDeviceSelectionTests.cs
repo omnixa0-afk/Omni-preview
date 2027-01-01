@@ -54,28 +54,28 @@ public sealed class CallVideoDeviceSelectionTests
         Assert.Equal(CallVideoDeviceSelection.AutoKey, options[0].Key);
     }
 
-    // Today's laptop: both cards encode H.264, but HEVC and AV1 were proven on the NVIDIA only.
+    // Both cards encode H.264 and HEVC; AV1 was proven on the NVIDIA only.
     private static readonly NativeVideoDevice IntelUhd = new(
         "Intel(R) UHD Graphics", 0x8086, Integrated: true, CanEncodeH264: true, CanDecodeH264: true);
 
-    private static readonly Dictionary<string, uint> VerifiedOnNvidia = new()
+    private static readonly Dictionary<string, IReadOnlyList<uint>> Verified = new()
     {
-        ["h264"] = 0x10DE,
-        ["h265"] = 0x10DE,
-        ["av1"] = 0x10DE,
+        ["h264"] = [0x10DE, 0x8086],
+        ["h265"] = [0x10DE, 0x8086],
+        ["av1"] = [0x10DE],
     };
 
     [Fact]
     public void BuildOptions_Encode_NamesTheCodecsEachCardEncodes()
     {
         IReadOnlyList<CallVideoDeviceOption> options = CallVideoDeviceSelection.BuildOptions(
-            CallVideoMediaDirection.Encode, [Nvidia, IntelUhd], VerifiedOnNvidia);
+            CallVideoMediaDirection.Encode, [Nvidia, IntelUhd], Verified);
 
         Assert.Equal(
             "NVIDIA GeForce RTX 4060 Laptop GPU · дискретная · H.264, HEVC, AV1",
             options.Single(option => option.Key == Nvidia.Description).DisplayName);
         Assert.Equal(
-            "Intel(R) UHD Graphics · встроенная · H.264",
+            "Intel(R) UHD Graphics · встроенная · H.264, HEVC",
             options.Single(option => option.Key == IntelUhd.Description).DisplayName);
     }
 

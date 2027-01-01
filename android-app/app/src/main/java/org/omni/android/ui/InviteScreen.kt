@@ -127,7 +127,9 @@ internal fun InviteScreen(state: UiState, actions: UiActions, close: (accepted: 
                     val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, invite)
                     context.startActivity(Intent.createChooser(send, null))
                 }
-                Hint(tr("Когда друг введёт код, подтвердите заявку в контактах."))
+                Hint(tr("Код для одного человека. Когда друг введёт его, он сразу появится в контактах."))
+                val delivery by (context.applicationContext as org.omni.android.OmniApplication).enabled.collectAsState()
+                if (!delivery) Hint(tr("Не закрывайте Omni, пока друг не введёт код: фоновая доставка выключена."))
                 TextButton(onClick = { close(true) }) { Text(tr("Перейти к контактам")) }
             }
             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())

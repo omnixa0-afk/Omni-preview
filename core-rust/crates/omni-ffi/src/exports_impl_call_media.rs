@@ -250,6 +250,15 @@ impl CallLink for FfiCallLink {
         })
     }
 
+    fn group_sender_tags(&self) -> Option<Vec<[u8; 8]>> {
+        let group_id = call_media_group_id(&self.dialog_key)?;
+        let call = self.core().ok()?.inner.group_call_snapshot(group_id).ok()??;
+        call.members
+            .iter()
+            .map(|member| Some(u64::from_str_radix(&member.sender_tag_hex, 16).ok()?.to_be_bytes()))
+            .collect()
+    }
+
     fn report_audio_level(&self, level: f32) {
         self.sender.report_audio_level(level);
     }
@@ -1307,7 +1316,7 @@ fn call_media_drain_bgra_impl(
 }
 
 /// A renderer call of the module on the receiver's session, inside the lease (serialized with the
-/// other session calls and watched for a hung decoder). `NOT_IMPLEMENTED` without the module.
+/// other session calls and watched for one that never returns). `NOT_IMPLEMENTED` without the module.
 fn call_media_render_call(
     id: u64,
     call: impl FnOnce(&NativeMedia, *mut omni_call_media::native::RawSession) -> omni_call_media::native::Status,

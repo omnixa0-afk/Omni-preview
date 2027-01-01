@@ -69,25 +69,25 @@ internal sealed partial class RustBridge
     }
 
     /// What [`DeleteChatFiles`] would take.
-    internal ChatFilesView GetChatFilesSummary(string dialogKey, long? upToUnixMs, long? atLeastBytes)
+    internal ChatFilesView GetChatFilesSummary(string dialogKey, long? upToUnixMs, long? atLeastBytes, string? messageId = null)
         => CallJson(
             () => NativeMethods.omni_chat_files_summary(
                 handle,
                 JsonSerializer.Serialize(
-                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes),
+                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes, messageId),
                     OmniJsonSerializerContext.Default.ChatFilesRequest)),
             OmniJsonSerializerContext.Default.ChatFilesView,
             "chat_files_summary");
 
-    /// Deletes a chat's files kept here; the messages stay.
-    public void DeleteChatFiles(string dialogKey, long? upToUnixMs, long? atLeastBytes)
+    /// Deletes a chat's files kept here, or one message's; the messages stay.
+    public void DeleteChatFiles(string dialogKey, long? upToUnixMs, long? atLeastBytes, string? messageId = null)
     {
         const string operation = "chat_files_delete";
         string payload = CallRaw(
             () => NativeMethods.omni_chat_files_delete(
                 handle,
                 JsonSerializer.Serialize(
-                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes),
+                    new ChatFilesRequest(dialogKey, upToUnixMs, atLeastBytes, messageId),
                     OmniJsonSerializerContext.Default.ChatFilesRequest)),
             operation);
         ThrowIfRustError(payload, operation);
@@ -188,18 +188,20 @@ internal sealed partial class RustBridge
             "send_attachment");
 
     /// Several files at once: albums of up to 12, photos apart from files, the caption with the first.
-    public List<ChatMessageRecord> SendAttachments(string peerSelector, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
+    /// A file that fails stops the rest: the outcome names what went.
+    public SendAttachmentsOutcome SendAttachments(string peerSelector, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
         => CallJson(
             () => NativeMethods.omni_chat_send_attachments(
                 handle,
                 JsonSerializer.Serialize(
                     new SendAttachmentsRequest(peerSelector, body, new List<OutgoingFile>(files), "e2ee_media", replyTo),
                     OmniJsonSerializerContext.Default.SendAttachmentsRequest)),
-            OmniJsonSerializerContext.Default.ListChatMessageRecord,
+            OmniJsonSerializerContext.Default.SendAttachmentsOutcome,
             "send_attachments");
 
+    /// <summary>A file that is already here is copied, gigabytes at times: not under our lock.</summary>
     public ChatMessageRecord RequestAttachmentDownload(string messageId, string savePath)
-        => CallJson(
+        => CallJsonLong(
             () => NativeMethods.omni_chat_request_attachment_download(
                 handle,
                 JsonSerializer.Serialize(

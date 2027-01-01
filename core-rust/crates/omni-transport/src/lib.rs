@@ -294,8 +294,14 @@ pub trait PeerCarrier: Send + Sync {
     /// envelope was held (the carrier has a route to the peer), `false` otherwise.
     /// Called only after both the mesh link and the legacy connection are absent,
     /// so durable never preempts a live path. See docs/decisions/mesh-durable-delivery.md.
+    /// The same envelope is held once: while its frame waits, holding it again changes nothing.
     fn hold_durable(&self, dialog_key: &str, envelope: &WireEnvelopeV1) -> bool;
 
+    /// Whether this very envelope waits in the durable store for the peer of `dialog_key`.
+    fn holds_durable(&self, dialog_key: &str, envelope: &WireEnvelopeV1) -> bool;
+
+    /// Whether there is a link to the peer of `dialog_key` right now.
+    fn has_link(&self, dialog_key: &str) -> bool;
 
     /// Attempt to open a BULK stream for `dialog_key` over the alternate carrier — the lane for
     /// attachment transfer. `NotConnected` (not an error) when there is no route, so the caller

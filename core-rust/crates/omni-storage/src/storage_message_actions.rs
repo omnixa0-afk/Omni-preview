@@ -7,8 +7,8 @@ const CHAT_CLEARED_PREFIX: &str = "chat_cleared:";
 // late copy must not bring the line back. Pins are one row per message, the latest by its author's
 // clock standing, so a late event cannot undo a newer one.
 
-/// Tombstones an own device is told at once; older ones have already reached it.
-const DELETIONS_TOLD_AT_ONCE: usize = 256;
+/// Deletions an open view asks about at once.
+const DELETIONS_SHOWN_AT_ONCE: usize = 256;
 
 /// Pins one conversation shows.
 const PINS_SHOWN: usize = 100;
@@ -20,6 +20,13 @@ const DELETE_REQUESTS_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// How far ahead of our clock another device's clock may stamp a pin. Clocks of devices that keep time
 /// differ by seconds; an hour leaves room for a badly set one.
 pub const PIN_CLOCK_AHEAD_MS: i64 = 60 * 60 * 1000;
+
+/// A time someone else named, as kept and shown: theirs, but after 1970 and not more than an hour past
+/// ours. A line dated far ahead stayed the newest of its chat for good, and one no calendar holds
+/// closed the Windows app each time the chat was opened.
+pub fn shown_time(named_unix_ms: i64, now_unix_ms: i64) -> i64 {
+    named_unix_ms.min(now_unix_ms.saturating_add(PIN_CLOCK_AHEAD_MS)).max(1)
+}
 
 impl Storage {
     /// The line and all that hangs on it, here. Its dedup row stays: a resent copy stays unwanted.
@@ -41,6 +48,15 @@ impl Storage {
         // only with the last of them.
         self.delete_attachment_files(file_paths)?;
         Ok(())
+    }
+
+    /// The line goes and its tombstone stands, as one: with the tombstone alone the line stayed for good, and
+    /// its author was told it is gone.
+    pub fn delete_message_for_good(&self, message_id: &str, dialog_key: &str, at_unix_ms: i64, unsent: bool) -> OmniResult<()> {
+        self.with_immediate_transaction("delete_message_for_good", |storage| {
+            storage.record_message_deletion(message_id, dialog_key, at_unix_ms, unsent)?;
+            storage.delete_message_here(message_id)
+        })
     }
 
     /// Clear a chat here: every line dated at or before `up_to_unix_ms`, with its files (our managed
@@ -114,6 +130,7 @@ impl Storage {
     /// see a line go, whatever the author's clock says.
     pub fn record_message_deletion(&self, message_id: &str, dialog_key: &str, at_unix_ms: i64, unsent: bool) -> OmniResult<()> {
         let profile_id = self.resolve_transition_profile_id()?;
+        let new = !self.message_is_deleted(message_id)?;
         self.connection
             .execute(
                 "INSERT INTO message_deletions (profile_id, message_id, dialog_key, at_unix_ms, unsent, changed)
@@ -122,6 +139,9 @@ impl Storage {
                 params![message_id, dialog_key, at_unix_ms, unsent as i64, profile_id.0],
             )
             .map_err(map_sqlite_error)?;
+        if new {
+            self.note_chat_state_change(CHANGED_DELETION, message_id, "")?;
+        }
         self.bump_message_actions_mark()
     }
 
@@ -191,6 +211,15 @@ impl Storage {
             .is_some())
     }
 
+    /// The chat a message was deleted from; `None` when it was not.
+    pub fn message_deleted_from(&self, message_id: &str) -> OmniResult<Option<String>> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        self.connection
+            .query_row("SELECT dialog_key FROM message_deletions WHERE message_id = ?1 AND profile_id = ?2", params![message_id, profile_id.0], |row| row.get(0))
+            .optional()
+            .map_err(map_sqlite_error)
+    }
+
     pub fn unsent_message_deletions(&self, dialog_key: &str) -> OmniResult<Vec<omni_types::MessageDeleteV1>> {
         let profile_id = self.resolve_transition_profile_id()?;
         let mut statement = self
@@ -211,21 +240,6 @@ impl Storage {
         Ok(())
     }
 
-    /// The newest 1:1 tombstones for our own devices, with the highest mark among them.
-    pub fn recent_chat_deletions(&self) -> OmniResult<(i64, Vec<String>)> {
-        let profile_id = self.resolve_transition_profile_id()?;
-        let mut statement = self
-            .connection
-            .prepare("SELECT message_id, changed FROM message_deletions WHERE profile_id = ?2 AND dialog_key NOT LIKE 'group:%' ORDER BY changed DESC LIMIT ?1")
-            .map_err(map_sqlite_error)?;
-        let rows = statement
-            .query_map(params![DELETIONS_TOLD_AT_ONCE as i64, profile_id.0], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
-            .map_err(map_sqlite_error)?;
-        let rows = rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)?;
-        let newest = rows.first().map_or(0, |(_, changed)| *changed);
-        Ok((newest, rows.into_iter().map(|(id, _)| id).collect()))
-    }
-
     /// The newest lines deleted in a conversation: what an open view may still be showing.
     pub fn recent_deletions_in_dialog(&self, dialog_key: &str) -> OmniResult<Vec<String>> {
         let profile_id = self.resolve_transition_profile_id()?;
@@ -234,7 +248,7 @@ impl Storage {
             .prepare("SELECT message_id FROM message_deletions WHERE profile_id = ?3 AND dialog_key = ?1 ORDER BY changed DESC LIMIT ?2")
             .map_err(map_sqlite_error)?;
         let rows = statement
-            .query_map(params![dialog_key, DELETIONS_TOLD_AT_ONCE as i64, profile_id.0], |row| row.get::<_, String>(0))
+            .query_map(params![dialog_key, DELETIONS_SHOWN_AT_ONCE as i64, profile_id.0], |row| row.get::<_, String>(0))
             .map_err(map_sqlite_error)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
@@ -276,10 +290,6 @@ impl Storage {
     /// refused, and one already stored that far ahead gives way to any: `i64::MAX` from a member used to
     /// stand for good — no later pin or unpin could beat it (audit 2026-11-09, F08).
     pub fn set_message_pin(&self, message_id: &str, dialog_key: &str, pinned: bool, at_unix_ms: i64, unsent: bool, now_unix_ms: i64) -> OmniResult<bool> {
-        let ceiling = now_unix_ms.saturating_add(PIN_CLOCK_AHEAD_MS);
-        if at_unix_ms > ceiling {
-            return Ok(false);
-        }
         let here = self
             .connection
             .query_row(
@@ -291,6 +301,14 @@ impl Storage {
             .map_err(map_sqlite_error)?
             .is_some();
         if !here {
+            return Ok(false);
+        }
+        self.store_message_pin(message_id, dialog_key, pinned, at_unix_ms, unsent, now_unix_ms)
+    }
+
+    fn store_message_pin(&self, message_id: &str, dialog_key: &str, pinned: bool, at_unix_ms: i64, unsent: bool, now_unix_ms: i64) -> OmniResult<bool> {
+        let ceiling = now_unix_ms.saturating_add(PIN_CLOCK_AHEAD_MS);
+        if at_unix_ms > ceiling {
             return Ok(false);
         }
         let changed = self
@@ -305,6 +323,10 @@ impl Storage {
             )
             .map_err(map_sqlite_error)?;
         if changed > 0 {
+            // A group tells its pins and reactions to every device of its members itself.
+            if !dialog_key.starts_with("group:") {
+                self.note_chat_state_change(CHANGED_PIN, message_id, "")?;
+            }
             self.bump_message_actions_mark()?;
         }
         Ok(changed > 0)

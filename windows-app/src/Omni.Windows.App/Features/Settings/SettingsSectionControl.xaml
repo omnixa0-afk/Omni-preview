@@ -281,63 +281,45 @@
           <!-- ═══ Связь ═══ -->
           <shared:PageColumns x:Name="SettingsSection_network" Visibility="Collapsed">
             <TextBlock Style="{StaticResource PageTitleTextStyle}" Text="{l:Tr Text='Связь'}" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" Text="{l:Tr Text='Без прямой связи устройства находят друг друга через почтовые ящики. Ящик видит ваш IP, но не переписку.'}" />
             <!-- Shown while the network adapter chosen in «Для опытных» is gone (MainWindow.NetworkAdapter.cs). -->
             <InfoBar x:Name="SettingsNetworkAdapterMissingInfoBar" Margin="0,8,0,0" Severity="Warning" IsClosable="False" IsOpen="False" />
 
             <Border x:Name="SettingsRendezvousProvidersCard" Tag="page-group">
               <StackPanel>
                 <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Почтовые ящики'}" />
-                <!-- Where the contacts' beacons go and how often: the step editor (MainWindow.PublishPlans.cs). -->
-                <Expander x:Name="SettingsContactsPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
-                    <Border x:Name="SettingsContactsPlanHost" />
-                  </Expander>
-                <!-- One row per courier, built in code (MainWindow.RendezvousProviders.cs). -->
-                <StackPanel x:Name="SettingsProvidersListPanel" />
-                <shared:SettingRow Header="{l:Tr Text='Свой ящик'}" Description="{l:Tr Text='Свой ntfy или реле Nostr.'}">
-                  <shared:SettingRow.Details>
-                    <Grid ColumnSpacing="8">
-                      <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                      <TextBox x:Name="SettingsProviderUrlTextBox" PlaceholderText="https://ntfy.example  ·  wss://relay.example  ·  http://192.168.1.5:8080" />
-                      <Button x:Name="SettingsAddProviderButton" Grid.Column="1" Content="{l:Tr Text='Добавить'}" />
+                <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Через них устройства находят друг друга. Ящик видит ваш IP, но не переписку.'}" />
+                <!-- How all of them are doing in one line; the rows are inside (MainWindow.RendezvousProviders.cs). -->
+                <Expander x:Name="SettingsProvidersExpander" Margin="0,8,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                  <Expander.Header>
+                    <Grid ColumnSpacing="12" Margin="0,8,0,8">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                      <Ellipse x:Name="SettingsProvidersDot" Width="8" Height="8" VerticalAlignment="Center" />
+                      <StackPanel Grid.Column="1" Spacing="2">
+                        <TextBlock x:Name="SettingsProvidersTitleTextBlock" />
+                        <TextBlock x:Name="SettingsProvidersDetailTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                      </StackPanel>
                     </Grid>
-                  </shared:SettingRow.Details>
-                </shared:SettingRow>
-                <TextBlock x:Name="SettingsProvidersStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" />
+                  </Expander.Header>
+                  <StackPanel>
+                    <StackPanel x:Name="SettingsProvidersListPanel" />
+                    <Grid ColumnSpacing="8" Margin="0,12,0,0">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                      <TextBox x:Name="SettingsProviderUrlTextBox" Header="{l:Tr Text='Свой ящик'}" PlaceholderText="https://ntfy.example  ·  wss://relay.example" />
+                      <Button x:Name="SettingsAddProviderButton" Grid.Column="1" VerticalAlignment="Bottom" Content="{l:Tr Text='Добавить'}" />
+                    </Grid>
+                    <TextBlock x:Name="SettingsProvidersStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" />
+                  </StackPanel>
+                </Expander>
+                <!-- Where the contacts' beacons go and how often: the step editor (MainWindow.PublishPlans.cs). -->
+                <Expander x:Name="SettingsContactsPlanExpander" Margin="0,8,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
+                  <Border x:Name="SettingsContactsPlanHost" />
+                </Expander>
               </StackPanel>
             </Border>
 
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="Mainline (BitTorrent DHT)" />
-            <shared:SettingRow Header="{l:Tr Text='Состояние'}">
-              <shared:SettingRow.Details>
-                <TextBlock x:Name="SettingsDhtRendezvousStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
-              </shared:SettingRow.Details>
-            </shared:SettingRow>
-
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Узлы сети и релеи'}" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Точки входа в сеть. Без них работают приглашения и локальная сеть.'}" />
-            <!-- One row per node, built in code (MainWindow.NetworkNodes.cs). -->
-            <StackPanel x:Name="SettingsRelaysListPanel" Margin="0,4,0,0" />
-            <shared:SettingRow Header="{l:Tr Text='Добавить релей'}">
-              <shared:SettingRow.Details>
-                <StackPanel Spacing="8">
-                  <TextBox x:Name="SettingsRelayEndpointTextBox" PlaceholderText="203.0.113.7:443  ·  192.168.1.5:443  ·  om3relay:…" />
-                  <Grid ColumnSpacing="8">
-                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <TextBox x:Name="SettingsRelayTcpEndpointTextBox" PlaceholderText="{l:Tr Text='TCP-вход релея, если есть: IP:порт'}" />
-                    <TextBox x:Name="SettingsRelayLabelTextBox" Grid.Column="1" PlaceholderText="{l:Tr Text='Название (необязательно)'}" />
-                    <Button x:Name="SettingsAddRelayButton" Grid.Column="2" Content="{l:Tr Text='Добавить'}" />
-                  </Grid>
-                  <TextBlock x:Name="SettingsRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
-                </StackPanel>
-              </shared:SettingRow.Details>
-            </shared:SettingRow>
-
-            <!-- Public relay directory (docs/decisions/public-relay-directory.md): relays their owners
-                 opened to everyone, found on the couriers only when asked. Built in MainWindow.PublicRelays.cs. -->
-            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Публичные релеи'}" />
-            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Переписку релей не прочтёт, но увидит, с какими узлами вы соединяетесь.'}" />
-            <!-- «Сидеть через него» (stage 3): the relay this profile goes through, if any. -->
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Релеи'}" />
+            <TextBlock Style="{StaticResource SettingCaptionTextStyle}" Text="{l:Tr Text='Через них идёт связь, когда напрямую не выходит. Переписку релей не прочтёт, но увидит, с кем вы соединяетесь.'}" />
+            <!-- «Сидеть через него» (public-relay-directory.md, stage 3): the relay this profile goes through, if any. -->
             <InfoBar x:Name="SettingsPinnedRelayInfoBar" IsOpen="False" IsClosable="False" Margin="0,8,0,0" AutomationProperties.AutomationId="SettingsPinnedRelayInfoBar">
               <InfoBar.ActionButton>
                 <Button x:Name="SettingsUnpinRelayButton" Content="{l:Tr Text='Перестать'}" AutomationProperties.AutomationId="SettingsUnpinRelayButton" />
@@ -346,11 +328,16 @@
                 <CheckBox x:Name="SettingsPinnedRelayHiddenCheckBox" Margin="0,0,0,8" Content="{l:Tr Text='Если релей пропадёт — всё равно не открывать мой адрес (сообщения подождут, звонков не будет)'}" AutomationProperties.AutomationId="SettingsPinnedRelayHiddenCheckBox" />
               </InfoBar.Content>
             </InfoBar>
-            <shared:SettingRow Header="{l:Tr Text='Найти релей'}">
+            <!-- One row per relay of the user's own, built in code (MainWindow.NetworkNodes.cs). -->
+            <StackPanel x:Name="SettingsRelaysListPanel" Margin="0,4,0,0" />
+            <!-- The public directory (docs/decisions/public-relay-directory.md): relays their owners opened
+                 to everyone, looked for when asked. Built in MainWindow.PublicRelays.cs. -->
+            <shared:SettingRow Header="{l:Tr Text='Публичные релеи'}" Description="{l:Tr Text='Их открыли для всех сами владельцы.'}">
               <Button x:Name="SettingsFindRelaysButton" Content="{l:Tr Text='Найти'}" AutomationProperties.AutomationId="SettingsFindRelaysButton" />
               <shared:SettingRow.Details>
                 <StackPanel Spacing="8">
-                  <Grid ColumnSpacing="8">
+                  <TextBlock x:Name="SettingsFindRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
+                  <Grid x:Name="SettingsRelayFilterGrid" ColumnSpacing="8" Visibility="Collapsed">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                     <TextBox x:Name="SettingsRelayFilterTextBox" PlaceholderText="{l:Tr Text='Имя или id релея'}" />
                     <ComboBox x:Name="SettingsRelaySortComboBox" Grid.Column="1" MinWidth="160">
@@ -360,22 +347,40 @@
                       <ComboBoxItem Content="{l:Tr Text='По id'}" Tag="id" />
                     </ComboBox>
                   </Grid>
-                  <TextBlock x:Name="SettingsFindRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
                   <StackPanel x:Name="SettingsPublicRelaysListPanel" />
                 </StackPanel>
               </shared:SettingRow.Details>
             </shared:SettingRow>
+            <Expander Margin="0,12,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Добавить релей по адресу'}">
+              <StackPanel Spacing="8">
+                <TextBox x:Name="SettingsRelayEndpointTextBox" Header="{l:Tr Text='Адрес или набор релеев'}" PlaceholderText="203.0.113.7:443  ·  om3relay:…" />
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                  <TextBox x:Name="SettingsRelayTcpEndpointTextBox" PlaceholderText="{l:Tr Text='TCP-вход релея, если есть: IP:порт'}" />
+                  <TextBox x:Name="SettingsRelayLabelTextBox" Grid.Column="1" PlaceholderText="{l:Tr Text='Название (необязательно)'}" />
+                </Grid>
+                <Button x:Name="SettingsAddRelayButton" Content="{l:Tr Text='Добавить'}" />
+              </StackPanel>
+            </Expander>
+            <TextBlock x:Name="SettingsRelaysStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" Margin="0,8,0,0" />
+
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Помощь другим'}" />
             <shared:SettingRow Header="{l:Tr Text='Быть релеем для всех'}" Description="{l:Tr Text='Компьютер попадёт в открытый список, и через него пойдёт чужой трафик.'}">
               <ToggleSwitch x:Name="SettingsPublicRelayToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
               <shared:SettingRow.Details>
-                <StackPanel Spacing="6">
-                  <TextBox x:Name="SettingsPublicRelayNameTextBox" Width="360" HorizontalAlignment="Left" MaxLength="32" PlaceholderText="{l:Tr Text='Название в списке (необязательно)'}" />
+                <StackPanel Spacing="8">
                   <TextBlock x:Name="SettingsPublicRelayStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" />
-                  <Expander x:Name="SettingsRelayPlanExpander" Margin="0,4,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
-                    <Border x:Name="SettingsRelayPlanHost" />
-                  </Expander>
+                  <StackPanel x:Name="SettingsPublicRelayOptionsPanel" Spacing="8" Visibility="Collapsed">
+                    <TextBox x:Name="SettingsPublicRelayNameTextBox" MaxLength="32" PlaceholderText="{l:Tr Text='Название в списке (необязательно)'}" />
+                    <Expander x:Name="SettingsRelayPlanExpander" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Где объявлять'}">
+                      <Border x:Name="SettingsRelayPlanHost" />
+                    </Expander>
+                  </StackPanel>
                 </StackPanel>
               </shared:SettingRow.Details>
+            </shared:SettingRow>
+            <shared:SettingRow Header="{l:Tr Text='Предел скорости для чужих, Мбит/с'}" Description="{l:Tr Text='Ваших контактов и устройств он не касается.'}">
+              <NumberBox x:Name="SettingsPublicRelayLimitNumberBox" Width="160" PlaceholderText="{l:Tr Text='без предела'}" Minimum="1" Maximum="100000" AutomationProperties.Name="{l:Tr Text='Предел скорости для чужих, Мбит/с'}" />
             </shared:SettingRow>
           </shared:PageColumns>
 
@@ -410,13 +415,13 @@
             </shared:SettingRow>
             <Expander x:Name="CallVideoMoreExpander" Margin="0,12,0,0" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Header="{l:Tr Text='Дополнительно'}">
               <StackPanel>
-                <shared:SettingRow Header="{l:Tr Text='Кодек'}" Description="{l:Tr Text='Новые дают картинку чётче при том же трафике.'}">
+                <shared:SettingRow Header="{l:Tr Text='Кодек'}" Description="{l:Tr Text='Способ сжатия видео. «Авто» берёт лучший из тех, что подходят обоим.'}">
                   <ComboBox x:Name="CallVideoCodecComboBox" AutomationProperties.AutomationId="CallVideoCodecComboBox" AutomationProperties.Name="{l:Tr Text='Кодек'}" />
                 </shared:SettingRow>
-                <shared:SettingRow Header="{l:Tr Text='Сжимать своё видео'}" Description="{l:Tr Text='Какая видеокарта готовит его к отправке.'}">
+                <shared:SettingRow Header="{l:Tr Text='Сжимать своё видео'}" Description="{l:Tr Text='Видеокарта для вашей камеры и экрана. Рядом с названием — кодеки, которые она умеет сжимать.'}">
                   <ComboBox x:Name="CallVideoEncodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoEncodeDeviceComboBox" AutomationProperties.Name="{l:Tr Text='Сжимать своё видео'}" />
                 </shared:SettingRow>
-                <shared:SettingRow Header="{l:Tr Text='Показывать чужое видео'}" Description="{l:Tr Text='Какая видеокарта его распаковывает.'}">
+                <shared:SettingRow Header="{l:Tr Text='Показывать чужое видео'}" Description="{l:Tr Text='Видеокарта для видео собеседника. На качество не влияет; встроенная обычно экономит заряд.'}">
                   <ComboBox x:Name="CallVideoDecodeDeviceComboBox" AutomationProperties.AutomationId="CallVideoDecodeDeviceComboBox" AutomationProperties.Name="{l:Tr Text='Показывать чужое видео'}" />
                 </shared:SettingRow>
               </StackPanel>
@@ -470,6 +475,28 @@
                  nobody can connect. No autostart by design (maintainers' decision 2026-10-05). -->
             <shared:SettingRow Header="{l:Tr Text='Работать в фоне'}" Description="{l:Tr Text='Omni остаётся у часов, и с вами можно связаться. После перезагрузки его нужно запустить самому.'}">
               <ToggleSwitch x:Name="SettingsRunInBackgroundToggle" MinWidth="0" OffContent="{l:Tr Text='Выкл'}" OnContent="{l:Tr Text='Вкл'}" />
+            </shared:SettingRow>
+            <TextBlock Style="{StaticResource SettingGroupTitleTextStyle}" Text="{l:Tr Text='Обновления'}" />
+            <!-- MainWindow.Updates.cs (docs/decisions/updates-from-github.md). -->
+            <shared:SettingRow Header="{l:Tr Text='Новые версии'}">
+              <ComboBox x:Name="SettingsUpdateModeComboBox">
+                <ComboBoxItem Content="{l:Tr Text='Спрашивать'}" Tag="ask" />
+                <ComboBoxItem Content="{l:Tr Text='Ставить самому'}" Tag="auto" />
+                <ComboBoxItem Content="{l:Tr Text='Не проверять'}" Tag="off" />
+              </ComboBox>
+              <shared:SettingRow.Details>
+                <Grid ColumnSpacing="16">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel VerticalAlignment="Center" Spacing="2">
+                    <TextBlock x:Name="SettingsUpdateVersionTextBlock" Style="{StaticResource SettingCaptionTextStyle}" IsTextSelectionEnabled="True" />
+                    <TextBlock x:Name="SettingsUpdateStatusTextBlock" Style="{StaticResource SettingCaptionTextStyle}" TextWrapping="WrapWholeWords" />
+                  </StackPanel>
+                  <Button x:Name="SettingsUpdateButton" Grid.Column="1" />
+                </Grid>
+              </shared:SettingRow.Details>
             </shared:SettingRow>
           </shared:PageColumns>
 

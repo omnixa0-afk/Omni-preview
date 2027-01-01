@@ -265,6 +265,9 @@ struct OneToOne {
     rx: ScreenControlReceiver,
     /// The peer shares and lets us control.
     peer_grants_me: bool,
+    /// We took that up: our input went to its screen. Its grant alone is its own word, and shared our
+    /// clipboard with it unasked.
+    i_control: bool,
     /// What the peer last said about its side (locked, its owner's hand on the mouse).
     peer_state: Option<omni_types::ScreenControlSharerState>,
     outbox: ScreenControlOutbox,
@@ -383,6 +386,7 @@ fn fresh(call_id: &str, dialog_key: &str, peer_pub: [u8; 32]) -> OneToOne {
         i_grant: false,
         rx: ScreenControlReceiver::default(),
         peer_grants_me: false,
+        i_control: false,
         peer_state: None,
         outbox: ScreenControlOutbox::default(),
         sent: InputTrace::default(),
@@ -427,16 +431,31 @@ fn live_call(db_path: &str) -> Option<(String, String)> {
         .map(|runtime| (runtime.summary.call_id, runtime.summary.dialog_key))
 }
 
-/// The current 1:1 call's id while screen control is granted in it either way — the span in which
+/// The current 1:1 call's id while our person lets the peer control or controls it — the span in which
 /// the clipboard is shared (docs/decisions/remote-control-v2.md §3).
 pub(crate) fn live_call_with_control(db_path: &str) -> Option<String> {
     let (call_id, _) = live_call(db_path)?;
+    let asked = we_asked_to_control(db_path);
     let granted = one_to_one()
         .lock()
         .ok()?
         .get(db_path)
-        .is_some_and(|state| state.call_id == call_id && (state.i_grant || state.peer_grants_me));
+        .is_some_and(|state| state.call_id == call_id && (state.i_grant || state.peer_grants_me && (state.i_control || asked)));
     granted.then_some(call_id)
+}
+
+/// The current call is a remote-control session we asked for: asking was the act of controlling.
+fn we_asked_to_control(db_path: &str) -> bool {
+    crate::current_call_runtime(db_path)
+        .ok()
+        .flatten()
+        .and_then(|runtime| runtime.summary.remote_control)
+        .is_some_and(|session| session.role == omni_types::RemoteControlRole::Controller)
+}
+
+/// Whether we let the peer of the current call control our screen.
+pub(crate) fn peer_may_control_us(db_path: &str, call_id: &str) -> bool {
+    one_to_one().lock().is_ok_and(|states| states.get(db_path).is_some_and(|state| state.call_id == call_id && state.i_grant))
 }
 
 /// The peer's identity key for the current call, from its secure session.
@@ -474,6 +493,7 @@ pub(crate) fn handle_incoming_call_screen_control(
         state.peer_grants_me = control.granted;
         state.peer_state = if control.granted { control.sharer_state } else { None };
         if !control.granted {
+            state.i_control = false;
             state.outbox = ScreenControlOutbox::default();
         }
     })
@@ -637,6 +657,8 @@ pub(crate) fn handle_incoming_cursor_datagram(
 pub struct CallScreenControlState {
     pub i_grant: bool,
     pub peer_grants_me: bool,
+    /// We control the peer's screen, or did since it let us: the clipboard is shared.
+    pub i_control: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_state: Option<omni_types::ScreenControlSharerState>,
 }
@@ -828,6 +850,7 @@ impl OmniApp {
         let Some((call_id, _)) = live_call(&db_path) else {
             return CallScreenControlState::default();
         };
+        let asked = we_asked_to_control(&db_path);
         one_to_one()
             .lock()
             .ok()
@@ -835,6 +858,7 @@ impl OmniApp {
                 states.get(&db_path).filter(|state| state.call_id == call_id).map(|state| CallScreenControlState {
                     i_grant: state.i_grant,
                     peer_grants_me: state.peer_grants_me,
+                    i_control: state.peer_grants_me && (state.i_control || asked),
                     peer_state: state.peer_state,
                 })
             })
@@ -861,6 +885,7 @@ impl OmniApp {
         if live_dialog != dialog_key {
             return Err(OmniError::InvalidInput("the dialog is not the current call".into()));
         }
+        let took_control;
         let wire = {
             let mut states = one_to_one()
                 .lock()
@@ -869,6 +894,7 @@ impl OmniApp {
                 .get_mut(&db_path)
                 .filter(|state| state.call_id == call_id && state.peer_grants_me)
                 .ok_or_else(|| OmniError::InvalidInput("the peer has not granted screen control".into()))?;
+            took_control = !std::mem::replace(&mut state.i_control, true);
             let now_ms = current_unix_ms();
             if let Some(pointer) = pointer {
                 state.cursor.note_own_pointer(pointer, now_ms);
@@ -876,6 +902,9 @@ impl OmniApp {
             let batch = state.outbox.batch(now_ms, pointer, events);
             wrap_screen_control(&sign_batch(&seed, &call_id, &state.peer_pub, &batch)?)
         };
+        if took_control {
+            crate::wake_shell_for_call_change(); // the clipboard is shared from now
+        }
         let (Some(node), Some(mesh)) = (self.mesh_node_for_dialog(dialog_key)?, self.mesh_runtime()) else {
             return Err(OmniError::Transport(format!("no mesh link for screen control in '{dialog_key}'")));
         };
@@ -1049,6 +1078,29 @@ mod tests {
         with_call_state(db_path, call_id, dialog, key(2).1, |state| state.peer_grants_me = false).unwrap();
         assert!(handle_incoming_cursor_datagram(db_path, dialog, &at(3, 50_000), &sink));
         assert_eq!(got.lock().unwrap().len(), 2, "no grant: no cursor");
+
+        crate::set_current_call_runtime(db_path, None).unwrap();
+        clear_screen_control_for_profile(db_path);
+    }
+
+    /// The peer letting us control its screen is its word, not ours: our clipboard is shared once our
+    /// input went there, and no longer when the grant is gone. Files it drops on our screen need our
+    /// grant.
+    #[test]
+    fn the_peers_grant_alone_does_not_share_our_clipboard() {
+        let db_path = "test-db-clipboard-1to1";
+        let (call_id, dialog) = ("call-clip", "dialog:instance:clip-peer");
+        live_call(db_path, call_id, dialog, CallState::Active);
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| state.peer_grants_me = true).unwrap();
+        assert_eq!(live_call_with_control(db_path), None, "nothing done by us");
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| state.i_control = true).unwrap();
+        assert_eq!(live_call_with_control(db_path).as_deref(), Some(call_id), "we control its screen");
+        assert!(!peer_may_control_us(db_path, call_id), "it may not drop files on ours");
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| state.peer_grants_me = false).unwrap();
+        assert_eq!(live_call_with_control(db_path), None, "the grant is gone");
+        with_call_state(db_path, call_id, dialog, key(2).1, |state| state.i_grant = true).unwrap();
+        assert_eq!(live_call_with_control(db_path).as_deref(), Some(call_id), "we let it control ours");
+        assert!(peer_may_control_us(db_path, call_id));
 
         crate::set_current_call_runtime(db_path, None).unwrap();
         clear_screen_control_for_profile(db_path);

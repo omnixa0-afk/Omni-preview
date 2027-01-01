@@ -141,6 +141,8 @@ class CallCenter(private val app: OmniApplication) {
     private suspend fun begin(call: Call) {
         over?.cancel()
         Trace.line("android/call", "begin phase=${call.phase} group=${call.groupId != null}")
+        // Read before anything shows the name.
+        app.hidesCaller()
         view.value = CallView(call, camera = wantsCamera)
         app.callBegan()
         scope.launch { describe(call) }
@@ -149,7 +151,7 @@ class CallCenter(private val app: OmniApplication) {
         // Asked once and kept: an answer must not wait for the codecs to be tried.
         scope.launch(Dispatchers.IO) { CallMedia.probe(app) }
         if (call.rings) {
-            notices.ring(call, app.preview.value == "nothing", quiet = app.visible)
+            notices.ring(call, app.hidden, quiet = app.visible)
             if (app.visible) open()
         } else serve()
         follow(call)
@@ -401,7 +403,7 @@ class CallCenter(private val app: OmniApplication) {
                 try {
                     val manager = CallsManager(app)
                     manager.registerAppWithTelecom(CallsManager.CAPABILITY_BASELINE or CallsManager.CAPABILITY_SUPPORTS_VIDEO_CALLING)
-                    val name = if (app.preview.value == "nothing") "Omni" else call.name
+                    val name = if (app.hidden) "Omni" else call.name
                     val attributes = CallAttributesCompat(name, Uri.fromParts("omni", "call", null),
                         if (call.incoming) CallAttributesCompat.DIRECTION_INCOMING else CallAttributesCompat.DIRECTION_OUTGOING,
                         if (wantsCamera) CallAttributesCompat.CALL_TYPE_VIDEO_CALL else CallAttributesCompat.CALL_TYPE_AUDIO_CALL)

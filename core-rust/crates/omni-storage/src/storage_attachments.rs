@@ -2207,6 +2207,45 @@ impl Storage {
         )
     }
 
+    /// The downloads the app was closed in the last step of, waiting again to be finished: those set to it
+    /// before `started_at_unix_ms`, when this run began. Returns their messages.
+    pub fn put_back_cut_off_downloads(&self, started_at_unix_ms: i64, now_unix_ms: i64) -> OmniResult<Vec<String>> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        let ids: Vec<String> = self
+            .connection
+            .prepare("SELECT message_id FROM message_attachments WHERE profile_id = ?1 AND state = 'verifying' AND updated_at_unix_ms < ?2")
+            .and_then(|mut statement| statement.query_map(params![profile_id.0, started_at_unix_ms], |row| row.get(0))?.collect())
+            .map_err(map_sqlite_error)?;
+        for id in &ids {
+            self.put_back_cut_off_download(id, now_unix_ms)?;
+        }
+        Ok(ids)
+    }
+
+    fn put_back_cut_off_download(&self, message_id: &str, now_unix_ms: i64) -> OmniResult<()> {
+        let Some(runtime) = self.get_attachment_runtime_info(message_id)? else {
+            return Ok(());
+        };
+        // Moved into place already, only not said so: back to its partial name, to go through the step again.
+        if let (Some(partial), Some(saved)) = (&runtime.temp_download_path, &runtime.requested_save_path) {
+            if !partial.exists()
+                && saved.exists()
+                && omni_crypto::file_at_rest_len(saved).is_ok_and(|len| len as i64 == runtime.attachment.file_size_bytes)
+            {
+                fs::rename(saved, partial)
+                    .map_err(|error| OmniError::Storage(format!("failed to put a finished download back: {error}")))?;
+            }
+        }
+        self.connection
+            .execute(
+                "UPDATE message_attachments SET state = 'waiting_for_reconnect', updated_at_unix_ms = ?2
+                 WHERE message_id = ?1 AND profile_id = ?3 AND state = 'verifying'",
+                params![message_id, now_unix_ms, self.resolve_transition_profile_id()?.0],
+            )
+            .map(|_| ())
+            .map_err(map_sqlite_error)
+    }
+
     pub fn mark_attachment_waiting_for_reconnect(
         &self,
         message_id: &str,
@@ -2520,6 +2559,8 @@ impl Storage {
                     let _ = self.copy_media_file(source_path, &temp_download_path);
                 }
             }
+            // Not left in the last step, which nothing else looks at.
+            let _ = self.put_back_cut_off_download(message_id, updated_at_unix_ms);
             return Err(map_sqlite_error(error));
         }
         // Kept so this copy can be served on (a group member, our other devices).

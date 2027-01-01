@@ -108,39 +108,6 @@ impl OmniApp {
         Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
     }
 
-    /// A file with no path of its own (a phone gives a descriptor) into our store, to be sent from there:
-    /// any size, read as a stream.
-    pub fn stage_outgoing_file(&self, input: impl std::io::Read) -> OmniResult<VoiceRecordingStaged> {
-        let _ = self.ensure_runtime_profile_active("stage_outgoing_file")?;
-        let (path, _) = self.storage.stage_outgoing_file(input)?;
-        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
-    }
-
-    /// A voice message the phone's own recorder wrote (Ogg/Opus), with the outline the shell drew.
-    pub fn stage_voice_file(&self, input: impl std::io::Read, waveform_b64: &str) -> OmniResult<VoiceRecordingStaged> {
-        use base64::Engine as _;
-        let _ = self.ensure_runtime_profile_active("stage_voice_file")?;
-        let waveform = base64::engine::general_purpose::STANDARD
-            .decode(waveform_b64)
-            .map_err(|_| OmniError::InvalidInput("the outline is not base64".to_string()))?;
-        let bytes = read_bounded(input, omni_storage::voice::VOICE_RECEIVED_MAX_BYTES)?;
-        let packets = omni_storage::voice::read_voice_ogg(&bytes)?.packets;
-        let path = self.storage.stage_voice_recording(&packets, &waveform)?;
-        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
-    }
-
-    /// A video message's recording (MP4) with its first frame's small JPEG.
-    pub fn stage_video_note_file(&self, input: impl std::io::Read, preview_b64: &str) -> OmniResult<VoiceRecordingStaged> {
-        use base64::Engine as _;
-        let _ = self.ensure_runtime_profile_active("stage_video_note_file")?;
-        let preview = base64::engine::general_purpose::STANDARD
-            .decode(preview_b64)
-            .map_err(|_| OmniError::InvalidInput("the preview is not base64".to_string()))?;
-        let bytes = read_bounded(input, omni_storage::video_note::VIDEO_NOTE_RECEIVED_MAX_BYTES)?;
-        let path = self.storage.stage_video_note_recording(&bytes, &preview)?;
-        Ok(VoiceRecordingStaged { path: path.to_string_lossy().into_owned() })
-    }
-
     /// The sound of a voice message: checked here, so the decoder only ever sees what passed.
     pub fn read_voice_file(&self, path: impl AsRef<str>) -> OmniResult<VoicePackets> {
         use base64::Engine as _;
@@ -175,52 +142,9 @@ impl OmniApp {
         })
     }
 
-    /// A path an outside program can open the file at: a file the user saved is its own path; one in
-    /// Omni's storage is copied out plain into `<data>\tmp\open\<random>\<file name>`.
-    pub fn open_media_file_copy(
-        &self,
-        path: impl AsRef<str>,
-        file_name: impl AsRef<str>,
-    ) -> OmniResult<MediaFileOpenCopy> {
-        let _ = self.ensure_runtime_profile_active("open_media_file_copy")?;
-        let source = PathBuf::from(path.as_ref().trim());
-        if !self.storage.is_internal_media_path(&source) {
-            return Ok(MediaFileOpenCopy {
-                path: source.to_string_lossy().into_owned(),
-            });
-        }
-        let dir = media_open_copies_dir(self.storage.db_path())
-            .ok_or_else(|| OmniError::Storage("invalid database path".to_string()))?
-            .join(hex::encode(omni_crypto::random_bytes(6)?));
-        fs::create_dir_all(&dir).map_err(|error| {
-            OmniError::Storage(format!("failed to create '{}': {error}", dir.display()))
-        })?;
-        let name = Path::new(file_name.as_ref().trim())
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty())
-            .or_else(|| source.file_name().map(|name| name.to_string_lossy().into_owned()))
-            .unwrap_or_else(|| "file".to_string());
-        let mut destination = dir.join(&name);
-        self.storage.copy_media_file(&source, &destination)?;
-        // A picture opens as the picture it is, whatever the sender named it (V-18,
-        // docs/decisions/received-file-safety.md): the extension of the copy follows its bytes.
-        if let Some(extension) = image_extension_of(&destination) {
-            let named = Path::new(&name)
-                .extension()
-                .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
-            if !named.as_deref().is_some_and(|ext| same_image_extension(ext, extension)) {
-                let stem = Path::new(&name).file_stem().map(|stem| stem.to_string_lossy().into_owned());
-                let renamed = dir.join(format!("{}.{extension}", stem.as_deref().unwrap_or("image")));
-                fs::rename(&destination, &renamed).map_err(|error| {
-                    OmniError::Storage(format!("failed to name '{}': {error}", renamed.display()))
-                })?;
-                destination = renamed;
-            }
-        }
-        Ok(MediaFileOpenCopy {
-            path: destination.to_string_lossy().into_owned(),
-        })
+    /// A path an outside program can open the file at ([`ProfileFiles::open_media_file_copy`]).
+    pub fn open_media_file_copy(&self, path: impl AsRef<str>, file_name: impl AsRef<str>) -> OmniResult<MediaFileOpenCopy> {
+        self.profile_files("open_media_file_copy")?.open_media_file_copy(path, file_name)
     }
 }
 

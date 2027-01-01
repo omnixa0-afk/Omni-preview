@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
@@ -26,11 +26,12 @@ use omni_net_primitives::OmniServerCertVerifier;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::cert::{derive_cert_from_signing_key, CHANNEL_BINDING_BYTES, CHANNEL_BINDING_LABEL};
+use crate::inbound_limits::{AuthState, ConnCaps, Slot, AUTH_DEADLINE, MAX_INBOUND_CONNS, MAX_INBOUND_CONNS_PER_SOURCE};
 use crate::interface::{BulkStream, Interface, InterfaceId, InterfaceKind, NeighborId};
 use crate::quic_interface::ServerNamePolicy;
 use crate::tcp_hop::{
@@ -45,22 +46,9 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 const BROADCAST_TIMEOUT: Duration = Duration::from_millis(100);
 const FRAME_MTU: usize = 64 * 1024;
 
-/// Total concurrent inbound hop connections we will hold. Each one costs tasks and a socket, so an
-/// uncapped accept loop on a public address is a remotely-killable resource-exhaustion DoS.
-const MAX_HOP_CONNS: usize = 1024;
-/// Per-source-IP cap. Deliberately generous because carrier CGNAT puts many users behind one egress
-/// IP; it only blunts a single-IP flood — the absolute bound is [`MAX_HOP_CONNS`].
-const MAX_HOP_CONNS_PER_IP: usize = 64;
 /// How long an inbound conn may take to finish the TLS handshake before it is dropped and its slot
 /// goes back. A real client does it in one round trip; a slow mobile link in a few.
 const INBOUND_TLS_HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
-/// How long a hop may hold its slot without passing the mesh identity challenge. A TLS session
-/// alone proves nothing about identity, and every frame (PING, padding) would otherwise keep its
-/// idle timer alive — so one IP could hold all its slots, and ~16 IPs all [`MAX_HOP_CONNS`], of a
-/// public relay listener with unverified peers. Dialed hops are held to the same deadline and are
-/// closed unverified too.
-const HOP_AUTH_DEADLINE: Duration = Duration::from_secs(15);
-
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -132,43 +120,8 @@ struct Conn {
     remote: SocketAddr,
     binding: [u8; CHANNEL_BINDING_BYTES],
     /// Whether the mesh identity challenge proved this neighbour (see `Interface::mark_verified`).
-    /// A hop is closed at [`HOP_AUTH_DEADLINE`] unless this reaches `Verified` first.
+    /// A hop is closed at [`AUTH_DEADLINE`] unless this reaches `Verified` first.
     auth: Arc<AuthState>,
-}
-
-const AUTH_PENDING: u8 = 0;
-const AUTH_VERIFIED: u8 = 1;
-const AUTH_ABORTING: u8 = 2;
-
-/// The verification state of an accepted hop, changed atomically so the mesh's `mark_verified` and
-/// the auth watchdog cannot both act on the same session. Whichever `compare_exchange` wins decides:
-/// a hop verified at the deadline instant is never aborted afterwards, and a watchdog that won
-/// cannot be overtaken by a late verification.
-struct AuthState(AtomicU8);
-
-impl AuthState {
-    fn pending() -> Self {
-        Self(AtomicU8::new(AUTH_PENDING))
-    }
-
-    /// `Pending -> Verified`. Returns whether the hop is verified (either this call won or it already
-    /// was). `false` means the watchdog has claimed it for aborting.
-    fn mark_verified(&self) -> bool {
-        match self
-            .0
-            .compare_exchange(AUTH_PENDING, AUTH_VERIFIED, Ordering::SeqCst, Ordering::SeqCst)
-        {
-            Ok(_) => true,
-            Err(state) => state == AUTH_VERIFIED,
-        }
-    }
-
-    /// `Pending -> Aborting`. Returns whether this watchdog won the right to abort the session.
-    fn begin_abort(&self) -> bool {
-        self.0
-            .compare_exchange(AUTH_PENDING, AUTH_ABORTING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    }
 }
 
 /// Senders fed by each session's pump. Cloned into every pump task.
@@ -205,7 +158,7 @@ pub struct TcpHopInterface {
     /// TCP listener set from one interface; the caps must not multiply per listener).
     conn_caps: StdMutex<Option<Arc<ConnCaps>>>,
     /// How long a hop may wait for the identity challenge before it is closed. Short in tests via
-    /// [`serve_with`](Self::serve_with); production uses [`HOP_AUTH_DEADLINE`].
+    /// [`serve_with`](Self::serve_with); production uses [`AUTH_DEADLINE`].
     auth_deadline: Duration,
     /// The manual network-adapter pin: dials leave through the chosen adapter, and only
     /// connections that arrived on its addresses are taken. See [`omni_net_primitives::egress_pin::EgressPin`].
@@ -266,7 +219,7 @@ impl TcpHopInterface {
             stopped: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(tokio::sync::Notify::new()),
             conn_caps: StdMutex::new(None),
-            auth_deadline: HOP_AUTH_DEADLINE,
+            auth_deadline: AUTH_DEADLINE,
             egress: omni_net_primitives::egress_pin::EgressPin::default(),
             #[cfg(test)]
             test_send_buffer: std::sync::atomic::AtomicUsize::new(0),
@@ -298,15 +251,15 @@ impl TcpHopInterface {
     }
 
     /// Accept TLS hop connections on an already-bound listener until it errors. Caps are
-    /// [`MAX_HOP_CONNS`] / [`MAX_HOP_CONNS_PER_IP`], the handshake is bounded by
+    /// [`MAX_INBOUND_CONNS`] / [`MAX_INBOUND_CONNS_PER_SOURCE`], the handshake is bounded by
     /// [`INBOUND_TLS_HANDSHAKE_LIMIT`], and an accepted hop must be verified within
-    /// [`HOP_AUTH_DEADLINE`].
+    /// [`AUTH_DEADLINE`].
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
         let auth_deadline = self.auth_deadline;
         self.serve_with(
             listener,
-            MAX_HOP_CONNS,
-            MAX_HOP_CONNS_PER_IP,
+            MAX_INBOUND_CONNS,
+            MAX_INBOUND_CONNS_PER_SOURCE,
             INBOUND_TLS_HANDSHAKE_LIMIT,
             auth_deadline,
         )
@@ -473,7 +426,7 @@ impl TcpHopInterface {
     fn conn_caps(&self, max_total: usize, max_per_ip: usize) -> Arc<ConnCaps> {
         let mut slot = self.conn_caps.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
-            slot.get_or_insert_with(|| Arc::new(ConnCaps::new(max_total, max_per_ip))),
+            slot.get_or_insert_with(|| ConnCaps::new(max_total, max_per_ip)),
         )
     }
 }
@@ -481,25 +434,6 @@ impl TcpHopInterface {
 /// The accept loop. A transient `accept()` error (ECONNABORTED, WSAECONNRESET, EMFILE) is traced
 /// and retried, never fatal. The loop owns no strong reference to the interface, so dropping the
 /// last owner stops it; `close()` also sets `stopped` and wakes it.
-/// Connection caps shared by every serve loop on one interface.
-struct ConnCaps {
-    total: Arc<Semaphore>,
-    per_ip: StdMutex<HashMap<IpAddr, usize>>,
-    max_total: usize,
-    max_per_ip: usize,
-}
-
-impl ConnCaps {
-    fn new(max_total: usize, max_per_ip: usize) -> Self {
-        Self {
-            total: Arc::new(Semaphore::new(max_total)),
-            per_ip: StdMutex::new(HashMap::new()),
-            max_total,
-            max_per_ip,
-        }
-    }
-}
-
 async fn serve_loop(
     weak: Weak<TcpHopInterface>,
     listener: TcpListener,
@@ -534,29 +468,16 @@ async fn serve_loop(
                 continue;
             }
         };
-        let ip = peer.ip();
         if weak.upgrade().is_some_and(|this| !this.admits(&tcp)) {
             tcp_trace("tcp-hop/drop", &format!("{peer} came in off the chosen network adapter"));
             continue;
         }
-        let Ok(permit) = Arc::clone(&caps.total).try_acquire_owned() else {
-            tcp_trace("tcp-hop/drop", &format!("at capacity {}; dropped {ip}", caps.max_total));
-            continue;
-        };
-        {
-            let mut map = caps.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-            let n = map.entry(ip).or_insert(0);
-            if *n >= caps.max_per_ip {
-                tcp_trace("tcp-hop/drop", &format!("per-ip cap {} for {ip}", caps.max_per_ip));
+        let slot = match caps.take(peer.ip()) {
+            Ok(slot) => slot,
+            Err(why) => {
+                tcp_trace("tcp-hop/drop", &why);
                 continue;
             }
-            *n += 1;
-        }
-
-        let slot = Slot {
-            _permit: permit,
-            caps: Arc::clone(&caps),
-            ip,
         };
         let weak = weak.clone();
         tokio::spawn(async move {
@@ -627,25 +548,6 @@ async fn serve_loop(
 fn neighbor_id(next_id: &AtomicU64, remote: SocketAddr) -> NeighborId {
     let n = next_id.fetch_add(1, Ordering::Relaxed);
     NeighborId(format!("tcp-{remote}-{n}"))
-}
-
-/// One accept slot: holds the global permit and the per-IP share until the session pump ends.
-struct Slot {
-    _permit: OwnedSemaphorePermit,
-    caps: Arc<ConnCaps>,
-    ip: IpAddr,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut map = self.caps.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = map.get_mut(&self.ip) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                map.remove(&self.ip);
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1696,7 +1598,7 @@ mod tests {
     }
 
     /// A hop that completes TLS but never proves its identity holds a slot only until the auth
-    /// deadline; `HOP_AUTH_DEADLINE` caps how long one IP can occupy a public listener.
+    /// deadline; `AUTH_DEADLINE` caps how long one IP can occupy a public listener.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn accepted_tls_hop_silent_past_the_auth_deadline_is_closed() {
         let auth = Duration::from_millis(300);
@@ -1773,22 +1675,6 @@ mod tests {
             .expect("frame within time")
             .expect("recv");
         assert_eq!(got, b"still");
-    }
-
-    #[test]
-    fn auth_state_pending_verified_wins_over_a_later_abort() {
-        let auth = AuthState::pending();
-        assert!(auth.mark_verified());
-        assert!(!auth.begin_abort(), "a verified hop must not be claimed for aborting");
-        assert!(auth.mark_verified(), "marking an already-verified hop still reports verified");
-    }
-
-    #[test]
-    fn auth_state_pending_aborting_wins_over_a_late_verification() {
-        let auth = AuthState::pending();
-        assert!(auth.begin_abort());
-        assert!(!auth.mark_verified(), "a verification after the abort was claimed is refused");
-        assert!(!auth.begin_abort(), "only one watchdog may claim the abort");
     }
 
     #[tokio::test]

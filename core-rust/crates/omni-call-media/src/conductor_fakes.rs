@@ -540,12 +540,13 @@ impl MediaEngine for FakeEngine {
             }
         }
         let what = format!(
-            " {} {}x{}@{} {}bps",
+            " {} {}x{}@{} {}bps encode_vendor={}",
             config["codec"].as_str().unwrap_or("?"),
             config["width"],
             config["height"],
             config["fps"],
-            config["bitrate_bps"]
+            config["bitrate_bps"],
+            config["encode_vendor_id"]
         );
         let kind = if receiver {
             Kind::Receiver
@@ -830,6 +831,7 @@ struct LinkState {
     published: Vec<RealtimeMediaCapabilitiesV1>,
     path: Option<bool>,
     levels: Vec<f32>,
+    group_senders: Option<Vec<[u8; 8]>>,
 }
 
 /// The core's side, scripted: the negotiation is whatever the test set; a publish records the
@@ -849,6 +851,7 @@ impl FakeLink {
                 published: Vec::new(),
                 path: None,
                 levels: Vec::new(),
+                group_senders: None,
             }),
             traces: Mutex::new(Vec::new()),
         })
@@ -856,6 +859,11 @@ impl FakeLink {
 
     pub(crate) fn set_negotiation(&self, negotiation: RealtimeMediaNegotiationSnapshot) {
         self.state.lock().unwrap().negotiation = negotiation;
+    }
+
+    /// Who is in the group call.
+    pub(crate) fn set_group_senders(&self, tags: Vec<[u8; 8]>) {
+        self.state.lock().unwrap().group_senders = Some(tags);
     }
 
     pub(crate) fn set_path(&self, path: Option<bool>) {
@@ -913,6 +921,10 @@ impl CallLink for FakeLink {
 
     fn group_feedback_sink(&self, tag: [u8; 8]) -> Result<Sink, String> {
         Ok(test_sink(100 + usize::from(tag[0])))
+    }
+
+    fn group_sender_tags(&self) -> Option<Vec<[u8; 8]>> {
+        self.state.lock().unwrap().group_senders.clone()
     }
 
     fn report_audio_level(&self, level: f32) {

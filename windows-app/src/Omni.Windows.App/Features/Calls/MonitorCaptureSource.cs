@@ -7,6 +7,9 @@ namespace Omni.Windows.App.Features.Calls;
 /// collector running through the whole share (docs/bugs/idle-cost-2026-12.md).
 internal delegate void ScreenFrameHandler(ReadOnlySpan<byte> bgra, int width, int height, int stride);
 
+/// <paramref name="monitor"/>: where the shared monitor is now; the picture is all of it.
+internal delegate void MonitorFrameHandler(ReadOnlySpan<byte> bgra, SharedMonitor monitor, int stride);
+
 /// <summary>
 /// A shared MONITOR, captured by the native engine with libwebrtc's desktop capturer: DXGI Desktop
 /// Duplication, GDI behind it, the cursor drawn in (ABI 33, <c>omni_webrtc_media_screen_capture_*</c>)
@@ -29,7 +32,7 @@ internal sealed class MonitorCaptureSource : IDisposable
     private const int MaxStatsBytes = 512;
 
     private readonly NativeWebRtcMediaEngine.NativeWebRtcLibrary library;
-    private readonly ScreenFrameHandler onFrame;
+    private readonly MonitorFrameHandler onFrame;
     private readonly Action<string> onError;
     // Held for the native side's lifetime: the engine calls through them until stop returns.
     private readonly NativeWebRtcMediaEngine.ScreenFrameCallback frameThunk;
@@ -45,7 +48,7 @@ internal sealed class MonitorCaptureSource : IDisposable
 
     private MonitorCaptureSource(
         NativeWebRtcMediaEngine.NativeWebRtcLibrary library,
-        ScreenFrameHandler onFrame,
+        MonitorFrameHandler onFrame,
         Action<string> onError)
     {
         this.library = library;
@@ -97,7 +100,7 @@ internal sealed class MonitorCaptureSource : IDisposable
     /// </summary>
     internal static MonitorCaptureSource? TryStart(
         SharedMonitor monitor,
-        ScreenFrameHandler frameCallback,
+        MonitorFrameHandler frameCallback,
         Action<string> errorCallback,
         out string diagnostics)
     {
@@ -166,7 +169,7 @@ internal sealed class MonitorCaptureSource : IDisposable
     }
 
     /// The engine's capture thread. The pixels are valid only during this call.
-    private unsafe void OnNativeFrame(IntPtr context, IntPtr bgra, int width, int height, int stride, int changed)
+    private unsafe void OnNativeFrame(IntPtr context, IntPtr bgra, int left, int top, int width, int height, int stride, int changed)
     {
         try
         {
@@ -177,7 +180,7 @@ internal sealed class MonitorCaptureSource : IDisposable
             }
 
             Interlocked.Increment(ref frames);
-            onFrame(new ReadOnlySpan<byte>((void*)bgra, checked(stride * (height - 1) + rowBytes)), width, height, stride);
+            onFrame(new ReadOnlySpan<byte>((void*)bgra, checked(stride * (height - 1) + rowBytes)), new SharedMonitor(left, top, width, height), stride);
         }
         catch (Exception ex)
         {

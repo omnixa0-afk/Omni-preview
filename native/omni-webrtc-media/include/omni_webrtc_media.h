@@ -25,8 +25,8 @@ extern "C" {
  * audio_playback_set_volume. */
 /* ABI 38: a screen share's sound, a second audio track of the call — capture key "computer_sound" = 2,
  * audio_playback_set_share_volume, audio_playback_share_sound. */
-/* ABI 39: session_attach_window, the received picture on Android. */
-#define OMNI_WEBRTC_MEDIA_ABI_VERSION 39u
+/* ABI 40: a screen frame says where its monitor is. */
+#define OMNI_WEBRTC_MEDIA_ABI_VERSION 40u
 
 typedef enum OmniWebRtcMediaStatus {
     OMNI_WEBRTC_MEDIA_STATUS_OK = 0,
@@ -111,7 +111,8 @@ OMNI_WEBRTC_MEDIA_API OmniWebRtcMediaStatus omni_webrtc_media_probe_fingerprint_
 
 /*
  * ABI 25: tell this process which hardware encoder MFT a probe verified for `codec` ("h264",
- * "h265", "av1") — the probe JSON's `verified_encoders`. A call tries the verified MFT first; a
+ * "h265", "av1") — the probe JSON's `verified_encoders`. One call per name, in the JSON's order: every
+ * card has its own proven encoder, the first is the one a call takes when no card is asked for. A
  * probe taken from the shell's stored proof did not run in this process, so the shell hands the
  * names back with this. INVALID_ARGUMENT for an unknown codec, NOT_IMPLEMENTED without the
  * Windows hardware path.
@@ -547,7 +548,9 @@ typedef enum OmniWebRtcMediaCallHwDecodeScenario {
     OMNI_CALL_HW_DECODE_LEGACY_SHAPE = 6,
     /* AV1 with a hardware decoder that refuses after 30 frames: dav1d takes over. Skipped (NOT_IMPLEMENTED)
        where no hardware AV1 decoder exists. */
-    OMNI_CALL_HW_DECODE_AV1_HARDWARE_FALLBACK = 7
+    OMNI_CALL_HW_DECODE_AV1_HARDWARE_FALLBACK = 7,
+    /* AV1 in software with the size limit one pixel under the picture: every frame is refused. */
+    OMNI_CALL_HW_DECODE_AV1_TOO_LARGE = 8
 } OmniWebRtcMediaCallHwDecodeScenario;
 
 /* Fill NV12 frame `index` (Y plane then UV plane, both with stride `width`). */
@@ -566,6 +569,7 @@ typedef struct OmniWebRtcMediaCallHwDecodeRequest {
     OmniWebRtcMediaCallHwSourceFn source;
     OmniWebRtcMediaCallHwDecodedFn decoded; /* may be NULL */
     void* user;
+    int32_t hevc; /* 1: in HEVC instead of H.264 (the H.264 scenarios but the legacy one; sides that are multiples of 16) */
 } OmniWebRtcMediaCallHwDecodeRequest;
 
 typedef struct OmniWebRtcMediaCallHwDecodeReport {
@@ -963,12 +967,15 @@ OMNI_WEBRTC_MEDIA_API OmniWebRtcMediaStatus omni_webrtc_media_opus_encode_pcm(
  * GDI behind it, the cursor drawn in. The monitor is given by its rectangle in virtual-desktop
  * coordinates. Frames come on the capture's own thread at `fps` (1-60): a changed screen at once, a
  * still one again every 500 ms (`changed` = 0). `bgra`: rows top-down, `stride` bytes apart, valid
- * only during the call. `on_error` (may be null) is called once if capture fails for good; temporary
- * failures (the lock screen, a mode change) are counted in the stats, not reported. stop joins the
+ * only during the call. `left`, `top` and the size are where the monitor is now: they change with its
+ * resolution. Only that monitor is shown, never another that took its place. `on_error` (may be null)
+ * is called once if capture fails for good or the monitor is gone for some seconds; temporary failures
+ * (the lock screen, a mode change) are counted in the stats, not reported. stop joins the
  * thread: no callback runs after it returns. Elsewhere start answers NOT_IMPLEMENTED. */
 typedef struct OmniWebRtcMediaScreenCapture OmniWebRtcMediaScreenCapture;
 typedef void (*OmniWebRtcMediaScreenFrameFn)(
-    void* context, const uint8_t* bgra, int32_t width, int32_t height, int32_t stride, int32_t changed);
+    void* context, const uint8_t* bgra, int32_t left, int32_t top, int32_t width, int32_t height, int32_t stride,
+    int32_t changed);
 typedef void (*OmniWebRtcMediaScreenErrorFn)(void* context, const char* message);
 OMNI_WEBRTC_MEDIA_API OmniWebRtcMediaStatus omni_webrtc_media_screen_capture_start(
     int32_t left,

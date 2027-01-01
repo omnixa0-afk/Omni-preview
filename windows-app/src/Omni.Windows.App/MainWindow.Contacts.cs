@@ -439,10 +439,10 @@ public sealed partial class MainWindow
         List<ContactListItem> declinedContacts = [];
 
         Dictionary<string, ContactConnectionDto> connections = CurrentMeshContacts();
-        HashSet<string> linkedAccountIds = LinkedAccountIdsOf(connections);
+        Dictionary<string, ContactPresenceDotKind> linkedAccounts = LinkedAccountsOf(connections);
         foreach (ContactSnapshot contact in contacts)
         {
-            ContactListItem item = MainWindowPresentation.ToContactItem(contact, nowUnixMs, linkedAccountIds, connections);
+            ContactListItem item = MainWindowPresentation.ToContactItem(contact, nowUnixMs, linkedAccounts, connections);
             renderedContacts.Add(item);
 
             if (IsPendingContactItem(item))

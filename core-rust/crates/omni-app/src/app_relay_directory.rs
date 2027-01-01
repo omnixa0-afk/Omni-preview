@@ -50,6 +50,9 @@ struct RelayRole {
     /// An entry may be out on the couriers: switching off owes them a withdrawal (also after a restart).
     #[serde(default)]
     announced: bool,
+    /// Most that strangers' traffic may take, Mbit/s; `None` — no limit.
+    #[serde(default)]
+    limit_mbit: Option<u32>,
 }
 
 fn relay_role_path(db_path: &str) -> std::path::PathBuf {
@@ -61,6 +64,18 @@ fn load_relay_role(db_path: &str) -> RelayRole {
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Give the running node the owner's limit on strangers' traffic. Read on every tick, so a new contact
+/// is out of it at once; who is known is looked up only while there is a limit.
+pub(crate) fn apply_carry_limit(storage: &Storage, runtime: &MeshRuntime, db_path: &str) {
+    match load_relay_role(db_path).limit_mbit {
+        Some(mbit) => runtime.set_carry_limit(
+            Some(crate::app_exit_sessions::limit_mbit_per_second(mbit)),
+            crate::known_nodes(storage),
+        ),
+        None => runtime.set_carry_limit(None, Default::default()),
+    }
 }
 
 fn store_relay_role(db_path: &str, role: &RelayRole) -> OmniResult<()> {
@@ -144,6 +159,16 @@ pub(crate) fn relay_entry_signed(entry: &RelayDirectoryEntry) -> bool {
     key.verify_strict(&relay_entry_signing_bytes(entry), &signature).is_ok()
 }
 
+/// How full a relay with this many nodes on it is. The transport takes 1024 connections; past «full»
+/// there is still room for those already sent here and for the operator's own contacts.
+fn load_with(neighbours: usize) -> RelayLoad {
+    match neighbours {
+        0..=399 => RelayLoad::Free,
+        400..=799 => RelayLoad::Busy,
+        _ => RelayLoad::Full,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_entry(
     seed: &[u8; 32],
@@ -154,15 +179,14 @@ fn build_entry(
     since_ms: u64,
     ttl_secs: u32,
     now_ms: u64,
+    load: RelayLoad,
 ) -> RelayDirectoryEntry {
     let mut entry = RelayDirectoryEntry {
         node_pubkey: pubkey,
         udp,
         tcp,
         name: name.to_string(),
-        // TODO(2026-10-14): load from the stranger-link budget once it exists (stage 3); until then
-        // the operator has no limits to be close to.
-        load: RelayLoad::Free,
+        load,
         since_ms,
         ts_ms: now_ms,
         ttl_secs,
@@ -345,7 +369,7 @@ fn sweep_relay_directory_with(
     let plan = crate::app_publish_plans::load_publish_plans(db_path).relay;
     let now_ms = current_unix_ms() as u64;
     if !role.on {
-        let withdrawal = build_entry(&seed, pubkey, Vec::new(), Vec::new(), "", 0, 30 * 60, now_ms);
+        let withdrawal = build_entry(&seed, pubkey, Vec::new(), Vec::new(), "", 0, 30 * 60, now_ms, RelayLoad::Free);
         // Everywhere the plan posts: the withdrawal must replace the entry wherever it is.
         let every_kind: Vec<Vec<String>> =
             vec![plan.steps.iter().flatten().map(|block| block.kind.clone()).collect()];
@@ -365,7 +389,7 @@ fn sweep_relay_directory_with(
         return;
     }
     let (udp, tcp) = crate::public_relay_endpoints(runtime);
-    let entry = build_entry(&seed, pubkey, udp, tcp, &role.name, role.since_ms, 30 * 60, now_ms);
+    let entry = build_entry(&seed, pubkey, udp, tcp, &role.name, role.since_ms, 30 * 60, now_ms, load_with(runtime.direct_neighbour_count()));
     if entry.is_withdrawal() || !entry.endpoints_are_public() {
         // Unreachable from outside: nobody could use the entry. Noted, so the switch says why it is
         // not in the list — by the very test that kept it out.
@@ -508,6 +532,30 @@ pub(crate) fn search_public_relays_via(
     search_public_relays_before(courier, mainline, my_pubkey, sightings, now_ms, None)
 }
 
+/// The directory for the app's own use, off the shared courier runtime (none running — nothing).
+pub(crate) fn read_directory(runtime: &MeshRuntime, db_path: &str, deadline: Instant) -> Vec<PublicRelayV1> {
+    let Ok(rendezvous) = crate::relay_directory_runtime(db_path) else {
+        return Vec::new();
+    };
+    let mainline = LiveMainline {
+        db_path,
+        runtime,
+        deadline: Some(deadline),
+        helper_endpoint: rendezvous.dht_helper.as_ref().map(|helper| helper.endpoint()),
+    };
+    let mut sightings = load_relay_sightings(db_path);
+    let found = search_public_relays_before(
+        rendezvous.helper.as_ref(),
+        Some(&mainline),
+        None,
+        &mut sightings,
+        current_unix_ms() as u64,
+        Some(deadline),
+    );
+    store_relay_sightings(db_path, &sightings);
+    found.relays
+}
+
 pub(crate) fn search_public_relays_before(
     courier: &dyn RendezvousCourier,
     mainline: Option<&dyn MainlineShelves>,
@@ -616,6 +664,8 @@ pub struct PublicRelayRoleV1 {
     /// While on: `listed` (the entry went out), `unreachable` (the last due post was not made — our
     /// address is not reachable from outside), `pending` (not tried yet since the switch or start).
     pub listing: String,
+    /// Most that strangers' traffic may take, Mbit/s; `None` — no limit.
+    pub limit_mbit: Option<u32>,
 }
 
 impl OmniApp {
@@ -627,7 +677,23 @@ impl OmniApp {
             Some(posted) if !posted.taken.is_empty() => "listed",
             _ => "pending",
         };
-        PublicRelayRoleV1 { on: role.on, name: role.name, listing: listing.to_string() }
+        PublicRelayRoleV1 { on: role.on, name: role.name, listing: listing.to_string(), limit_mbit: role.limit_mbit }
+    }
+
+    /// Most that strangers' traffic through this device may take, Mbit/s; `None` takes the limit off.
+    pub fn set_public_relay_limit(&self, limit_mbit: Option<u32>) -> OmniResult<()> {
+        let _ = self.ensure_runtime_profile_active("set_public_relay_limit")?;
+        if limit_mbit == Some(0) {
+            return Err(OmniError::InvalidInput("the relay limit must be at least 1 Mbit/s".into()));
+        }
+        let db_path = self.storage.db_path().to_string_lossy().to_string();
+        let mut role = load_relay_role(&db_path);
+        role.limit_mbit = limit_mbit;
+        store_relay_role(&db_path, &role)?;
+        if let Some(runtime) = self.mesh_runtime() {
+            apply_carry_limit(&self.storage, &runtime, &db_path);
+        }
+        Ok(())
     }
 
     /// Turn "be a relay for everyone" on (with a name, ≤ 32 characters, may be empty) or off. On posts
@@ -639,10 +705,13 @@ impl OmniApp {
         if on && !role.on {
             role.since_ms = current_unix_ms() as u64;
         }
+        let before = (role.on, role.name.clone());
         role.on = on;
         role.name = name.trim().chars().take(omni_rendezvous::relay_directory::RELAY_NAME_MAX_CHARS).collect();
-        store_relay_role(&db_path, &role)?;
-        clear_relay_directory_for_profile(&db_path);
+        if before != (role.on, role.name.clone()) {
+            store_relay_role(&db_path, &role)?;
+            clear_relay_directory_for_profile(&db_path);
+        }
         Ok(())
     }
 
@@ -737,7 +806,7 @@ mod tests {
 
     fn relay(n: u8, since_ms: u64, now_ms: u64, load: RelayLoad) -> RelayDirectoryEntry {
         let (seed, pubkey) = key(n);
-        let mut entry = build_entry(
+        build_entry(
             &seed,
             pubkey,
             vec![format!("8.8.{n}.1:4433")],
@@ -746,10 +815,8 @@ mod tests {
             since_ms,
             30 * 60,
             now_ms,
-        );
-        entry.load = load;
-        sign_entry(&mut entry, &seed);
-        entry
+            load,
+        )
     }
 
     const NOW: u64 = 1_800_000_000_000;
@@ -879,7 +946,7 @@ mod tests {
         post_on(&courier, None, RelayShelfKind::Nostr, &gone, NOW);
         // A LAN address.
         let (seed8, pub8) = key(8);
-        let lan = build_entry(&seed8, pub8, vec!["192.168.1.2:4433".into()], vec![], "", NOW, 30 * 60, NOW);
+        let lan = build_entry(&seed8, pub8, vec!["192.168.1.2:4433".into()], vec![], "", NOW, 30 * 60, NOW, RelayLoad::Free);
         post_on(&courier, None, RelayShelfKind::Nostr, &lan, NOW);
         // Ours.
         post_on(&courier, None, RelayShelfKind::Nostr, &relay(9, NOW, NOW, RelayLoad::Free), NOW);
@@ -916,10 +983,15 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_says_it_is_full_before_the_transport_is() {
+        assert_eq!([0, 399, 400, 799, 800].map(load_with), [RelayLoad::Free, RelayLoad::Free, RelayLoad::Busy, RelayLoad::Busy, RelayLoad::Full]);
+    }
+
+    #[test]
     fn a_step_goes_on_only_if_the_one_before_took_nothing() {
         let courier = Courier::default();
         let (seed, pubkey) = key(3);
-        let entry = build_entry(&seed, pubkey, vec!["8.8.3.1:4433".into()], vec![], "r", NOW, 30 * 60, NOW);
+        let entry = build_entry(&seed, pubkey, vec!["8.8.3.1:4433".into()], vec![], "r", NOW, 30 * 60, NOW, RelayLoad::Free);
         let plan = crate::Publication::Relay.auto_plan();
         let steps = plan.due_steps(&HashMap::new(), NOW, true);
         assert_eq!(post_along(&courier, None, &plan, &steps, &entry, &seed, NOW), ["nostr"], "ntfy is the fallback");

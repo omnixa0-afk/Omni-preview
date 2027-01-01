@@ -206,6 +206,12 @@ pub(crate) fn handle_incoming_call_clipboard(
     if call_id != clipboard.call_id || !crate::current_call_event_is_from_its_peer(&db_path, &call_id, from) {
         return Ok(());
     }
+    // Files dropped on our screen come only from the one we let control it (remote-control-v2.md §4).
+    let dropped_here = matches!(&clipboard.body, CallClipboardBodyV1::Offer { drop_at: Some(_), .. });
+    if dropped_here && !crate::app_screen_control::peer_may_control_us(&db_path, &call_id) {
+        crate::omni_app_trace_log("session-clipboard", "files dropped by a peer that does not control us: refused");
+        return Ok(());
+    }
     with_clipboard(&db_path, &call_id, |state| match incoming_of(clipboard) {
         Some(incoming) => {
             accept_incoming(state, incoming);

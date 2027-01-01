@@ -51,8 +51,22 @@ pub struct ChatFilesSummary {
     pub lost_bytes: i64,
 }
 
+/// One file kept here, as the list of the largest names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptFile {
+    /// The latest message that has it.
+    pub message_id: String,
+    pub dialog_key: String,
+    pub name: String,
+    pub size_bytes: i64,
+    pub message_at_unix_ms: i64,
+}
+
+/// No file of these is being prepared or downloaded.
+const SETTLED: &str = "a.state NOT IN ('preparing', 'requested', 'downloading', 'waiting_for_reconnect', 'paused', 'verifying')";
+
 /// The same content kept for several messages is one copy, counted once.
-fn summarize_files(rows: Vec<AttachmentFiles>) -> ChatFilesSummary {
+fn summarize_files(rows: &[AttachmentFiles]) -> ChatFilesSummary {
     let mut summary = ChatFilesSummary::default();
     let mut counted = std::collections::HashSet::new();
     for files in rows {
@@ -162,10 +176,11 @@ impl Storage {
         let profile_id = self.resolve_transition_profile_id()?;
         let mut files = self.attachment_files(
             &profile_id,
-            "a.dialog_key = ?2 AND a.file_size_bytes >= ?3
-             AND a.state NOT IN ('preparing', 'requested', 'downloading', 'waiting_for_reconnect', 'paused', 'verifying')
-             AND EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.profile_id = a.profile_id
-                         AND m.created_at_unix_ms <= ?4)",
+            &format!(
+                "a.dialog_key = ?2 AND a.file_size_bytes >= ?3 AND {SETTLED}
+                 AND EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.profile_id = a.profile_id
+                             AND m.created_at_unix_ms <= ?4)"
+            ),
             &[&dialog_key, &filter.at_least_bytes.unwrap_or(0), &filter.up_to_unix_ms.unwrap_or(i64::MAX)],
         )?;
         files.retain(|files| !files.own.is_empty() && !files.linked);
@@ -175,7 +190,66 @@ impl Storage {
     /// What [`Self::delete_chat_files_here`] would take, told before it is asked for. The same content
     /// sent twice is one copy, counted once.
     pub fn chat_files_summary(&self, dialog_key: &str, filter: ChatFilesFilter) -> OmniResult<ChatFilesSummary> {
-        Ok(summarize_files(self.chat_files(dialog_key, filter)?))
+        Ok(summarize_files(&self.chat_files(dialog_key, filter)?))
+    }
+
+    /// The largest files kept here, no smaller than `at_least_bytes`: at most `limit`, each once.
+    pub fn largest_kept_files(&self, at_least_bytes: i64, limit: usize) -> OmniResult<Vec<KeptFile>> {
+        let profile_id = self.require_active_profile_id()?;
+        let mut files = self.attachment_files(&profile_id, &format!("a.file_size_bytes >= ?2 AND {SETTLED}"), &[&at_least_bytes])?;
+        files.retain(|files| !files.own.is_empty() && !files.linked);
+        files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes).then_with(|| a.own.cmp(&b.own)));
+        files.dedup_by(|a, b| a.own[0] == b.own[0]);
+        files
+            .into_iter()
+            .take(limit)
+            .map(|files| {
+                self.connection
+                    .query_row(
+                        "SELECT a.dialog_key, a.file_name, COALESCE(m.created_at_unix_ms, 0) FROM message_attachments a
+                         LEFT JOIN messages m ON m.id = a.message_id AND m.profile_id = a.profile_id
+                         WHERE a.message_id = ?1 AND a.profile_id = ?2",
+                        params![files.message_id, profile_id.0],
+                        |row| {
+                            Ok(KeptFile {
+                                message_id: files.message_id.clone(),
+                                dialog_key: row.get(0)?,
+                                name: row.get(1)?,
+                                size_bytes: files.size_bytes,
+                                message_at_unix_ms: row.get(2)?,
+                            })
+                        },
+                    )
+                    .map_err(map_sqlite_error)
+            })
+            .collect()
+    }
+
+    /// The message's file and every message that has the same copy: deleted for one, it would stay.
+    fn files_of_one_copy(&self, message_id: &str) -> OmniResult<Vec<AttachmentFiles>> {
+        let profile_id = self.resolve_transition_profile_id()?;
+        let mut files = self.attachment_files(
+            &profile_id,
+            &format!(
+                "{SETTLED} AND (a.message_id = ?2 OR (a.local_blob_path IS NOT NULL AND a.local_blob_path =
+                     (SELECT b.local_blob_path FROM message_attachments b WHERE b.message_id = ?2 AND b.profile_id = a.profile_id)))"
+            ),
+            &[&message_id],
+        )?;
+        files.retain(|files| !files.own.is_empty() && !files.linked);
+        Ok(files)
+    }
+
+    /// What [`Self::delete_kept_file`] would take.
+    pub fn kept_file_summary(&self, message_id: &str) -> OmniResult<ChatFilesSummary> {
+        Ok(summarize_files(&self.files_of_one_copy(message_id)?))
+    }
+
+    /// Delete one file kept here, as [`Self::delete_chat_files_here`] does.
+    pub fn delete_kept_file(&self, message_id: &str, now_unix_ms: i64) -> OmniResult<usize> {
+        self.with_immediate_transaction("delete_kept_file", |storage| {
+            storage.delete_kept_files(storage.files_of_one_copy(message_id)?, now_unix_ms)
+        })
     }
 
     /// Delete the chat's files kept here; the messages stay. A file the other side offered goes back to

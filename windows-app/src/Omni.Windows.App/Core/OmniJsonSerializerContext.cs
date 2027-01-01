@@ -58,6 +58,7 @@ namespace Omni.Windows.App.Core;
 [JsonSerializable(typeof(RustBridge.SendTextRequest))]
 [JsonSerializable(typeof(RustBridge.SendAttachmentRequest))]
 [JsonSerializable(typeof(RustBridge.SendAttachmentsRequest))]
+[JsonSerializable(typeof(RustBridge.SendAttachmentsOutcome))]
 [JsonSerializable(typeof(RustBridge.MediaStreamInfo))]
 [JsonSerializable(typeof(List<ChatMessageRecord>))]
 [JsonSerializable(typeof(RustBridge.MessageReactRequest))]
@@ -267,6 +268,9 @@ namespace Omni.Windows.App.Core;
 [JsonSerializable(typeof(RelaySearchResult))]
 [JsonSerializable(typeof(PinnedRelay))]
 [JsonSerializable(typeof(PinnedRelayState))]
+[JsonSerializable(typeof(RustBridge.UpdateCheckRequest))]
+[JsonSerializable(typeof(RustBridge.UpdateFetchRequest))]
+[JsonSerializable(typeof(UpdateOffer))]
 
 // Helper self-exec: the courier's argv, handed to omni_run_helper (Core/HelperMode.cs).
 [JsonSerializable(typeof(string[]))]

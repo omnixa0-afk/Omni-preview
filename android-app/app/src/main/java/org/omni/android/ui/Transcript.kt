@@ -205,6 +205,26 @@ private fun MessageBubble(line: Line, grouped: Boolean, contact: String, act: Li
 private val BubbleWidth = 310.dp
 internal val PicturesWidth = 280.dp
 
+private val Link = Regex("""\bhttps?://[^\s<>"«»“”]+""", RegexOption.IGNORE_CASE)
+
+/**
+ * Where the web addresses in [text] are: up to the next space, without the punctuation of the sentence. In one pass:
+ * the platform's pattern takes seconds over a long "a.a.a.…", and the text is a stranger's.
+ */
+internal fun links(text: String): List<IntRange> = Link.findAll(text).mapNotNull { found ->
+    var end = found.range.last
+    val start = found.range.first
+    val host = text.indexOf("//", start) + 2
+    var open = (start..end).count { text[it] == '(' } - (start..end).count { text[it] == ')' }
+    while (end >= host) {
+        val last = text[end]
+        // A bracket that opened inside the address is its own: …/wiki/Omni_(app).
+        if (last == ')' && open < 0) open++ else if (last !in ".,;:!?'…*_~]}") break
+        end--
+    }
+    (start..end).takeIf { end >= host && text[host].isLetterOrDigit() }
+}.toList()
+
 /** The text with its time on the last line when it fits there, below it when not. */
 @Composable
 private fun BodyWithTime(content: String, outgoing: Boolean, afterFile: Boolean, wide: Boolean, time: @Composable () -> Unit) {
@@ -214,12 +234,7 @@ private fun BodyWithTime(content: String, outgoing: Boolean, afterFile: Boolean,
         buildAnnotatedString {
             append(content)
             val style = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-            val links = android.util.Patterns.WEB_URL.matcher(content)
-            while (links.find()) {
-                val url = links.group()
-                if (url.startsWith("https://", true) || url.startsWith("http://", true))
-                    addLink(LinkAnnotation.Url(url, style), links.start(), links.end())
-            }
+            for (at in links(content)) addLink(LinkAnnotation.Url(content.substring(at), style), at.first, at.last + 1)
         }
     }
     val laid = remember { arrayOfNulls<TextLayoutResult>(1) }

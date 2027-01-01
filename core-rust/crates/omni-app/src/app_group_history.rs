@@ -145,10 +145,14 @@ pub(crate) fn keep_member_line(storage: &Storage, group_id: &str, sender: &Membe
     true
 }
 
-/// The packet for a newcomer: the latest signed lines (only `only_from`'s, if given), oldest first,
-/// as many as fit.
-fn history_packet(storage: &Storage, group_id: &str, only_from: Option<&str>) -> OmniResult<Option<String>> {
-    let mut lines: Vec<GroupHistoryLineV1> = storage
+/// Most JSON of one packet's payload: with MLS and base64 around it, it fits one mesh frame. A quarter
+/// of the frame goes to base64, 2 KB to MLS (its signature, tag and padding) and the wrapping.
+const PACKET_PAYLOAD_MAX_BYTES: usize = omni_mesh_runtime::MESH_DURABLE_MAX_BYTES / 4 * 3 - 2 * 1024;
+
+/// The packets for a newcomer: the latest signed lines (only `only_from`'s, if given), at most
+/// [`GROUP_HISTORY_MAX_BYTES`] of them, oldest first, in as many packets as the mesh frame asks for.
+fn history_packets(storage: &Storage, group_id: &str, only_from: Option<&str>) -> OmniResult<Vec<GroupAppPayloadV1>> {
+    let newest_first = storage
         .list_recent_group_signed_lines(group_id, GROUP_HISTORY_MAX_LINES, only_from)?
         .into_iter()
         .filter_map(|line| {
@@ -163,22 +167,56 @@ fn history_packet(storage: &Storage, group_id: &str, only_from: Option<&str>) ->
                 reply_to: line.reply_to,
                 mentions: line.mentions,
             })
-        })
-        .collect();
-    lines.reverse();
-    loop {
-        if lines.is_empty() {
-            return Ok(None);
+        });
+    let empty = payload_bytes(&history_payload(&[])?)?;
+    let one_line = |line: &GroupHistoryLineV1| -> OmniResult<usize> {
+        Ok(payload_bytes(&history_payload(std::slice::from_ref(line))?)? - empty + 1) // and a comma
+    };
+    // Packed from the newest back, so the lines that do not fit are the oldest.
+    let mut packets: Vec<Vec<GroupHistoryLineV1>> = Vec::new();
+    let (mut total, mut in_last) = (0, 0);
+    for line in newest_first {
+        let size = one_line(&line)?;
+        if empty + size > PACKET_PAYLOAD_MAX_BYTES {
+            omni_app_trace_log("group/history", &format!("group={group_id} line {} of {size} bytes does not fit a packet", line.message_id));
+            continue;
         }
-        let json = serde_json::to_string(&GroupHistoryPacketV1 { lines: lines.clone() })
-            .map_err(|e| OmniError::Internal(e.to_string()))?;
-        if json.len() <= GROUP_HISTORY_MAX_BYTES {
-            return Ok(Some(json));
+        total += size;
+        if total > GROUP_HISTORY_MAX_BYTES {
+            break;
         }
-        // Too big: the oldest lines give way.
-        let drop = (lines.len() / 10).max(1);
-        lines.drain(..drop);
+        if packets.is_empty() || empty + in_last + size > PACKET_PAYLOAD_MAX_BYTES {
+            packets.push(Vec::new());
+            in_last = 0;
+        }
+        in_last += size;
+        packets.last_mut().expect("pushed above").push(line);
     }
+    packets
+        .into_iter()
+        .rev()
+        .map(|mut lines| {
+            lines.reverse();
+            history_payload(&lines)
+        })
+        .collect()
+}
+
+fn history_payload(lines: &[GroupHistoryLineV1]) -> OmniResult<GroupAppPayloadV1> {
+    let body = serde_json::to_string(&GroupHistoryPacketV1 { lines: lines.to_vec() }).map_err(|e| OmniError::Internal(e.to_string()))?;
+    Ok(GroupAppPayloadV1 {
+        message_id: crate::app_groups::random_group_message_id(),
+        kind: GroupAppKindV1::History,
+        body,
+        authored_at_unix_ms: crate::current_unix_ms(),
+        signature_b64: None,
+        reply_to: None,
+        mentions: Vec::new(),
+    })
+}
+
+fn payload_bytes(payload: &GroupAppPayloadV1) -> OmniResult<usize> {
+    serde_json::to_vec(payload).map(|json| json.len()).map_err(|e| OmniError::Internal(e.to_string()))
 }
 
 /// We just added a newcomer: hand it the recent history, unless an admin turned that off. Sent in
@@ -195,20 +233,10 @@ pub(crate) fn send_newcomer_history(storage: &Storage, group_id: &str, newcomer_
 /// Hand the group the recent signed lines (only `only_from`'s, if given): to a newcomer, to a member
 /// put back after its branch lost, or — from that member — what it said on the losing branch.
 pub(crate) fn send_history(storage: &Storage, group_id: &str, only_from: Option<&str>) -> OmniResult<()> {
-    let Some(body) = history_packet(storage, group_id, only_from)? else {
-        return Ok(());
-    };
-    let payload = GroupAppPayloadV1 {
-        message_id: crate::app_groups::random_group_message_id(),
-        kind: GroupAppKindV1::History,
-        body,
-        authored_at_unix_ms: crate::current_unix_ms(),
-        signature_b64: None,
-        reply_to: None,
-        mentions: Vec::new(),
-    };
-    crate::app_groups::send_app_payload(storage, group_id, &payload)?;
-    omni_app_trace_log("group/history", &format!("group={group_id} history sent ({} bytes)", payload.body.len()));
+    for payload in history_packets(storage, group_id, only_from)? {
+        crate::app_groups::send_app_payload(storage, group_id, &payload)?;
+        omni_app_trace_log("group/history", &format!("group={group_id} history sent ({} bytes)", payload.body.len()));
+    }
     Ok(())
 }
 

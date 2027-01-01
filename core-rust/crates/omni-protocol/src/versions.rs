@@ -21,7 +21,9 @@ pub const ENCRYPTED_PAYLOAD_CIPHERTEXT_MAX_BYTES: usize = 128 * 1024;
 pub const CONTROL_PLANE_WIRE_ENVELOPE_MAX_BYTES: usize = 256 * 1024;
 /// A sealed account passport (docs/decisions/account-recovery-from-friends.md): one event, one frame.
 pub const ACCOUNT_PASSPORT_SEALED_MAX_BYTES: usize = EVENT_BINARY_MAX_BYTES;
-pub const ATTACHMENT_FILE_NAME_MAX_BYTES: usize = 255;
+/// A file name of 255 characters, what Windows takes: up to four bytes each. It was 255 bytes, and a group
+/// refused a Cyrillic name longer than 127 letters.
+pub const ATTACHMENT_FILE_NAME_MAX_BYTES: usize = 255 * 4;
 pub const ATTACHMENT_FILE_SIZE_MAX_BYTES: i64 = 2 * 1024 * 1024 * 1024 * 1024;
 pub const CALL_PARTICIPANT_COUNT_V1: usize = 2;
 pub const CALL_ID_MAX_BYTES: usize = 128;

@@ -530,33 +530,14 @@ impl OmniApp {
         &self,
         destination_path: impl AsRef<str>,
     ) -> OmniResult<()> {
-        let _ = self.ensure_runtime_profile_active("export_current_database_backup")?;
-        self.refuse_while_controlled_with_limited_access("saving a backup")?;
-        export_plain_profile_copy(&self.storage, Path::new(destination_path.as_ref())).map(|_| ())
+        self.current_backup(destination_path.as_ref(), false)?.write()
     }
 
     pub fn export_current_database_backup_bundle(
         &self,
         destination_path: impl AsRef<Path>,
     ) -> OmniResult<()> {
-        let _ = self.ensure_runtime_profile_active("export_current_database_backup_bundle")?;
-        self.refuse_while_controlled_with_limited_access("saving a backup")?;
-        let destination_path = destination_path.as_ref();
-        ensure_distinct_paths(
-            self.storage.db_path(),
-            destination_path,
-            "backup destination must not match the current database",
-        )?;
-        // `.omnibackup` — the encrypted file (Г); any other name — the plain copy the dev tools use.
-        if destination_path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("omnibackup"))
-        {
-            return write_encrypted_backup(&self.storage, destination_path);
-        }
-        ensure_backup_bundle_destination_is_free(destination_path)?;
-        let own_files = export_plain_profile_copy(&self.storage, destination_path)?;
-        export_backup_bundle_contents(self.storage.db_path(), destination_path, Some(&own_files))
+        self.current_backup(destination_path, true)?.write()
     }
 
     pub fn export_database_backup_bundle_at_path(
@@ -739,6 +720,8 @@ include!("app_backup_file.rs");
 
 include!("app_media_files.rs");
 
+include!("app_profile_files.rs");
+
 mod app_profile_folder_lock;
 mod app_attachment_preparation;
 mod app_attachment_send_order;
@@ -782,6 +765,7 @@ mod app_group_rejoin;
 mod app_name_discovery;
 mod app_relay_directory;
 mod app_pinned_relay;
+mod app_meeting_relay;
 pub use app_pinned_relay::{PinnedRelayStateV1, PinnedRelayV1};
 pub use app_exit_sessions::{ExitAskView, ExitClientState, ExitClientView, ExitDevice, ExitServedView, ExitSnapshot};
 mod app_publish_plans;
@@ -960,8 +944,12 @@ fn export_backup_bundle_contents(source_db_path: &Path, backup_db_path: &Path, o
                     continue;
                 };
                 if file.is_file() {
-                    copy_file_with_parent(file, &bundle_directory.join("attachments").join(inside))?;
-                    bundle_created = true;
+                    match copy_file_with_parent(file, &bundle_directory.join("attachments").join(inside)) {
+                        Ok(()) => bundle_created = true,
+                        // Its message was deleted while the copy was being made: the app works meanwhile.
+                        Err(_) if !file.exists() => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -1103,7 +1091,7 @@ fn validate_staged_backup_bundle_import(staged_db_path: &Path) -> OmniResult<()>
             "backup database does not contain any saved local profiles".to_string(),
         ));
     }
-    Ok(())
+    storage.skip_used_durable_seqs()
 }
 
 /// A restore puts the copy in the place of everything the install holds. A copy is one profile's

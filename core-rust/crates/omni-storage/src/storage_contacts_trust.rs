@@ -685,10 +685,14 @@ impl Storage {
                 dialog_keys_to_delete.push(instance_dialog_key);
             }
         }
+        let mut talked = existing.relationship_state != omni_identity::ContactRelationshipState::Pending;
         for dialog_key in &dialog_keys_to_delete {
+            talked = talked || self.newest_message_at(dialog_key)?.is_some();
             self.delete_dialog_history(dialog_key)?;
         }
-        if let Some(account_id) = existing.remote_account_id.as_ref() {
+        // One never approved that no word was exchanged with has no talk to end: a holder found by its mark
+        // comes back approved with a later passport, and its history with it.
+        if let Some(account_id) = existing.remote_account_id.as_ref().filter(|_| talked) {
             // The talk so far is gone for good: a history sync does not bring it back, should the
             // account be a contact again ([`Self::chat_history_horizon`]).
             let horizon = self.raise_chat_history_horizon(account_id, now_unix_ms)?;
@@ -703,6 +707,8 @@ impl Storage {
                     )
                     .map_err(map_sqlite_error)?;
             }
+        }
+        if let Some(account_id) = existing.remote_account_id.as_ref() {
             // Where its devices post and look is nothing to us any more.
             self.connection
                 .execute(
@@ -844,7 +850,8 @@ impl Storage {
         Ok(contacts)
     }
 
-    /// The approved contacts the mesh keeps a live link with — the active circle
+    /// The approved contacts, and those our own request waits at, the mesh keeps a live link with — the
+    /// active circle
     /// (docs/bugs/autoconnect-holds-a-link-to-every-contact.md, maintainers' choice 2026-10-14): added,
     /// heard from or written with since `since_unix_ms`, or with something queued for them. Everyone
     /// else is reached by durable delivery and the couriers, and joins the circle the moment there is
@@ -863,7 +870,8 @@ impl Storage {
                 WHERE c.profile_id = ?1
                   AND c.removed_at_unix_ms IS NULL
                   AND c.remote_account_id IS NOT NULL
-                  AND c.relationship_state = ?3
+                  AND (c.relationship_state = ?3
+                       OR (c.relationship_state = ?4 AND c.pending_request_direction = ?5))
                   AND (
                       c.created_at_unix_ms >= ?2
                       OR COALESCE(p.last_activity_at_unix_ms, 0) >= ?2
@@ -889,7 +897,9 @@ impl Storage {
                 params![
                     profile_id.0,
                     since_unix_ms,
-                    omni_identity::ContactRelationshipState::Approved.as_db_value()
+                    omni_identity::ContactRelationshipState::Approved.as_db_value(),
+                    omni_identity::ContactRelationshipState::Pending.as_db_value(),
+                    omni_identity::ContactRequestDirection::Outgoing.as_db_value()
                 ],
                 |row| Ok(AccountId(row.get::<_, String>(0)?)),
             )

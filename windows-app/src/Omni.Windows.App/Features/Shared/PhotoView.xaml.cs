@@ -14,15 +14,16 @@ namespace Omni.Windows.App.Features.Shared;
 public sealed partial class PhotoView : UserControl
 {
     public static readonly DependencyProperty LocalPathProperty = DependencyProperty.Register(
-        nameof(LocalPath), typeof(string), typeof(PhotoView), new PropertyMetadata(null, (d, _) => ((PhotoView)d).Reload()));
+        nameof(LocalPath), typeof(string), typeof(PhotoView), new PropertyMetadata(null, (d, _) => ((PhotoView)d).ReloadSoon()));
 
     public static readonly DependencyProperty PreviewBase64Property = DependencyProperty.Register(
-        nameof(PreviewBase64), typeof(string), typeof(PhotoView), new PropertyMetadata(null, (d, _) => ((PhotoView)d).Reload()));
+        nameof(PreviewBase64), typeof(string), typeof(PhotoView), new PropertyMetadata(null, (d, _) => ((PhotoView)d).ReloadSoon()));
 
     public static readonly DependencyProperty DecodeWidthProperty = DependencyProperty.Register(
-        nameof(DecodeWidth), typeof(int), typeof(PhotoView), new PropertyMetadata(640, (d, _) => ((PhotoView)d).Reload()));
+        nameof(DecodeWidth), typeof(int), typeof(PhotoView), new PropertyMetadata(640, (d, _) => ((PhotoView)d).ReloadSoon()));
 
     private string? shownKey;
+    private bool reloadQueued;
 
     public PhotoView()
     {
@@ -61,11 +62,37 @@ public sealed partial class PhotoView : UserControl
         set => FramePart.CornerRadius = value;
     }
 
+    /// A row taken for another message sets the size, the file and the preview one after another. In
+    /// between they do not belong together (the old photo at the new row's width, 0 for a text), so the
+    /// picture is loaded once, when all of them are set. Out of the tree nothing is: Loaded does it.
+    /// docs/bugs/a-reused-chat-row-closed-the-app.md.
+    private void ReloadSoon()
+    {
+        if (reloadQueued)
+        {
+            return;
+        }
+
+        reloadQueued = DispatcherQueue.TryEnqueue(() =>
+        {
+            reloadQueued = false;
+            if (IsLoaded)
+            {
+                Reload();
+            }
+        });
+    }
+
     private async void Reload()
     {
         string? path = LocalPath;
+        string? preview = PreviewBase64;
+        int width = DecodeWidth;
         bool useFile = !string.IsNullOrWhiteSpace(path) && File.Exists(path);
-        string? key = useFile ? "file:" + path + ":" + DecodeWidth : PreviewBase64 is { Length: > 0 } preview ? "preview:" + preview.Length + ":" + preview.GetHashCode() : null;
+        string? key = width <= 0 ? null
+            : useFile ? "file:" + path + ":" + width
+            : preview is { Length: > 0 } ? "preview:" + preview.Length + ":" + preview.GetHashCode()
+            : null;
         if (string.Equals(key, shownKey, StringComparison.Ordinal))
         {
             return;
@@ -78,32 +105,23 @@ public sealed partial class PhotoView : UserControl
             return;
         }
 
+        BitmapImage? image = null;
         try
         {
-            BitmapImage image = new() { DecodePixelWidth = Math.Max(1, DecodeWidth) };
             byte[]? bytes = useFile
                 ? await Task.Run(() => Core.MediaFiles.ReadAllBytes(path!))
-                : Convert.FromBase64String(PreviewBase64!);
-            if (bytes is null)
-            {
-                ImagePart.Source = null;
-                return;
-            }
-
-            using (var stream = await Core.MediaFiles.ToStreamAsync(bytes))
-            {
-                await image.SetSourceAsync(stream);
-            }
-
-            if (string.Equals(key, shownKey, StringComparison.Ordinal))
-            {
-                ImagePart.Source = image;
-            }
+                : Convert.FromBase64String(preview!);
+            image = bytes is null ? null : await Core.MediaFiles.DecodeAsync(bytes, width);
         }
-        catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        catch (Exception ex) when (ex is FormatException or IOException or UnauthorizedAccessException)
         {
             // A broken file or preview draws the empty frame; the bubble's caption still says what it is.
-            ImagePart.Source = null;
+        }
+
+        // Another picture may have been asked for meanwhile: this one is not it, drawn or not.
+        if (string.Equals(key, shownKey, StringComparison.Ordinal))
+        {
+            ImagePart.Source = image;
         }
     }
 }

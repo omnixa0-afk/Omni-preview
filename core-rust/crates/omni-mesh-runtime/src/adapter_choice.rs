@@ -175,14 +175,14 @@ impl AddressSource {
 pub(crate) fn own_network_v4(route: Option<Ipv4Addr>, adapters: &[NetworkAdapter]) -> Option<Ipv4Addr> {
     let route_v4 = route?;
     let through_tunnel = adapters.iter().any(|adapter| {
-        adapter.addresses.contains(&std::net::IpAddr::V4(route_v4)) && !adapter.hardware && !adapter.ipv4_gateway
+        adapter.addresses.contains(&std::net::IpAddr::V4(route_v4)) && !adapter.hardware && !adapter.has_ipv4_gateway()
     });
     if !through_tunnel {
         return Some(route_v4);
     }
     adapters
         .iter()
-        .filter(|adapter| adapter.up && adapter.hardware && adapter.ipv4_gateway)
+        .filter(|adapter| adapter.up && adapter.hardware && adapter.has_ipv4_gateway())
         .filter_map(|adapter| Some((adapter.ipv4_metric, adapter.primary_ipv4().filter(Ipv4Addr::is_private)?)))
         .min_by_key(|(metric, _)| *metric)
         .map(|(_, v4)| v4)
@@ -264,14 +264,18 @@ mod tests {
             up,
             addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
             hardware: false,
-            ipv4_gateway: false,
+            gateways: Vec::new(),
             ipv4_metric: 0,
         }
     }
 
+    fn gateway() -> Vec<std::net::SocketAddr> {
+        vec!["192.168.1.1:0".parse().unwrap()]
+    }
+
     /// A network card: hardware, with a gateway of its own, at `metric`.
     fn card(id: &str, address: &str, metric: u32) -> NetworkAdapter {
-        NetworkAdapter { hardware: true, ipv4_gateway: true, ipv4_metric: metric, ..adapter(id, true, &[address]) }
+        NetworkAdapter { hardware: true, gateways: gateway(), ipv4_metric: metric, ..adapter(id, true, &[address]) }
     }
 
     /// A tunnel that owns the route's split routes and no gateway (wintun, as a TUN client sets it).
@@ -291,7 +295,7 @@ mod tests {
     fn a_virtual_adapter_with_a_gateway_keeps_the_route_address() {
         // A Hyper-V external switch: the host's LAN address sits on a virtual adapter with a gateway,
         // the physical card under it has no IPv4; a Wi-Fi with its own network is up beside it.
-        let vswitch = NetworkAdapter { ipv4_gateway: true, ipv4_metric: 15, ..adapter("{vEthernet}", true, &["192.168.1.40"]) };
+        let vswitch = NetworkAdapter { gateways: gateway(), ipv4_metric: 15, ..adapter("{vEthernet}", true, &["192.168.1.40"]) };
         let unbound_card = NetworkAdapter { addresses: Vec::new(), ..card("{eth}", "192.168.1.40", 25) };
         let list = vec![vswitch, unbound_card, card("{wifi}", "192.168.0.20", 35)];
         let route = Ipv4Addr::new(192, 168, 1, 40);
@@ -320,7 +324,7 @@ mod tests {
     #[test]
     fn with_no_card_to_name_the_route_address_stays() {
         let down = NetworkAdapter { up: false, ..card("{eth}", "192.168.1.34", 25) };
-        let no_gateway = NetworkAdapter { ipv4_gateway: false, ..card("{eth2}", "192.168.5.2", 25) };
+        let no_gateway = NetworkAdapter { gateways: Vec::new(), ..card("{eth2}", "192.168.5.2", 25) };
         let public = card("{eth3}", "203.0.113.7", 25);
         for list in [Vec::new(), vec![tunnel("172.19.0.1"), down, no_gateway, public]] {
             assert_eq!(own_network_v4(Some(TUN), &list), Some(TUN));

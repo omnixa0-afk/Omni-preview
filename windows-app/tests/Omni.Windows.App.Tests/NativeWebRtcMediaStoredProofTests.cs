@@ -8,7 +8,7 @@ namespace Omni.Windows.App.Tests;
 /// used and when the probe has to run again.
 public sealed class NativeWebRtcMediaStoredProofTests
 {
-    private const string Probe = """{"native_session_scaffold":true,"verified_encoders":{"h264":"NVIDIA H.264 Encoder MFT","h265":"NVIDIA HEVC Encoder MFT"}}""";
+    private const string Probe = """{"native_session_scaffold":true,"verified_encoders":{"h264":["NVIDIA H.264 Encoder MFT"],"h265":["NVIDIA HEVC Encoder MFT","Intel HEVC"]}}""";
     private static readonly DateTimeOffset StoredAt = new(2026, 11, 29, 12, 0, 0, TimeSpan.Zero);
 
     private static string Key(string driver = "32.0.15.6094")
@@ -86,9 +86,9 @@ public sealed class NativeWebRtcMediaStoredProofTests
         IReadOnlyList<(string Codec, string Encoder)> verified = NativeWebRtcMediaProbe.ReadVerifiedEncoders(Probe);
 
         Assert.Equal(
-            [("h264", "NVIDIA H.264 Encoder MFT"), ("h265", "NVIDIA HEVC Encoder MFT")],
+            [("h264", "NVIDIA H.264 Encoder MFT"), ("h265", "NVIDIA HEVC Encoder MFT"), ("h265", "Intel HEVC")],
             verified);
-        Assert.Empty(NativeWebRtcMediaProbe.ReadVerifiedEncoders("""{"verified_encoders":{"av1":""}}"""));
+        Assert.Empty(NativeWebRtcMediaProbe.ReadVerifiedEncoders("""{"verified_encoders":{"av1":[""]}}"""));
         Assert.Empty(NativeWebRtcMediaProbe.ReadVerifiedEncoders("""{}"""));
     }
 }

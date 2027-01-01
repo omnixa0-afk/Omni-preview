@@ -252,12 +252,13 @@ pub(super) fn restore_version(db_path: &str, storage: &Storage, group: &GroupRec
     let dir = Path::new(&record.published_path);
     let me = my_account(members, group).ok_or_else(|| OmniError::InvalidInput("not an active member of the group".into()))?;
     let name = members.iter().find(|m| m.member_pub == group.my_member_pub).map(|m| m.display_name.clone()).unwrap_or_default();
+    let custody = super::custody::state(storage, group, members, repo)?;
     let restored = with_files_work(db_path, &group.group_id, repo, || {
         let shared = versions::read_ref(dir, Ref::Shared)?.ok_or_else(|| OmniError::InvalidInput("the project has no accepted version yet".into()))?;
         let (chain, ids, _) = versions::chain(dir, repo, &shared.id)?;
         let number = chain.len() - ids.iter().position(|id| id == oid).unwrap_or(0);
         let subject = versions::version(dir, repo, oid)?.map(|v| v.message.clone()).unwrap_or_default();
-        versions::restore(dir, repo, oid, &gone, (&me, &name), &format!("Восстановлена в.{number} «{subject}»"), current_unix_ms())
+        versions::restore(dir, repo, oid, &gone, &|id| custody.rejected(repo, id), (&me, &name), &format!("Восстановлена в.{number} «{subject}»"), current_unix_ms())
     })?;
     let Some(restored) = restored else { return Err(OmniError::InvalidInput("the current version already has these files".into())) };
     omni_app_trace_log("workspace/restore", &format!("group={} repo={repo} {oid} -> {}", group.group_id, restored.id));
@@ -302,7 +303,8 @@ pub(super) fn choose_final(db_path: &str, storage: &Storage, group: &GroupRecord
         Some((_, label)) => format!("Итоговая «{file}» — копия ({label})"),
         None => format!("Итоговая «{file}» — как была, копии убраны"),
     };
-    let chosen = with_files_work(db_path, &group.group_id, repo, || versions::choose_final(dir, repo, base, keep, (&me, &name), &message, current_unix_ms()))?;
+    let custody = super::custody::state(storage, group, members, repo)?;
+    let chosen = with_files_work(db_path, &group.group_id, repo, || versions::choose_final(dir, repo, base, keep, &|id| custody.rejected(repo, id), (&me, &name), &message, current_unix_ms()))?;
     omni_app_trace_log("workspace/choose", &format!("group={} repo={repo} {base} <- {keep} -> {}", group.group_id, chosen.id));
     super::custody::endorse_own(storage, group, members, repo, &chosen.id)?;
     advance(storage, group, members, &record)?;
@@ -555,6 +557,7 @@ pub(super) fn export(storage: &Storage, record: &WorkspaceRepoRecord, path: &str
         std::fs::create_dir_all(folder).map_err(|e| OmniError::Storage(format!("{}: {e}", folder.display())))?;
         let temp = folder.join(format!(".omni-export-{}", hex::encode(&omni_crypto::generate_group_key()[..8])));
         let copied = std::fs::copy(&source, &temp).and_then(|_| {
+            omni_storage::mark_as_downloaded(&temp); // a member's file: Windows treats it as a download
             versions::set_read_only(&target, false);
             std::fs::rename(&temp, &target)
         });
@@ -588,7 +591,7 @@ fn prune_exports(exports: &Path) {
 fn content_here_or_asked(storage: &Storage, record: &WorkspaceRepoRecord, path: &str, version: &str, limit: Option<u64>) -> OmniResult<super::custody::WorkspacePreviewView> {
     let dir = Path::new(&record.published_path);
     let content = versions::tree(dir, &record.repo, version)?.get(path).cloned().ok_or_else(|| OmniError::InvalidInput("file is not in the version".into()))?;
-    let mut view = super::custody::WorkspacePreviewView { path: path.to_string(), oid: version.to_string(), bytes: content.size, file: None, pending: false };
+    let mut view = super::custody::WorkspacePreviewView { path: path.to_string(), oid: version.to_string(), bytes: content.size, file: None, pending: false, opens_as_program: omni_types::file_name_opens_as_program(path) };
     let cached = previews_dir(dir).join(&content.id);
     if let Some(file) = versions::content_file(dir, record.work_path.as_deref().map(Path::new), &content.id, content.size)
         .or_else(|| cached.metadata().is_ok_and(|m| m.len() == content.size).then_some(cached))
@@ -744,26 +747,35 @@ impl WorkspaceSaveVersion {
 
 /// A save goes onto the shared line when its own line does not lead there — the folder held an older
 /// version, or our line carries a version turned down: our versions after the shared one again on
-/// top of it, the turned-down ones left out ([`versions::replay`]). Left as it is, such a line would
+/// top of it, the turned-down ones left out ([`versions::line_onto_shared`]). Left as it is, such a line would
 /// compete with the shared one by rank ([`next_files_main`]) and could win: the turned-down version
 /// back in, the accepted ones after the fork laid again with new ids (and their revisions lost).
 /// `None` when nothing is left that the shared version does not have.
 fn onto_shared(dir: &Path, repo: &str, saved: Content, rejected: &dyn Fn(&str) -> bool) -> OmniResult<Option<Content>> {
     let Some(shared) = versions::read_ref(dir, Ref::Shared)? else { return Ok(Some(saved)) };
-    let (_, accepted, _) = versions::chain(dir, repo, &shared.id)?;
-    let accepted: HashSet<String> = accepted.into_iter().collect();
-    let (_, ids, _) = versions::chain(dir, repo, &saved.id)?;
-    let ours = ids.iter().take_while(|id| !accepted.contains(*id)).count();
-    if ids.get(ours) == Some(&shared.id) && !ids[..ours].iter().any(|id| rejected(id)) {
+    let replayed = versions::line_onto_shared(dir, repo, &shared, &saved, rejected)?;
+    if replayed == saved {
         return Ok(Some(saved));
     }
-    let replayed = versions::replay(dir, repo, &shared, &saved.id, rejected)?;
     // Only over the line just saved: the folder keeps the version it holds and follows the new tip.
     if !versions::update_ref(dir, Ref::Mine, Some(&replayed), Some(&saved))? {
         return Err(OmniError::Transport("the folder was updated meanwhile; save again".into()));
     }
     omni_app_trace_log("workspace/save", &format!("repo={repo} onto the shared line: {} -> {}", saved.id, replayed.id));
     Ok((replayed != shared).then_some(replayed))
+}
+
+/// The newest version of our own line that is neither on the shared line nor on the one `with` leads
+/// to, and was not turned down: accepting `with` would leave it on nobody's line.
+pub(super) fn own_waiting_beside(dir: &Path, repo: &str, with: &str, rejected: &dyn Fn(&str) -> bool) -> OmniResult<Option<String>> {
+    let Some(mine) = versions::read_ref(dir, Ref::Mine)? else { return Ok(None) };
+    let (_, mut kept, _) = versions::chain(dir, repo, with)?;
+    if let Some(shared) = versions::read_ref(dir, Ref::Shared)? {
+        kept.extend(versions::chain(dir, repo, &shared.id)?.1);
+    }
+    let kept: HashSet<String> = kept.into_iter().collect();
+    let (_, ids, _) = versions::chain(dir, repo, &mine.id)?;
+    Ok(ids.into_iter().take_while(|id| !kept.contains(id)).find(|id| !rejected(id)))
 }
 
 /// «Сохранить версию» from a command that has the profile's database at hand (the tasks' changes).
@@ -1424,6 +1436,7 @@ pub(crate) fn process_download(
             // A file of the folder someone else holds is marked read-only (`mark_folder`); the chosen
             // destination is replaced all the same.
             versions::set_read_only(Path::new(target), false);
+            omni_storage::mark_as_downloaded(&temp);
             std::fs::rename(&temp, target).map_err(|e| OmniError::Storage(e.to_string()))?;
             Ok(())
         })();

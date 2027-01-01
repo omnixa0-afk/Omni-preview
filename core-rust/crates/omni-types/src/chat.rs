@@ -102,6 +102,23 @@ pub struct SendAttachmentsRequest {
     pub reply_to: Option<String>,
 }
 
+/// What became of a send of several files. A send where nothing went is an error, not this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAttachmentsOutcome {
+    /// The places in the request of the files that went, in the order they went.
+    pub sent: Vec<usize>,
+    /// The file the send stopped at, and why; the ones after it were not tried. None when all went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<SendAttachmentsStop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAttachmentsStop {
+    /// Its place in the request.
+    pub file: usize,
+    pub reason: crate::OmniError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessageRecord {
     pub id: String,
@@ -156,6 +173,11 @@ pub enum RetentionChangeV1 {
     Files { days: u32 },
     /// One chat's messages; `None`: as every chat does.
     Chat { dialog_key: String, days: Option<u32> },
+    /// How much files, photos and voice messages may take here (0: any); past it the oldest received
+    /// ones go.
+    Room { max_bytes: u64 },
+    /// Whether the oldest received ones go when the disk runs low.
+    LowDisk { on: bool },
 }
 
 /// What a [`RetentionChangeV1`] takes right away.
@@ -171,8 +193,6 @@ pub struct RetentionPreviewView {
 pub struct StorageOverviewView {
     /// The database file, its free pages included.
     pub database_bytes: i64,
-    /// Our copies of files, photos and voice messages, as the folder holds them.
-    pub attachments_folder_bytes: u64,
     /// Free bytes on the disk the profile lives on; `None` where the platform does not say.
     pub disk_free_bytes: Option<u64>,
     /// They are few: photos and videos are not fetched by themselves.
@@ -181,6 +201,22 @@ pub struct StorageOverviewView {
     /// How long messages and received files are kept, in days (0: always).
     pub history_days: u32,
     pub files_days: u32,
+    /// How much files, photos and voice messages may take (0: any).
+    pub max_file_bytes: u64,
+    /// The oldest received ones go when the disk runs low.
+    pub files_on_low_disk: bool,
+    /// The largest files kept here.
+    pub largest: Vec<KeptFileView>,
+}
+
+/// One of the largest files kept here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptFileView {
+    pub message_id: String,
+    pub dialog_key: String,
+    pub name: String,
+    pub size_bytes: i64,
+    pub message_at_unix_ms: i64,
 }
 
 /// What a conversation's view reads besides its lines: pins and deletions change no line's time.
@@ -488,9 +524,42 @@ pub enum HistorySyncMessageV1 {
     Lines {
         chat_account_id: String,
         lines: Vec<HistoryLineV1>,
+        /// Between our devices: up to where the sender has read the chat, so a line nobody has read yet
+        /// comes unread. Absent: from a contact, or from a version that does not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_through_unix_ms: Option<i64>,
     },
-    /// Lines our other device deleted: they go here too. Our own devices only.
+    /// Lines our other device deleted, as versions before `State` say it. Our own devices only.
     Deleted { message_ids: Vec<String> },
+    /// What was done in chats on our other device, in the order it was done, up to `through_seq` of its
+    /// changes (docs/decisions/own-devices-chat-state.md). Our own devices only.
+    State { items: Vec<ChatStateItemV1>, through_seq: i64 },
+    /// Taken up to `through_seq`.
+    StateTaken { through_seq: i64 },
+}
+
+/// One thing done in a chat, as it stands now. A 1:1 chat is named by the contact's account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatStateItemV1 {
+    Deleted(MessageDeleteV1),
+    Pin {
+        chat_account_id: String,
+        #[serde(flatten)]
+        pin: MessagePinV1,
+    },
+    /// Of a 1:1 chat's line, ours or the contact's.
+    Reaction {
+        reactor_account_id: String,
+        #[serde(flatten)]
+        reaction: ReactionV1,
+    },
+    /// The chat was cleared for both: by the contact, or by us on one of our devices.
+    ClearedForBoth { chat_account_id: String, up_to_unix_ms: i64 },
+    /// The person left the group, with every device of theirs, or took an invitation back into it.
+    Group { group_id: String, left: bool, at_unix_ms: i64 },
+    /// `chat`: the contact's account, or `group:` and the group's id.
+    Read { chat: String, through_unix_ms: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +585,9 @@ pub struct HistoryLineV1 {
     /// the line (which serves its copy to the chat's accounts only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment: Option<AttachmentOfferV1>,
+    /// The message this one answers, in the same conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
 }
 
 /// Where a device posts its beacons and where it looks for others' — the couriers it uses, by URL

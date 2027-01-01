@@ -1,6 +1,7 @@
 package org.omni.android.ui
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.widget.Toast
@@ -39,6 +40,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,10 +91,16 @@ internal fun rememberCalling(): (video: Boolean, then: (video: Boolean) -> Unit)
 private fun Context.allows(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
 @Composable
-internal fun CallScreen(view: CallView, calls: CallCenter, small: Boolean, answering: Boolean, answered: () -> Unit, close: () -> Unit) {
-    val call = view.call
+internal fun CallScreen(shown: CallView, calls: CallCenter, small: Boolean, answering: Boolean, answered: () -> Unit, close: () -> Unit) {
     val calling = rememberCalling()
     val app = LocalContext.current.applicationContext as OmniApplication
+    // «Ничего» holds for the locked screen too: until the call is talked, it does not say whose it is.
+    // Unlocking gives the window its focus back.
+    val focused = LocalWindowInfo.current.isWindowFocused
+    val locked = remember(focused, shown.call.phase) { app.getSystemService(KeyguardManager::class.java).isKeyguardLocked }
+    val view = if (locked && app.hidden && shown.call.incoming && shown.call.connectedAt == null)
+        shown.copy(call = shown.call.copy(name = "Omni"), avatar = null, seed = null, members = emptyMap()) else shown
+    val call = view.call
     val media = calls.media.takeIf { view.ended == null && !call.rings }
     LaunchedEffect(answering) {
         if (!answering) return@LaunchedEffect

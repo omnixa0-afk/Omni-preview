@@ -107,10 +107,23 @@ internal sealed class ScreenShareCaptureSource : IDisposable
         // `Marshal.GetObjectForIUnknown` + [ComImport] fail with InvalidCastException here
         // (both were tried). Slot 4 is CreateForMonitor — IUnknown takes 0..2,
         // CreateForWindow is 3.
-        return CreateFromMonitorHandle(monitor);
+        return CreateFromHandle(monitor, 4);
     }
 
-    private static unsafe GraphicsCaptureItem CreateFromMonitorHandle(IntPtr monitor)
+    /// <summary>One window by its title, for the UI test channel: a live check that shows a picture of
+    /// its own and not what is on the person's screen.</summary>
+    internal static GraphicsCaptureItem CreateForWindowTitled(string title)
+    {
+        IntPtr window = FindWindow(null, title);
+        return window != IntPtr.Zero
+            ? CreateFromHandle(window, 3)
+            : throw new InvalidOperationException($"No window titled '{title}'.");
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "FindWindowW")]
+    private static extern IntPtr FindWindow(string? className, string title);
+
+    private static unsafe GraphicsCaptureItem CreateFromHandle(IntPtr handle, int slot)
     {
         const string runtimeClass = "Windows.Graphics.Capture.GraphicsCaptureItem";
         Guid interopIid = new("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356");
@@ -128,18 +141,18 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             try
             {
                 IntPtr* vtable = *(IntPtr**)factory;
-                var createForMonitor =
-                    (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[4];
+                var create =
+                    (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, int>)vtable[slot];
                 // The ABI IID of IGraphicsCaptureItem. NOT typeof(GraphicsCaptureItem).GUID —
                 // that is the managed projection's type guid, and passing it makes
-                // CreateForMonitor answer E_NOINTERFACE.
+                // the call answer E_NOINTERFACE.
                 Guid itemIid = new("79C3F95B-31F7-4EC2-A464-632EF5D30760");
                 IntPtr itemPtr;
                 Marshal.ThrowExceptionForHR(
-                    createForMonitor(factory, monitor, &itemIid, &itemPtr));
+                    create(factory, handle, &itemIid, &itemPtr));
                 if (itemPtr == IntPtr.Zero)
                 {
-                    throw new InvalidOperationException("CreateForMonitor returned no capture item.");
+                    throw new InvalidOperationException("The capture factory returned no item.");
                 }
 
                 try
@@ -187,7 +200,7 @@ internal sealed class ScreenShareCaptureSource : IDisposable
             GraphicsCaptureItem candidate;
             try
             {
-                candidate = CreateFromMonitorHandle(handle);
+                candidate = CreateFromHandle(handle, 4);
             }
             catch (Exception)
             {

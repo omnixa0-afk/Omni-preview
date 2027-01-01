@@ -2,11 +2,14 @@ package org.omni.android.core
 
 import android.content.Context
 import android.net.*
-import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.NetworkInterface
+import java.net.SocketException
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Only IPv4 LAN candidates and tunnel addresses. Never request or bind a network. */
+/** Our addresses and routers on local networks, and tunnel addresses. Never request or bind a network. */
 internal class MeshAdapters(context: Context) {
     private val manager = context.getSystemService(ConnectivityManager::class.java)
     private var observer: Observer? = null
@@ -42,16 +45,15 @@ internal class MeshAdapters(context: Context) {
                 val vpn = transport.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 if (!vpn && !transport.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
                     !transport.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) continue
-                val addresses = link.linkAddresses.map { it.address }.filterIsInstance<Inet4Address>()
+                val addresses = link.linkAddresses.map { it.address }
                     .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress && !it.isLinkLocalAddress }
-                    .map { it.hostAddress }.distinct()
+                    .map(::text).distinct()
                 if (addresses.isEmpty()) continue
-                val gateway = !vpn && link.routes.any {
-                    val via = it.gateway
-                    it.isDefaultRoute && via is Inet4Address && !via.isAnyLocalAddress
-                }
+                val gateways = if (vpn) emptyList() else link.routes.filter { it.isDefaultRoute }
+                    .mapNotNull { it.gateway }.filter { !it.isAnyLocalAddress }
+                    .map { endpoint(it, name) }.distinct()
                 rows.put(JSONObject().put("name", name).put("hardware", !vpn)
-                    .put("gateway", gateway).put("addresses", JSONArray(addresses)))
+                    .put("gateways", JSONArray(gateways)).put("addresses", JSONArray(addresses)))
             }
             val snapshot = rows.toString()
             if (snapshot != last && NativeBridge.adapters(snapshot.encodeToByteArray())) {
@@ -59,6 +61,20 @@ internal class MeshAdapters(context: Context) {
                 Trace.line("android/adapters", snapshot)
             }
         }
+    }
+
+    private fun text(address: InetAddress) = address.hostAddress.orEmpty().substringBefore('%')
+
+    /** As the core reads it: port 0, and the interface for a link-local IPv6. */
+    private fun endpoint(address: InetAddress, interfaceName: String): String {
+        if (address !is Inet6Address) return "${text(address)}:0"
+        if (!address.isLinkLocalAddress) return "[${text(address)}]:0"
+        val index = try {
+            NetworkInterface.getByName(interfaceName)?.index ?: 0
+        } catch (_: SocketException) {
+            0
+        }
+        return "[${text(address)}%$index]:0"
     }
 
     @Synchronized

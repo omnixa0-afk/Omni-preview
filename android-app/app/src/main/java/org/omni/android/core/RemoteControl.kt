@@ -188,7 +188,9 @@ class ControlInput(private val send: (at: IntArray?, events: List<ControlEvent>)
                     if (left <= 0) break
                     news.awaitNanos(left)
                 }
-                place = steps.firstOrNull()?.at ?: at
+                // A step from before the first place goes with none, not with the place of now: it would
+                // match no step, and the queue would never move.
+                place = if (steps.isEmpty()) at else steps.first().at
                 while (events.size < EVENTS_MAX && steps.firstOrNull()?.let { it.at === place } == true)
                     events += steps.removeFirst().event
                 if (steps.isEmpty() && place === at) moved = false

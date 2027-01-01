@@ -215,9 +215,11 @@ fn peer_book_transport(
 
 /// Grace before the FIRST durable rendezvous sweep after the worker starts — short, so a contact on
 /// another network is reached within seconds of opening the app (not a full 90 s interval), while
-/// still giving same-network LAN announce a moment to link first (no needless provider traffic).
+/// still giving same-network LAN announce and the last known addresses a moment to link first (no
+/// needless provider traffic): on a network where they work they do in under 3 s. 15 s was most of the
+/// wait of a cold start in a new network (docs/bugs/time-to-first-announce.md).
 /// Tests stay off the network via the loopback gate, not this timing. See connection-privacy-modes.md.
-const RENDEZVOUS_FIRST_SWEEP_GRACE_SECS: u64 = 15;
+const RENDEZVOUS_FIRST_SWEEP_GRACE_SECS: u64 = 4;
 
 /// How long a generated mesh pairing invite stays valid (7 days). Identity
 /// doesn't rotate often, but bounding it limits replay of a leaked invite.
@@ -249,6 +251,9 @@ pub(crate) struct MeshBootstrapInvite {
     pub(crate) secret: [u8; 32],
     pub(crate) seal: InviteSeal,
     pub(crate) expires_at_ms: i64,
+    /// The importer's side: the inviter's own-network address from the invite, dialed again on every
+    /// bootstrap sweep until the link is up. In memory only.
+    pub(crate) local: Option<app_mesh_invite::InviteLocalAddress>,
 }
 
 impl MeshBootstrapInvite {
@@ -1252,6 +1257,18 @@ struct MeshPeerCarrier {
     db_path: String,
 }
 
+impl MeshPeerCarrier {
+    /// The peer's node and the running mesh; `None` without a route to it or with the mesh stopped.
+    fn node_and_runtime(
+        &self,
+        dialog_key: &str,
+    ) -> Option<(omni_mesh_runtime::MeshNodeAddress, Arc<MeshRuntime>)> {
+        let node = self.dialogs.lock().ok()?.node_for_dialog(dialog_key)?;
+        let runtime = self.mesh.lock().ok()?.as_ref().map(Arc::clone)?;
+        Some((node, runtime))
+    }
+}
+
 impl omni_transport::PeerCarrier for MeshPeerCarrier {
     fn try_send_wire_envelope(
         &self,
@@ -1413,6 +1430,18 @@ impl omni_transport::PeerCarrier for MeshPeerCarrier {
         }
     }
 
+    fn holds_durable(&self, dialog_key: &str, envelope: &omni_types::WireEnvelopeV1) -> bool {
+        let Some((node, runtime)) = self.node_and_runtime(dialog_key) else {
+            return false;
+        };
+        let frame = omni_transport::TransportRequestEnvelopeV1::wire_envelope(envelope.clone());
+        serde_json::to_vec(&frame).is_ok_and(|bytes| runtime.holds_durable(&node, &bytes))
+    }
+
+    fn has_link(&self, dialog_key: &str) -> bool {
+        self.node_and_runtime(dialog_key).is_some_and(|(node, runtime)| runtime.has_link(&node))
+    }
+
     fn hold_durable(&self, dialog_key: &str, envelope: &omni_types::WireEnvelopeV1) -> bool {
         // Resolve the peer's NodeAddress from the dialog map (restored from the
         // persisted routes at start). Without a route we cannot durable-send.
@@ -1439,10 +1468,16 @@ impl omni_transport::PeerCarrier for MeshPeerCarrier {
         let Ok(bytes) = serde_json::to_vec(&frame) else {
             return false;
         };
+        // A waiting message is tried again up to once a minute for as long as the peer is away, with
+        // the same envelope each time. One frame of it is enough; a frame per attempt filled the quota
+        // of 512 with copies and pushed out what else waited for the peer
+        // (docs/bugs/a-copy-of-the-message-per-attempt.md).
+        if runtime.holds_durable(&node, &bytes) {
+            omni_app_trace_log("durable/hold", &format!("dialog={dialog_key} node={node} already_held"));
+            return true;
+        }
         // The feed seq is persisted (omni-storage) so a restart can't reuse one and
-        // have the recipient false-dedup the new message. The send path marks the
-        // message sent on a successful hold, so this runs once per message — no
-        // retry loop re-holding frames into the bounded store.
+        // have the recipient false-dedup the new message.
         let storage = match omni_storage::Storage::open(&self.db_path) {
             Ok(storage) => storage,
             Err(error) => {
@@ -1612,10 +1647,9 @@ impl OmniApp {
         // an inbound hello from a peer we did not dial, we push our own hello back so a peer that
         // dialed us as part of `find_contact_by_omni_id` (its pairing_target, not ours) sees our
         // hello and can run `finish_mesh_pairing_from_hello`. Without a throttle the two sides
-        // would ping-pong hellos forever; 5 s per peer stops the loop while still letting a
-        // legitimate re-dial reach us within the human wait window.
-        let hello_reply_throttle: Arc<Mutex<std::collections::HashMap<MeshNodeAddress, std::time::Instant>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        // would ping-pong hellos forever; the limit per peer (`hello_reply_due`) stops the loop while
+        // still letting a legitimate re-dial reach us within the human wait window.
+        let hello_reply_throttle: Arc<Mutex<HelloReplies>> = Arc::default();
         let hello_reply_throttle_for_wire = Arc::clone(&hello_reply_throttle);
         let transport_for_hello_reply = self.transport.clone();
         let mesh_for_hello_reply = Arc::clone(&self.mesh);
@@ -1646,6 +1680,14 @@ impl OmniApp {
         // way out of a durable frame answers it: dropped unanswered, it would stay unhandled.
         let handle_wire = Arc::new(move |peer: MeshNodeAddress, bytes: Vec<u8>, durable: Option<MeshDurableDone>| {
             let mut durable = durable;
+            // Two strangers to a relay asking each other through it (app_meeting_relay.rs).
+            if crate::app_meeting_relay::is_check(&bytes) {
+                if let Some(runtime) = mesh_for_wire.lock().ok().and_then(|guard| guard.as_ref().map(Arc::clone)) {
+                    crate::app_meeting_relay::on_check(&runtime, &wire_db_path, peer, &bytes);
+                }
+                answer_durable(&mut durable, MeshDurableOutcome::Handled);
+                return;
+            }
             let frame: omni_transport::TransportRequestEnvelopeV1 =
                 match serde_json::from_slice(&bytes) {
                     Ok(frame) => frame,
@@ -2013,8 +2055,13 @@ impl OmniApp {
         let dialed_for_hello = Arc::clone(&self.mesh_locally_dialed);
         let dialogs_for_hello = Arc::clone(&self.mesh_dialogs);
         let targets_for_hello = Arc::clone(&self.mesh_pairing_targets);
+        let hello_db_path = self.storage.db_path().to_string_lossy().to_string();
         let make_hello: MeshHelloMaker = Arc::new(move |peer, dialed_by_us| {
-            let known = dialed_by_us
+            // A stranger's relay we dialed only to go through it: who we are is none of its business.
+            let relay_only = dialed_by_us
+                && (crate::app_meeting_relay::is_meeting_relay(&hello_db_path, &peer)
+                    || crate::app_pinned_relay::pinned_relay_node(&hello_db_path) == Some(peer));
+            let known = (dialed_by_us && !relay_only)
                 || dialed_for_hello.lock().is_ok_and(|set| set.contains(&peer))
                 || dialogs_for_hello.lock().is_ok_and(|map| map.dialog_for_node(&peer).is_some())
                 || targets_for_hello.lock().is_ok_and(|set| set.contains(&peer));
@@ -2055,8 +2102,8 @@ impl OmniApp {
         };
 
         // DHT bootstrap seed responder (step B): a direct neighbour asks for the in-segment DHT
-        // bootstrap addresses we know. Share our CONFIGURED list (community/invite/manual-vetted entry
-        // points) iff we ourselves use the DHT (DHT-rendezvous enabled) — a node not using DHT does not
+        // bootstrap addresses we know. Share our CONFIGURED list (what the person typed or imported,
+        // never what a peer or an invite named) iff we ourselves use the DHT (DHT-rendezvous enabled) — a node not using DHT does not
         // participate in seeding. These are public-in-the-swarm addresses, shared point-to-point on the
         // link (never in the announce/gossip plane → R1b intact); the wire encoder caps the list to
         // DHT_BOOT_MAX_NODES. Re-reads the sidecars each call so a runtime toggle takes effect. See
@@ -2429,6 +2476,7 @@ impl OmniApp {
         // Friend-proxy (Axis 2): re-seed the runtime's in-memory per-friend consent set from the
         // persisted per-contact flags (the runtime set is per-run; storage is the source of truth).
         runtime.set_relay_consents(friend_relay_consented_nodes.into_iter().collect());
+        crate::app_relay_directory::apply_carry_limit(&self.storage, &runtime, &db_path_string);
         // The proxy through a contact's device: the granted devices' windows, likewise per run.
         crate::app_exit_sessions::tend_exit_sessions(&self.storage, &runtime, &db_path_string);
         // Restore store-and-forward durable frames persisted before the last stop,
@@ -2437,6 +2485,7 @@ impl OmniApp {
         let persisted = self.storage.load_durable_frames().unwrap_or_default();
         runtime.import_durable_done_rows(self.storage.load_durable_done().unwrap_or_default());
         runtime.import_durable_rows(persisted);
+        seek_at_start(&self.storage, &runtime);
         warm_rejoin_from_peer_book(
             self.storage.load_mesh_peer_book(current_unix_ms()).unwrap_or_default(),
             &runtime,
@@ -3245,7 +3294,7 @@ impl OmniApp {
         let (seed, _) = crate::app_screen_control::local_signing_identity(&self.storage)?;
         let (reply, _) = omni_crypto::invite_reply_key(&seed);
         let seal = InviteSeal::Inviter { reply };
-        self.register_bootstrap_invite(&hex::encode(nonce), secret, seal, now + BOOTSTRAP_WINDOW_MS);
+        self.register_bootstrap_invite(&hex::encode(nonce), secret, seal, now + BOOTSTRAP_WINDOW_MS, None);
         let token = app_mesh_invite::encode(&app_mesh_invite::MeshPairingInvite {
             signing_public_key,
             nonce,
@@ -3275,8 +3324,11 @@ impl OmniApp {
     /// auto-connect worker then dials it, and the on_wire SessionHello handler
     /// finishes the pairing (creates the outgoing-pending contact + sends the
     /// contact request over the mesh). An own-network address in the invite is
-    /// dialed at once, beside the first-contact rendezvous: two devices on one
-    /// network pair even with every courier closed. Returns the resolved NodeAddress.
+    /// dialed at once and again until the link is up, beside the first-contact
+    /// rendezvous: two devices on one network pair even with every courier closed. Returns the resolved NodeAddress.
+    ///
+    /// The same code can be entered again: everything is tried anew, and a request already on its way is
+    /// not made a second time. A contact's code brings the link to them up when nothing else does.
     pub fn register_mesh_pairing_invite(&self, token: &str) -> OmniResult<MeshNodeAddress> {
         let _ = self.ensure_runtime_profile_active("register_mesh_pairing_invite")?;
         self.refuse_while_controlled_with_limited_access("adding a contact")?;
@@ -3300,44 +3352,52 @@ impl OmniApp {
         // Adopt the inviter's custom DHT bootstrap nodes too (isolated-segment convergence) — sealed
         // per-pair, first-party only (R1b): the friend now has working DHT entry points for the segment.
         self.merge_invite_dht_bootstrap_nodes(&invite.dht_bootstrap_nodes);
-        self.mesh_pairing_targets
-            .lock()
-            .map_err(|_| OmniError::Internal("mesh pairing targets lock is poisoned".to_string()))?
-            .insert(node);
+        let nonce_hex = hex::encode(invite.nonce);
+        let asked_by_this_code = acquaintances(&self.storage).get(&node) == Some(&Acquaintance::Asked)
+            && self
+                .storage
+                .list_active_bootstrap_invites(current_unix_ms())?
+                .iter()
+                .any(|row| row.nonce_hex == nonce_hex && row.inviter_node == Some(*node.as_bytes()));
+        if !asked_by_this_code {
+            self.mesh_pairing_targets
+                .lock()
+                .map_err(|_| OmniError::Internal("mesh pairing targets lock is poisoned".to_string()))?
+                .insert(node);
+        }
+        // The last code from a person is the one answered: an earlier one may be spent by now, and a request
+        // that answers it waits for «Принять».
+        self.storage.remove_bootstrap_invites_for_inviter(node.as_bytes())?;
+        if let Ok(mut map) = self.mesh_bootstrap_invites.lock() {
+            map.retain(|_, entry| entry.inviter_node() != Some(node));
+        }
         // Seed the first-contact rendezvous so we can reach the inviter even on another network (no
         // shared LAN, no session yet).
         let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&invite.nonce)?;
         let window = current_unix_ms() + BOOTSTRAP_WINDOW_MS;
         let expires = window.min(invite.expires_at_unix_ms);
         let seal = importer_seal(node, inviter_key)?;
-        self.register_bootstrap_invite(&hex::encode(invite.nonce), secret, seal, expires);
+        self.register_bootstrap_invite(&nonce_hex, secret, seal, expires, invite.local);
         // Try to reach the inviter right now, then the worker retries until the link is up.
         let _ = self.spawn_one_bootstrap_dial(secret, seal);
-        if let Some(local) = invite.local {
-            self.spawn_invite_local_dial(node, local);
+        if let (Some(local), Some(runtime)) = (invite.local, self.mesh_runtime()) {
+            spawn_invite_local_dial(&runtime, node, local);
         }
         Ok(node)
     }
 
-    /// Dial the own-network address an invite carries ([`dial_invite_local`]) off the caller's thread.
-    /// Nothing when the mesh is not up.
-    fn spawn_invite_local_dial(&self, node: MeshNodeAddress, local: app_mesh_invite::InviteLocalAddress) {
-        let Some(runtime) = self.mesh_runtime() else {
-            return;
-        };
-        let spawned = std::thread::Builder::new()
-            .name("omni-invite-local-dial".to_string())
-            .spawn(move || dial_invite_local(&runtime, node, local));
-        if let Err(error) = spawned {
-            omni_app_trace_log("mesh_pairing/invite-local", &format!("node={node} dial thread failed to start: {error}"));
-        }
-    }
-
     /// Record (or refresh) an outstanding first-contact bootstrap rendezvous entry. Best-effort: a
     /// poisoned registry lock is ignored (the worker sweep + the immediate kick both retry).
-    fn register_bootstrap_invite(&self, nonce_hex: &str, secret: [u8; 32], seal: InviteSeal, expires_at_ms: i64) {
+    fn register_bootstrap_invite(
+        &self,
+        nonce_hex: &str,
+        secret: [u8; 32],
+        seal: InviteSeal,
+        expires_at_ms: i64,
+        local: Option<app_mesh_invite::InviteLocalAddress>,
+    ) {
         if let Ok(mut map) = self.mesh_bootstrap_invites.lock() {
-            map.insert(nonce_hex.to_string(), MeshBootstrapInvite { secret, seal, expires_at_ms });
+            map.insert(nonce_hex.to_string(), MeshBootstrapInvite { secret, seal, expires_at_ms, local });
         }
         // Persist (nonce, not the derived secret) so a restart mid-window re-arms this bootstrap
         // rendezvous — `reload_persisted_bootstrap_invites` on mesh-start re-derives the secret from
@@ -3360,6 +3420,7 @@ impl OmniApp {
         let Ok(rows) = self.storage.list_active_bootstrap_invites(now) else {
             return;
         };
+        let known = acquaintances(&self.storage);
         for row in rows {
             let Some(nonce) = hex::decode(row.nonce_hex.trim())
                 .ok()
@@ -3371,9 +3432,17 @@ impl OmniApp {
                 continue;
             };
             let inviter_node = row.inviter_node.map(MeshNodeAddress::from_bytes);
+            let inviter = inviter_node.and_then(|node| known.get(&node));
+            if inviter == Some(&Acquaintance::RequestArrived) {
+                let _ = self.storage.remove_bootstrap_invite(&row.nonce_hex); // it arrived, and we stopped before the sweep
+                continue;
+            }
             // Importer side: also re-arm the direct dial target (the inviter's node) so the LAN /
             // known-node path retries too, mirroring import_mesh_pairing_invite.
-            if let Some(node) = inviter_node {
+            // Not when our request is already made: pairing again would make a second session over the
+            // one the request opens (docs/bugs/repair-on-restart-diverges-session.md). A contact's code only
+            // brings the link up (`finish_mesh_pairing_from_hello` leaves the contact as it is).
+            if let Some(node) = inviter_node.filter(|_| inviter != Some(&Acquaintance::Asked)) {
                 if let Ok(mut targets) = self.mesh_pairing_targets.lock() {
                     targets.insert(node);
                 }
@@ -3391,7 +3460,7 @@ impl OmniApp {
                 continue;
             };
             // register_bootstrap_invite re-persists idempotently (upsert) — a harmless no-op on reload.
-            self.register_bootstrap_invite(&row.nonce_hex, secret, seal, row.expires_at_ms);
+            self.register_bootstrap_invite(&row.nonce_hex, secret, seal, row.expires_at_ms, None);
         }
     }
 
@@ -3431,6 +3500,7 @@ impl OmniApp {
             None,
             None,
             None,
+            self.storage.db_path().to_string_lossy().to_string(),
         )
         .map_err(|error| OmniError::Internal(format!("spawn bootstrap dial thread: {error}")))
     }
@@ -3703,15 +3773,7 @@ impl OmniApp {
         let republish_bundle: PrekeyBundleRepublisher = {
             let transport = self.transport.clone();
             Arc::new(move |storage: &Storage| {
-                let Some(device) = storage.get_local_device().ok().flatten() else {
-                    return;
-                };
-                let Ok(bundle) = storage.build_local_prekey_bundle(current_unix_ms()) else {
-                    return;
-                };
-                if let Ok(json) = serde_json::to_string(&prekey_bundle_v1_from_raw(&bundle, device.device_label)) {
-                    transport.set_local_prekey_bundle_json(Some(json));
-                }
+                republish_hello_bundle(storage, &transport);
             })
         };
         let spawn_worker = std::thread::Builder::new().name("omni-mesh-tick".to_string());
@@ -3810,6 +3872,7 @@ fn run_mesh_autoconnect_worker(
     let pairing_dials_in_flight: Arc<Mutex<std::collections::HashSet<MeshNodeAddress>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
     // Relays and bootstrap nodes whose redial is under way (`autoconnect_redial_network_nodes`).
+    let mut listed_relays = ListedRelays::default();
     let node_dials_in_flight: Arc<Mutex<std::collections::HashSet<MeshNodeAddress>>> =
         Arc::new(Mutex::new(std::collections::HashSet::new()));
     let (pairing_dial_tx, pairing_dial_rx) = mpsc::channel::<MeshNodeAddress>();
@@ -3939,19 +4002,23 @@ fn run_mesh_autoconnect_worker(
         // (the dial discards a dead cached connection and reconnects). Started before
         // approved-contact dials, since those peers may only be reachable THROUGH a relay; a contact
         // dial that misses because the relay is not up yet is tried again on a later tick.
-        autoconnect_redial_network_nodes(&storage, &runtime, &db_path, &node_dials_in_flight);
+        autoconnect_redial_network_nodes(&storage, &runtime, &db_path, &node_dials_in_flight, &mut listed_relays);
         crate::tick_cost::mark("network-node-redial");
         crate::app_pinned_relay::tend_pinned_relay(&storage, &runtime, &db_path);
+        crate::app_meeting_relay::tend_meeting_relays(&runtime, &db_path);
         crate::tick_cost::mark("pinned-relay");
         refuse_direct_links_with_blocked(&storage, &runtime);
         crate::tick_cost::mark("blocked-contact-nodes");
         runtime.set_durable_carriers(durable_carrier_nodes(&storage));
         crate::tick_cost::mark("durable-carriers");
         runtime.set_relay_consents(friend_relay_nodes(&storage));
+        crate::app_relay_directory::apply_carry_limit(&storage, &runtime, &db_path);
         crate::tick_cost::mark("relay-consents");
         crate::app_exit_sessions::tend_exit_sessions(&storage, &runtime, &db_path);
         let after_nodes_ms = tick_at.elapsed().as_millis();
         crate::tick_cost::mark("exit-sessions");
+        crate::app_groups::drop_groups_left(&storage, Some(&runtime));
+        crate::app_groups::finish_opened_lines(&storage, crate::current_unix_ms());
         // Group feed messages queued while no mesh handle was at hand (the 1:1 receive path, an
         // offline moment): publish them.
         crate::app_groups::resubscribe_all_groups_via(&storage, &runtime);
@@ -4266,12 +4333,15 @@ fn run_mesh_rendezvous_lane(
                             bootstrap_dial(&runtime, &db_path, secret, seal);
                         }
                     }
-                    BeaconWake::Knock { node, punch } => {
+                    BeaconWake::Knock { node, punch: Some(punch), .. } => {
                         on_knock(&runtime, &db_path, &mut knock_limit, node, punch);
+                    }
+                    BeaconWake::Knock { node, punch: None, secret } => {
+                        on_meeting_knock(&runtime, &db_path, &mut knock_limit, node, secret);
                     }
                 }
             }
-            let invites = live_invite_watches(&bootstrap_invites);
+            let invites = live_invite_watches(&bootstrap_invites, |node| runtime.has_link(node));
             if beacon_watches.reconcile_due(now) || beacon_watches.invites != invites {
                 reconcile_beacon_watches(&storage, &runtime, &db_path, &mut beacon_watches, invites, now);
             }
@@ -4294,11 +4364,16 @@ fn run_mesh_rendezvous_lane(
         crate::tick_cost::mark("queue-on-revival");
         // First-contact bootstrap: while an invite is outstanding, keep publishing our endpoints
         // to its blinded bootstrap topic + dialing the other side until the link forms / it expires.
-        if allow_rendezvous
-            && last_bootstrap_sweep.elapsed().as_secs() >= BOOTSTRAP_SWEEP_INTERVAL_SECS
-        {
+        // The inviter's own-network address needs no courier, so it is tried with them closed too.
+        if last_bootstrap_sweep.elapsed().as_secs() >= BOOTSTRAP_SWEEP_INTERVAL_SECS {
             last_bootstrap_sweep = std::time::Instant::now();
-            bootstrap_rendezvous_sweep(&bootstrap_invites, &runtime, &db_path);
+            spend_delivered_invites(&storage, &bootstrap_invites, &pairing_targets);
+            for (node, local) in invites_to_dial_locally(&bootstrap_invites, current_unix_ms(), |node| runtime.has_link(node)) {
+                spawn_invite_local_dial(&runtime, node, local);
+            }
+            if allow_rendezvous {
+                bootstrap_rendezvous_sweep(&bootstrap_invites, &runtime, &db_path);
+            }
         }
         // What rendezvous costs the providers, per courier, into the trace — the measure the courier
         // work is checked against (docs/decisions/rendezvous-courier-connections.md).
@@ -4716,7 +4791,7 @@ impl OmniApp {
         }
     }
 
-    /// Best-effort merge of DHT bootstrap nodes carried by a friend's invite into this profile's set
+    /// Best-effort merge of DHT bootstrap nodes carried by a friend's invite into this profile's learnt set
     /// (isolated-segment convergence; validated `ip:port`, deduped, one write). Mirrors
     /// `merge_invite_rendezvous_providers`; the nodes ride the sealed per-pair invite (R1b), not gossip.
     fn merge_invite_dht_bootstrap_nodes(&self, nodes: &[String]) {
@@ -4724,18 +4799,8 @@ impl OmniApp {
             return;
         }
         let db = self.storage.db_path().to_string_lossy().to_string();
-        let mut current = load_dht_bootstrap_nodes(&db);
-        let mut changed = false;
-        for addr in nodes {
-            let addr = addr.trim();
-            if addr.parse::<std::net::SocketAddr>().is_ok() && !current.iter().any(|n| n == addr) {
-                current.push(addr.to_string());
-                changed = true;
-            }
-        }
-        if changed {
-            let _ = save_dht_bootstrap_nodes(&db, &current);
-        }
+        let nodes: Vec<std::net::SocketAddr> = nodes.iter().filter_map(|addr| addr.trim().parse().ok()).collect();
+        merge_learned_dht_bootstrap_nodes(&db, &nodes);
     }
 
     /// Export `relays` as a SIGNED `om3relay:` bundle at `bundle_version` (R1c). The bundle is signed
@@ -5049,6 +5114,10 @@ fn relay_tcp_endpoint_of(
         .and_then(|endpoint| endpoint.parse::<std::net::SocketAddr>().ok())
 }
 
+/// Relays taken from one bundle, the owner's own first: each is dialed for as long as it is listed,
+/// and the wire has room for 255 (security review 2026-12-29).
+const RELAYS_PER_BUNDLE_MAX: usize = 8;
+
 /// Verify + apply an `om3relay:` bundle to the `network_nodes` registry (storage-level, no `&OmniApp`
 /// — so a context holding only a `Storage` handle can apply one too, e.g. the rendezvous worker in
 /// increment 3b). Verifies the issuer signature, optionally binds the issuer to
@@ -5087,6 +5156,10 @@ fn apply_relay_bundle(
     let own_node = own_mesh_node_of(storage);
     let mut imported = 0usize;
     for relay in &bundle.relays {
+        if imported == RELAYS_PER_BUNDLE_MAX {
+            omni_app_trace_log("relay-bundle/capped", &format!("issuer={bundle_id} listed={}", bundle.relays.len()));
+            break;
+        }
         // Never ourselves: a friend who goes through us lists us in the set it sends us too. Taken
         // in, our own node sat among «Мои релеи» and the mesh dialed itself (live 2026-12-11).
         if relay.node.is_some() && relay.node == own_node {
@@ -5103,6 +5176,12 @@ fn apply_relay_bundle(
             continue;
         }
         if tcp_endpoint.is_some_and(|tcp| tcp.parse::<std::net::SocketAddr>().is_err()) {
+            continue;
+        }
+        // One that came by itself names only addresses open to everyone: any other would have us
+        // probe our own network. What the person pasted is their own choice.
+        let public = |listed: &str| listed.parse().is_ok_and(|address| crate::knock_target_allowed(&address));
+        if expected_issuer_node_hex.is_some() && !endpoint.iter().chain(tcp_endpoint.iter()).all(|listed| public(listed)) {
             continue;
         }
         let cert_spki_pin = match relay.cert_spki_pin_hex.as_deref().map(str::trim) {
@@ -5194,6 +5273,19 @@ fn verify_first_contact_bootstrap(
         return Err(OmniError::InvalidInput(format!(
             "the bootstrap is of node {device_node}, relayed by another"
         )));
+    }
+    // The dialog it names is only a claim, outside its signature: one that has an owner is the owner's.
+    // Otherwise a stranger's first bootstrap took a contact's route, as his hello once did.
+    if !message.initiator_instance_id.trim().is_empty() {
+        let dialog_key = omni_types::dialog_key_from_instance_id(&message.initiator_instance_id);
+        if let Some(owner) = crate::app_groups::dialog_account(storage, &dialog_key)? {
+            if owner.0 != message.initiator_account_id {
+                return Err(OmniError::InvalidInput(format!(
+                    "it names the dialog of account {}, it is another's",
+                    owner.0
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -5320,8 +5412,11 @@ fn finish_mesh_pairing_from_hello(
         .find(|invite| invite.inviter_node == Some(*peer.as_bytes()))
         .and_then(|invite| hex::decode(invite.nonce_hex.trim()).ok())
         .and_then(|bytes| omni_crypto::InviteNonce::try_from(bytes).ok());
-    // The invite is spent once we hold its peer — never re-arm it on the next start.
-    let _ = storage.remove_bootstrap_invites_for_inviter(peer.as_bytes());
+    let wait_for_the_next_hello = || {
+        if let Ok(mut targets) = pairing_targets.lock() {
+            targets.insert(peer);
+        }
+    };
 
     // Already paired (an approved contact for this account): a stale invite must NOT pair again.
     // Re-pairing creates a NEW initiator session and sends its bootstrap, while the peer — whose
@@ -5335,11 +5430,22 @@ fn finish_mesh_pairing_from_hello(
             contact.removed_at_unix_ms.is_none()
                 && contact.relationship_state == omni_identity::ContactRelationshipState::Approved
         });
-    if already_paired {
+    // Unless they deleted us: then their own new invite is how they take us back. Their answer to our hello
+    // says it — it names their device to a contact only (`hello_reply_for`). The hello a link opens with
+    // does not tell, so the answer is waited for.
+    if already_paired && invite_nonce.is_some() && !hello.reply {
+        wait_for_the_next_hello();
+        return;
+    }
+    let deleted_us = invite_nonce.is_some() && hello.device_name.is_empty();
+    if already_paired && deleted_us {
+        omni_app_trace_log("mesh_pairing/finish", &format!("account={account_id} no longer has us: asking again by its invite"));
+    } else if already_paired {
         omni_app_trace_log(
             "mesh_pairing/finish",
             &format!("skip: account={account_id} is already an approved contact (stale invite)"),
         );
+        let _ = storage.remove_bootstrap_invites_for_inviter(peer.as_bytes());
         return;
     }
 
@@ -5360,6 +5466,7 @@ fn finish_mesh_pairing_from_hello(
             "mesh_pairing/finish",
             &format!("abort: add_outgoing_pending_contact failed: {error}"),
         );
+        wait_for_the_next_hello();
         return;
     }
 
@@ -5377,16 +5484,26 @@ fn finish_mesh_pairing_from_hello(
             return;
         }
     };
+    // Kept with the contact, not when the session comes up: the link may die in between, and this key is
+    // all there is to dial the person by.
+    if let Err(error) =
+        storage.record_remote_prekey_bundle(&domain_bundle, None, Some(&bundle.device.device_label), bundle.generated_at_unix_ms)
+    {
+        omni_app_trace_log("mesh_pairing/finish", &format!("warn: the peer's key was not kept: {error}"));
+    }
     let mut bootstrap = match bootstrap_session_for_remote_bundle(&storage, &domain_bundle, now_unix_ms) {
-        Ok((_, bootstrap, _)) => bootstrap,
+        Ok((_, bootstrap)) => bootstrap,
         Err(error) => {
             omni_app_trace_log(
                 "mesh_pairing/finish",
                 &format!("abort: initiator session bootstrap failed: {error}"),
             );
+            wait_for_the_next_hello();
             return;
         }
     };
+    // The invite stays until the request has arrived (`spend_delivered_invites`): the link may die
+    // before it does, and the invite's topic is then the only place where the inviter listens for us.
     if let Some(nonce) = invite_nonce {
         bootstrap.invite_claim_hex = omni_crypto::invite_claim(
             &nonce,
@@ -5484,6 +5601,7 @@ fn autoconnect_redial_network_nodes(
     runtime: &Arc<MeshRuntime>,
     db_path: &str,
     dials_in_flight: &Arc<Mutex<std::collections::HashSet<MeshNodeAddress>>>,
+    listed: &mut ListedRelays,
 ) {
     // The pinned relay has its own upkeep (`tend_pinned_relay`), whose dial goes on to the relay's
     // TCP listener when UDP does not answer; a second, UDP-only dial here would only race it.
@@ -5492,7 +5610,18 @@ fn autoconnect_redial_network_nodes(
         return;
     }
     let pinned = crate::app_pinned_relay::pinned_relay_node(db_path);
-    for node in storage.list_network_nodes().unwrap_or_default() {
+    let Ok(nodes) = storage.list_network_nodes() else { return };
+    for gone in listed.no_longer_in(&nodes) {
+        let wanted = pinned == Some(gone)
+            || crate::app_meeting_relay::is_meeting_relay(db_path, &gone)
+            || autoconnect_targets(storage).is_ok_and(|targets| targets.iter().any(|(_, node)| *node == gone));
+        if !wanted {
+            omni_app_trace_log("relay-list/gone", &format!("relay={gone}: its link is closed"));
+            runtime.close_direct_with(gone);
+        }
+    }
+    let now = std::time::Instant::now();
+    for node in nodes {
         let (Some(endpoint), Some(node_bytes)) = (node.endpoint, node.node_address) else {
             continue; // hint-only entry (no pinned identity) — skip until learn-on-connect
         };
@@ -5515,6 +5644,11 @@ fn autoconnect_redial_network_nodes(
         let tcp_addr = node
             .tcp_endpoint
             .and_then(|t| t.parse::<std::net::SocketAddr>().ok());
+        if runtime.has_link(&node_addr) {
+            listed.redial.linked(&node_addr);
+        } else if !listed.redial.due(&node_addr, now) {
+            continue;
+        }
         // Off the tick: a relay that does not answer holds its dial for the whole timeout. A
         // thread per node, and only while its previous dial is not still under way — the list is
         // the user's few relays.
@@ -5665,18 +5799,45 @@ fn redial_targets(
     (udp, tcp)
 }
 
-/// Backoff for [`redial_last_good_endpoints`] per contact: 3 s doubling to 10 min, reset when
-/// linked — prompt after a drop, but an address that stays dead is not hammered every tick.
+/// Backoff of a dial to an address that may stay dead: 3 s doubling to `MAX_SECS`, reset when linked
+/// — prompt after a drop, but not hammered every tick.
 #[derive(Default)]
-struct LastGoodRedial {
+struct Redial<const MAX_SECS: u64> {
     next: std::collections::HashMap<MeshNodeAddress, (std::time::Instant, std::time::Duration)>,
 }
 
-impl LastGoodRedial {
+/// For [`redial_last_good_endpoints`]. The cache keeps an endpoint 48 h; a contact that stays gone must
+/// not take the shared dial thread for 8 s every minute of that. The rendezvous sweep (~90 s) covers
+/// the long tail.
+type LastGoodRedial = Redial<600>;
+
+/// The relays of «Мои релеи» as the last tick saw them.
+#[derive(Default)]
+struct ListedRelays {
+    nodes: std::collections::HashSet<MeshNodeAddress>,
+    /// A minute at most: nothing else brings a relay back after a long outage.
+    redial: Redial<60>,
+}
+
+impl ListedRelays {
+    /// Note the relays listed now; the answer is those that were listed the last time and are not any
+    /// more (removed by hand, replaced by their owner, or the owner blocked).
+    fn no_longer_in(&mut self, now: &[omni_storage::NetworkNodeRecord]) -> Vec<MeshNodeAddress> {
+        let now: std::collections::HashSet<MeshNodeAddress> = now
+            .iter()
+            .filter_map(|node| <[u8; 20]>::try_from(node.node_address.as_deref()?).ok())
+            .map(MeshNodeAddress::from_bytes)
+            .collect();
+        let gone = self.nodes.difference(&now).copied().collect();
+        self.nodes = now;
+        self.redial.next.retain(|node, _| self.nodes.contains(node));
+        gone
+    }
+}
+
+impl<const MAX_SECS: u64> Redial<MAX_SECS> {
     const FIRST: std::time::Duration = std::time::Duration::from_secs(3);
-    // The cache keeps an endpoint 48 h; a contact that stays gone must not take the shared dial
-    // thread for 8 s every minute of that. The rendezvous sweep (~90 s) covers the long tail.
-    const MAX: std::time::Duration = std::time::Duration::from_secs(600);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(MAX_SECS);
 
     fn linked(&mut self, node: &MeshNodeAddress) {
         self.next.remove(node);
@@ -5693,19 +5854,19 @@ impl LastGoodRedial {
     }
 }
 
-/// Every node the autoconnect worker keeps a link to: each known device of each approved contact
-/// (a contact is an account, and every device of it is its own node), and our own other devices
-/// (docs/decisions/multi-device-equal-nodes.md). A node's address is the Ed25519 identity signing
-/// key of that device — from its prekey bundle, or from its certificate for our own devices.
-/// A DHT-proxy request from one of our own devices or an approved contact's device — the nodes we
-/// keep links with (`autoconnect_targets`). Reads the profile fresh: requests are rare (a sweep).
+/// A DHT-proxy request from one of our own devices or an approved contact's device (`known_nodes`), not
+/// from someone we only asked. Reads the profile fresh: requests are rare (a sweep).
 fn dht_proxy_origin_is_ours(db_path: &str, origin: &MeshNodeAddress) -> bool {
     Storage::open(db_path)
         .ok()
-        .and_then(|storage| autoconnect_targets(&storage).ok())
-        .is_some_and(|targets| targets.iter().any(|(_, node)| node == origin))
+        .is_some_and(|storage| known_nodes(&storage).contains(origin))
 }
 
+/// Every node the autoconnect worker keeps a link to: each known device of each approved contact, and of
+/// everyone our own request waits at
+/// (a contact is an account, and every device of it is its own node), and our own other devices
+/// (docs/decisions/multi-device-equal-nodes.md). A node's address is the Ed25519 identity signing
+/// key of that device — from its prekey bundle, or from its certificate for our own devices.
 fn autoconnect_targets(storage: &Storage) -> OmniResult<Vec<(AccountId, MeshNodeAddress)>> {
     // Runs every tick over every contact: one query, and a set for the duplicates (a linear scan
     // here made the tick quadratic in the number of contacts).
@@ -5719,7 +5880,7 @@ fn autoconnect_targets(storage: &Storage) -> OmniResult<Vec<(AccountId, MeshNode
         }
     };
     // A contact with no bundle yet has no row; it is picked up on a later tick.
-    for (remote_account_id, signing_key) in storage.list_approved_contact_device_signing_keys()? {
+    for (remote_account_id, signing_key) in storage.list_wanted_contact_device_signing_keys()? {
         add(&remote_account_id, &signing_key.0);
     }
     if let (Some(account), Some(device)) = (storage.get_local_account()?, storage.get_local_device()?) {
@@ -5783,6 +5944,22 @@ impl ActiveCircle {
     }
 }
 
+/// Whoever links first is asked for the others at once (`MeshRuntime::seek`): own devices, then contacts.
+fn seek_targets(runtime: &MeshRuntime, own_account: Option<&AccountId>, targets: &[(AccountId, MeshNodeAddress)]) {
+    let (own, contacts): (Vec<_>, Vec<_>) = targets.iter().partition(|(account, _)| Some(account) == own_account);
+    runtime.seek(own.into_iter().chain(contacts).map(|(_, node)| *node).collect());
+}
+
+/// [`seek_targets`] before the first tick: at the start the last known addresses link within a second.
+fn seek_at_start(storage: &Storage, runtime: &MeshRuntime) {
+    let own_account = storage.get_local_account().ok().flatten().map(|account| account.descriptor.account_id);
+    let mut circle = ActiveCircle::default();
+    circle.refresh_if_due(storage);
+    let mut targets = autoconnect_targets(storage).unwrap_or_default();
+    targets.retain(|(account, _)| Some(account) == own_account.as_ref() || circle.accounts.contains(account));
+    seek_targets(runtime, own_account.as_ref(), &targets);
+}
+
 /// Links with everyone in our calls, contacts or not (group membership is what admits them —
 /// docs/decisions/group-trust-model.md). Not marked as dialed for a chat session: a link is all the
 /// call needs, and a member who is not a contact gets no 1:1 hello from us.
@@ -5819,6 +5996,7 @@ fn autoconnect_dial_approved_contacts(
     let own_account = storage.get_local_account()?.map(|account| account.descriptor.account_id);
     let mut targets = autoconnect_targets(storage)?;
     targets.retain(|(account, _)| Some(account) == own_account.as_ref() || active_circle.contains(account));
+    seek_targets(runtime, own_account.as_ref(), &targets);
     // The connection journey is kept per account (one contact, one journey), while each device is
     // its own target: with one device linked and another away, recording both made the journey
     // alternate "linked" / "looking on the LAN" every tick — a contact that looked like it kept
@@ -6232,7 +6410,7 @@ fn reconcile_beacon_watches(
     }
     // Findable by ID: a finder's knock for a TCP hole punch is met when it is posted — the finder's
     // punch window is already running (app_tcp_knock.rs).
-    if let Some(knocks) = own_knock_watch(storage, runtime) {
+    if let Some(knocks) = own_knock_watch(storage) {
         targets.push(knocks);
     }
     let groups = watches.set_targets(targets);
@@ -6320,42 +6498,47 @@ pub(crate) fn hello_is_from_a_blocked_accounts_device(storage: &Storage, hello: 
 /// How many devices of a blocked account its hellos may add to the ones we hold (and refuse).
 pub(crate) const BLOCKED_ACCOUNT_DEVICES_KEPT_MAX: usize = 32;
 
-/// Whether to answer a hello from `peer` with ours now: at most once per [`HELLO_REPLY_EVERY`] per
-/// node. What is past the window is forgotten — a node a hello came from once stayed in the table for
+/// Whether to answer a hello from `peer` with ours now: at most [`HELLO_REPLIES`] times in
+/// [`HELLO_REPLY_EVERY`] per node. Once was too few: a device started again within the window (an
+/// update, a crash) got no answer when a path through another node had kept us from seeing it go; it
+/// then knew no session of ours and dropped all we sent until the next link. What is past the window is forgotten — a node a hello came from once stayed in the table for
 /// good, and nodes are anyone's to make (blind audit 2026-11-11, G5).
 pub(crate) fn hello_reply_due(
-    throttle: &mut std::collections::HashMap<MeshNodeAddress, std::time::Instant>,
+    throttle: &mut HelloReplies,
     peer: MeshNodeAddress,
     now: std::time::Instant,
 ) -> bool {
-    throttle.retain(|_, last| now.duration_since(*last) < HELLO_REPLY_EVERY);
-    if throttle.contains_key(&peer) {
-        return false;
-    }
-    throttle.insert(peer, now);
-    true
+    throttle.retain(|_, (first, _)| now.duration_since(*first) < HELLO_REPLY_EVERY);
+    let (_, given) = throttle.entry(peer).or_insert((now, 0));
+    *given += 1;
+    *given <= HELLO_REPLIES
 }
 
+/// Hellos answered lately, by node: when the first of them was, and how many came since.
+pub(crate) type HelloReplies = std::collections::HashMap<MeshNodeAddress, (std::time::Instant, u32)>;
+
 /// Whether a hello from `peer` gets ours back now. A reply never does: the mark, not the throttle,
-/// ends the exchange whatever the round trip (`SessionHelloV1::reply`). Others at most once per
-/// [`HELLO_REPLY_EVERY`].
+/// ends the exchange whatever the round trip (`SessionHelloV1::reply`). Others as [`hello_reply_due`]
+/// says.
 pub(crate) fn hello_wants_answer(
     hello: &omni_types::SessionHelloV1,
-    throttle: &mut std::collections::HashMap<MeshNodeAddress, std::time::Instant>,
+    throttle: &mut HelloReplies,
     peer: MeshNodeAddress,
     now: std::time::Instant,
 ) -> bool {
     !hello.reply && hello_reply_due(throttle, peer, now)
 }
 
-/// How often a node's hello is answered with ours at most.
+/// How many hellos of a node are answered in one window, and the window.
+pub(crate) const HELLO_REPLIES: u32 = 3;
 pub(crate) const HELLO_REPLY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a SessionHello speaks for the node it came from (blind audit 2026-11-11, F1). The link
 /// proves which node sent it; the dialog it names (its instance id) and the bundle it carries are
 /// only claims. A bundle must be the sending node's own: the node is its signing key. A hello naming
-/// the dialog of a contact we know must come from a node of that contact's: one we know of it, or one
-/// whose bundle is of its account and carries a device certificate vouching for it. Otherwise a
+/// the dialog of a contact we know, or of another device of ours, must come from a node of that
+/// account's: one we know of it, or one whose bundle is of the account and carries a device
+/// certificate vouching for it. Otherwise a
 /// stranger took the contact's route — what we sent the contact went to it — and, with a session of
 /// his own, wrote into the contact's chat.
 pub(crate) fn hello_speaks_for_its_node(
@@ -6374,12 +6557,10 @@ pub(crate) fn hello_speaks_for_its_node(
         }
     }
     let dialog_key = omni_types::dialog_key_from_instance_id(&hello.instance_id);
-    let Some(contact) = storage.resolve_contact_for_dialog(&dialog_key).map_err(|error| error.to_string())? else {
+    let Some(account) = crate::app_groups::dialog_account(storage, &dialog_key).map_err(|error| error.to_string())? else {
         return Ok(());
     };
-    let Some(account) = contact.remote_account_id.as_ref() else {
-        return Ok(());
-    };
+    let account = &account;
     let node_of = |key: [u8; 32]| node_address_from_ed25519_pubkey(key).ok();
     let mut known = storage
         .list_account_devices(account)
@@ -6463,14 +6644,19 @@ pub(crate) fn node_names(storage: &Storage, db_path: &str) -> std::collections::
 }
 
 pub(crate) fn durable_carrier_nodes(storage: &Storage) -> std::collections::HashSet<MeshNodeAddress> {
-    let mut carriers: std::collections::HashSet<MeshNodeAddress> = own_device_nodes(storage)
+    // «Без посредников»: our messages go to the addressee itself or wait — no contact holds them.
+    if !load_connection_privacy_mode(&storage.db_path().to_string_lossy()).uses_intermediaries() {
+        return own_device_nodes(storage).into_iter().map(MeshNodeAddress::from_bytes).collect();
+    }
+    known_nodes(storage)
+}
+
+/// Every device of ours and of our approved contacts.
+pub(crate) fn known_nodes(storage: &Storage) -> std::collections::HashSet<MeshNodeAddress> {
+    let mut nodes: std::collections::HashSet<MeshNodeAddress> = own_device_nodes(storage)
         .into_iter()
         .map(MeshNodeAddress::from_bytes)
         .collect();
-    // «Без посредников»: our messages go to the addressee itself or wait — no contact holds them.
-    if !load_connection_privacy_mode(&storage.db_path().to_string_lossy()).uses_intermediaries() {
-        return carriers;
-    }
     for contact in storage.list_contacts().unwrap_or_default() {
         // Approved ones only: a pending contact — a request we never answered — carried our talk with
         // others (blind audit 2026-11-11, J4).
@@ -6482,11 +6668,11 @@ pub(crate) fn durable_carrier_nodes(storage: &Storage) -> std::collections::Hash
         };
         for bundle in storage.list_remote_prekey_bundles_for_account(account).unwrap_or_default() {
             if let Ok(node) = node_address_from_ed25519_pubkey(bundle.identity_signing_key.0) {
-                carriers.insert(node);
+                nodes.insert(node);
             }
         }
     }
-    carriers
+    nodes
 }
 
 /// The nodes we carry traffic for (friend relay): every device in good standing of each approved
@@ -6733,7 +6919,7 @@ fn any_relay_reachable(storage: &Storage, runtime: &Arc<MeshRuntime>) -> bool {
 /// not mapped when the peer's beacon first published; a mobile carrier dropping the UDP burst). Each
 /// throttled sweep, for every such peer still unlinked, re-fetch its FRESH identity beacon (now with
 /// the optimistic UPnP-TCP listener) and re-run the shared `dial_identity_beacon_target`. Stops for
-/// a peer the moment a session exists (pairing under way) or a direct link is up.
+/// a peer once the request has arrived (its session is acknowledged) or a direct link is up.
 fn retry_unlinked_outgoing_id_pendings(
     storage: &Storage,
     runtime: &Arc<MeshRuntime>,
@@ -6774,13 +6960,15 @@ fn retry_unlinked_outgoing_id_pendings(
         let Some(account_id) = contact.remote_account_id.as_ref() else {
             continue;
         };
-        // Pairing already under way (a session exists) → the normal handshake owns it now.
-        if storage
-            .get_latest_session_for_remote_account(account_id)
-            .ok()
-            .flatten()
-            .is_some()
-        {
+        // The request has arrived (its session is acknowledged) → the pair's own topic owns it now. Made
+        // but not arrived yet: reach the device again, without pairing anew — the request is held.
+        let session = storage.get_latest_session_for_remote_account(account_id).ok().flatten();
+        // Past the time a held frame lives nothing is left to deliver: no more looking for a person who
+        // never answered.
+        let held_since = current_unix_ms() - 7 * 24 * 60 * 60 * 1000;
+        if session.as_ref().is_some_and(|session| {
+            session.bootstrap_state == omni_crypto::SessionBootstrapState::Established || session.created_at_unix_ms < held_since
+        }) {
             continue;
         }
         // The peer's stored prekey bundle gives, through its certificate chain, the account master
@@ -6815,7 +7003,9 @@ fn retry_unlinked_outgoing_id_pendings(
                 &format!("re-dialing account={} node={node}", account_id.0),
             );
             let hello_bytes = hello_maker(node, true);
-            note_identity_beacon_target(storage, pairing_targets, &beacon, node);
+            if session.is_none() {
+                note_identity_beacon_target(storage, pairing_targets, &beacon, node);
+            }
             dial_identity_beacon_target(runtime, db_path, &beacon, node, &hello_bytes, allow_direct, &|| true);
         }
     }
@@ -6981,6 +7171,7 @@ fn rendezvous_own_account(
         None,
         Some(db_path.to_string()),
         None,
+        db_path.to_string(),
     );
 }
 
@@ -6994,20 +7185,27 @@ pub(crate) struct RendezvousPeer {
     pub(crate) secret: [u8; 32],
     /// The couriers this pair goes through (see [`pair_couriers`]).
     couriers: PairCouriers,
-    /// A device revocation of ours this account may not have heard of (see `revocation_notice_for`).
+    /// A device revocation of ours this device may not have heard of (see `revocation_notice_for`).
     revocation_notice: Option<RevocationNotice>,
+    /// Not a contact yet: our request waits for their word. It gets our addresses and nothing else.
+    asked_only: bool,
 }
 
-/// Every device rendezvous is for: each device of each approved contact we have a session with —
+/// Every device rendezvous is for: each device of each approved contact, and of everyone our own request
+/// waits at (their approval may have been lost with the link), we have a session with —
 /// a contact is an account and each of its devices is its own node with its own session and topic —
 /// and each of our own other devices we have a session with (docs/decisions/multi-device-equal-nodes.md).
 /// A device without a session (or with a pre-rendezvous one) is skipped, with a trace saying why.
 pub(crate) fn rendezvous_peers(storage: &Storage) -> Vec<RendezvousPeer> {
     let mut peers: Vec<RendezvousPeer> = Vec::new();
     let mut skips: Vec<String> = Vec::new();
-    let mut add = |account_id: &AccountId, device_id: &DeviceId, signing_key: &[u8; 32], skips: &mut Vec<String>| {
+    let mut add = |account_id: &AccountId, device_id: &DeviceId, signing_key: &[u8; 32], asked_only: bool, skips: &mut Vec<String>| {
         match rendezvous_peer(storage, account_id, device_id, signing_key) {
-            Ok(peer) => {
+            Ok(mut peer) => {
+                if asked_only {
+                    peer.asked_only = true;
+                    peer.revocation_notice = None;
+                }
                 if !peers.iter().any(|known| known.node == peer.node) {
                     peers.push(peer);
                 }
@@ -7018,7 +7216,8 @@ pub(crate) fn rendezvous_peers(storage: &Storage) -> Vec<RendezvousPeer> {
         }
     };
     for contact in storage.list_contacts().unwrap_or_default() {
-        if contact.relationship_state != omni_identity::ContactRelationshipState::Approved {
+        let asked_only = is_outgoing_request(&contact);
+        if contact.relationship_state != omni_identity::ContactRelationshipState::Approved && !asked_only {
             continue;
         }
         let Some(account_id) = contact.remote_account_id.as_ref() else {
@@ -7031,7 +7230,7 @@ pub(crate) fn rendezvous_peers(storage: &Storage) -> Vec<RendezvousPeer> {
             skips.push(format!("skip {}: no remote prekey bundle", account_id.0));
         }
         for bundle in bundles {
-            add(account_id, &bundle.device_id, &bundle.identity_signing_key.0, &mut skips);
+            add(account_id, &bundle.device_id, &bundle.identity_signing_key.0, asked_only, &mut skips);
         }
     }
     if let (Ok(Some(account)), Ok(Some(device))) = (storage.get_local_account(), storage.get_local_device()) {
@@ -7041,7 +7240,7 @@ pub(crate) fn rendezvous_peers(storage: &Storage) -> Vec<RendezvousPeer> {
             if own.device_id == device.device_id || record.revoked_at_unix_ms.is_some() {
                 continue;
             }
-            add(&account_id, &own.device_id, &own.identity_signing_public_key.0, &mut skips);
+            add(&account_id, &own.device_id, &own.identity_signing_public_key.0, false, &mut skips);
         }
     }
     crate::trace_rendezvous_skips_on_change(&storage.db_path().to_string_lossy(), skips);
@@ -7101,7 +7300,8 @@ fn rendezvous_peer(
             node,
             secret,
             couriers: pair_couriers(storage, account_id, device_id),
-            revocation_notice: revocation_notice_for(storage, account_id, current_unix_ms()),
+            revocation_notice: revocation_notice_for(storage, device_id, current_unix_ms()),
+            asked_only: false,
         }),
         // Pre-rendezvous session (no blinded pair secret) or a transient read error.
         Ok(None) | Err(_) => Err("no rendezvous pair secret"),
@@ -7120,6 +7320,7 @@ fn rendezvous_dial_one_peer(
 ) -> Option<[u8; 20]> {
     let remote_account_id = &peer.account_id;
     let (node, secret) = (peer.node, peer.secret);
+    let my_relay_bundle = my_relay_bundle.filter(|_| !peer.asked_only);
     // Skip rendezvous only when the link is already DIRECT. A relay-only link is a FALLBACK, not the
     // destination: keep rendezvousing so we learn the peer's advertised reflexive/UPnP endpoints and
     // dial THEM (dial_at on the beacon endpoints) — an inbound-reachable peer (UPnP / port-forward)
@@ -7147,7 +7348,11 @@ fn rendezvous_dial_one_peer(
     }
     // Linked over a relay, beacons read: this visit only tries to go direct, and that has one budget
     // per peer with the hole punch — a pair that cannot go direct is not dialled every sweep.
-    if beacons_read && runtime.has_link(&node) && !runtime.take_direct_upgrade_turn(&node) {
+    if beacons_read
+        && runtime.has_link(&node)
+        && !crate::app_meeting_relay::is_waiting(db_path, &secret)
+        && !runtime.take_direct_upgrade_turn(&node)
+    {
         return None;
     }
     if let Some(silence) = silence.as_deref().filter(|_| beacons_read) {
@@ -7209,6 +7414,7 @@ fn rendezvous_dial_one_peer(
         silence
             .as_deref()
             .map(|silence| (Arc::clone(&silence.heard), *node.as_bytes())),
+        db_path.to_string(),
     )
     .is_ok();
     if spawned {
@@ -7223,9 +7429,8 @@ fn rendezvous_dial_one_peer(
 /// our endpoints to its nonce-derived blinded bootstrap topic and dial the other side over the
 /// rendezvous providers (each via a windowless background dial, off this loop). This is what lets a
 /// brand-new contact on ANOTHER network connect before any X3DH session exists. Prunes entries that
-/// expired (past the bootstrap window / invite TTL) or — on the importer side, which knows the
-/// inviter's node — whose link is already up. The inviter side has no node to match, so it self-expires
-/// at the window. See docs/decisions/invite-bootstrap-rendezvous.md.
+/// expired (past the bootstrap window / invite TTL); an importer's goes once its request has arrived
+/// (`spend_delivered_invites`). The inviter side has no node to match, so it self-expires at the window. See docs/decisions/invite-bootstrap-rendezvous.md.
 fn bootstrap_rendezvous_sweep(
     bootstrap_invites: &Arc<Mutex<std::collections::HashMap<String, MeshBootstrapInvite>>>,
     runtime: &Arc<MeshRuntime>,
@@ -7255,10 +7460,13 @@ fn bootstrap_rendezvous_sweep(
             if entry.inviter_node().is_none() && still_ours.as_ref().is_some_and(|rows| !rows.contains(nonce_hex)) {
                 return false;
             }
-            // Importer entry: drop it once the inviter's link is up (pairing can finish from here).
-            !matches!(entry.inviter_node(), Some(node) if runtime.has_link(&node))
+            true
         });
-        map.values().map(|entry| (entry.secret, entry.seal)).collect()
+        // The inviter is linked: nothing to look for now. The entry stays until the request is there.
+        map.values()
+            .filter(|entry| !entry.inviter_node().is_some_and(|node| runtime.has_link(&node)))
+            .map(|entry| (entry.secret, entry.seal))
+            .collect()
     };
     for (secret, seal) in secrets {
         bootstrap_dial(runtime, db_path, secret, seal);
@@ -7289,13 +7497,81 @@ fn bootstrap_dial(runtime: &Arc<MeshRuntime>, db_path: &str, secret: [u8; 32], s
         None,
         None,
         None,
+        db_path.to_string(),
     );
 }
 
-/// The invites a subscription should watch: every live one, with our side of it. Sorted, so the
-/// worker sees a change by comparing.
+/// How far we are with a person.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Acquaintance {
+    /// Our request has not reached them yet.
+    Asked,
+    /// It has: the session is acknowledged, the word is theirs.
+    RequestArrived,
+    Contact,
+}
+
+/// The devices of our contacts and of those we asked that a session of ours is with.
+fn acquaintances(storage: &Storage) -> std::collections::HashMap<MeshNodeAddress, Acquaintance> {
+    storage
+        .list_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|contact| {
+            let approved = contact.relationship_state == omni_identity::ContactRelationshipState::Approved;
+            if !approved && !is_outgoing_request(&contact) {
+                return None;
+            }
+            let session = storage.get_latest_session_for_remote_account(contact.remote_account_id.as_ref()?).ok()??;
+            let how = match session.bootstrap_state {
+                _ if approved => Acquaintance::Contact,
+                omni_crypto::SessionBootstrapState::Established => Acquaintance::RequestArrived,
+                _ => Acquaintance::Asked,
+            };
+            Some((node_address_from_ed25519_pubkey(session.remote_identity_signing_key.0).ok()?, how))
+        })
+        .collect()
+}
+
+/// Our own request, still without an answer.
+fn is_outgoing_request(contact: &omni_identity::ContactSnapshot) -> bool {
+    contact.relationship_state == omni_identity::ContactRelationshipState::Pending
+        && contact.pending_request_direction == Some(omni_identity::ContactRequestDirection::Outgoing)
+}
+
+/// Forget the imported invites that did their work: the inviter is no longer to be paired with, and our
+/// request to them has arrived (or the contact is gone). From then on it is a contact like any other.
+fn spend_delivered_invites(
+    storage: &Storage,
+    bootstrap_invites: &Arc<Mutex<std::collections::HashMap<String, MeshBootstrapInvite>>>,
+    pairing_targets: &Arc<Mutex<std::collections::HashSet<MeshNodeAddress>>>,
+) {
+    let inviters: std::collections::HashSet<MeshNodeAddress> = match bootstrap_invites.lock() {
+        Ok(map) => map.values().filter_map(MeshBootstrapInvite::inviter_node).collect(),
+        Err(_) => return,
+    };
+    if inviters.is_empty() {
+        return;
+    }
+    // The targets before the requests: a pairing that finishes in between is then still counted.
+    let Ok(to_pair) = pairing_targets.lock().map(|set| set.clone()) else { return };
+    let known = acquaintances(storage);
+    for node in inviters.iter().filter(|node| !to_pair.contains(node) && known.get(node) != Some(&Acquaintance::Asked)) {
+        if let Err(error) = storage.remove_bootstrap_invites_for_inviter(node.as_bytes()) {
+            omni_app_trace_log("mesh_pairing/invite-spent", &format!("node={node} not removed: {error}"));
+            continue;
+        }
+        if let Ok(mut map) = bootstrap_invites.lock() {
+            map.retain(|_, entry| entry.inviter_node() != Some(*node));
+        }
+    }
+}
+
+/// The invites a subscription should watch: every live one, with our side of it — not one whose
+/// inviter is `linked`. Sorted, so the worker sees a change by comparing.
 fn live_invite_watches(
     bootstrap_invites: &Arc<Mutex<std::collections::HashMap<String, MeshBootstrapInvite>>>,
+    linked: impl Fn(&MeshNodeAddress) -> bool,
 ) -> Vec<([u8; 32], InviteSeal)> {
     let now = current_unix_ms();
     let mut invites: Vec<([u8; 32], InviteSeal)> = bootstrap_invites
@@ -7303,6 +7579,7 @@ fn live_invite_watches(
         .map(|map| {
             map.values()
                 .filter(|entry| now < entry.expires_at_ms)
+                .filter(|entry| !entry.inviter_node().is_some_and(|node| linked(&node)))
                 .map(|entry| (entry.secret, entry.seal))
                 .collect()
         })
@@ -7311,8 +7588,34 @@ fn live_invite_watches(
     invites
 }
 
-/// The importer's side of an invite from `inviter`: a fresh X25519 key of ours for this invite, kept in
-/// memory, and the inviter's reply key our beacon is sealed to.
+/// The imported invites whose inviter is to be dialed at its own-network address now. One dial at the
+/// import is not enough: the inviter has just left Omni to send the code, and its phone may be asleep.
+fn invites_to_dial_locally(
+    bootstrap_invites: &Arc<Mutex<std::collections::HashMap<String, MeshBootstrapInvite>>>,
+    now: i64,
+    linked: impl Fn(&MeshNodeAddress) -> bool,
+) -> Vec<(MeshNodeAddress, app_mesh_invite::InviteLocalAddress)> {
+    let Ok(map) = bootstrap_invites.lock() else {
+        return Vec::new();
+    };
+    map.values()
+        .filter(|entry| now < entry.expires_at_ms)
+        .filter_map(|entry| entry.inviter_node().zip(entry.local))
+        .filter(|(node, _)| !linked(node))
+        .collect()
+}
+
+/// [`dial_invite_local`] off the caller's thread.
+fn spawn_invite_local_dial(runtime: &Arc<MeshRuntime>, node: MeshNodeAddress, local: app_mesh_invite::InviteLocalAddress) {
+    let runtime = Arc::clone(runtime);
+    let spawned = std::thread::Builder::new()
+        .name("omni-invite-local-dial".to_string())
+        .spawn(move || dial_invite_local(&runtime, node, local));
+    if let Err(error) = spawned {
+        omni_app_trace_log("mesh_pairing/invite-local", &format!("node={node} dial thread failed to start: {error}"));
+    }
+}
+
 /// Dial the inviter at the own-network address its invite carries, with the same checks as a beacon's
 /// `local` list (`accept_peer_local`: RFC 1918 only — loopback in the same-host test mesh — never our
 /// own) and the same direct race with its short local timeout. Returns whether a dial ran and linked:
@@ -7369,6 +7672,8 @@ fn invite_local_address(
     Some(app_mesh_invite::InviteLocalAddress { udp, tcp_port })
 }
 
+/// The importer's side of an invite from `inviter`: a fresh X25519 key of ours for this invite, kept in
+/// memory, and the inviter's reply key our beacon is sealed to.
 fn importer_seal(inviter: MeshNodeAddress, inviter_key: [u8; 32]) -> OmniResult<InviteSeal> {
     let own: [u8; 32] = omni_crypto::random_bytes(32)?
         .try_into()
@@ -7849,8 +8154,53 @@ mod invite_provider_tests {
 /// when the contacts cannot be read.
 pub(crate) fn refuse_direct_links_with_blocked(storage: &Storage, runtime: &MeshRuntime) {
     if let Some(blocked) = blocked_contact_nodes(storage) {
+        drop_relays_shared_by(storage, &blocked);
         runtime.refuse_direct_links_with(blocked);
     }
+}
+
+/// Take out of «Мои релеи» what these devices shared with us: their relay went on seeing our address
+/// and our hours online after a block (security review 2026-12-29). A relay that another contact lists
+/// too, or the person added, has a row of its own and stays. The live link goes on the next tick
+/// ([`ListedRelays`]).
+fn drop_relays_shared_by(storage: &Storage, nodes: &std::collections::HashSet<MeshNodeAddress>) {
+    if nodes.is_empty() {
+        return;
+    }
+    let issuers: std::collections::HashSet<String> =
+        storage.list_network_nodes().unwrap_or_default().into_iter().filter_map(|node| node.bundle_id).collect();
+    for issuer in issuers.iter().filter(|issuer| nodes.iter().any(|node| node.to_string().eq_ignore_ascii_case(issuer))) {
+        match storage.remove_network_nodes_by_bundle(issuer) {
+            Ok(rows) => omni_app_trace_log("relay-list/issuer-gone", &format!("issuer={issuer} relays={rows}")),
+            Err(error) => omni_app_trace_log("relay-list/issuer-gone", &format!("issuer={issuer} FAILED: {error}")),
+        }
+    }
+}
+
+/// Forget a contact, and the relays it shared with us.
+pub(crate) fn forget_contact_and_its_relays(
+    storage: &Storage,
+    contact_id: &omni_identity::ContactId,
+    now_unix_ms: i64,
+) -> OmniResult<omni_identity::ContactSnapshot> {
+    let nodes = storage
+        .get_contact(contact_id)
+        .ok()
+        .and_then(|contact| contact.remote_account_id)
+        .map(|account| account_nodes(storage, &account).collect())
+        .unwrap_or_default();
+    let removed = storage.forget_contact(contact_id, now_unix_ms)?;
+    drop_relays_shared_by(storage, &nodes);
+    Ok(removed)
+}
+
+/// The mesh nodes of an account's devices.
+fn account_nodes(storage: &Storage, account: &AccountId) -> impl Iterator<Item = MeshNodeAddress> {
+    storage
+        .list_every_remote_prekey_bundle_of_account(account)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|bundle| node_address_from_ed25519_pubkey(bundle.identity_signing_key.0).ok())
 }
 
 /// The mesh nodes of every device of every blocked contact (declined, or marked blocked).
@@ -7861,8 +8211,7 @@ pub(crate) fn blocked_contact_nodes(storage: &Storage) -> Option<std::collection
             .iter()
             .filter(|c| c.is_blocked || c.relationship_state == omni_identity::ContactRelationshipState::Declined)
             .filter_map(|c| c.remote_account_id.as_ref())
-            .flat_map(|account| storage.list_every_remote_prekey_bundle_of_account(account).unwrap_or_default())
-            .filter_map(|bundle| node_address_from_ed25519_pubkey(bundle.identity_signing_key.0).ok())
+            .flat_map(|account| account_nodes(storage, account))
             .collect(),
     )
 }
@@ -8010,6 +8359,25 @@ mod tick_dial_tests {
     /// stands for its whole timeout; on the tick it held contacts, relays and calls for that long,
     /// live 2026-11-08: 30 s per pairing dial). A target whose dial is still under way is not queued
     /// twice, and is queued again once that dial ends.
+    /// The inviter may be asleep when the code is entered: its own-network address is tried again on
+    /// each sweep while it is not linked and the window is not over; our own invites have none to dial.
+    #[test]
+    fn an_invites_own_network_address_is_dialed_until_the_inviter_is_linked() {
+        let node = MeshNodeAddress::from_bytes([0x9a; 20]);
+        let local = super::app_mesh_invite::InviteLocalAddress { udp: "192.168.1.5:5000".parse().unwrap(), tcp_port: Some(5001) };
+        let entry = |seal, local| super::MeshBootstrapInvite { secret: [1; 32], seal, expires_at_ms: 1_000, local };
+        let invites = Arc::new(Mutex::new(std::collections::HashMap::from([
+            ("theirs".to_string(), entry(super::importer_seal(node, [2; 32]).unwrap(), Some(local))),
+            ("ours".to_string(), entry(super::InviteSeal::None, None)),
+        ])));
+        let due = |now, linked: bool| super::invites_to_dial_locally(&invites, now, |_| linked);
+        assert_eq!(due(10, false), vec![(node, local)]);
+        assert_eq!(due(20, false), vec![(node, local)], "one miss is not the end");
+        assert!(due(1_000, false).is_empty(), "the window is over");
+        assert!(due(30, true).is_empty(), "linked");
+        assert_eq!(due(40, false), vec![(node, local)], "the link died before the request arrived");
+    }
+
     #[test]
     fn the_tick_queues_a_pairing_dial_once_while_it_is_under_way() {
         let runtime = runtime();

@@ -22,8 +22,8 @@ android {
         applicationId = "org.omni.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.3.1-alpha"
+        versionCode = 3
+        versionName = "0.3.2-alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += selectedAbi?.let { setOf(it) } ?: supportedAbis }
     }

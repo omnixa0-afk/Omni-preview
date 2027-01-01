@@ -3,6 +3,7 @@ package org.omni.android
 import android.app.Application
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -40,12 +41,16 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
     private var lastDeleted: Set<String> = emptySet()
     private var pendingName = ""
     private var foreground = false
+    private var cleared = false
     private var refresh: Job? = null
     private var backupFile: java.io.File? = null
     private var suspendNetwork: Job? = null
     private var inviteGeneration = 0
 
-    init { retry() }
+    init {
+        session.unsent = { drafts.values.any { it.isNotBlank() } || screen.documents.isNotEmpty() }
+        retry()
+    }
 
     override fun retry() {
         if (screen.busy) return
@@ -68,18 +73,24 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         }
     }
 
+    /** For the open chat: left meanwhile, there is nothing to do it to. */
     private fun act(block: suspend () -> Unit) {
-        if (screen.busy) return
         val selectedKey = screen.dialogKey
+        settle { if (selectedKey == screen.dialogKey) block() }
+    }
+
+    /** What was asked for is done though the chat, or the app, is left meanwhile: [block] names its chat itself. */
+    private fun settle(block: suspend () -> Unit) {
+        if (screen.busy) return
         screen = screen.copy(busy = true, notice = null)
-        viewModelScope.launch {
+        session.finish {
             try {
                 operations.withLock {
-                    if (selectedKey == screen.dialogKey) block()
+                    block()
                 }
             } catch (e: IllegalStateException) {
                 if (e is CancellationException) throw e
-                screen = screen.copy(notice = e.message)
+                failed(e)
             } finally {
                 screen = screen.copy(busy = false)
             }
@@ -105,7 +116,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
     }
 
     override fun finishRecovery() = act {
-        val profile = core.restore(pendingName, screen.phrase ?: return@act)
+        val profile = core.restore(pendingName, screen.phrase ?: return@act, new = true)
         pendingName = ""
         screen = screen.copy(profile = profile, phrase = null)
         observe()
@@ -415,7 +426,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         core.startMesh(session.internet.value)
         core.acceptInvite(token)
         onSuccess()
-        screen = screen.copy(notice = tr("Приглашение принято. Ожидаем подтверждения контакта."))
+        screen = screen.copy(notice = tr("Код принят, соединяемся. Не получится за минуту — введите его ещё раз."))
         refreshLists()
     }
 
@@ -714,25 +725,29 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         updateMessages(key)
     }
 
-    override fun deleteMessages(ids: List<String>, everyone: Boolean) = act {
-        val key = screen.dialogKey ?: return@act
+    override fun deleteMessages(ids: List<String>, everyone: Boolean) {
+        val key = screen.dialogKey ?: return
         val messages = screen.messages.filter { it.id in ids && !it.isCall }
-        if (everyone && messages.any { !it.outgoing }) return@act
-        try {
-            messages.forEach { core.deleteMessage(it.id, everyone) }
-        } finally {
-            updateMessages(key)
+        if (everyone && messages.any { !it.outgoing }) return
+        settle {
+            try {
+                messages.forEach { core.deleteMessage(it.id, everyone) }
+            } finally {
+                if (screen.dialogKey == key) updateMessages(key)
+            }
+            refreshLists()
         }
-        refreshLists()
     }
 
-    override fun forward(ids: List<String>, key: String) = act {
+    override fun forward(ids: List<String>, key: String) {
         val messages = screen.messages.filter { it.id in ids && !it.isCall }
-        check(screen.chats.any { it.dialogKey == key }) { tr("Чат недоступен") }
-        core.forward(key, messages)
-        screen = screen.copy(notice = tr("Сообщение переслано"))
-        if (screen.dialogKey == key) updateMessages(key)
-        refreshLists()
+        settle {
+            check(screen.chats.any { it.dialogKey == key }) { tr("Чат недоступен") }
+            core.forward(key, messages)
+            screen = screen.copy(notice = tr("Сообщение переслано"))
+            if (screen.dialogKey == key) updateMessages(key)
+            refreshLists()
+        }
     }
 
     override fun pickDocuments(uris: List<Uri>, asFiles: Boolean) = act {
@@ -820,15 +835,22 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         sendRecording(recording, sent) { key, file, reply -> core.sendVideoNote(key, file, reply) }
 
     private fun sendRecording(recording: ParcelFileDescriptor, sent: () -> Unit,
-                              send: suspend (String, ParcelFileDescriptor, String?) -> Unit) = act {
-        val key = screen.dialogKey ?: return@act
-        try {
-            recording.dup().use { send(key, it, replies[key]?.id) }
+                              send: suspend (String, ParcelFileDescriptor, String?) -> Unit) {
+        val key = screen.dialogKey ?: return
+        if (screen.busy) return
+        // Our own hold on it: leaving the chat drops the recorder's.
+        val file = try {
+            recording.dup()
         } catch (_: java.io.IOException) {
-            error(tr("Запись недоступна"))
+            screen = screen.copy(notice = tr("Запись недоступна"))
+            return
         }
-        sent()
-        sent(key)
+        val reply = replies[key]?.id
+        settle {
+            file.use { send(key, it, reply) }
+            sent()
+            sent(key)
+        }
     }
 
     private suspend fun sent(key: String) {
@@ -846,8 +868,9 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         val documents = screen.documents
         if (documents.isNotEmpty()) return sendDocuments(key, documents, text)
         if (text.isBlank()) return
-        act {
-            core.send(key, text, replies[key]?.id, mentions[key].orEmpty().filter { "@${it.name}" in text }.map { it.account })
+        val reply = replies[key]?.id
+        settle {
+            core.send(key, text, reply, mentions[key].orEmpty().filter { "@${it.name}" in text }.map { it.account })
             mentions.remove(key)
             if (drafts[key] == text) {
                 if (screen.dialogKey == key) setDraft("") else drafts.remove(key)
@@ -856,7 +879,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         }
     }
 
-    /** A large file takes a while to be taken in: the chat stays usable, and leaving it does not stop this. */
+    /** A large file takes a while to be taken in: the chat stays usable, and leaving it or the app does not stop this. */
     private fun sendDocuments(key: String, documents: List<PickedDocument>, text: String) {
         if (key in screen.sending) return
         val reply = replies[key]
@@ -864,9 +887,14 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
         replies.remove(key)
         screen = screen.copy(documents = emptyList(), draft = "", draftSet = screen.draftSet + 1, reply = null,
             sending = screen.sending + (key to 0f))
-        viewModelScope.launch {
+        session.finish {
             try {
-                core.sendDocuments(key, documents, text, reply?.id) { screen = screen.copy(sending = screen.sending + (key to it)) }
+                val left = core.sendDocuments(key, documents, text, reply?.id) { screen = screen.copy(sending = screen.sending + (key to it)) }
+                if (left.isNotEmpty()) {
+                    // The text went with the first file; the files that did not go come back.
+                    screen = screen.copy(notice = tr("Отправлено {0} из {1}. Остальные файлы остались в поле ввода.", documents.size - left.size, documents.size))
+                    if (screen.dialogKey == key) screen = screen.copy(documents = (left + screen.documents).distinctBy { it.uri })
+                }
                 operations.withLock {
                     if (screen.dialogKey == key) updateMessages(key)
                     refreshLists()
@@ -876,7 +904,7 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
                 // Nothing was sent: everything goes back to where it was typed.
                 if (text.isNotBlank() && key !in drafts) drafts[key] = text
                 if (reply != null && key !in replies) replies[key] = reply
-                screen = screen.copy(notice = e.message)
+                failed(e)
                 if (screen.dialogKey == key) screen = screen.copy(draft = drafts[key].orEmpty(), draftSet = screen.draftSet + 1, reply = replies[key],
                     documents = (documents + screen.documents).distinctBy { it.uri })
             } finally {
@@ -887,6 +915,14 @@ class OmniModel(app: Application) : AndroidViewModel(app), UiActions {
 
     override fun dismissNotice() { screen = screen.copy(notice = null) }
 
+    /** Said on the screen, or over the others when it is gone. */
+    private fun failed(e: IllegalStateException) {
+        screen = screen.copy(notice = e.message)
+        if (cleared) Toast.makeText(session, e.message, Toast.LENGTH_LONG).show()
+    }
+
     override fun onCleared() {
+        cleared = true
+        session.unsent = { false }
     }
 }

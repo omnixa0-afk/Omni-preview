@@ -31,8 +31,9 @@ public sealed partial class WorkspacesSectionControl
         projectScreenChanged = null;
         ShowSwitcher(Place.Agents);
         bool Live() => page == projectTicket;
-        bool busy = false, wholeHistory = false;
-        // The cards run through the page's Run, which redraws them: set once the page is built.
+        bool busy = false, reading = false, wholeHistory = false;
+        int writes = 0; // A read begun before a command ends after it with the older state.
+        // The cards run through the page's Write, which redraws them: set once the page is built.
         CardHost cards = null!;
         WorkspaceAgents? place = null;
         string drawn = string.Empty;
@@ -61,7 +62,7 @@ public sealed partial class WorkspacesSectionControl
         WorkspaceProjectHost.Children.Add(scroll);
         WorkspaceCardsScroll.Visibility = Visibility.Collapsed;
         WorkspaceProjectHost.Visibility = Visibility.Visible;
-        cards = new(core, id, (request, done) => Run(request, done));
+        cards = new(core, id, Write, why => Say(why, StatusKind.Failed));
 
         void Take(WorkspaceAgents after)
         {
@@ -70,34 +71,35 @@ public sealed partial class WorkspacesSectionControl
             Draw();
         }
 
-        async Task<bool> Run(WorkspaceAgentsRequest request, string done)
+        async Task<string?> Write(WorkspaceAgentsRequest request, string done)
         {
-            if (busy) return false;
+            if (busy) return Loc.T("Предыдущее изменение ещё записывается — попробуйте ещё раз.");
             busy = true;
+            writes++;
             try
             {
                 Take(await Task.Run(() => core.WorkspaceAgents(request)));
                 Say(done);
-                return true;
+                return null;
             }
-            catch (Exception ex)
-            {
-                Say(WorkspaceErrorText.ForCoreMessage(ex.Message), StatusKind.Failed);
-                return false;
-            }
+            catch (Exception ex) { return WorkspaceErrorText.ForCoreMessage(ex.Message); }
             finally { busy = false; }
         }
 
         async Task Reload()
         {
+            if (reading) return;
+            reading = true;
+            int before = writes;
             try
             {
                 WorkspaceAgents fresh = await Task.Run(() => core.WorkspaceAgents(new("view", id)));
-                if (!Live()) return;
+                if (!Live() || before != writes) return;
                 place = fresh;
                 if (AgentsSignature(fresh) != drawn) Draw();
             }
             catch (Exception ex) { Say(Loc.F("Не удалось прочитать агентов: {0}", WorkspaceErrorText.ForCoreMessage(ex.Message)), StatusKind.Failed); }
+            finally { reading = false; }
         }
 
         void Draw()
@@ -114,7 +116,7 @@ public sealed partial class WorkspacesSectionControl
                 string who = string.IsNullOrEmpty(place.StoppedBy) ? Loc.T("Агенты остановлены.") : Loc.F("Агентов остановил {0}.", place.StoppedBy);
                 stopped.Children.Add(StateLine(Loc.T("Остановлены"), "Critical", Loc.F("{0} В этом workspace они ничего не пишут и не меняют, пока их не пустят. Сами приложения агентов при этом работают.", who)));
                 if (place.CanStop)
-                    stopped.Children.Add(PlainButton(Loc.T("Пустить агентов"), false, () => _ = Run(new("stop", id, Stopped: false), Loc.T("Агенты снова могут работать в workspace."))));
+                    stopped.Children.Add(PlainButton(Loc.T("Пустить агентов"), false, () => _ = cards.Run(new("stop", id, Stopped: false), Loc.T("Агенты снова могут работать в workspace."))));
                 body.Children.Add(Card(stopped));
             }
 
@@ -247,7 +249,7 @@ public sealed partial class WorkspacesSectionControl
                             DefaultButton = ContentDialogButton.Close,
                         };
                         if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-                            await Run(new("forget", id, AccountId: agent.AccountId), Loc.F("{0} больше не ваш агент.", agent.Name));
+                            await cards.Run(new("forget", id, AccountId: agent.AccountId), Loc.F("{0} больше не ваш агент.", agent.Name));
                     }
                     finally { cards.DialogOpen = false; }
                 };
@@ -377,7 +379,7 @@ public sealed partial class WorkspacesSectionControl
                     DefaultButton = ContentDialogButton.Close,
                 };
                 if (await confirm.ShowAsync() == ContentDialogResult.Primary)
-                    await Run(new("stop", id, Stopped: true), Loc.T("Агенты остановлены."));
+                    await cards.Run(new("stop", id, Stopped: true), Loc.T("Агенты остановлены."));
             }
             finally { cards.DialogOpen = false; }
         };
@@ -390,7 +392,7 @@ public sealed partial class WorkspacesSectionControl
         timer.Tick += async (_, _) =>
         {
             if (!Live()) { timer.Stop(); return; }
-            if (!busy && !cards.DialogOpen) await Reload();
+            if (Visibility == Visibility.Visible && !busy && !cards.DialogOpen) await Reload();
         };
         timer.Start();
     }
@@ -654,11 +656,13 @@ public sealed partial class WorkspacesSectionControl
         format.SelectedIndex = 1; // Claude, chosen first, reads JSON
         copy.Click += (_, _) =>
         {
-            global::Windows.ApplicationModel.DataTransfer.DataPackage package = new();
             // Built again, not read from the box: its Text keeps line breaks as lone CRs, which a
             // config file does not take for line breaks.
-            package.SetText(AgentSettings(Format(), name.Text, owner).ReplaceLineEndings("\r\n"));
-            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+            if (!Shared.ClipboardText.Set(AgentSettings(Format(), name.Text, owner).ReplaceLineEndings("\r\n")))
+            {
+                SetStatus(Shared.ClipboardText.Busy, StatusKind.Failed);
+                return;
+            }
             copied = true;
             Update();
             stepStarted.StartBringIntoView();

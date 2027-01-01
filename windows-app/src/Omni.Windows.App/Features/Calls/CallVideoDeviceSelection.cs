@@ -36,9 +36,8 @@ internal static class CallVideoDeviceSelection
         => direction == CallVideoMediaDirection.Decode;
 
     /// <summary>
-    /// The codecs this card encodes in hardware, best compression last. H.264 comes from the card's
-    /// own test-encode; HEVC and AV1 are tested once per machine, on whichever encoder sets up
-    /// first, so a card is credited with them only when that verified encoder is its vendor's.
+    /// The codecs this card encodes in hardware, best compression last. Those whose
+    /// test the card's own encoder passed (the probe tries every card with every codec).
     ///
     /// Why it matters (live 2026-10-30): Intel UHD chosen explicitly, the passport still offered AV1
     /// (proven on the RTX), the peer picked AV1 and the RTX encoded it — the choice was ignored
@@ -47,7 +46,7 @@ internal static class CallVideoDeviceSelection
     internal static IReadOnlyList<CallVideoCodecKind> HardwareEncodeCodecs(
         uint vendorId,
         bool canEncodeH264,
-        IReadOnlyDictionary<string, uint>? verifiedEncoderVendors)
+        IReadOnlyDictionary<string, IReadOnlyList<uint>>? verifiedEncoderVendors)
     {
         List<CallVideoCodecKind> codecs = [];
         if (canEncodeH264)
@@ -59,8 +58,8 @@ internal static class CallVideoDeviceSelection
         {
             if (vendorId != 0 &&
                 verifiedEncoderVendors is not null &&
-                verifiedEncoderVendors.TryGetValue(CallVideoCodecNames.FormatCodec(codec), out uint vendor) &&
-                vendor == vendorId)
+                verifiedEncoderVendors.TryGetValue(CallVideoCodecNames.FormatCodec(codec), out IReadOnlyList<uint>? vendors) &&
+                vendors.Contains(vendorId))
             {
                 codecs.Add(codec);
             }
@@ -86,7 +85,7 @@ internal static class CallVideoDeviceSelection
     internal static IReadOnlyList<CallVideoDeviceOption> BuildOptions(
         CallVideoMediaDirection direction,
         IReadOnlyList<NativeVideoDevice> devices,
-        IReadOnlyDictionary<string, uint>? verifiedEncoderVendors = null)
+        IReadOnlyDictionary<string, IReadOnlyList<uint>>? verifiedEncoderVendors = null)
     {
         List<CallVideoDeviceOption> options = [new(AutoKey, Loc.T("Авто"))];
         if (SoftwareSelectable(direction))

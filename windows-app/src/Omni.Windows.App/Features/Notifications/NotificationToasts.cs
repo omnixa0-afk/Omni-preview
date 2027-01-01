@@ -66,7 +66,8 @@ internal static class NotificationToasts
         }
     }
 
-    internal static void ShowMessage(NotificationRecord note)
+    /// <summary>`profileId`: whose message it is; an answer from it goes out only as that profile.</summary>
+    internal static void ShowMessage(NotificationRecord note, string profileId)
     {
         string body = note.Text is null ? Loc.T("Новое сообщение") : Loc.Core(note.Text);
         if (note.Sender is { Length: > 0 } sender)
@@ -80,25 +81,47 @@ internal static class NotificationToasts
         AppNotificationBuilder builder = new AppNotificationBuilder()
             .AddArgument("action", "open")
             .AddArgument("dialog", note.DialogKey)
+            .AddArgument("profile", profileId)
             .AddText(Loc.Core(note.Title))
             .AddText(body)
             .AddTextBox("reply", Loc.T("Ответить…"), string.Empty)
             .AddButton(new AppNotificationButton(Loc.T("Отправить"))
                 .AddArgument("action", "reply")
                 .AddArgument("dialog", note.DialogKey)
+                .AddArgument("profile", profileId)
                 .SetInputId("reply"))
             .SetTag(ChatTag(note.DialogKey))
             .SetGroup("chat")
             .MuteAudio();
-        if (Show(builder, DateTimeOffset.Now + MessageLifetime))
+        ShowOfChat(note.DialogKey, builder);
+    }
+
+    /// <summary>An answer typed in a notification did not go; a press opens the chat, where its text waits.
+    /// The text is not repeated: the preview may be off. False — nothing is shown.</summary>
+    internal static bool ShowReplyFailed(string dialogKey, string profileId, string why)
+        => ShowOfChat(dialogKey, new AppNotificationBuilder()
+            .AddArgument("action", "open")
+            .AddArgument("dialog", dialogKey)
+            .AddArgument("profile", profileId)
+            .AddText(Loc.F("Ответ не отправлен: {0}", why))
+            .AddText(Loc.T("Текст остался в поле ввода этого чата."))
+            .SetTag(ChatTag(dialogKey))
+            .SetGroup("chat")
+            .MuteAudio());
+
+    private static bool ShowOfChat(string dialogKey, AppNotificationBuilder builder)
+    {
+        if (!Show(builder, DateTimeOffset.Now + MessageLifetime))
         {
-            shownChats.Remove(note.DialogKey);
-            shownChats.Add(note.DialogKey);
-            while (shownChats.Count > MaxChatsShown)
-            {
-                RemoveChat(shownChats[0]);
-            }
+            return false;
         }
+        shownChats.Remove(dialogKey);
+        shownChats.Add(dialogKey);
+        while (shownChats.Count > MaxChatsShown)
+        {
+            RemoveChat(shownChats[0]);
+        }
+        return true;
     }
 
     /// <summary>

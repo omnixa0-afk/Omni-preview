@@ -1481,6 +1481,7 @@ fn build_self_beacon(
         // AEAD-sealed under the pair secret, so only the contact reads it. See r1c-rotatable-white-relay.md.
         relay_bundle,
         revoked_through_ms: None,
+        meeting: None,
         ts_ms: current_unix_ms() as u64,
         ttl_secs: PAIR_BEACON_TTL_SECS,
     }
@@ -1838,6 +1839,12 @@ impl BeaconPublishLog {
                 &format!("pair device up but not coming: beacon goes to {} courier kinds", entry.wanted),
             );
         }
+    }
+
+    /// The next post goes out whatever was posted before (a meeting on a relay: the peer must see that
+    /// we are here now, app_meeting_relay.rs).
+    fn forget(&self, secret: &[u8; 32], node: [u8; 20]) {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&(*secret, node));
     }
 
     /// The fetch saw no beacon of ours under this pair topic: unless we posted a moment ago, forget
@@ -2346,7 +2353,7 @@ impl DhtSlotWay for RelaySlots {
 /// shared [`DhtSlotClaimer`] so it addresses the SAME two slots as the local `BtDhtChannel` IPC leg.
 struct SlotDhtLeg<'a> {
     ways: Vec<Box<dyn DhtSlotWay + 'a>>,
-    claimer: DhtSlotClaimer,
+    claimer: Arc<DhtSlotClaimer>,
     /// How many ways, from the first, could not ask: they are passed over for the rest of this sweep,
     /// so a friend that is not actually a DHT proxy costs one deadline, not one per op. Single-threaded
     /// use (one rendezvous worker), so a `Cell` suffices.
@@ -2357,11 +2364,18 @@ struct SlotDhtLeg<'a> {
 
 impl<'a> SlotDhtLeg<'a> {
     fn new(ways: Vec<Box<dyn DhtSlotWay + 'a>>) -> Self {
-        Self { ways, claimer: DhtSlotClaimer::new(), failed: std::cell::Cell::new(0), db_path: None }
+        Self { ways, claimer: Arc::new(DhtSlotClaimer::new()), failed: std::cell::Cell::new(0), db_path: None }
     }
 
-    /// Tell this profile's Mainline status which way the ops go («через друга» / «через pkarr-relay»).
+    /// Tell this profile's Mainline status which way the ops go («через друга» / «через pkarr-relay»), and
+    /// keep to the slots the profile has claimed: a leg lives for one sweep, and claiming anew it took our
+    /// own record for the contact's, wrote the other slot too and in the end the contact's.
     fn for_profile(mut self, db_path: Option<&str>) -> Self {
+        static CLAIMERS: std::sync::OnceLock<Mutex<HashMap<String, Arc<DhtSlotClaimer>>>> = std::sync::OnceLock::new();
+        if let Some(db_path) = db_path {
+            let mut claimers = CLAIMERS.get_or_init(Default::default).lock().unwrap_or_else(|poison| poison.into_inner());
+            self.claimer = Arc::clone(claimers.entry(db_path.to_string()).or_default());
+        }
         self.db_path = db_path.map(str::to_string);
         self
     }
@@ -2398,10 +2412,10 @@ impl DhtOverPeerLeg for SlotDhtLeg<'_> {
         if sealed.len() > omni_rendezvous::DHT_MAX_BLOB {
             return;
         }
-        // Claim our slot via the shared policy, probing occupancy through the way that answers.
-        let Ok(slot) = self.claimer.claim(dht_key, |salt| {
-            Ok::<_, ()>(self.get(dht_key, salt).map(|v| !v.is_empty()).unwrap_or(false))
-        }) else {
+        // Claim our slot via the shared policy, probing occupancy through the way that answers. None did:
+        // no claim — it stays for the whole topic window, and that slot may be the contact's.
+        let Ok(slot) = self.claimer.claim(dht_key, |salt| self.get(dht_key, salt).map(|value| !value.is_empty()).ok_or(()))
+        else {
             return;
         };
         // The put goes where the probe got its answer; none answered — don't bother putting.
@@ -2467,6 +2481,7 @@ fn rendezvous_connect(
     on_peer_nat: impl FnMut([u8; 20], NatType, bool),
 ) -> OmniResult<RendezvousOutcome> {
     rendezvous_connect_to(
+        None,
         courier,
         dht_leg,
         secret,
@@ -2483,6 +2498,8 @@ fn rendezvous_connect(
 
 #[allow(clippy::too_many_arguments)]
 fn rendezvous_connect_to(
+    // The look for the peer's beacon at the web couriers, when it is under way already.
+    first_look: Option<FirstLook<'_>>,
     courier: &dyn RendezvousCourier,
     // R7 2e-3: optional DHT-over-peer leg (mode b) run alongside the courier's web/local-DHT legs.
     dht_leg: Option<&dyn DhtOverPeerLeg>,
@@ -2552,6 +2569,7 @@ fn rendezvous_connect_to(
     std::thread::scope(|scope| {
         let publishing = scope.spawn(|| publish_own_beacon_via(courier, secret, beacon_to_publish, &invite));
         let outcome = find_and_dial_peer(
+            first_look,
             courier,
             dht_leg,
             secret,
@@ -2580,10 +2598,14 @@ fn rendezvous_connect_to(
     })
 }
 
+/// Waits for a look at the web couriers begun earlier: what they hold, and whether any answered.
+type FirstLook<'a> = Box<dyn FnOnce() -> OmniResult<(Vec<Vec<u8>>, bool)> + 'a>;
+
 /// The half of [`rendezvous_connect`] that needs only the PEER's beacon: fetch it, record what it
 /// says, dial. Runs while my own beacon is being published.
 #[allow(clippy::too_many_arguments)]
 fn find_and_dial_peer(
+    first_look: Option<FirstLook<'_>>,
     courier: &dyn RendezvousCourier,
     dht_leg: Option<&dyn DhtOverPeerLeg>,
     secret: &[u8; 32],
@@ -2624,7 +2646,10 @@ fn find_and_dial_peer(
     // (`dht_locally_blocked`): our own Mainline then answers empty after ~4.3 s on every fetch (stand,
     // public Wi-Fi, 2026-10-14), and the leg below reads the same slots the way that works. Its
     // recovery is seen by the node count every sweep, not by these reads.
-    let (mut blobs, web_reached) = fetch_beacon_blobs_via(courier, secret, CourierLegs::Web)?;
+    let (mut blobs, web_reached) = match first_look {
+        Some(look) => look(),
+        None => fetch_beacon_blobs_via(courier, secret, CourierLegs::Web),
+    }?;
     let mut helper_peer = open_beacon_of(secret, &blobs, &exclude, invite);
     if helper_peer.is_none()
         && dht_leg.is_none()
@@ -2779,9 +2804,10 @@ fn find_and_dial_peer(
 /// Pure decision so it is unit-testable:
 ///  • `confirmed == Some(mapped)` → advertise (validate-before-advertise, Phase B: a verifier actually
 ///    dialed THIS endpoint back, so it's reachable regardless of our egress).
-///  • `confirmed == Some(other)` → withhold (stale/phantom mapping — a router reporting a port it doesn't
+///  • `confirmed == Some(other port of the same address)` → withhold (stale/phantom mapping — a router reporting a port it doesn't
 ///    forward must not become a dial the peer wastes attempts on).
-///  • `confirmed == None` (no verdict yet — no verifier has dialed back) → advertise OPTIMISTICALLY iff
+///  • `confirmed == None` (no verdict yet — no verifier has dialed back) or another address (the provider gave the
+///    router a new one, and with every link down there is nobody to verify it) → advertise OPTIMISTICALLY iff
 ///    direct is allowed AND the UPnP endpoint is plausibly on OUR egress path: the relay-less
 ///    first-contact exception (Option 1; no link ⇒ no verifier ⇒ UPnP withheld forever ⇒ no link). The
 ///    UPnP endpoint is the LOCAL ROUTER's WAN ip:port; if our proven egress (`reflexive_ip`, what STUN
@@ -2801,8 +2827,9 @@ fn upnp_beacon_candidate(
     let upnp = mapped?;
     match confirmed {
         Some(c) if c == upnp => Some(upnp),
-        Some(_) => None,
-        None => {
+        Some(c) if c.ip() == upnp.ip() => None,
+        // No verdict, or one about an address the router no longer has.
+        _ => {
             if !allows_direct {
                 return None;
             }
@@ -2916,12 +2943,13 @@ fn beacon_reflexive(runtime: &MeshRuntime) -> BeaconUdpEndpoints {
 }
 
 /// Where a public relay can be reached by anyone (docs/decisions/public-relay-directory.md §3): UDP —
-/// forwards, plus the STUN address only on a cone NAT (on a symmetric one it is valid towards the STUN
-/// server alone); TCP — the front TCP listener as the beacon advertises it.
+/// forwards, plus the STUN address only when it is our own, with no NAT; TCP — the front TCP listener
+/// as the beacon advertises it. A cone NAT's STUN address is left out: most let in only those we wrote
+/// to first, so strangers knocked on it in vain and the directory filled with relays nobody reaches.
 pub(crate) fn public_relay_endpoints(runtime: &MeshRuntime) -> (Vec<String>, Vec<String>) {
     let udp = beacon_reflexive(runtime);
     let mut dialable = udp.forwarded.clone();
-    if matches!(udp.nat_type, NatType::Cone | NatType::Public) {
+    if udp.nat_type == NatType::Public {
         dialable.extend(udp.reflexive.iter().cloned());
     }
     (dialable, beacon_tcp_direct(runtime.tcp_listener_status()))
@@ -2935,14 +2963,17 @@ fn beacon_tcp_direct(status: omni_mesh_runtime::TcpListenerStatus) -> Vec<String
     }
 }
 
-/// Step B (requester): if we USE the DHT but have NO configured bootstrap nodes yet, ask a few linked
+/// Step B (requester): if we USE the DHT and know NO bootstrap nodes, configured or learnt, ask a few linked
 /// peers for the in-segment seeds they know and merge them — so a node converges on working entry points
 /// from whatever peer it can reach (LAN neighbour / relay / stranger-by-ID), **not only its contacts**.
-/// Gated tight: only when DHT-rendezvous is on AND our list is empty (self-limiting — once we hold a
-/// seed the list is non-empty and we stop asking). Runs on the blocking rendezvous worker, so the sync
+/// Gated tight: only when DHT-rendezvous is on AND both lists are empty; a learnt list a day old is asked
+/// for anew — what a peer named is not checked, and one dead address must not stand for good. Runs on the blocking rendezvous worker, so the sync
 /// `request_dht_bootstrap` wrapper is fine. See docs/decisions/dht-bootstrap-mesh-propagation.md.
 fn maybe_seed_dht_bootstrap_from_peers(runtime: &MeshRuntime, db_path: &str) {
-    if !load_dht_rendezvous_enabled(db_path) || !load_dht_bootstrap_nodes(db_path).is_empty() {
+    if !load_dht_rendezvous_enabled(db_path)
+        || !load_dht_bootstrap_nodes(db_path).is_empty()
+        || learned_dht_bootstrap_nodes_are_fresh(db_path)
+    {
         return;
     }
     for peer in runtime.dht_bootstrap_seed_peers() {
@@ -3111,6 +3142,8 @@ fn rendezvous_dial_with(
     // notice itself goes to the pair's mailbox topic (runtime_revocation_notice.rs).
     revocation_notice: Option<RevocationNotice>,
     consume_db_path: Option<String>,
+    // The profile, for meeting on a public relay when there is no direct way (app_meeting_relay.rs).
+    profile: &str,
 ) -> OmniResult<RendezvousOutcome> {
     rendezvous_dial_over(
         &PairCourier { helper, couriers },
@@ -3122,7 +3155,14 @@ fn rendezvous_dial_with(
         my_relay_bundle,
         revocation_notice,
         consume_db_path,
+        Some(MeetingOn { db_path: profile, catalog: &|| crate::app_meeting_relay::catalog(runtime, profile) }),
     )
+}
+
+/// Meeting on a public relay: whose profile, and where its relays come from.
+struct MeetingOn<'a> {
+    db_path: &'a str,
+    catalog: &'a (dyn Fn() -> Vec<crate::PublicRelayV1> + Sync),
 }
 
 /// [`rendezvous_dial_with`] over any courier: builds my beacon from the live runtime (reflexive,
@@ -3139,6 +3179,35 @@ fn rendezvous_dial_over(
     my_relay_bundle: Option<String>,
     revocation_notice: Option<RevocationNotice>,
     consume_db_path: Option<String>,
+    meeting: Option<MeetingOn<'_>>,
+) -> OmniResult<RendezvousOutcome> {
+    // The peer's beacon is looked for while we ask STUN about our own address: one needs nothing of the
+    // other, and one after the other they stood up to 5 s in front of every dial (stand 2026-12-29).
+    std::thread::scope(|scope| {
+        let look = scope.spawn(|| fetch_beacon_blobs_via(courier, secret, CourierLegs::Web));
+        let first_look: FirstLook<'_> =
+            Box::new(move || look.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        rendezvous_dial_looking(
+            first_look, courier, runtime, secret, my_node, skip_nodes, invite, my_relay_bundle, revocation_notice,
+            consume_db_path, meeting,
+        )
+    })
+}
+
+/// [`rendezvous_dial_over`] with the look for the peer's beacon under way.
+#[allow(clippy::too_many_arguments)]
+fn rendezvous_dial_looking(
+    first_look: FirstLook<'_>,
+    courier: &dyn RendezvousCourier,
+    runtime: &MeshRuntime,
+    secret: &[u8; 32],
+    my_node: [u8; 20],
+    skip_nodes: &[[u8; 20]],
+    invite: InviteSeal,
+    my_relay_bundle: Option<String>,
+    revocation_notice: Option<RevocationNotice>,
+    consume_db_path: Option<String>,
+    meeting: Option<MeetingOn<'_>>,
 ) -> OmniResult<RendezvousOutcome> {
     // Обслуживание сегмента DHT (обучение сидам + кэш живых узлов) СЮДА НЕ ВХОДИТ — оно
     // периодическое и переехало в `rendezvous_sweep_unlinked_contacts`. Здесь оно было привязано к
@@ -3175,6 +3244,13 @@ fn rendezvous_dial_over(
         }
         omni_mesh_runtime::TransportPreference::Auto => {}
     }
+    // Sitting on a public relay for this pair: say where. Never with the direct way switched off — then
+    // the profile has its own relay, or wants none.
+    let meeting = meeting.filter(|on| {
+        runtime.allows_direct_punch() && crate::load_connection_privacy_mode(on.db_path).uses_intermediaries()
+    });
+    my_beacon.meeting =
+        meeting.as_ref().and_then(|on| crate::app_meeting_relay::meeting_for(runtime, on.db_path, secret));
     // What the PEER can reach us by regardless of our NAT class — only what we actually publish, so
     // a RelayOnly profile (which strips every endpoint) never claims to be directly reachable.
     let allows_direct = runtime.allows_direct_punch();
@@ -3226,7 +3302,20 @@ fn rendezvous_dial_over(
         publish_revocation_notice_if_due(courier, db_path, secret, notice, current_unix_ms());
     }
     let consume_db_path_for_mark = consume_db_path.clone();
-    let outcome = rendezvous_connect_to(
+    // Our beacon again, now: naming the relay we sit on, or as it was, to call a peer that may be off.
+    let republish = |relay: Option<omni_rendezvous::MeetingRelay>| {
+        let beacon = Beacon { ts_ms: current_unix_ms() as u64, meeting: relay, ..my_beacon.clone() };
+        if let Some(log) = courier.beacon_publish_log() {
+            log.forget(secret, beacon.node);
+        }
+        if let Err(error) = publish_own_beacon_via(courier, secret, &beacon, &invite) {
+            omni_app_trace_log("meeting-relay/publish", &format!("failed: {error}"));
+        }
+    };
+    let (meeting, republish) = (&meeting, &republish);
+    let mut met = false;
+    let outcome = std::thread::scope(|scope| rendezvous_connect_to(
+        Some(first_look),
         courier,
         dht_leg.as_ref().map(|l| l as &dyn DhtOverPeerLeg),
         secret,
@@ -3285,6 +3374,15 @@ fn rendezvous_dial_over(
             }
         },
         |peer| {
+            // Beside the direct dial, not after it: a dial into a dead address takes its whole timeout.
+            if let Some(on) = meeting.as_ref().filter(|_| !std::mem::replace(&mut met, true)) {
+                let peer = peer.clone();
+                scope.spawn(move || {
+                    let node = MeshNodeAddress::from_bytes(peer.node);
+                    let met = crate::app_meeting_relay::meet(runtime, on.db_path, secret, nat_type, &peer, on.catalog, republish);
+                    omni_app_trace_log("meeting-relay/meet", &format!("peer={node} {met:?}"));
+                });
+            }
             // First-party-gated apply via a fresh Storage (no `&self`/`Storage` here). `None` db_path =
             // a bootstrap (non-approved) context that never consumes — see `spawn_rendezvous_dial`.
             let Some(db_path) = consume_db_path.as_deref() else {
@@ -3324,7 +3422,7 @@ fn rendezvous_dial_over(
             }
         },
         runtime.local_loopback_allowed(),
-    );
+    ));
     // Read, whatever the beacons said: sending to that account need not wait for them any more.
     if let (Ok(_), Some(db_path)) = (&outcome, consume_db_path_for_mark.as_deref()) {
         note_pair_beacons_read(db_path, secret);
@@ -3519,10 +3617,7 @@ fn build_identity_beacon_body(
             .filter(|addr| !tcp_direct.contains(addr));
         (prekey_compact, reflexive, tcp_direct, tcp_punch)
     };
-    let knock_key = tcp_punch
-        .as_ref()
-        .and_then(|_| own_knock_key(storage))
-        .map(|(_, public)| public);
+    let knock_key = own_knock_key(storage).filter(|_| !withdrawn).map(|(_, public)| public);
     let tcp_punch = tcp_punch.filter(|_| knock_key.is_some());
     let node = *runtime.node_address().as_bytes();
     let fingerprint = identity_beacon_fingerprint(
@@ -3614,13 +3709,12 @@ fn post_identity_beacon_via(
         avoid(helper.due_steps_for(crate::Publication::OmniId, "omni_id", true))
     } else {
         let registry = IDENTITY_BEACON_PUBLISHES.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut map = registry.lock().unwrap_or_else(|poison| poison.into_inner());
-        let changed = identity_beacon_changed(map.get(db_path).copied(), fingerprint);
+        let last = registry.lock().unwrap_or_else(|poison| poison.into_inner()).get(db_path).copied();
+        let changed = identity_beacon_changed(last, fingerprint);
         let steps = avoid(helper.due_steps_for(crate::Publication::OmniId, "omni_id", changed));
         if steps.is_empty() {
             return false;
         }
-        map.insert(db_path.to_string(), (now, fingerprint));
         steps
     };
     let route = PublishRoute {
@@ -3644,6 +3738,12 @@ fn post_identity_beacon_via(
         "identity/publish",
         &format!("omni_id={} withdrawn={withdrawn} published={published}", hex::encode(omni_id)),
     );
+    // Taken nowhere, it is still changed: the next sweep tries again. Marked before, new addresses waited
+    // out the plan's twelve hours when the network had only just come up.
+    if published > 0 && !withdrawn {
+        let registry = IDENTITY_BEACON_PUBLISHES.get_or_init(|| Mutex::new(HashMap::new()));
+        registry.lock().unwrap_or_else(|poison| poison.into_inner()).insert(db_path.to_string(), (now, fingerprint));
+    }
     published > 0
 }
 
@@ -3796,6 +3896,7 @@ fn spawn_rendezvous_dial(
     revocation_notice: Option<RevocationNotice>,
     consume_db_path: Option<String>,
     heard: Option<(PeerHeardLog, [u8; 20])>,
+    profile: String,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("omni-rendezvous-dial".to_string())
@@ -3811,6 +3912,7 @@ fn spawn_rendezvous_dial(
                 my_relay_bundle,
                 revocation_notice,
                 consume_db_path.clone(),
+                &profile,
             );
             // The peer's relay bundle is now consumed INSIDE `rendezvous_connect` straight from the
             // opened beacon (decoupled from the dial), so it lands even when the direct dial fails
@@ -3892,8 +3994,9 @@ pub(crate) enum BeaconWake {
     Contact([u8; 20]),
     OwnAccount,
     Invite([u8; 32]),
-    /// A knock: punch towards `punch`, the finder `node`'s TCP listener.
-    Knock { node: [u8; 20], punch: std::net::SocketAddr },
+    /// A knock of the finder `node`: punch towards `punch`, its TCP listener — or, without one, meet it
+    /// by `secret`.
+    Knock { node: [u8; 20], punch: Option<std::net::SocketAddr>, secret: [u8; 32] },
 }
 
 /// The beacons among `blobs` that open under `secret`, quietly: on a shared subscription every target
@@ -3913,7 +4016,25 @@ fn beacon_wakes(targets: &[BeaconWatchTarget], my_node: [u8; 20], blobs: &[Vec<u
     let mut wakes: Vec<BeaconWake> = Vec::new();
     for target in targets {
         let invite = match target.awaits {
-            Awaited::Invite(invite) | Awaited::Knock(invite) => invite,
+            Awaited::Invite(invite) => invite,
+            Awaited::Knock(invite) => {
+                // Blob by blob: the secret to meet by comes from the knock's own wire.
+                for blob in blobs {
+                    let opened = open_beacons_quietly(&target.secret, std::slice::from_ref(blob), &invite);
+                    let (Some(beacon), InviteSeal::Inviter { reply }) = (opened.into_iter().next(), &invite) else {
+                        continue;
+                    };
+                    let Some(secret) = omni_rendezvous::knock_meeting_secret_of(blob, reply) else {
+                        continue;
+                    };
+                    let punch = beacon.tcp_punch.as_deref().and_then(|addr| addr.parse().ok());
+                    let wake = BeaconWake::Knock { node: beacon.node, punch, secret };
+                    if beacon.node != my_node && !wakes.contains(&wake) {
+                        wakes.push(wake);
+                    }
+                }
+                continue;
+            }
             Awaited::Contact(_) | Awaited::OwnAccount => InviteSeal::None,
         };
         for beacon in open_beacons_quietly(&target.secret, blobs, &invite) {
@@ -3926,11 +4047,7 @@ fn beacon_wakes(targets: &[BeaconWatchTarget], my_node: [u8; 20], blobs: &[Vec<u
                 Awaited::Invite(invite) if invite.only().is_none_or(|inviter| beacon.node == inviter) => {
                     BeaconWake::Invite(target.secret)
                 }
-                Awaited::Knock(_) => match beacon.tcp_punch.as_deref().and_then(|addr| addr.parse().ok()) {
-                    Some(punch) => BeaconWake::Knock { node: beacon.node, punch },
-                    None => continue,
-                },
-                Awaited::Contact(_) | Awaited::Invite(_) => continue,
+                Awaited::Contact(_) | Awaited::Invite(_) | Awaited::Knock(_) => continue,
             };
             if !wakes.contains(&wake) {
                 wakes.push(wake);
@@ -4121,6 +4238,7 @@ impl OmniApp {
             my_relay_bundle,
             peer.revocation_notice.clone(),
             consume_db_path,
+            &self.storage.db_path().to_string_lossy(),
         )
     }
 
@@ -4232,6 +4350,7 @@ impl OmniApp {
                 peer.revocation_notice.clone(),
                 consume_db_path.clone(),
                 None,
+                self.storage.db_path().to_string_lossy().to_string(),
             )
             .map_err(|error| OmniError::Internal(format!("spawn rendezvous dial thread: {error}")))?;
         }
@@ -5002,6 +5121,10 @@ mod rendezvous_helper_tests {
         assert_eq!(upnp_beacon_candidate(Some(upnp), Some(upnp), Some(egress_tunnel), true), Some(upnp));
         // AutoNAT confirmed a DIFFERENT endpoint → withhold (stale/phantom mapping).
         assert_eq!(upnp_beacon_candidate(Some(upnp), Some(other), None, true), None);
+        // It confirmed the address before the provider changed it → judged by the egress, as with no verdict.
+        let before: SocketAddr = "198.51.100.20:50149".parse().unwrap();
+        assert_eq!(upnp_beacon_candidate(Some(upnp), Some(before), Some(egress_match), true), Some(upnp));
+        assert_eq!(upnp_beacon_candidate(Some(upnp), Some(before), Some(egress_tunnel), true), None);
         // No verdict + direct allowed + egress matches the router WAN → optimistic advertise (the
         // relay-less first-contact fix; LIVE-confirmed A↔B).
         assert_eq!(upnp_beacon_candidate(Some(upnp), None, Some(egress_match), true), Some(upnp));
@@ -5599,7 +5722,8 @@ mod rendezvous_helper_tests {
     }
 
     /// Our knock topic: a knock addressed to our knock key wakes us with the finder and its punch
-    /// address; one without a punch address, or addressed to another device's key, does not.
+    /// address — or without one, to meet by the secret both derive; one addressed to another device's
+    /// key does not.
     #[test]
     fn a_knock_addressed_to_our_knock_key_wakes_us_with_the_finders_address() {
         use crate::{beacon_wakes, Awaited, BeaconWake, BeaconWatchTarget};
@@ -5615,12 +5739,16 @@ mod rendezvous_helper_tests {
         };
         let targets =
             vec![BeaconWatchTarget { secret, awaits: Awaited::Knock(InviteSeal::Inviter { reply }), exclude: Vec::new(), read_from: None }];
-        let punch: std::net::SocketAddr = "198.51.100.40:40200".parse().unwrap();
+        let secret = omni_rendezvous::knock_meeting_secret(&[0x41u8; 32], &invite_reply_public(&reply)).unwrap();
         assert_eq!(
             beacon_wakes(&targets, me, &[knock(Some("198.51.100.40:40200"), &reply)]),
-            vec![BeaconWake::Knock { node: finder, punch }]
+            vec![BeaconWake::Knock { node: finder, punch: "198.51.100.40:40200".parse().ok(), secret }]
         );
-        assert!(beacon_wakes(&targets, me, &[knock(None, &reply)]).is_empty(), "no address, nothing to punch");
+        assert_eq!(
+            beacon_wakes(&targets, me, &[knock(None, &reply)]),
+            vec![BeaconWake::Knock { node: finder, punch: None, secret }],
+            "the finder's own secret, reached from this side"
+        );
         assert!(beacon_wakes(&targets, me, &[knock(Some("198.51.100.40:40200"), &other)]).is_empty(), "another device's");
     }
 
@@ -5989,6 +6117,7 @@ mod rendezvous_helper_tests {
         publish_beacon_via(&courier, &secret, &peer_beacon).expect("peer publishes");
         let mut punches = Vec::new();
         let outcome = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -6018,6 +6147,7 @@ mod rendezvous_helper_tests {
         let mut mine = build_self_beacon([0xAAu8; 20], vec![], NatType::Cone, None);
         mine.tcp_punch = Some("203.0.113.9:47500".to_string());
         let _ = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -6261,6 +6391,7 @@ mod rendezvous_helper_tests {
         let my_beacon = build_self_beacon(me, vec!["203.0.113.9:6000".to_string()], NatType::Cone, None);
         let connect = |dialed: &mut Vec<[u8; 20]>| {
             super::rendezvous_connect_to(
+                None,
                 &courier,
                 None,
                 &secret,
@@ -6589,6 +6720,12 @@ mod rendezvous_helper_tests {
     /// two test nodes cannot find each other except through the rendezvous candidate the test hands
     /// them). Mirrors `redial_mesh`'s same-host pattern.
     fn start_same_host_mesh() -> std::sync::Arc<omni_mesh_runtime::MeshRuntime> {
+        start_same_host_mesh_hearing(None)
+    }
+
+    fn start_same_host_mesh_hearing(
+        on_wire: Option<omni_mesh_runtime::MeshWireCallback>,
+    ) -> std::sync::Arc<omni_mesh_runtime::MeshRuntime> {
         use omni_mesh_runtime::{MeshCallbacks, MeshConfig, MeshRuntime};
         let key = ed25519_dalek::SigningKey::from_bytes(
             &omni_crypto::random_bytes(32).unwrap().try_into().unwrap(),
@@ -6601,7 +6738,7 @@ mod rendezvous_helper_tests {
             MeshRuntime::start(
                 config,
                 MeshCallbacks {
-                    on_wire: None,
+                    on_wire,
                     on_durable_wire: None,
                     on_media: std::sync::Arc::new(|_, _| {}),
                     make_hello: None,
@@ -6612,6 +6749,251 @@ mod rendezvous_helper_tests {
             )
             .unwrap(),
         )
+    }
+
+    /// A mesh, its profile and its side of the pair, for the meetings below.
+    struct MeetingSide {
+        mesh: std::sync::Arc<omni_mesh_runtime::MeshRuntime>,
+        profile: String,
+        seal: InviteSeal,
+        /// Nothing gets to it: as if the relay swallowed what comes.
+        deaf: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MeetingSide {
+        fn new(name: &str) -> Self {
+            let profile = format!("meeting-{name}-{}", hex::encode(omni_crypto::random_bytes(6).unwrap()));
+            let deaf = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let own = std::sync::Arc::new(std::sync::OnceLock::<std::sync::Weak<omni_mesh_runtime::MeshRuntime>>::new());
+            let (hears, deaf_now, db_path) = (own.clone(), deaf.clone(), profile.clone());
+            let mesh = start_same_host_mesh_hearing(Some(std::sync::Arc::new(move |peer, bytes| {
+                let runtime = hears.get().and_then(std::sync::Weak::upgrade);
+                if let Some(runtime) = runtime.filter(|_| !deaf_now.load(std::sync::atomic::Ordering::Relaxed)) {
+                    if crate::app_meeting_relay::is_check(&bytes) {
+                        crate::app_meeting_relay::on_check(&runtime, &db_path, peer, &bytes);
+                    }
+                }
+            })));
+            let _ = own.set(std::sync::Arc::downgrade(&mesh));
+            Self { mesh, profile, seal: InviteSeal::None, deaf }
+        }
+
+        /// One look at the pair's topic, as the sweep or a wake makes it.
+        fn look(&self, courier: &InMemoryCourier, secret: &[u8; 32], relays: &[crate::PublicRelayV1]) {
+            let _ = super::rendezvous_dial_over(
+                courier,
+                self.mesh.as_ref(),
+                secret,
+                *self.mesh.node_address().as_bytes(),
+                &[],
+                self.seal,
+                None,
+                None,
+                None,
+                Some(super::MeetingOn { db_path: &self.profile, catalog: &|| relays.to_vec() }),
+            );
+        }
+
+        fn relayed_to(&self, other: &Self) -> bool {
+            matches!(
+                self.mesh.peer_link_quality(&other.mesh.node_address()),
+                Some(omni_mesh_runtime::MeshLinkQuality::Relay { .. })
+            )
+        }
+    }
+
+    /// Two strangers to a relay (and, for an invite, to each other) with no direct way between them.
+    fn meeting_pair() -> (MeetingSide, MeetingSide) {
+        let (alice, bob) = (MeetingSide::new("a"), MeetingSide::new("b"));
+        alice.mesh.refuse_direct_links_with([bob.mesh.node_address()].into());
+        bob.mesh.refuse_direct_links_with([alice.mesh.node_address()].into());
+        (alice, bob)
+    }
+
+    fn listed(node: omni_mesh_runtime::MeshNodeAddress, address: String) -> crate::PublicRelayV1 {
+        crate::PublicRelayV1 {
+            node_id: hex::encode(node.as_bytes()),
+            name: String::new(),
+            udp: vec![address],
+            tcp: Vec::new(),
+            load: "free".into(),
+            seniority_secs: 30 * 86_400,
+            found_on: Vec::new(),
+            score: 0.0,
+        }
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < until, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// The whole exchange, over three real nodes and a dead entry in the directory. Alice looks and
+    /// posts; Bob, woken by it, links to the relay that lives and names it; Alice comes there. Once
+    /// she is gone, Bob leaves the relay.
+    fn meet_on_a_relay_nobody_added(secret: [u8; 32], seals: impl Fn([u8; 20]) -> (InviteSeal, InviteSeal)) {
+        let (mut alice, mut bob) = meeting_pair();
+        (alice.seal, bob.seal) = seals(*bob.mesh.node_address().as_bytes());
+        let relay = start_same_host_mesh();
+        let relay_node = relay.node_address();
+        let silent = std::net::UdpSocket::bind("127.0.1.1:0").unwrap();
+        let relays = [
+            listed(omni_mesh_runtime::MeshNodeAddress::from_bytes([0xDDu8; 20]), silent.local_addr().unwrap().to_string()),
+            listed(relay_node, relay.quic_addr().to_string()),
+        ];
+        let courier = InMemoryCourier::default();
+
+        alice.look(&courier, &secret, &relays);
+        assert!(!alice.mesh.has_link(&relay_node), "nobody answered yet: no relay is touched");
+        bob.look(&courier, &secret, &relays);
+        assert!(bob.mesh.has_link(&relay_node), "Bob waits on the relay that answers");
+        alice.look(&courier, &secret, &relays);
+        wait_until("Alice reaches Bob through the relay", || alice.relayed_to(&bob));
+
+        crate::app_meeting_relay::tend_meeting_relays(&bob.mesh, &bob.profile);
+        assert!(bob.mesh.has_link(&relay_node), "in use: kept");
+        let alice_profile = alice.profile.clone();
+        drop(alice);
+        crate::app_meeting_relay::clear_meeting_relays_for_profile(&alice_profile);
+        bob.mesh.drop_link(&relay_node); // the relay's link gone, the meeting cannot be in use
+        crate::app_meeting_relay::peer_gone_long_ago_for_test(&bob.profile);
+        crate::app_meeting_relay::tend_meeting_relays(&bob.mesh, &bob.profile);
+        assert!(
+            !crate::app_meeting_relay::is_meeting_relay(&bob.profile, &relay_node),
+            "nobody to meet: the relay is left"
+        );
+    }
+
+    #[test]
+    fn a_pair_with_no_direct_way_meets_on_a_relay_neither_added() {
+        let _guard = crate::tests::network_test_guard();
+        meet_on_a_relay_nobody_added([0x5Au8; 32], |_| (InviteSeal::None, InviteSeal::None));
+    }
+
+    /// Three strangers: one holds the other's invite, the relay knows neither.
+    #[test]
+    fn an_invites_two_sides_meet_on_a_relay_unknown_to_both() {
+        let _guard = crate::tests::network_test_guard();
+        let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&[0x47u8; 16]).unwrap();
+        let seed = [0x61u8; 32];
+        let (reply, _) = omni_crypto::invite_reply_key(&seed);
+        let signing_public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let inviter_key = omni_crypto::invite_reply_public(&signing_public).unwrap();
+        meet_on_a_relay_nobody_added(secret, |inviter| {
+            (InviteSeal::Importer { inviter, own: [0x62u8; 32], inviter_key }, InviteSeal::Inviter { reply })
+        });
+    }
+
+    /// Bob names a relay that carries nothing to him. Alice gives it up and names another; Bob comes.
+    #[test]
+    fn a_relay_that_carries_nothing_is_given_up_for_another() {
+        let _guard = crate::tests::network_test_guard();
+        let secret = [0x5Cu8; 32];
+        let (alice, bob) = meeting_pair();
+        let (hollow, good) = (start_same_host_mesh(), start_same_host_mesh());
+        let courier = InMemoryCourier::default();
+        let mut says = build_self_beacon(*bob.mesh.node_address().as_bytes(), Vec::new(), NatType::Symmetric, None);
+        says.meeting = Some(omni_rendezvous::MeetingRelay {
+            node: *hollow.node_address().as_bytes(),
+            udp: vec![hollow.quic_addr().to_string()],
+            tcp: Vec::new(),
+            refused: None,
+        });
+        publish_beacon_via(&courier, &secret, &says).expect("published");
+        let relays = [
+            listed(hollow.node_address(), hollow.quic_addr().to_string()),
+            listed(good.node_address(), good.quic_addr().to_string()),
+        ];
+        alice.look(&courier, &secret, &relays);
+        assert!(alice.mesh.has_link(&good.node_address()), "the other relay");
+        bob.look(&courier, &secret, &relays);
+        wait_until("Bob reaches Alice through the good relay", || bob.relayed_to(&alice));
+    }
+
+    /// Bob sits on a relay that says it knows the way to him and lets nothing through. Alice finds it
+    /// out by his silence, names another, and tells him his does not work.
+    #[test]
+    fn a_relay_that_swallows_everything_is_found_out() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::tests::network_test_guard();
+        let secret = [0x5Eu8; 32];
+        let (alice, bob) = meeting_pair();
+        let (swallows, good) = (start_same_host_mesh(), start_same_host_mesh());
+        let relays = [&swallows, &good].map(|relay| listed(relay.node_address(), relay.quic_addr().to_string()));
+        let courier = InMemoryCourier::default();
+        let bare = build_self_beacon(*alice.mesh.node_address().as_bytes(), Vec::new(), NatType::Symmetric, None);
+        publish_beacon_via(&courier, &secret, &bare).expect("published");
+        bob.look(&courier, &secret, &relays[..1]);
+        assert!(bob.mesh.has_link(&swallows.node_address()));
+
+        bob.deaf.store(true, Ordering::Relaxed);
+        alice.look(&courier, &secret, &relays);
+        assert!(!alice.relayed_to(&bob), "a way nothing comes back by is no way");
+        assert!(alice.mesh.has_link(&good.node_address()), "she waits on the other one");
+
+        bob.deaf.store(false, Ordering::Relaxed);
+        bob.look(&courier, &secret, &relays);
+        assert!(bob.mesh.has_link(&good.node_address()), "he comes there");
+        wait_until("they hear each other", || bob.relayed_to(&alice) && alice.relayed_to(&bob));
+    }
+
+    /// Each named a relay before seeing the other's. They settle on one, and it stays after the ticks
+    /// have closed the other.
+    #[test]
+    fn two_sides_naming_at_once_settle_on_one_relay() {
+        let _guard = crate::tests::network_test_guard();
+        let secret = [0x5Du8; 32];
+        let (alice, bob) = meeting_pair();
+        let (first, second) = (start_same_host_mesh(), start_same_host_mesh());
+        let sides = [(&alice, &bob, &first), (&bob, &alice, &second)];
+        for (side, other, relay) in sides {
+            // Its own view of the topic: the other's beacon names nothing yet.
+            let view = InMemoryCourier::default();
+            let bare = build_self_beacon(*other.mesh.node_address().as_bytes(), Vec::new(), NatType::Symmetric, None);
+            publish_beacon_via(&view, &secret, &bare).expect("published");
+            side.look(&view, &secret, &[listed(relay.node_address(), relay.quic_addr().to_string())]);
+            assert!(side.mesh.has_link(&relay.node_address()));
+        }
+        let courier = InMemoryCourier::default();
+        for (side, ..) in [sides[0], sides[1], sides[0]] {
+            side.look(&courier, &secret, &[]);
+        }
+        // The one who came speaks first (in the app — the hello), and the other has the link too.
+        let both = || {
+            for (side, other, _) in sides {
+                let _ = side.mesh.send_wire(other.mesh.node_address(), b"here");
+            }
+            alice.relayed_to(&bob) && bob.relayed_to(&alice)
+        };
+        wait_until("they reach each other", both);
+        for (side, ..) in sides {
+            crate::app_meeting_relay::tend_meeting_relays(&side.mesh, &side.profile);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(both(), "still, with one relay left");
+        let links = |mesh: &omni_mesh_runtime::MeshRuntime| [&first, &second].map(|relay| mesh.has_link(&relay.node_address()));
+        assert_eq!(links(&alice.mesh), links(&bob.mesh), "the same one");
+        assert_eq!(links(&alice.mesh).iter().filter(|linked| **linked).count(), 1);
+    }
+
+    /// The other device is off: its beacon is hours old. No relay hears of us; we call it, once.
+    #[test]
+    fn a_peer_that_is_off_costs_no_relay_a_link() {
+        let _guard = crate::tests::network_test_guard();
+        let secret = [0x5Bu8; 32];
+        let (alice, bob) = meeting_pair();
+        let relay = start_same_host_mesh();
+        let relays = [listed(relay.node_address(), relay.quic_addr().to_string())];
+        let courier = InMemoryCourier::default();
+        let mut old = build_self_beacon(*bob.mesh.node_address().as_bytes(), Vec::new(), NatType::Symmetric, None);
+        old.ts_ms -= 2 * 3_600_000;
+        publish_beacon_via(&courier, &secret, &old).expect("published");
+        alice.look(&courier, &secret, &relays);
+        alice.look(&courier, &secret, &relays);
+        assert!(!alice.mesh.has_link(&relay.node_address()));
     }
 
     /// The owner's case: two nodes on one network, multicast discovery off, the public (reflexive)
@@ -6657,6 +7039,7 @@ mod rendezvous_helper_tests {
         let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
 
         let outcome = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -6731,6 +7114,7 @@ mod rendezvous_helper_tests {
 
         let start = std::time::Instant::now();
         let outcome = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -6801,6 +7185,7 @@ mod rendezvous_helper_tests {
 
         let start = std::time::Instant::now();
         let outcome = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -6936,6 +7321,7 @@ mod rendezvous_helper_tests {
 
         let start = std::time::Instant::now();
         let outcome = super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -7010,6 +7396,7 @@ mod rendezvous_helper_tests {
         let alice_beacon = build_self_beacon(*alice_node.as_bytes(), Vec::new(), NatType::Cone, None);
 
         super::rendezvous_connect_to(
+            None,
             &courier,
             None,
             &secret,
@@ -7189,6 +7576,7 @@ mod rendezvous_helper_tests {
                 me,
                 &[],
                 InviteSeal::None,
+                None,
                 None,
                 None,
                 None,

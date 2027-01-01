@@ -341,6 +341,24 @@ pub struct Beacon {
     /// See docs/decisions/multi-device-equal-nodes.md, «Отзыв через маячок».
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_through_ms: Option<u64>,
+    /// The public relay the publisher sits on right now for this contact, when the two could not link
+    /// directly: come there (docs/decisions/automatic-public-relay.md). An older version refuses a
+    /// beacon that carries it, so it goes only to a pair with no direct way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<MeetingRelay>,
+}
+
+/// A relay named in a beacon: its mesh node and its addresses (`ip:port`). The link to it proves the
+/// node, so nothing here is signed; the reader dials public addresses only.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct MeetingRelay {
+    pub node: [u8; 20],
+    pub udp: Vec<String>,
+    pub tcp: Vec<String>,
+    /// «The relay you named does not carry me»: the first byte of its node. Without it, when both
+    /// sides named one, the smaller node wins on both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<u8>,
 }
 
 /// A sealed beacon as it travels through an untrusted channel: an AEAD nonce + ciphertext. Opaque
@@ -530,7 +548,8 @@ pub struct IdentityBeacon {
     /// a finder knocks — seals its own punch address to [`Self::knock_key`] on the
     /// [`knock_secret`] topics — and both sides punch.
     pub tcp_punch: Option<String>,
-    /// The device's X25519 key for knocks (omni-crypto `derive_knock_key`); with `tcp_punch`.
+    /// The device's X25519 key for knocks (omni-crypto `derive_knock_key`), with or without `tcp_punch`:
+    /// a knock also carries the secret the two meet by ([`knock_meeting_secret`]).
     pub knock_key: Option<[u8; 32]>,
     pub ts_ms: u64,
     pub ttl_secs: u32,
@@ -775,6 +794,7 @@ const BEACON_HAS_REVOCATION_MARK: u8 = 2;
 const BEACON_HAS_TCP_PUNCH: u8 = 4;
 const BEACON_HAS_LOCAL: u8 = 8;
 const BEACON_HAS_LOCAL_TCP: u8 = 16;
+const BEACON_HAS_MEETING: u8 = 32;
 /// The relay bundle as its raw bytes (`om3relay:` + base64url of them) …
 const RELAY_BUNDLE_RAW: u8 = 1;
 /// … or, if it is not such a token, as text.
@@ -826,6 +846,9 @@ pub fn encode_beacon(beacon: &Beacon) -> Option<Vec<u8>> {
     if !beacon.local_tcp.is_empty() {
         flags |= BEACON_HAS_LOCAL_TCP;
     }
+    if beacon.meeting.is_some() {
+        flags |= BEACON_HAS_MEETING;
+    }
     out.push(flags);
     for list in [&beacon.forwarded, &beacon.reflexive, &beacon.tcp_direct] {
         out.push(u8::try_from(list.len()).ok()?);
@@ -863,6 +886,17 @@ pub fn encode_beacon(beacon: &Beacon) -> Option<Vec<u8>> {
         out.push(u8::try_from(beacon.local_tcp.len()).ok()?);
         for endpoint in &beacon.local_tcp {
             wire::put_endpoint(&mut out, endpoint)?;
+        }
+    }
+    if let Some(meeting) = &beacon.meeting {
+        out.extend_from_slice(&meeting.node);
+        out.push(u8::from(meeting.refused.is_some()));
+        out.extend(meeting.refused);
+        for list in [&meeting.udp, &meeting.tcp] {
+            out.push(u8::try_from(list.len()).ok()?);
+            for endpoint in list {
+                wire::put_endpoint(&mut out, endpoint)?;
+            }
         }
     }
     Some(out)
@@ -922,6 +956,24 @@ pub fn decode_beacon(bytes: &[u8]) -> Option<Beacon> {
     } else {
         Vec::new()
     };
+    let meeting = if flags & BEACON_HAS_MEETING != 0 {
+        let node = reader.array::<20>()?;
+        let refused = match reader.u8()? {
+            0 => None,
+            1 => Some(reader.u8()?),
+            _ => return None,
+        };
+        let mut lists: [Vec<String>; 2] = Default::default();
+        for list in lists.iter_mut() {
+            for _ in 0..reader.u8()? {
+                list.push(reader.endpoint()?);
+            }
+        }
+        let [udp, tcp] = lists;
+        Some(MeetingRelay { node, udp, tcp, refused })
+    } else {
+        None
+    };
     if !reader.is_empty() {
         return None;
     }
@@ -939,6 +991,7 @@ pub fn decode_beacon(bytes: &[u8]) -> Option<Beacon> {
         ttl_secs,
         relay_bundle,
         revoked_through_ms,
+        meeting,
     })
 }
 
@@ -1095,6 +1148,33 @@ pub fn open_addressed_beacon(
     }
     let sealed = SealedBeacon::from_wire(rest).ok_or(RvError::Forged)?;
     open_sealed(&addressed_aead(secret, agreed.as_bytes(), &sender, &addressee), topic, &sealed, now_ms, guard)
+}
+
+/// The secret a finder and the device it found by Omni-ID meet by, as an invite's two sides do by the
+/// invite's: from the key exchange a knock already makes. The finder has the knock's own secret `own`
+/// and the device's `knock_key`; see [`knock_meeting_secret_of`] for the device's side.
+pub fn knock_meeting_secret(own: &[u8; 32], knock_key: &[u8; 32]) -> Option<PairSecret> {
+    let own = x25519_dalek::StaticSecret::from(*own);
+    let sender = x25519_dalek::PublicKey::from(&own).to_bytes();
+    let agreed = own.diffie_hellman(&x25519_dalek::PublicKey::from(*knock_key));
+    agreed.was_contributory().then(|| meeting_secret_from(agreed.as_bytes(), &sender, knock_key))
+}
+
+/// [`knock_meeting_secret`] for the found device: from the knock's wire ([`seal_beacon_to`]) and its
+/// own `reply` secret. The caller has opened the knock already.
+pub fn knock_meeting_secret_of(wire: &[u8], reply: &[u8; 32]) -> Option<PairSecret> {
+    let sender: [u8; 32] = wire.get(..ADDRESSED_KEY_BYTES)?.try_into().ok()?;
+    let own = x25519_dalek::StaticSecret::from(*reply);
+    let agreed = own.diffie_hellman(&x25519_dalek::PublicKey::from(sender));
+    let addressee = x25519_dalek::PublicKey::from(&own).to_bytes();
+    agreed.was_contributory().then(|| meeting_secret_from(agreed.as_bytes(), &sender, &addressee))
+}
+
+fn meeting_secret_from(agreed: &[u8; 32], sender: &[u8; 32], addressee: &[u8; 32]) -> PairSecret {
+    let mut info = b"omni-rendezvous-knock-meeting-v1".to_vec();
+    info.extend_from_slice(sender);
+    info.extend_from_slice(addressee);
+    hkdf32(agreed, &info)
 }
 
 /// Bounded per-topic set of accepted nonces — the cheap anti-replay memory (TM-011). Caps growth so
@@ -1624,6 +1704,7 @@ mod tests {
             ttl_secs: 46_800,
             relay_bundle: Some(token.clone()),
             revoked_through_ms: Some(1_790_000_000_000),
+            meeting: None,
         };
         let encoded = encode_beacon(&full).unwrap();
         assert_eq!(decode_beacon(&encoded), Some(full.clone()));
@@ -1637,6 +1718,30 @@ mod tests {
         let mut other_version = encoded.clone();
         other_version[0] = 9;
         assert_eq!(decode_beacon(&other_version), None);
+    }
+
+    /// The relay a pair meets on: it survives the round trip, and even with a relay bundle and IPv6
+    /// addresses the sealed beacon keeps its length — for a stranger's key too, within a DHT record.
+    #[test]
+    fn a_beacon_names_the_relay_to_meet_on_without_growing() {
+        use base64::Engine as _;
+        let secret = [5u8; 32];
+        let topic = rendezvous_topics(&secret, 0)[0];
+        let mut beacon = sample_beacon(1_000);
+        let bare = seal_beacon(&secret, &topic, &beacon).to_wire().len();
+        beacon.relay_bundle = Some(format!("om3relay:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 217])));
+        beacon.meeting = Some(MeetingRelay {
+            node: [7; 20],
+            udp: vec!["198.51.100.7:443".into(), "[2001:db8::7]:443".into()],
+            tcp: vec!["198.51.100.7:8443".into(), "[2001:db8::7]:8443".into()],
+            refused: Some(9),
+        });
+        let encoded = encode_beacon(&beacon).unwrap();
+        assert_eq!(decode_beacon(&encoded), Some(beacon.clone()));
+        assert_eq!(decode_beacon(&encoded[..encoded.len() - 1]), None, "cut");
+        assert_eq!(seal_beacon(&secret, &topic, &beacon).to_wire().len(), bare, "the length says nothing");
+        let addressed = seal_beacon_to(&secret, &topic, &beacon, &[42u8; 32], &[9u8; 32]).expect("sealed");
+        assert!(addressed.len() <= DHT_MAX_BLOB, "{} B", addressed.len());
     }
 
     /// A beacon with a bundle of three relays with pins (~217 raw bytes) seals within what a BT-DHT
@@ -1678,6 +1783,7 @@ mod tests {
             ttl_secs: 300,
             relay_bundle: Some("om3relay:abc".into()),
             revoked_through_ms: Some(1_791_000_000_000),
+            meeting: None,
         };
         let encoded = encode_beacon(&both).unwrap();
         assert_eq!(
@@ -1750,6 +1856,7 @@ mod tests {
             ttl_secs: 300,
             relay_bundle: None,
             revoked_through_ms: None,
+            meeting: None,
         };
         let with_local = Beacon {
             local: local.clone(),
@@ -1790,6 +1897,7 @@ mod tests {
             ttl_secs: 300,
             relay_bundle: None,
             revoked_through_ms: None,
+            meeting: None,
         }
     }
 
@@ -1931,6 +2039,7 @@ mod tests {
         let beacon = Beacon {
             tcp_punch: Some("198.51.100.9:47500".into()),
             revoked_through_ms: Some(42),
+            meeting: None,
             relay_bundle: Some("om3relay:AAEC".into()),
             ..sample_beacon(now)
         };

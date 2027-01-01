@@ -82,6 +82,8 @@ public sealed partial class MainWindow : Window
     private const int ShutdownGraceMs = 5_000;
     // How long the window gets to actually disappear after teardown before the process ends itself.
     private const int ShutdownExitGraceMs = 1_500;
+    /// The whole teardown, media's own grace included.
+    private const int ShutdownTeardownMs = 20_000;
     private bool shutdownStarted;
     private bool shutdownComplete;
     private CallSummary? currentChatCallSummary;
@@ -283,6 +285,8 @@ public sealed partial class MainWindow : Window
         InitializeTraceLogSetting();
         InitializeCongestionPicker();
         InitializeSettingsPages();
+        InitializeUpdates();
+        InitializeRelayOffer();
         ApplyPersistedCallVideoDevicePreferences();
         ApplyContactsWorkspaceMode(currentContactsWorkspaceMode);
         UpdateContactsFilterButtons();
@@ -608,10 +612,15 @@ public sealed partial class MainWindow : Window
 
     private async Task ShutDownThenCloseAsync()
     {
+        // The teardown itself can wait for the core for long: past this the process ends all the same.
+        ExitProcessAfter(ShutdownTeardownMs, "teardown did not finish");
+
         try
         {
             StopAuthenticatedRefreshLoop();
-            TryStopMeshOverlay();
+            // Off this thread, like Dispose below: both wait for whatever the core is doing (a version of a
+            // big project being saved), and the window would stand frozen for as long.
+            await Task.Run(TryStopMeshOverlay);
             CancelTranscriptLoads();
             SaveUiState();
             DisposeTrayIcon();
@@ -629,13 +638,14 @@ public sealed partial class MainWindow : Window
             // The session is about to end: the system proxy must not keep pointing at a dead port.
             exitProxyTimer.Stop();
             await Task.Run(RestoreSystemProxyAtExit);
-            rustBridge.Dispose();
+            await Task.Run(rustBridge.Dispose);
         }
         catch (Exception ex)
         {
             AppTrace.WriteFailure("app/shutdown", "teardown", ex);
         }
 
+        await Task.Run(PutUpdateInPlace);
         AppTrace.Write("app/shutdown", "closing: done");
         shutdownComplete = true;
         try
@@ -656,12 +666,7 @@ public sealed partial class MainWindow : Window
         // it owns — media stopped, native sessions disposed, the Rust runtime shut down — so if
         // the window is still up after the grace period, the process ends. The user asked to
         // close the app; "the window would not go" is not a reason to keep running.
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(ShutdownExitGraceMs);
-            AppTrace.Write("app/shutdown", "window survived Close(); exiting the process");
-            Environment.Exit(0);
-        });
+        ExitProcessAfter(ShutdownExitGraceMs, "window survived Close()");
     }
 
     private void OnClosed(object sender, WindowEventArgs args)

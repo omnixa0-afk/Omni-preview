@@ -32,6 +32,7 @@ internal static class WorkspaceErrorText
         ("workspace role does not permit this action", Loc.N("Ваша роль в workspace этого не позволяет.")),
         ("the repository has no folder here", Loc.N("У этого проекта здесь нет папки — сначала «Забрать сюда».")),
         ("the repository holds code", Loc.N("Это проект с кодом: версии сохраняются в git.")),
+        ("a version of your own waits for review", Loc.N("Ваша версия этого проекта ещё ждёт принятия. Сначала примите её или нажмите «Вернуть к общей…».")),
         ("the folder was updated meanwhile", Loc.N("Папка проекта обновлялась в это время — повторите.")),
         ("our line holds nothing the shared version does not", Loc.N("Возвращать нечего: в папке уже общая версия.")),
         ("our line is accepted; it joins the shared version", Loc.N("Твою версию уже приняли — она становится общей.")),

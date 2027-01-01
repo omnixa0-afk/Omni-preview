@@ -210,8 +210,11 @@ mod tests {
 
     #[tokio::test]
     async fn two_sockets_same_port_via_reuseaddr() {
-        let port = free_port();
-        let _a = MulticastSocket::bind(&loopback_config(port)).unwrap();
+        // Between «free» and the bind another program may take the port for itself: then another one.
+        let (port, _a) = (0..10)
+            .map(|_| free_port())
+            .find_map(|port| Some((port, MulticastSocket::bind(&loopback_config(port)).ok()?)))
+            .expect("one of ten free ports binds");
         let _b = MulticastSocket::bind(&loopback_config(port))
             .expect("SO_REUSEADDR позволяет второй bind");
     }

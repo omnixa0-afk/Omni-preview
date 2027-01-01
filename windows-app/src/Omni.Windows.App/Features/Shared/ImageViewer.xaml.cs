@@ -60,22 +60,11 @@ public sealed partial class ImageViewer : UserControl
             return;
         }
 
-        try
+        // Not a picture this decoder reads: the viewer stays empty, the caption says what it was.
+        BitmapImage? image = await Core.MediaFiles.DecodeAsync(bytes, Math.Max(1, decodeWidth));
+        if (string.Equals(shownPath, path, StringComparison.Ordinal))
         {
-            BitmapImage image = new() { DecodePixelWidth = Math.Max(1, decodeWidth) };
-            using (var stream = await Core.MediaFiles.ToStreamAsync(bytes))
-            {
-                await image.SetSourceAsync(stream);
-            }
-
-            if (string.Equals(shownPath, path, StringComparison.Ordinal))
-            {
-                ImagePart.Source = image;
-            }
-        }
-        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or ArgumentException)
-        {
-            // Not a picture this decoder reads: the viewer stays empty, the caption says what it was.
+            ImagePart.Source = image;
         }
     }
 

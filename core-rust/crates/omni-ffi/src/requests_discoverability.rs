@@ -27,4 +27,7 @@ pub(crate) struct SetPublicRelayRoleRequest {
     pub(crate) on: bool,
     #[serde(default)]
     pub(crate) name: String,
+    /// Mbit/s for strangers' traffic; absent — no limit.
+    #[serde(default)]
+    pub(crate) limit_mbit: Option<u32>,
 }

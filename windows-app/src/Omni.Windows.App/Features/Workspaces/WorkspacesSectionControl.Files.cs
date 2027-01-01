@@ -90,15 +90,10 @@ public sealed partial class WorkspacesSectionControl
         // The same width as the files' list: the chosen one's details start on the same line.
         ColumnDefinition listColumn = new() { Width = new GridLength(Features.Shared.ColumnWidth.PageList.Width) };
         host.ColumnDefinitions.Add(listColumn);
-        void FollowWidth()
-        {
-            if (!live()) { Features.Shared.ColumnWidth.PageList.Changed -= FollowWidth; return; }
-            listColumn.Width = new GridLength(Features.Shared.ColumnWidth.PageList.Width);
-        }
-        Features.Shared.ColumnWidth.PageList.Changed += FollowWidth;
         host.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         ListView list = new() { SelectionMode = ListViewSelectionMode.Single };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(list, Loc.F("Версии проекта {0}", repo));
+        Features.Shared.ColumnWidth.PageList.Follow(list, () => listColumn.Width = new GridLength(Features.Shared.ColumnWidth.PageList.Width));
         host.Children.Add(list);
         host.Children.Add(new Features.Shared.RailSplitter { Source = Features.Shared.ColumnWidth.PageList });
         StackPanel actions = new() { Spacing = 10, MaxWidth = 640, HorizontalAlignment = HorizontalAlignment.Left };

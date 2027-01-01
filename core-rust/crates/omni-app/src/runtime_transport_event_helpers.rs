@@ -12,8 +12,8 @@ static PUBLIC_PROFILE_SYNCS_SENT: OnceLock<Mutex<HashMap<String, PublicProfileSy
     OnceLock::new();
 // R1c: per-session high-water of MY relay-bundle version already pushed over the live channel
 // (keyed `db_path::account::device` → last-sent bundle version). Prevents re-sending an unchanged
-// set; a version bump (rotation) makes the next push send. Cleared per-profile by
-// `clear_runtime_contact_ephemera_for_active_profile`. See docs/decisions/r1c-rotatable-white-relay.md.
+// set; a version bump (rotation) makes the next push send. Cleared per-profile when a contact is
+// forgotten and when the profile stops (`clear_public_profile_syncs_for_profile`). See docs/decisions/r1c-rotatable-white-relay.md.
 static RELAY_SET_PUSH_SENT: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
 #[allow(clippy::type_complexity)] // transfer-id → (offset → chunk) reorder buffers
 static ATTACHMENT_REORDER_BUFFERS: OnceLock<Mutex<HashMap<String, BTreeMap<i64, Vec<u8>>>>> =
@@ -376,6 +376,15 @@ fn resolve_transport_contact_for_receive_context(
     {
         return Ok(None);
     }
+    // The dialog is another account's: linking it here would take it from its owner.
+    if let Some(owner) = crate::app_groups::dialog_account(storage, &receive_context.dialog_key)? {
+        if owner != remote_account_id {
+            return Err(OmniError::InvalidInput(format!(
+                "dialog {} is of account {}, not of {}",
+                receive_context.dialog_key, owner.0, remote_account_id.0
+            )));
+        }
+    }
     // Found by account, not by this device's dialog: another device of the contact. Remember its
     // dialog as one of the contact's, so everything it sends resolves to the same chat.
     if receive_context_is_certified_device_of(&contact, receive_context) {
@@ -395,6 +404,9 @@ pub(crate) fn clear_public_profile_syncs_for_profile(db_path: &str) {
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
     {
+        registry.retain(|key, _| !key.starts_with(&prefix));
+    }
+    if let Ok(mut registry) = RELAY_SET_PUSH_SENT.get_or_init(|| Mutex::new(HashMap::new())).lock() {
         registry.retain(|key, _| !key.starts_with(&prefix));
     }
 }
@@ -448,9 +460,8 @@ pub(crate) struct AttachmentReceiveWriter {
     pub(crate) written_leaves: std::collections::BTreeMap<u64, u32>,
     /// Bytes here — whole blocks and the leaves written of open ones: the progress shown.
     pub(crate) progress_bytes: i64,
-    /// When progress was last written to the DB, so the checkpoint cadence survives without
-    /// re-reading the attachment row every chunk.
-    pub(crate) checkpointed_at_unix_ms: i64,
+    /// When progress may next be written to the DB (see `attachment_checkpoint_pause`).
+    pub(crate) next_checkpoint_at: std::time::Instant,
     /// The file's identity — the root every block proof must lead to.
     pub(crate) content_id: omni_crypto::ContentHash,
     /// Leaf hashes of blocks whose proof arrived and whose chunks are still being written.

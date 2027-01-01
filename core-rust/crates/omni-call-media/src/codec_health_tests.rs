@@ -178,7 +178,7 @@ fn session_health_reports_a_stuck_encoder_and_a_failing_decoder_once() {
         ..Default::default()
     };
     assert!(!health
-        .observe_session(Some(H265), Some(&start), Some(Av1), Some(&decoding))
+        .observe_session(Some(H265), Some(&start), Some(Av1), Some(&decoding), true)
         .any_broke());
 
     let stuck = EncoderCounters {
@@ -190,7 +190,7 @@ fn session_health_reports_a_stuck_encoder_and_a_failing_decoder_once() {
         decode_failures: 1 + DECODE_FAILURES_WITHOUT_PROGRESS,
         ..decoding
     };
-    let verdict = health.observe_session(Some(H265), Some(&stuck), Some(Av1), Some(&failing));
+    let verdict = health.observe_session(Some(H265), Some(&stuck), Some(Av1), Some(&failing), true);
     assert_eq!(verdict.encoder_broke, Some(H265));
     assert_eq!(verdict.decoder_broke, Some(Av1));
     assert_eq!(
@@ -199,14 +199,58 @@ fn session_health_reports_a_stuck_encoder_and_a_failing_decoder_once() {
     );
 
     assert!(!health
-        .observe_session(Some(H265), Some(&stuck), Some(Av1), Some(&failing))
+        .observe_session(Some(H265), Some(&stuck), Some(Av1), Some(&failing), true)
         .any_broke());
 }
 
 #[test]
 fn session_health_reads_no_direction_that_does_not_run() {
     let mut health = CodecHealth::default();
-    let verdict = health.observe_session(None, None, None, None);
+    let verdict = health.observe_session(None, None, None, None, true);
     assert!(!verdict.any_broke());
     assert!(health.failed_encode().is_empty() && health.failed_decode().is_empty());
+}
+
+fn h264_encoder(fallback_requests: u32) -> EncoderCounters {
+    EncoderCounters {
+        fallback_requests,
+        ..EncoderCounters::default()
+    }
+}
+
+#[test]
+fn a_broken_h264_encoder_is_made_anew_before_the_codec_is_struck() {
+    let mut health = CodecHealth::default();
+    let broken = h264_encoder(1);
+    let first = health.observe_session(Some(H264), Some(&broken), None, None, true);
+    assert!(first.restart_encoder && !first.any_broke());
+    // The new one works for a minute: the next fault is a first one again.
+    for _ in 0..60 {
+        let fine = health.observe_session(Some(H264), Some(&h264_encoder(0)), None, None, true);
+        assert!(!fine.restart_encoder && !fine.any_broke());
+    }
+    assert!(
+        health
+            .observe_session(Some(H264), Some(&broken), None, None, true)
+            .restart_encoder
+    );
+    // The new one broke as well, and there is another codec.
+    let second = health.observe_session(Some(H264), Some(&broken), None, None, true);
+    assert_eq!(second.encoder_broke, Some(H264));
+    assert!(!second.restart_encoder);
+    assert!(health.failed_encode().contains(&H264));
+}
+
+#[test]
+fn a_broken_h264_encoder_with_nothing_to_go_to_is_made_anew_less_and_less_often() {
+    let mut health = CodecHealth::default();
+    let broken = h264_encoder(1);
+    let restarts: Vec<usize> = (0..200)
+        .filter(|_| {
+            let verdict = health.observe_session(Some(H264), Some(&broken), None, None, false);
+            assert!(!verdict.any_broke());
+            verdict.restart_encoder
+        })
+        .collect();
+    assert_eq!(restarts, vec![0, 2, 6, 14, 30, 62, 126, 190]);
 }

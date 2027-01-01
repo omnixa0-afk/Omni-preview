@@ -36,6 +36,8 @@ pub use omni_net_primitives::stun::DEFAULT_STUN_SERVERS;
 
 /// How long one binding request waits for the socket to become writable.
 const WRITABLE_WAIT: Duration = Duration::from_millis(500);
+/// How long the other servers are waited for once one has answered.
+const AFTER_THE_FIRST: Duration = Duration::from_secs(1);
 /// How many times a request that met a not-writable socket is tried again.
 const SEND_RETRIES_WHEN_NOT_WRITABLE: usize = 3;
 
@@ -80,6 +82,10 @@ impl StunSocket {
     /// so a later answer cannot change the verdict. `timeout` is spent only while there is none — a
     /// blocked operator (Google STUN does not answer from here) used to cost the full 3 s of every
     /// first contact, because the slowest server was awaited too.
+    ///
+    /// Once one server has answered, the rest get `AFTER_THE_FIRST` (or twice the time it took, on a slow
+    /// network): where only one of four is reachable, every meeting stood 3 s for the silent ones
+    /// (stand 2026-12-29).
     pub async fn reflexive(&self, servers: &[&str], timeout: Duration) -> Option<Reflexive> {
         self.probe(servers, timeout).await.consensus()
     }
@@ -91,26 +97,43 @@ impl StunSocket {
         let mut asked = Vec::new();
         let mut waiting = FuturesUnordered::new();
         let mut writable = Arc::clone(&self.inner).create_io_poller();
-        for server in servers {
-            let Ok(resolved) = tokio::net::lookup_host(*server).await else {
-                continue;
-            };
-            let Ok(address) = first_ipv4(server, resolved) else {
-                continue;
-            };
-            if let Ok((txid, reply)) = self.send_request(address, &mut writable).await {
-                asked.push(txid);
-                waiting.push(reply);
-            }
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
+        // Names at once too: on a network just joined one slow lookup held the requests to all the others.
+        let mut names: FuturesUnordered<_> = servers
+            .iter()
+            .map(|server| async move {
+                let resolved = tokio::net::lookup_host(*server).await.ok()?;
+                first_ipv4(server, resolved).ok()
+            })
+            .collect();
+        let mut first_asked = None;
+        let mut deadline = tokio::time::Instant::now() + timeout;
         let mut answers = Vec::new();
-        while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, waiting.next()).await {
-            if let Ok(mapped) = answer {
-                answers.push(mapped);
-                if reflexive_consensus(&answers).is_some() {
-                    break;
+        while !(names.is_empty() && waiting.is_empty()) {
+            tokio::select! {
+                biased;
+                Some(answer) = waiting.next() => {
+                    let Ok(mapped) = answer else { continue };
+                    answers.push(mapped);
+                    if reflexive_consensus(&answers).is_some() {
+                        break;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let took = first_asked.map_or(Duration::ZERO, |at| now.duration_since(at));
+                    deadline = deadline.min(now + AFTER_THE_FIRST.max(took * 2));
                 }
+                Some(address) = names.next() => {
+                    let Some(address) = address else { continue };
+                    if let Ok((txid, reply)) = self.send_request(address, &mut writable).await {
+                        asked.push(txid);
+                        waiting.push(reply);
+                        if first_asked.is_none() {
+                            let now = tokio::time::Instant::now();
+                            first_asked = Some(now);
+                            deadline = now + timeout;
+                        }
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => break,
             }
         }
         let mut pending = self.pending.lock();
@@ -446,6 +469,35 @@ mod tests {
         assert_eq!(probe.consensus(), None);
         assert_eq!(probe.lone(), Some(SocketAddr::from(([127, 0, 0, 1], port))));
         assert!(stun.pending.lock().is_empty());
+    }
+
+    /// With one answer in hand the silent servers get a second, not the whole timeout; with none, all of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_the_first_answer_the_silent_servers_get_a_second() {
+        let (stun, _endpoint, _port) = mesh_like_endpoint();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent = silent.local_addr().unwrap().to_string();
+        let answering = fake_stun_server(false).await;
+
+        let started = std::time::Instant::now();
+        let probe = stun
+            .probe(&[&silent, &answering], Duration::from_secs(6))
+            .await;
+        assert!(probe.lone().is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?}",
+            started.elapsed()
+        );
+
+        let started = std::time::Instant::now();
+        let probe = stun.probe(&[&silent], Duration::from_millis(1500)).await;
+        assert!(probe.lone().is_none());
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "gave up after {:?}",
+            started.elapsed()
+        );
     }
 
     /// A socket that is not writable yet when the probe starts — a fresh one is not until its

@@ -83,9 +83,17 @@ data class Contact(
     val outgoing: Boolean = false,
     val accountId: String? = null,
     val avatar: AvatarSource? = null,
+    /** Heard within the last minutes; whether there is a link now is [Presence]'s own question. */
+    val recent: Boolean = false,
 ) {
     /** What the avatar's colour is picked by ([org.omni.android.ui.avatarHue]), as on Windows. */
     val seed get() = accountId?.takeIf { it.isNotBlank() } ?: id
+}
+/** The dot at a contact's photo, by the rules of the desktop (`MapContactPresenceDotKind`). */
+enum class Presence {
+    NONE, RECENT, ROUTED, DIRECT;
+
+    val online get() = this == ROUTED || this == DIRECT
 }
 /** A 1:1 chat with [contact], or a group chat ([group]). */
 data class Chat(
@@ -331,13 +339,14 @@ class OmniCore(context: Context) {
         }
     }
 
-    suspend fun restore(name: String, phrase: String): Profile = runSafely(
+    /** [new]: the phrase came from [prepare] just now, so the account is new and the name its real one. */
+    suspend fun restore(name: String, phrase: String, new: Boolean = false): Profile = runSafely(
         tr("Не удалось войти. Проверьте имя, слова и их порядок.")
     ) {
         check(readProfile() == null)
         require(name.isNotBlank())
         val request = JSONObject().put("display_name", name.trim()).put("device_label", deviceLabel())
-            .put("mnemonic", phrase.trim().split(Regex("\\s+")).joinToString(" ")).bytes()
+            .put("mnemonic", phrase.trim().split(Regex("\\s+")).joinToString(" ")).put("new_account", new).bytes()
         try {
             NativeBridge.restore(handle, request).json()
             checkNotNull(readProfile())
@@ -574,13 +583,13 @@ class OmniCore(context: Context) {
      * An encrypted backup of the profile: messages, contacts and files. The core writes it into the
      * app's cache (it finishes the file under a temporary name beside it), then it is copied to [uri].
      */
-    suspend fun exportBackup(uri: Uri) = runSafely("Не удалось сохранить резервную копию.") {
+    suspend fun exportBackup(uri: Uri) = runLong("Не удалось сохранить резервную копию.") { current ->
         val folder = File(app.cacheDir, "backup-out")
         folder.deleteRecursively()
         check(folder.mkdirs())
         try {
             val file = File(folder, "omni.omnibackup")
-            NativeBridge.exportBackup(handle, JSONObject().put("destination_path", file.absolutePath).bytes()).json()
+            NativeBridge.exportBackup(current, JSONObject().put("destination_path", file.absolutePath).bytes()).json()
             checkNotNull(app.contentResolver.openOutputStream(uri, "wt")).use { output ->
                 file.inputStream().use { it.copyTo(output) }
             }
@@ -909,33 +918,36 @@ class OmniCore(context: Context) {
             ?.find { it.optString("account_id") == accountId }?.optString("link").orEmpty().startsWith("online")
     }
 
-    /** The contacts (by account) a message reaches now. */
-    suspend fun online(): Set<String> = runSafely("Не удалось прочитать состояние связи.") {
-        if (!running) return@runSafely emptySet()
+    /** The contacts (by account) a message reaches now, and whether directly or through other nodes. */
+    suspend fun online(): Map<String, Presence> = runSafely("Не удалось прочитать состояние связи.") {
+        if (!running) return@runSafely emptyMap()
         (NativeBridge.connectionState(handle).json() as JSONObject).optJSONArray("contacts")?.objects().orEmpty()
-            .filter { it.optString("link").startsWith("online") }.map { it.optString("account_id") }.toSet()
+            .filter { it.optString("link").startsWith("online") }
+            .associate { it.optString("account_id") to if (it.optString("link") == "online_direct") Presence.DIRECT else Presence.ROUTED }
     }
 
-    /** One line about the link to this contact right now, or null before the mesh runs. */
-    suspend fun link(accountId: String): String? = runSafely("Не удалось прочитать состояние связи.") {
+    /** The link to this contact right now in words, or null before the mesh runs. */
+    suspend fun link(accountId: String): LinkLine? = runSafely("Не удалось прочитать состояние связи.") {
         if (!running) return@runSafely null
         val state = NativeBridge.connectionState(handle).json() as JSONObject
         val contact = state.optJSONArray("contacts")?.objects()
             ?.find { it.optString("account_id") == accountId } ?: return@runSafely null
         when (contact.optString("link")) {
             "online_direct" ->
-                if (contact.optString("transport") == "lan") tr("В сети · локальная сеть") else tr("В сети · напрямую")
+                if (contact.optString("transport") == "lan") LinkLine(tr("В сети · локальная сеть"), tr("Локальная сеть"), Presence.DIRECT)
+                else LinkLine(tr("В сети · напрямую"), tr("Напрямую"), Presence.DIRECT)
             "online_via_relay" -> contact.optString("relay_via").takeIf(String::isNotBlank)
-                ?.let { tr("В сети · через «{0}»", it) } ?: tr("В сети · через другой узел")
-            "searching" -> tr("Ищем связь…")
-            "will_deliver_later" -> tr("Не в сети · доставим позже")
+                ?.let { LinkLine(tr("В сети · через «{0}»", it), tr("Через «{0}»", it), Presence.ROUTED) }
+                ?: LinkLine(tr("В сети · через другой узел"), tr("Через узел"), Presence.ROUTED)
+            "searching" -> LinkLine(tr("Ищем связь…"))
+            "will_deliver_later" -> LinkLine(tr("Не в сети · доставим позже"), tr("Не в сети"))
             "cannot_reach" -> when (contact.optString("cannot_reach_reason")) {
-                "not_approved" -> tr("Контакт ещё не подтверждён")
-                "rendezvous_disabled" -> tr("Не в сети · связь через интернет выключена")
-                "no_route_both_unreachable" -> tr("Нет прямого пути · нужен посредник")
-                "no_common_address_family" -> tr("Нет общего пути · нужен посредник")
-                "verification_failed" -> tr("Не удалось проверить собеседника")
-                else -> tr("Не в сети")
+                "not_approved" -> LinkLine(tr("Контакт ещё не подтверждён"), tr("Не подтверждён"))
+                "rendezvous_disabled" -> LinkLine(tr("Не в сети · связь через интернет выключена"), tr("Не в сети"))
+                "no_route_both_unreachable" -> LinkLine(tr("Нет прямого пути · нужен посредник"), tr("Нет пути"))
+                "no_common_address_family" -> LinkLine(tr("Нет общего пути · нужен посредник"), tr("Нет пути"))
+                "verification_failed" -> LinkLine(tr("Не удалось проверить собеседника"), tr("Не проверен"))
+                else -> LinkLine(tr("Не в сети"))
             }
             else -> null
         }
@@ -1197,9 +1209,10 @@ class OmniCore(context: Context) {
         }
     }
 
-    /** Takes the files in and sends them as the desktop app does: albums of up to 12, the caption with the first. */
+    /** Takes the files in and sends them as the desktop app does: albums of up to 12, the caption with the first.
+     *  Returns what did not go: one that fails stops the rest. */
     suspend fun sendDocuments(key: String, documents: List<PickedDocument>, caption: String, reply: String?,
-                              progress: (Float) -> Unit) = coroutineScope {
+                              progress: (Float) -> Unit): List<PickedDocument> = coroutineScope {
         val files = JSONArray()
         val watch = launch {
             while (true) {
@@ -1216,6 +1229,7 @@ class OmniCore(context: Context) {
             watch.cancel()
         }
         runSafely("Не удалось отправить.") { sendFiles(key, files, caption, reply) }
+            .let { sent -> documents.filterIndexed { at, _ -> at !in sent } }
     }
 
     /** The file being taken in and its size: the core reads on through this very descriptor. */
@@ -1252,14 +1266,16 @@ class OmniCore(context: Context) {
     private fun stage(current: Long, file: ParcelFileDescriptor, kind: String = "file", extra: JSONObject = JSONObject()): String =
         (NativeBridge.stageFile(current, extra.put("kind", kind).bytes(), file.fd).json() as JSONObject).getString("path")
 
-    private fun sendFiles(key: String, files: JSONArray, caption: String, reply: String?) {
+    /** The places in [files] of those that went. */
+    private fun sendFiles(key: String, files: JSONArray, caption: String, reply: String?): Set<Int> {
         val request = JSONObject().put("body", caption).put("reply_to", reply).put("files", files)
-        if (key.startsWith(GROUP_PREFIX)) {
+        val outcome = if (key.startsWith(GROUP_PREFIX)) {
             NativeBridge.sendGroupFiles(handle, request.put("group_id", key.removePrefix(GROUP_PREFIX)).bytes()).json()
         } else {
             NativeBridge.sendFiles(handle, request.put("dialog_key", key).put("media_protection_mode", "e2ee_media").bytes()).json()
-        }
+        } as JSONObject
         tail = null
+        return outcome.getJSONArray("sent").let { sent -> (0 until sent.length()).map(sent::getInt).toSet() }
     }
 
     /** One file with its kind (`as_photo`, `as_voice`, `as_video_note`). */
@@ -1349,7 +1365,7 @@ class OmniCore(context: Context) {
             else runSafely("Не удалось переслать. Проверьте, скачан ли файл.") {
                 if (!file.shown && part.size == 1) return@runSafely sendFile(key, checkNotNull(file.path), file.name, file.kind, message.body, null)
                 val files = JSONArray(part.map { again(checkNotNull(it.attachment)) })
-                sendFiles(key, files, part.firstOrNull { it.body.isNotBlank() }?.body.orEmpty(), null)
+                check(sendFiles(key, files, part.firstOrNull { it.body.isNotBlank() }?.body.orEmpty(), null).size == part.size)
             }
         }
     }
@@ -1520,7 +1536,16 @@ private fun JSONObject.toContact(): Contact? {
         outgoing = pending && optString("pending_request_direction") != "incoming",
         accountId = accountId,
         avatar = avatarSource(),
+        recent = !pending && optBoolean("has_met") && optional("remote_instance_id") != null && heardRecently(),
     )
+}
+
+private const val RECENT_MS = 5 * 60_000L
+
+private fun JSONObject.heardRecently(): Boolean {
+    val heard = optLongOrNull("presence_last_activity_at_unix_ms") ?: optLongOrNull("presence_last_seen_at_unix_ms")
+    return optString("presence_state").lowercase() in setOf("online", "recently", "recent") ||
+        (heard != null && System.currentTimeMillis() - heard <= RECENT_MS)
 }
 
 /** How a call went, in the words of the desktop. */
@@ -1593,3 +1618,6 @@ internal fun deviceLabel(): String {
         else -> "$maker $model"
     }.take(64)
 }
+
+/** How a contact is reached: in full, and in a word or two for where the full line has no room. */
+data class LinkLine(val full: String, val short: String = full, val presence: Presence = Presence.NONE)

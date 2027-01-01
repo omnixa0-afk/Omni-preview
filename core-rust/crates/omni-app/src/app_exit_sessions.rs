@@ -806,7 +806,7 @@ fn upstream_of(way: &ExitWay) -> Option<SocketAddr> {
 }
 
 /// The owner's speed cap as bytes per second (the D1 token bucket's rate).
-fn limit_mbit_per_second(limit_mbit: u32) -> u64 {
+pub(crate) fn limit_mbit_per_second(limit_mbit: u32) -> u64 {
     u64::from(limit_mbit) * 1_000_000 / 8
 }
 

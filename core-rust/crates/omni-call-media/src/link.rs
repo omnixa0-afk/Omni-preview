@@ -45,6 +45,12 @@ pub trait CallLink: Send + Sync {
         Err("not a group call".to_string())
     }
 
+    /// A group call: the senders in the call now; `None` when that is not known. The set of one who is
+    /// not among them is let go.
+    fn group_sender_tags(&self) -> Option<Vec<[u8; 8]>> {
+        None
+    }
+
     /// A group call: our microphone's level now (0..1, 0 while muted), ten times a second. Must not
     /// wait for the core's lock: it comes from the loop that services the router.
     fn report_audio_level(&self, _level: f32) {}

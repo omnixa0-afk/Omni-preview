@@ -20,6 +20,36 @@
     PreviewKeyDown="OnRootPreviewKeyDown">
     <StackPanel>
       <ContentPresenter x:Name="AbovePart" />
+      <!-- A recording that did not go: it waits here to be sent again or thrown away. -->
+      <Grid x:Name="UnsentPart" Margin="0,0,0,6" ColumnSpacing="8" Visibility="Collapsed">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock
+          x:Name="UnsentTextPart"
+          VerticalAlignment="Center"
+          Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+          MaxLines="2"
+          TextTrimming="CharacterEllipsis"
+          TextWrapping="Wrap" />
+        <Button
+          x:Name="UnsentRetryPart"
+          Grid.Column="1"
+          VerticalAlignment="Center"
+          Click="OnUnsentRetryClicked"
+          Content="{l:Tr Text='Отправить ещё раз'}" />
+        <Button
+          Grid.Column="2"
+          VerticalAlignment="Center"
+          AutomationProperties.Name="{l:Tr Text='Удалить запись'}"
+          Click="OnUnsentDropClicked"
+          Style="{StaticResource GhostIconButtonStyle}"
+          ToolTipService.ToolTip="{l:Tr Text='Удалить запись'}">
+          <FontIcon FontSize="14" Glyph="&#xE711;" />
+        </Button>
+      </Grid>
       <!-- The message being answered, as in Telegram: a strip, whose it is, how it began, a cross. -->
       <Grid x:Name="ReplyPart" Margin="0,0,0,6" ColumnSpacing="8" Visibility="Collapsed">
         <Grid.ColumnDefinitions>

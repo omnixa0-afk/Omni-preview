@@ -72,18 +72,15 @@ internal sealed partial class RustBridge
     }
 
     /// Several files at once: albums of up to 12, photos apart from files, the caption with the first.
-    public void SendGroupAttachments(string groupId, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
-    {
-        const string operation = "groups_send_attachments";
-        string payload = CallRaw(
+    public SendAttachmentsOutcome SendGroupAttachments(string groupId, string body, IReadOnlyList<OutgoingFile> files, string? replyTo = null)
+        => CallJson(
             () => NativeMethods.omni_groups_send_attachments(
                 handle,
                 JsonSerializer.Serialize(
                     new SendGroupAttachmentsRequest(groupId, body, new List<OutgoingFile>(files), replyTo),
                     OmniJsonSerializerContext.Default.SendGroupAttachmentsRequest)),
-            operation);
-        ThrowIfRustError(payload, operation);
-    }
+            OmniJsonSerializerContext.Default.SendAttachmentsOutcome,
+            "groups_send_attachments");
 
     /// Invite contacts (their 1:1 dialog keys) — any member may.
     public void InviteToGroup(string groupId, IReadOnlyList<string> dialogKeys)

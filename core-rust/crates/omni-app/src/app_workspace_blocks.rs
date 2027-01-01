@@ -251,8 +251,10 @@ pub(crate) struct BlocksFetched {
 
 /// Fetch object `oid` of `size` bytes to `target` by blocks: the blocks `seeds` (older files of the
 /// same path) already hold are copied, the rest come from up to four of `nodes` at once; what an
-/// earlier try left in `temp_dir` is kept. `None` when no node gives a block list (an older node):
-/// the caller fetches the object whole.
+/// earlier try left in `temp_dir` is kept. `None` when no node gives a block list (an older node), or
+/// the one given does not describe the object: the caller fetches the object whole, against its id
+/// alone. A list is a member's word, and one that lied was asked first the next time too: the
+/// project's folder stood still for good (security review 2026-12-29).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_by_blocks(
     target: &Path,
@@ -313,9 +315,15 @@ pub(crate) fn fetch_by_blocks(
     let queue = Mutex::new(runs);
     let fetched = std::sync::atomic::AtomicU64::new(0);
     let sources = std::sync::atomic::AtomicUsize::new(0);
+    let mismatched = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        for node in nodes.iter().filter(|n| !passed.contains(n)).take(SOURCES_MAX) {
-            let (queue, fetched, sources, list, part) = (&queue, &fetched, &sources, &list, &part);
+        for node in nodes
+            .iter()
+            .filter(|n| !passed.contains(n))
+            .take(SOURCES_MAX)
+        {
+            let (queue, fetched, sources, mismatched, list, part) =
+                (&queue, &fetched, &sources, &mismatched, &list, &part);
             scope.spawn(move || {
                 let mut served = false;
                 while let Some(run) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
@@ -325,6 +333,9 @@ pub(crate) fn fetch_by_blocks(
                             served = true;
                         }
                         Err((left, error)) => {
+                            if matches!(error, OmniError::InvalidInput(_)) {
+                                mismatched.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
                             if let (Some(left), Ok(mut q)) = (left, queue.lock()) {
                                 q.push_front(left);
                             }
@@ -341,18 +352,29 @@ pub(crate) fn fetch_by_blocks(
     });
     outcome.fetched_bytes = fetched.into_inner();
     outcome.sources = sources.into_inner();
+    let start_over = |why: &str| {
+        crate::omni_app_trace_log(
+            "workspace/blocks",
+            &format!("group={group_id} repo={repo} {oid}: {why}; fetching it whole"),
+        );
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&kept_list);
+        Ok(None)
+    };
     if queue.into_inner().is_ok_and(|q| !q.is_empty()) {
-        return Err(OmniError::Transport("the holders gave only part of the content; the rest comes next time".into()));
+        if mismatched.into_inner() {
+            return start_over("a block did not match the list");
+        }
+        return Err(OmniError::Transport(
+            "the holders gave only part of the content; the rest comes next time".into(),
+        ));
     }
     let mut whole = sha2::Sha256::new();
     let mut file = std::fs::File::open(&part).map_err(|e| OmniError::Storage(format!("content: {e}")))?;
     std::io::copy(&mut file, &mut whole).map_err(|e| OmniError::Storage(format!("content: {e}")))?;
     drop(file);
     if hex::encode(whole.finalize()) != oid {
-        // A holder's list did not describe the object: start over, with a list from the next asked.
-        let _ = std::fs::remove_file(&part);
-        let _ = std::fs::remove_file(&kept_list);
-        return Err(OmniError::InvalidInput(format!("the content of {oid} did not match its id")));
+        return start_over("the list was not of this object");
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| OmniError::Storage(format!("content: {e}")))?;
@@ -563,7 +585,63 @@ mod tests {
         let got = fetch_by_blocks(&target, &here.join("tmp"), "g", "files", &oid, size, &[], &nodes, &open).unwrap().unwrap();
         assert_eq!(got.fetched_bytes, size / 2);
         assert_eq!(std::fs::read(&target).unwrap(), new);
-        assert!(fetch_by_blocks(&here.join("got-4"), &here.join("tmp"), "g", "files", &oid, size, &[], &nodes[..1], &open).unwrap().is_none());
+        // A list that is not the object's, from a member or kept from an earlier try: left at once.
+        let list = here.join("tmp").join(format!("{oid}.omni-blocks"));
+        std::fs::write(
+            &list,
+            BlockList::of_file(&here.join("part.prt"))
+                .unwrap()
+                .0
+                .encode(),
+        )
+        .unwrap();
+        assert!(fetch_by_blocks(
+            &here.join("got-5"),
+            &here.join("tmp"),
+            "g",
+            "files",
+            &oid,
+            size,
+            &[here.join("part.prt")],
+            &nodes[1..],
+            &open
+        )
+        .unwrap()
+        .is_none());
+        assert!(
+            !list.exists(),
+            "every block fits the list, the whole is another file"
+        );
+        let mut lie = BlockList::of_file(&here.join("got-2")).unwrap().0;
+        lie.hashes.iter_mut().for_each(|hash| hash[0] ^= 1);
+        std::fs::write(&list, lie.encode()).unwrap();
+        assert!(fetch_by_blocks(
+            &here.join("got-5"),
+            &here.join("tmp"),
+            "g",
+            "files",
+            &oid,
+            size,
+            &[],
+            &nodes[1..],
+            &open
+        )
+        .unwrap()
+        .is_none());
+        assert!(!list.exists());
+        assert!(fetch_by_blocks(
+            &here.join("got-4"),
+            &here.join("tmp"),
+            "g",
+            "files",
+            &oid,
+            size,
+            &[],
+            &nodes[..1],
+            &open
+        )
+        .unwrap()
+        .is_none());
     }
 
     #[test]

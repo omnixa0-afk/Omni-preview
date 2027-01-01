@@ -385,7 +385,17 @@ public sealed partial class MainWindow
 
     private async Task RevokeAttachmentAccessAsync(string messageId)
     {
-        ChatMessageRecord updated = await Task.Run(() => rustBridge.RevokeAttachmentAccess(messageId));
+        ChatMessageRecord updated;
+        try
+        {
+            updated = await Task.Run(() => rustBridge.RevokeAttachmentAccess(messageId));
+        }
+        catch (Exception ex)
+        {
+            // The message went meanwhile, or its copy could not be deleted.
+            SetActionStatus(Loc.F("Не удалось: {0}", NormalizeUserError(ex)));
+            return;
+        }
         SetActionStatus(updated.Attachment?.State.ToLowerInvariant() switch
         {
             "revoked" => Loc.T("Доступ к файлу отозван."),

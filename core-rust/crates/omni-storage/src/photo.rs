@@ -219,7 +219,7 @@ pub fn accept_received_photo_presentation(
 }
 
 /// The preview, if it is the small JPEG it claims to be.
-pub(crate) fn accepted_preview_b64(preview: Option<&str>) -> Option<String> {
+pub fn accepted_preview_b64(preview: Option<&str>) -> Option<String> {
     let b64 = preview?;
     if b64.len() > PHOTO_PREVIEW_MAX_BYTES * 4 / 3 + 4 {
         return None;

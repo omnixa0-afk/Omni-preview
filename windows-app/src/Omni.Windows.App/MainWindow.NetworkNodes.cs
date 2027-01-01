@@ -6,7 +6,7 @@ using Windows.ApplicationModel.DataTransfer;
 
 namespace Omni.Windows.App;
 
-// «Узлы сети и релеи» (Settings → "Сеть и обнаружение" group): the user-managed registry of network
+// «Релеи» (Settings → «Связь»): the user-managed registry of network
 // entry nodes — one removable base node (the project VPS) + relays/bootstrap the user adds by ip:port.
 // List + add + remove ANY node (incl. the base; the empty list still connects via LAN + invite). Mirrors
 // the self-contained ConnectionPrivacy partial: resolves its own elements via the section accessor and
@@ -48,6 +48,7 @@ public sealed partial class MainWindow
         {
             SettingsAddRelayButton.Click += OnAddNetworkNodeClicked;
             SettingsCopySelfSeedButton.Click += OnCopySelfSeedClicked;
+            Features.Shared.SettingRow.HideWhenEmpty(SettingsRelaysStatusTextBlock);
             networkNodesAddWired = true;
         }
 
@@ -77,7 +78,7 @@ public sealed partial class MainWindow
         {
             list.Children.Add(new TextBlock
             {
-                Text = Loc.T("Список пуст."),
+                Text = Loc.T("Своих релеев нет."),
                 Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
                 TextWrapping = TextWrapping.WrapWholeWords,
             });
@@ -93,61 +94,63 @@ public sealed partial class MainWindow
     private Border BuildNetworkNodeRow(Core.NetworkNodeDto node)
     {
         var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        info.Children.Add(new TextBlock { Text = node.Label });
+        (Presentation.LinkDot dot, string state) = DescribeNetworkNode(node.Status);
+        Microsoft.UI.Xaml.Shapes.Ellipse mark = NewLinkDot(dot);
+        ToolTipService.SetToolTip(mark, state);
+        grid.Children.Add(mark);
 
-        string where = node.Endpoint ?? node.NodeAddressHex ?? Loc.T("адрес не задан");
-        string sourceTag = node.Source == "base" ? Loc.T("базовая нода") : Loc.T("добавлен вручную");
-        info.Children.Add(new TextBlock
+        var about = new System.Collections.Generic.List<string> { state, node.Endpoint ?? node.NodeAddressHex ?? Loc.T("адрес не задан") };
+        if (node.Source == "base")
         {
-            Text = $"{where} · {sourceTag}",
-            Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
-            TextWrapping = TextWrapping.WrapWholeWords,
-        });
-        info.Children.Add(new TextBlock
-        {
-            Text = NetworkNodeStatusLabel(node.Status),
-            Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
-            TextWrapping = TextWrapping.WrapWholeWords,
-        });
-        long id = node.Id;
+            about.Add(Loc.T("базовая нода"));
+        }
+
         if (node.BundleId is { Length: > 0 } bundleId)
         {
-            // R1c inc.4: an IMPORTED relay from a friend's set — show which set + version (no "share"
-            // checkbox: re-propagating a friend's relay is forbidden, first-party-only / no transitive).
-            string shortId = bundleId.Length > 8 ? bundleId[..8] : bundleId;
             string version = node.BundleVersion is { } v ? Loc.F(" · версия {0}", v) : string.Empty;
-            info.Children.Add(new TextBlock
-            {
-                Text = Loc.F("Из набора друга {0}{1}", shortId, version),
-                Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
-                TextWrapping = TextWrapping.WrapWholeWords,
-            });
+            about.Add(Loc.F("из набора друга {0}{1}", bundleId.Length > 8 ? bundleId[..8] : bundleId, version));
         }
-        else
+        else if (node.Shared)
         {
-            // R1c inc.3b: a relay I added — offer to share it as part of MY bundle, auto-propagated to
-            // approved friends over the per-pair beacon. `.Click` fires on user toggle only (not the
-            // programmatic IsChecked set).
-            var share = new CheckBox
-            {
-                Content = Loc.T("Поделиться с друзьями"),
-                IsChecked = node.Shared,
-                Margin = new Thickness(0, 2, 0, 0),
-            };
-            share.Click += (s, _) => SetRelayShared(id, (s as CheckBox)?.IsChecked == true);
-            info.Children.Add(share);
+            about.Add(Loc.T("предлагается друзьям"));
         }
-        Grid.SetColumn(info, 0);
+
+        var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        info.Children.Add(new TextBlock { Text = node.Label, TextWrapping = TextWrapping.Wrap });
+        info.Children.Add(new TextBlock
+        {
+            Text = string.Join(" · ", about),
+            Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
+        });
+        Grid.SetColumn(info, 1);
         grid.Children.Add(info);
 
-        var remove = new Button { Content = Loc.T("Удалить"), VerticalAlignment = VerticalAlignment.Center };
+        long id = node.Id;
+        var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedRight };
+        // A friend's relay is not passed on (R1c: first-party only), so it has no such item.
+        if (node.BundleId is not { Length: > 0 })
+        {
+            var share = new ToggleMenuFlyoutItem { Text = Loc.T("Поделиться с друзьями"), IsChecked = node.Shared };
+            share.Click += (_, _) => SetRelayShared(id, share.IsChecked);
+            menu.Items.Add(share);
+        }
+
+        var remove = new MenuFlyoutItem { Text = Loc.T("Удалить") };
         remove.Click += (_, _) => RemoveNetworkNode(id);
-        Grid.SetColumn(remove, 1);
-        grid.Children.Add(remove);
+        menu.Items.Add(remove);
+        var more = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE712", FontSize = 14 },
+            Flyout = menu,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(more, Loc.F("Действия: {0}", node.Label));
+        Grid.SetColumn(more, 2);
+        grid.Children.Add(more);
 
         return new Border
         {
@@ -156,14 +159,14 @@ public sealed partial class MainWindow
         };
     }
 
-    // Honest per-node reachability label from the Rust connection-state (Rust = truth): a pinned
-    // relay is checked against the live mesh; a hint-only entry reads as an entry point until dialed.
-    private static string NetworkNodeStatusLabel(string status) => status switch
+    // Honest per-node reachability from the Rust connection-state (Rust = truth): a pinned relay is
+    // checked against the live mesh; a hint-only entry reads as an entry point until dialed.
+    private static (Presentation.LinkDot Dot, string Text) DescribeNetworkNode(string status) => status switch
     {
-        "online" => Loc.T("● В сети"),
-        "offline" => Loc.T("○ Не дозвонился"),
-        "mesh_off" => Loc.T("Сеть выключена"),
-        _ => Loc.T("Точка входа (опознается при подключении)"), // "hint" / unknown
+        "online" => (Presentation.LinkDot.Good, Loc.T("в сети")),
+        "offline" => (Presentation.LinkDot.Bad, Loc.T("не дозвонился")),
+        "mesh_off" => (Presentation.LinkDot.Idle, Loc.T("сеть выключена")),
+        _ => (Presentation.LinkDot.Idle, Loc.T("опознается при подключении")), // "hint" / unknown
     };
 
     private void OnAddNetworkNodeClicked(object sender, RoutedEventArgs e)
@@ -299,10 +302,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        var package = new DataPackage();
-        package.SetText(selfSeedAddresses);
-        Clipboard.SetContent(package);
-        SettingsRelaysStatusTextBlock.Text = Loc.T("Локальный адрес скопирован. Передайте его другу вне сети.");
+        SettingsRelaysStatusTextBlock.Text = Features.Shared.ClipboardText.Set(selfSeedAddresses)
+            ? Loc.T("Локальный адрес скопирован. Передайте его другу вне сети.")
+            : Features.Shared.ClipboardText.Busy;
     }
 
     private static bool IsPrivateIPv4(string ip)

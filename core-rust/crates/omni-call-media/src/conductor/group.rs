@@ -9,21 +9,24 @@
 
 use super::selection::video_codec;
 use super::{HubCell, Inner, State};
+use crate::codec_health::DecoderCounters;
 use crate::config::{playback_config, SessionConfig};
 use crate::engine::{PlaybackId, Sink};
 use crate::lease::{mark_conductor_thread, CellRole, ReceiverLease, RenderShared, SessionCell};
 use crate::native::RouterRequests;
-use crate::passport::codec_name;
 use omni_types::{default_video_payload_type, RealtimeVideoCodec, RealtimeVideoStreamV1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 /// How a group's packets name their sender.
 pub type SenderTag = [u8; 8];
 
-/// Sets kept at once: a hostile or huge call must not exhaust the decoders.
-pub(crate) const MAX_GROUP_SENDERS: usize = 12;
+/// Senders heard at once: as many as a call takes (`omni_protocol::GROUP_CALL_MAX`).
+pub(crate) const MAX_GROUP_SENDERS: usize = 32;
+
+/// Of them, seen at once: a hostile or huge call must not exhaust the decoders.
+pub(crate) const MAX_GROUP_VIDEOS: usize = 12;
 
 /// The longest pause between tries of a build that fails.
 const RETRY_MAX_MS: i64 = 60_000;
@@ -53,6 +56,9 @@ pub(crate) struct GroupState {
     pub(super) peers: BTreeMap<SenderTag, GroupPeer>,
     /// Senders to build for, with their latest video payload type (0 = no video yet).
     wanted: BTreeMap<SenderTag, u8>,
+    /// Senders who left the call: their sets are let go by the builder too, so never while it
+    /// builds for them.
+    left: BTreeSet<SenderTag>,
     building: bool,
     pub(super) builder: Option<JoinHandle<()>>,
     pub(super) next_level_at_ms: i64,
@@ -127,7 +133,9 @@ impl State {
         let fits = peer.is_some_and(|peer| {
             peer.receiver.is_some() && (payload_type == 0 || peer.payload_type == payload_type)
         });
-        let receiver = stream.filter(|_| !fits).map(|stream| {
+        // The rest are heard without a picture until somebody's receiver is let go.
+        let has_room = peer.is_some_and(|peer| peer.receiver.is_some()) || group.has_video_room();
+        let receiver = stream.filter(|_| !fits && has_room).map(|stream| {
             // No video from them yet: what the core agreed to start with, H.264 where we decode it
             // (the router takes a sender's first video for H.264 and asks again for any other).
             let payload_type = if payload_type == 0 {
@@ -169,8 +177,13 @@ impl Inner {
             for index in 0..count {
                 let tag = requests.group_sender_tags[index];
                 let payload_type = requests.group_sender_video_pt[index];
-                if let Some(peer) = group.peers.get_mut(&tag).filter(|_| payload_type != 0) {
-                    peer.asked_payload_type = payload_type;
+                if let Some(peer) = group.peers.get_mut(&tag) {
+                    if payload_type != 0 {
+                        peer.asked_payload_type = payload_type;
+                    }
+                } else if group.peers.len() >= MAX_GROUP_SENDERS {
+                    // The router asks with every packet of theirs: no builder for a refusal.
+                    continue;
                 }
                 group.wanted.insert(tag, payload_type);
             }
@@ -178,9 +191,14 @@ impl Inner {
         self.start_group_builder();
     }
 
-    /// A sender left without a receiver or its sound (a build that failed) is tried again, with a
-    /// growing pause.
+    /// A sender left without a receiver or its sound, or with a receiver for another codec than it
+    /// sends (a build that failed), is tried again, with a growing pause. The set of one who left the
+    /// call is let go.
     pub(super) fn retry_group_senders(self: &Arc<Self>, now: i64) {
+        if self.lock().group.is_none() {
+            return;
+        }
+        let in_call = self.link.group_sender_tags();
         {
             let mut state = self.lock();
             let has_video = state
@@ -192,8 +210,24 @@ impl Inner {
             let Some(group) = state.group.as_mut() else {
                 return;
             };
+            if let Some(in_call) = in_call {
+                let left = group
+                    .peers
+                    .keys()
+                    .filter(|tag| !in_call.contains(*tag))
+                    .copied();
+                group.left = left.collect();
+            }
+            let has_video_room = group.has_video_room();
             for (tag, peer) in &mut group.peers {
-                let missing = peer.audio.is_none() || (has_video && peer.receiver.is_none());
+                let no_picture = match peer.receiver {
+                    None => has_video_room,
+                    Some(_) => {
+                        !matches!(peer.asked_payload_type, 0)
+                            && peer.asked_payload_type != peer.payload_type
+                    }
+                };
+                let missing = peer.audio.is_none() || (has_video && no_picture);
                 if !missing {
                     peer.retry_delay_ms = self.timings.monitor_ms.max(1);
                     peer.retry_at_ms = 0;
@@ -213,7 +247,7 @@ impl Inner {
         let Some(group) = state.group.as_mut() else {
             return;
         };
-        if stopping || group.building || group.wanted.is_empty() {
+        if stopping || group.building || (group.wanted.is_empty() && group.left.is_empty()) {
             return;
         }
         group.building = true;
@@ -232,7 +266,7 @@ impl Inner {
 
     fn run_group_builder(self: &Arc<Self>) {
         loop {
-            let next = {
+            let (left, next) = {
                 let mut state = self.lock();
                 let stopping = state.stopping;
                 let Some(group) = state.group.as_mut() else {
@@ -240,16 +274,55 @@ impl Inner {
                 };
                 if stopping {
                     group.wanted.clear();
+                    group.left.clear();
                 }
-                let next = group.wanted.pop_first();
-                group.building = next.is_some();
-                next
+                let left = group.left.pop_first();
+                let next = if left.is_none() {
+                    group.wanted.pop_first()
+                } else {
+                    None
+                };
+                group.building = left.is_some() || next.is_some();
+                (left, next)
             };
-            let Some((tag, payload_type)) = next else {
+            match (left, next) {
+                (Some(tag), _) => self.let_group_sender_go(tag),
+                (None, Some((tag, payload_type))) => self.wire_group_sender(tag, payload_type),
+                (None, None) => return,
+            }
+        }
+    }
+
+    /// The set of a sender who left the call. If they come back, their media asks for a new one.
+    fn let_group_sender_go(self: &Arc<Self>, tag: SenderTag) {
+        let ops = self.ops();
+        let (router, peer) = {
+            let mut state = self.lock();
+            if state.stopping {
+                return; // the stop lets go of everything itself
+            }
+            let router = state.router;
+            let Some(group) = state.group.as_mut() else {
                 return;
             };
-            self.wire_group_sender(tag, payload_type);
+            group.wanted.remove(&tag);
+            let Some(peer) = group.peers.remove(&tag) else {
+                return;
+            };
+            (router, peer)
+        };
+        if let Some(router) = router {
+            self.detach_group_sender(router, tag, peer.receiver.as_ref());
         }
+        drop(ops);
+        self.link.trace(
+            "media/group-sender-left",
+            &format!("sender={}", tag_hex(&tag)),
+        );
+        if let Some(audio) = peer.let_go(self.retire_timeout()) {
+            self.engine.playback_destroy(audio);
+        }
+        self.changed();
     }
 
     fn wire_group_sender(self: &Arc<Self>, tag: SenderTag, payload_type: u8) {
@@ -426,11 +499,15 @@ impl Inner {
         }
     }
 
-    /// A sender's receiver stuck in its decoder: given up like a 1:1 one, and a new one built at once
-    /// (the router does not ask about a wired sender again). `Some(struck)`: its codec was struck.
-    pub(super) fn detect_hung_group_decoders(self: &Arc<Self>, now: i64) -> Option<bool> {
-        let limit = self.timings.hung_decoder_ms;
-        let hung = {
+    /// A sender's receiver with a thread stuck in it: given up like a 1:1 one, and a new one built at
+    /// once (the router does not ask about a wired sender again). True when one was given up.
+    pub(super) fn give_up_stuck_group_receiver(self: &Arc<Self>, now: i64) -> bool {
+        self.stuck_group_receiver_given_up(now).is_some()
+    }
+
+    fn stuck_group_receiver_given_up(self: &Arc<Self>, now: i64) -> Option<()> {
+        let limit = self.timings.stuck_receiver_ms;
+        let stuck = {
             let state = self.lock();
             state.group.as_ref()?.peers.iter().find_map(|(tag, peer)| {
                 let receiver = peer.receiver.as_ref()?;
@@ -439,11 +516,11 @@ impl Inner {
                     .then(|| (*tag, receiver.clone()))
             })
         };
-        let (tag, receiver) = hung?;
+        let (tag, receiver) = stuck?;
         receiver.abandon();
         let name = tag_hex(&tag);
         let ops = self.ops();
-        let taken = {
+        let (cell, router, audio) = {
             let mut state = self.lock();
             let router = state.router;
             let group = state.group.as_mut()?;
@@ -456,13 +533,10 @@ impl Inner {
                 return None;
             }
             peer.epoch += 1;
-            let codec = codec_of(peer.payload_type);
-            let taken = (peer.receiver.take(), router, peer.audio, codec);
+            let taken = (peer.receiver.take(), router, peer.audio);
             group.wanted.insert(tag, peer.payload_type);
-            let struck = state.codec_health.strike_decoder(codec);
-            (taken, struck)
+            taken
         };
-        let ((cell, router, audio, codec), struck) = taken;
         if let Some(router) = router {
             if let Err(error) = self
                 .engine
@@ -474,37 +548,46 @@ impl Inner {
         drop(ops);
         drop((cell, receiver));
         self.link.trace(
-            "media/decoder-hung",
-            &format!(
-                "dialog={} sender={name} codec={} struck={struck}",
-                self.dialog_key,
-                codec_name(codec)
-            ),
+            "media/receiver-stuck",
+            &format!("dialog={} sender={name}", self.dialog_key),
         );
         self.start_group_builder();
         self.changed();
-        Some(struck)
+        Some(())
     }
 
-    /// How each sender's video arrives, once a second.
-    pub(super) fn trace_group_receivers(&self) {
-        let receivers: Vec<(SenderTag, Arc<SessionCell>)> = {
+    /// How each sender's video arrives, once a second. True when a decoder among them hung and its
+    /// codec was struck.
+    pub(super) fn judge_group_receivers(&self) -> bool {
+        let receivers: Vec<(SenderTag, RealtimeVideoCodec, Arc<SessionCell>)> = {
             let state = self.lock();
             let Some(group) = state.group.as_ref() else {
-                return;
+                return false;
             };
             group
                 .peers
                 .iter()
-                .filter_map(|(tag, peer)| Some((*tag, peer.receiver.clone()?)))
+                .filter_map(|(tag, peer)| {
+                    Some((*tag, codec_of(peer.payload_type), peer.receiver.clone()?))
+                })
                 .collect()
         };
-        for (tag, receiver) in receivers {
-            if let Some(json) = receiver.diagnostics_json() {
-                self.note_hardware_fault(&json);
-                self.trace_receive(&format!("sender={} ", tag_hex(&tag)), &json);
+        let mut struck = false;
+        for (tag, codec, receiver) in receivers {
+            let Some(json) = receiver.diagnostics_json() else {
+                continue;
+            };
+            let whose = format!("sender={} ", tag_hex(&tag));
+            self.trace_receive(&whose, &json);
+            let hangs = DecoderCounters::from_diagnostics_json(&json).hangs;
+            // Its own statement: the note below takes the state lock again.
+            let news = self.lock().codec_health.observe_decoder_hangs(codec, hangs);
+            if news {
+                self.note_hung_decoder(&whose, codec);
+                struck = true;
             }
         }
+        struck
     }
 
     /// Our level to the core, for active-speaker forwarding: it rides our frames and decides whether
@@ -566,6 +649,14 @@ impl Inner {
 }
 
 impl GroupState {
+    fn has_video_room(&self) -> bool {
+        self.peers
+            .values()
+            .filter(|peer| peer.receiver.is_some())
+            .count()
+            < MAX_GROUP_VIDEOS
+    }
+
     pub(super) fn senders(&self, now: i64, stale_ms: i64) -> Vec<GroupSender> {
         self.peers
             .iter()
@@ -616,7 +707,7 @@ impl GroupPeer {
     }
 }
 
-/// A sender's set at the call's end, once the router is gone.
+/// A sender's set at the call's end or their own, once the router has let go of it.
 impl GroupPeer {
     /// Before the loops are waited for: a thread at the session's gate gives up and returns.
     pub(super) fn mark_retired(&self) {

@@ -14,11 +14,12 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import org.omni.android.core.Card
+import org.omni.android.core.Presence
 
 private enum class EditContact { RENAME, BLOCK, REMOVE }
 
 @Composable
-internal fun ContactCard(card: Card, busy: Boolean, actions: UiActions) {
+internal fun ContactCard(card: Card, busy: Boolean, actions: UiActions, presence: Presence, link: String? = null) {
     val contact = card.contact
     val context = LocalContext.current
     var edit by remember { mutableStateOf<EditContact?>(null) }
@@ -28,8 +29,10 @@ internal fun ContactCard(card: Card, busy: Boolean, actions: UiActions) {
         ScreenHeader(tr("Контакт"), actions::closeCard)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Avatar(contact.name, contact.seed, 84.dp, contact.avatar)
+            Avatar(contact.name, contact.seed, 84.dp, contact.avatar, presence)
             Text(contact.name, style = MaterialTheme.typography.headlineSmall)
+            // In full here: the chat header may have had room for the short form only.
+            if (!contact.pending) Hint(link ?: presenceText(presence))
             TextButton(onClick = { edit = EditContact.RENAME }, enabled = !busy) { Text(tr("Переименовать")) }
             ActionButton(tr("Написать"), enabled = !busy) { actions.startChat(contact) }
             val computers = rememberComputers(contact)

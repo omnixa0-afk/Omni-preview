@@ -20,7 +20,7 @@ handle!(HubId, RouterId, SessionId, CaptureId, PlaybackId);
 ///
 /// Contract: the callback must stay safe to call with this context for as long as the process
 /// lives, also after the conductor has stopped and after the call's send target is gone (then it
-/// drops the packet). A session given up because a thread was stuck in it (a hung decoder, or a
+/// drops the packet). A session given up because a thread was stuck in it (a draw that never came back, or a
 /// stop from inside a lease call) is never destroyed and may keep its sink attached: it cannot be
 /// detached without its gate. The core's sink resolves the context as an id, never a pointer.
 #[derive(Clone, Copy, Debug)]

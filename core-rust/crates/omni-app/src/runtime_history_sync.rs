@@ -38,6 +38,10 @@ const HISTORY_FRAMES_PER_ANSWER: usize = 16;
 /// One chat's buckets go to one device at most this often.
 const HISTORY_BUCKETS_EVERY_MS: i64 = 30_000;
 
+/// One device's comparison of one chat is answered at most this often: each reads and sends the chat
+/// again. Less than [`HISTORY_BUCKETS_EVERY_MS`], so an honest device is never turned away.
+const HISTORY_ANSWER_EVERY_MS: i64 = HISTORY_BUCKETS_EVERY_MS / 2;
+
 /// Contacts a restored device compares with per round.
 const HISTORY_RECOVERY_CONTACTS_PER_ROUND: usize = 8;
 
@@ -51,9 +55,11 @@ const HISTORY_CLOCK_SKEW_MS: i64 = 10 * 60 * 1000;
 #[derive(Default)]
 struct HistorySyncState {
     summary_at_unix_ms: HashMap<String, i64>,
-    /// The newest deletion each device was told.
-    deletions_told: HashMap<String, i64>,
+    /// Per device: what it was told of chats and has not answered (`runtime_chat_state.rs`).
+    chat_state_sent: HashMap<String, ChatStateSent>,
     buckets_at_unix_ms: HashMap<(String, String), i64>,
+    /// The same key: when its buckets were last answered with lines.
+    answered_at_unix_ms: HashMap<(String, String), i64>,
     /// (device, chat): the horizon that device last told for that chat.
     peer_horizons: HashMap<(String, String), i64>,
 }
@@ -283,15 +289,6 @@ fn history_sync_round(storage: &Storage, transport: &TransportManager, now_unix_
                 break;
             }
         }
-        // What we deleted goes first in effect: the fingerprints then agree without handing lines over.
-        if let Ok((newest, message_ids)) = storage.recent_chat_deletions() {
-            let told = with_history_sync_state(&db_path, |state| state.deletions_told.get(&device_id.0).copied().unwrap_or(0));
-            if newest > told
-                && send_history_message(storage, transport, &own_account_id, &dialog_key, omni_types::HistorySyncMessageV1::Deleted { message_ids }).is_ok()
-            {
-                with_history_sync_state(&db_path, |state| state.deletions_told.insert(device_id.0.clone(), newest));
-            }
-        }
         if sent {
             with_history_sync_state(&db_path, |state| state.summary_at_unix_ms.insert(device_id.0.clone(), now_unix_ms));
             omni_app_trace_log("history/sync", &format!("device={} summary of {} chat(s)", device_id.0, chats.len()));
@@ -410,6 +407,10 @@ fn handle_incoming_history_sync(
             let Some(peer) = resolve_history_peer(storage, from, chat_account_id) else {
                 return Ok(());
             };
+            // A missing bucket counts as one that differs: a short list asked for the whole chat.
+            if buckets_hex.len() != HISTORY_BUCKET_COUNT || !history_answer_is_due(&db_path, from, &peer, now_unix_ms) {
+                return Ok(());
+            }
             let Some(chat) = local_chat(storage, &peer.contact_account_id) else {
                 return Ok(());
             };
@@ -439,14 +440,25 @@ fn handle_incoming_history_sync(
             }
             Ok(())
         }
-        omni_types::HistorySyncMessageV1::Lines { chat_account_id, lines } => {
+        omni_types::HistorySyncMessageV1::State { items, through_seq } => {
+            handle_incoming_chat_state(storage, transport, items, *through_seq, &receive_context.dialog_key, from, now_unix_ms)
+        }
+        omni_types::HistorySyncMessageV1::StateTaken { through_seq } => {
+            handle_chat_state_taken(storage, transport, *through_seq, &receive_context.dialog_key, from, now_unix_ms)
+        }
+        omni_types::HistorySyncMessageV1::Lines { chat_account_id, lines, read_through_unix_ms } => {
             let Some(peer) = resolve_history_peer(storage, from, chat_account_id) else {
                 return Ok(());
             };
             let Some(chat) = local_chat(storage, &peer.contact_account_id) else {
                 return Ok(());
             };
-            let added = merge_history_lines(storage, from, &receive_context.dialog_key, &peer, &chat, lines, now_unix_ms);
+            // How far our other device read the chat, before its lines: what is past it comes unread.
+            let read_through = read_through_unix_ms.filter(|_| !peer.from_contact);
+            if let Some(through) = read_through.filter(|through| *through > 0) {
+                storage.mark_dialog_read_through(&chat.chat_dialog_key, omni_storage::shown_time(through, now_unix_ms))?;
+            }
+            let added = merge_history_lines(storage, from, &receive_context.dialog_key, &peer, &chat, lines, read_through.is_some(), now_unix_ms);
             if added > 0 {
                 omni_app_trace_log(
                     "history/sync",
@@ -464,6 +476,21 @@ fn handle_incoming_history_sync(
             Ok(())
         }
     }
+}
+
+fn history_answer_is_due(db_path: &str, from: &omni_crypto::SessionAddress, peer: &HistoryPeer, now_unix_ms: i64) -> bool {
+    let key = (from.remote_device_id.0.clone(), peer.contact_account_id.0.clone());
+    with_history_sync_state(db_path, |state| {
+        let due = state
+            .answered_at_unix_ms
+            .get(&key)
+            // A clock set back does not silence the chat.
+            .is_none_or(|at| !(0..HISTORY_ANSWER_EVERY_MS).contains(&now_unix_ms.saturating_sub(*at)));
+        if due {
+            state.answered_at_unix_ms.insert(key, now_unix_ms);
+        }
+        due
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,6 +546,8 @@ fn send_history_lines(
     let mut frame_bytes = 0usize;
     let mut frames = 0usize;
     let mut sent_lines = 0usize;
+    // Ours alone to know: a contact is not told what we have read.
+    let read_through_unix_ms = (!peer.from_contact).then(|| storage.read_through(&chat.chat_dialog_key).unwrap_or(0));
     let flush = |frame: &mut Vec<omni_types::HistoryLineV1>| -> bool {
         if frame.is_empty() {
             return true;
@@ -529,7 +558,7 @@ fn send_history_lines(
             transport,
             &to.remote_account_id,
             dialog_key,
-            omni_types::HistorySyncMessageV1::Lines { chat_account_id: chat_name_for(peer), lines },
+            omni_types::HistorySyncMessageV1::Lines { chat_account_id: chat_name_for(peer), lines, read_through_unix_ms },
         )
         .is_ok()
     };
@@ -557,13 +586,21 @@ fn send_history_lines(
                 break;
             }
         }
-        frame.push(omni_types::HistoryLineV1 {
+        let told = omni_types::HistoryLineV1 {
             message_id: line.id.clone(),
             author_account_id: author.0.clone(),
             body: line.body.clone(),
             created_at_unix_ms: line.created_at_unix_ms,
             attachment,
-        });
+            reply_to: storage.message_reply_to(&line.id).unwrap_or(None),
+        };
+        // One line past the protocol's limits (kept from before they were checked) must not hold the rest.
+        let alone = omni_types::HistorySyncMessageV1::Lines { chat_account_id: chat_name_for(peer), lines: vec![told.clone()], read_through_unix_ms: None };
+        if let Err(error) = omni_protocol::validate_history_sync_message_v1(&alone) {
+            omni_app_trace_log("history/sync", &format!("line {} not handed over: {error}", line.id));
+            continue;
+        }
+        frame.push(told);
         frame_bytes += size;
         sent_lines += 1;
     }
@@ -591,7 +628,9 @@ fn history_line_attachment(storage: &Storage, line: &omni_storage::ChatHistoryLi
 
 /// Take the lines we lack. A line is ours or the contact's; anything else is dropped. A file line
 /// brings its offer: the file is fetched from the device the line came from (`from_dialog_key`), as
-/// a copy from our own device is. Returns how many were new.
+/// a copy from our own device is. `read_mark_came`: the sender said how far the chat is read, and the
+/// mark here stands accordingly; otherwise the lines count as read. Returns how many were new.
+#[allow(clippy::too_many_arguments)]
 fn merge_history_lines(
     storage: &Storage,
     from: &omni_crypto::SessionAddress,
@@ -599,6 +638,7 @@ fn merge_history_lines(
     peer: &HistoryPeer,
     chat: &LocalChat,
     lines: &[omni_types::HistoryLineV1],
+    read_mark_came: bool,
     now_unix_ms: i64,
 ) -> usize {
     let mut added = 0;
@@ -645,7 +685,7 @@ fn merge_history_lines(
         if peer.from_contact && line.author_account_id == peer.own_account_id.0 && !ours_from_contact_allowed {
             // Still news when we have it: the contact got what we sent.
             if storage.message_exists(&line.message_id).unwrap_or(false) {
-                let _ = storage.mark_message_delivered_if_sent(&line.message_id, now_unix_ms);
+                let _ = storage.mark_message_delivered_if_sent(&line.message_id, &chat.chat_dialog_key, now_unix_ms);
             } else {
                 refused_as_ours += 1;
             }
@@ -654,7 +694,7 @@ fn merge_history_lines(
         if storage.message_exists(&line.message_id).unwrap_or(false) {
             if peer.from_contact && line.author_account_id == peer.own_account_id.0 {
                 // The contact has what we sent: it was delivered.
-                let _ = storage.mark_message_delivered_if_sent(&line.message_id, now_unix_ms);
+                let _ = storage.mark_message_delivered_if_sent(&line.message_id, &chat.chat_dialog_key, now_unix_ms);
             }
             continue;
         }
@@ -663,15 +703,17 @@ fn merge_history_lines(
                 .insert_sent_copy(&line.message_id, &chat.chat_dialog_key, &line.body, line.created_at_unix_ms, &source)
                 .inspect(|&inserted| {
                     if inserted && peer.from_contact {
-                        let _ = storage.mark_message_delivered_if_sent(&line.message_id, now_unix_ms);
+                        let _ = storage.mark_message_delivered_if_sent(&line.message_id, &chat.chat_dialog_key, now_unix_ms);
                     }
                 })
         } else if line.author_account_id == peer.contact_account_id.0 {
             storage
                 .insert_incoming_message(&line.message_id, &chat.chat_dialog_key, &line.body, line.created_at_unix_ms)
                 .and_then(|record| {
-                    // Talk coming back from another copy of the chat, not news: it does not light the counter.
-                    storage.mark_dialog_read_through_history_line(&record.dialog_key, line.created_at_unix_ms, &record.id)?;
+                    if !read_mark_came {
+                        // Talk coming back from another copy of the chat, not news: it does not light the counter.
+                        storage.mark_dialog_read_through_history_line(&record.dialog_key, line.created_at_unix_ms, &record.id)?;
+                    }
                     Ok(true)
                 })
         } else {
@@ -682,10 +724,21 @@ fn merge_history_lines(
             Ok(true) if crate::app_message_actions::apply_pending_message_deletes(storage, &line.message_id).unwrap_or(false) => {}
             Ok(true) => {
                 added += 1;
+                if let Err(error) = storage.remember_received_message_reply(&line.message_id, line.reply_to.as_deref()) {
+                    omni_app_trace_log("history/sync", &format!("line {} quote not taken: {error}", line.message_id));
+                }
                 if let Some(offer) = line.attachment.as_ref().filter(|offer| offer.message_id == line.message_id) {
                     if let Err(error) = take_history_line_attachment(storage, from_dialog_key, offer) {
                         omni_app_trace_log("history/sync", &format!("line {} file not taken: {error}", line.message_id));
                     }
+                }
+                // The contact's message our other device got first, and nobody has read: news here too.
+                if read_mark_came
+                    && line.author_account_id == peer.contact_account_id.0
+                    && now_unix_ms - line.created_at_unix_ms < HANDED_OVER_LINE_IS_NEWS_MS
+                    && line.created_at_unix_ms > storage.read_through(&chat.chat_dialog_key).unwrap_or(i64::MAX)
+                {
+                    crate::app_notifications::note_message(&storage.db_path().to_string_lossy(), &chat.chat_dialog_key, &line.message_id);
                 }
                 if peer.from_contact {
                     let _ = storage.record_history_import(&line.message_id, &peer.contact_account_id, now_unix_ms);

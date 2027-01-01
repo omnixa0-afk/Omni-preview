@@ -153,7 +153,7 @@ public sealed partial class MainWindow
             bool popup = !inFront && notificationSettings?.Popups != false;
             if (popup)
             {
-                NotificationToasts.ShowMessage(note);
+                NotificationToasts.ShowMessage(note, windowState.Onboarding.ActiveProfileId ?? string.Empty);
             }
             if (!inFront)
             {
@@ -358,7 +358,8 @@ public sealed partial class MainWindow
     internal void ShowChatNotificationMenu(string dialogKey, FrameworkElement target, global::Windows.Foundation.Point? at = null)
     {
         Microsoft.UI.Xaml.Controls.MenuFlyout menu = new();
-        ChatNotificationMenu.Fill(menu.Items, rustBridge, dialogKey, () => RefreshChatsList(force: true));
+        ChatNotificationMenu.Fill(menu.Items, rustBridge, dialogKey, () => RefreshChatsList(force: true),
+            why => SetActionStatus(Loc.F("Не удалось сохранить настройку: {0}", why)));
         if (menu.Items.Count == 0)
         {
             return;
@@ -379,8 +380,18 @@ public sealed partial class MainWindow
     {
         string action = arguments.TryGetValue("action", out string? a) ? a : "open";
         string dialogKey = arguments.TryGetValue("dialog", out string? d) ? d : string.Empty;
+        string? profileId = arguments.TryGetValue("profile", out string? p) ? p : null;
         string reply = input.TryGetValue("reply", out string? r) ? r.Trim() : string.Empty;
-        _ = DispatcherQueue.TryEnqueue(() => _ = HandleNotificationActionAsync(action, dialogKey, reply));
+        _ = DispatcherQueue.TryEnqueue(() =>
+        {
+            // Of a profile left since: its chats are not this one's, and an answer would go out under another name.
+            if (profileId is not null && profileId != (windowState.Onboarding.ActiveProfileId ?? string.Empty))
+            {
+                ShowFromBackground();
+                return;
+            }
+            _ = HandleNotificationActionAsync(action, dialogKey, reply);
+        });
     }
 
     private async Task HandleNotificationActionAsync(string action, string dialogKey, string reply)
@@ -421,7 +432,32 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             AppTrace.Write("notify/action", $"{action}: {ex.Message}");
+            if (action == "reply")
+            {
+                ReturnUnsentReply(dialogKey, reply, NormalizeUserError(ex));
+                return;
+            }
             SetActionStatus(Loc.F("Не удалось: {0}", NormalizeUserError(ex)));
+        }
+    }
+
+    /// <summary>An answer typed in a notification did not go. The window may be hidden and the notification is
+    /// gone: a new one says so, and the text waits in the chat's field.</summary>
+    private void ReturnUnsentReply(string dialogKey, string reply, string why)
+    {
+        if (dialogKey.StartsWith("group:", StringComparison.Ordinal))
+        {
+            GroupConversation.ReturnText(dialogKey["group:".Length..], reply);
+        }
+        else
+        {
+            MessageInputTextBox.Text = chatTexts.Returned(dialogKey, reply, MessageInputTextBox.Text);
+        }
+        if (!NotificationToasts.ShowReplyFailed(dialogKey, windowState.Onboarding.ActiveProfileId ?? string.Empty, why))
+        {
+            ShowFromBackground();
+            OpenChatFromNotification(dialogKey);
+            SetActionStatus(Loc.F("Ответ не отправлен: {0}", why));
         }
     }
 

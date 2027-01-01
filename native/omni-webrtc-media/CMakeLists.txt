@@ -31,9 +31,19 @@ if(ANDROID)
     return()
 endif()
 
+# Chromium's HEVC parser and frame decoder (third_party/chromium/hevc/README.md).
+set(OMNI_HEVC_SOURCES
+    third_party/chromium/hevc/h264_bit_reader.cc
+    third_party/chromium/hevc/h265_decoder.cc
+    third_party/chromium/hevc/h265_dpb.cc
+    third_party/chromium/hevc/h265_nalu_parser.cc
+    third_party/chromium/hevc/h265_parser.cc
+)
+
 add_library(omni_webrtc_media SHARED
     src/omni_webrtc_media.cpp
     src/omni_screen_capture.cpp
+    ${OMNI_HEVC_SOURCES}
 )
 
 target_include_directories(omni_webrtc_media
@@ -323,6 +333,8 @@ if(OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
             # encode/decode. The static lib itself is linked below.
             # See docs/decisions/audio-phase-1-adoption.md.
             "${OMNI_WEBRTC_MEDIA_WEBRTC_SRC}/third_party/opus/src/include"
+            # dav1d's API: the library is in webrtc.lib (third_party/dav1d/README.md).
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dav1d/include"
     )
 
     target_link_libraries(omni_webrtc_media
@@ -465,6 +477,7 @@ if(WIN32 AND OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
     add_executable(omni_webrtc_media_loss_bwe_smoke
         tests/omni_webrtc_media_loss_bwe_smoke.cpp
         src/omni_webrtc_media_googcc_diagnostics.cpp
+        ${OMNI_HEVC_SOURCES}
     )
     foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
             LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
@@ -478,6 +491,7 @@ if(WIN32 AND OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
     add_executable(omni_webrtc_media_screen_sweep
         tests/omni_webrtc_media_screen_sweep.cpp
         src/omni_webrtc_media_googcc_diagnostics.cpp
+        ${OMNI_HEVC_SOURCES}
     )
     foreach(property IN ITEMS COMPILE_DEFINITIONS COMPILE_OPTIONS INCLUDE_DIRECTORIES
             LINK_LIBRARIES MSVC_RUNTIME_LIBRARY)
@@ -485,6 +499,12 @@ if(WIN32 AND OMNI_WEBRTC_MEDIA_ENABLE_LIBWEBRTC)
         set_target_properties(omni_webrtc_media_screen_sweep PROPERTIES ${property} "${value}")
     endforeach()
     target_compile_definitions(omni_webrtc_media_screen_sweep PRIVATE OMNI_WEBRTC_MEDIA_SCREEN_SWEEP)
+    add_test(NAME omni_webrtc_media_held_picture_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-held-picture)
+    add_test(NAME omni_webrtc_media_hevc_decoder_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-hevc-decoder)
+    add_test(NAME omni_webrtc_media_rate_steps_smoke
+        COMMAND omni_webrtc_media_screen_sweep --test-rate-steps)
     add_test(NAME omni_webrtc_media_session_overhead_smoke
         COMMAND omni_webrtc_media_screen_sweep --test-session-overhead)
     add_test(NAME omni_webrtc_media_screen_overshoot_smoke

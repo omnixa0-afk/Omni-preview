@@ -1170,6 +1170,13 @@ fn workspace_a_file_history_lists_its_versions_and_a_preview_comes_to_a_member_w
     assert_eq!(old.file_name().unwrap(), "sheet.png");
     assert_eq!(fs::read_to_string(&old).unwrap(), "picture 1");
     assert!(fs::metadata(&old).unwrap().permissions().readonly());
+    // A member's file, as a download is: Windows warns of it, and the shell asks before a program (V-18).
+    #[cfg(windows)]
+    assert!(fs::read_to_string(format!("{}:Zone.Identifier", old.display())).unwrap().contains("ZoneId=3"));
+    fs::write(af.join("help.hta"), "script").unwrap();
+    alice.workspace_save_version(&gid, "files", "a script").unwrap().unwrap();
+    let script = command(&alice, serde_json::json!({"action":"export","path":"help.hta"})).export.unwrap();
+    assert!(script.opens_as_program && !command(&alice, serde_json::json!({"action":"export","path":"sheet.png"})).export.unwrap().opens_as_program);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -1399,6 +1406,88 @@ fn workspace_tasks_are_files_two_changes_of_one_task_both_stay_and_a_version_com
     assert_eq!(task.status, "done");
     assert_eq!(task.mentions.iter().map(|m| (m.repo.as_str(), m.oid.as_str())).collect::<Vec<_>>(), vec![("model", version.as_str())]);
     let _ = fs::remove_dir_all(&model);
+}
+
+/// Audit 2026-12-25, W1: a version that waits for review stayed on no line once its author brought an
+/// old version back, chose the final file or (made a custodian since) accepted another's version, with
+/// the shared line gone on meanwhile (docs/bugs/a-restore-dropped-the-waiting-version.md).
+#[test]
+fn workspace_a_waiting_version_survives_a_restore_a_choice_and_an_acceptance() {
+    let dbs = "omni-workspace-own-waiting";
+    let alice = create_app_with_active_profile(isolated_test_db_path(dbs, "alice"), "Alice", "A");
+    let bob = create_app_with_active_profile(isolated_test_db_path(dbs, "bob"), "Bob", "B");
+    let gid = alice.create_group("Project").unwrap().group_id;
+    group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+    deliver_group_feed(&alice, &[&bob]);
+    let root = std::env::temp_dir().join(format!("omni-own-waiting-{}", unique_suffix()));
+    let (af, bf) = (root.join("alice"), root.join("bob"));
+    fs::create_dir_all(&af).unwrap();
+    fs::write(af.join("part.prt"), "v1").unwrap();
+    let copy = "part (Петя, 30.10 10-42).prt";
+    fs::write(af.join(copy), "v1 of Petya").unwrap();
+    alice.workspace_add_files_repo(&gid, "files", &af.to_string_lossy()).unwrap();
+    let v1 = alice.workspace_save_version(&gid, "files", "v1").unwrap().unwrap();
+    let command = |app: &OmniApp, mut json: serde_json::Value| {
+        json["group_id"] = gid.clone().into();
+        json["repo"] = "files".into();
+        workspace_files_command(app, json)
+    };
+    command(&alice, serde_json::json!({"action":"policy","participants_need_approval":true,"newcomers_download_current":false})).unwrap();
+    workspace_fetch_metadata(&alice, &bob, &gid, "files");
+    bob.workspace_take_repo(&gid, "files", &bf.to_string_lossy()).unwrap();
+    workspace_exchange(&alice, &bob, &gid, "files");
+
+    // Bob's version waits; the shared line goes on without it.
+    fs::write(bf.join("drawing.pdf"), "a day of work").unwrap();
+    bob.workspace_save_version(&gid, "files", "Bob's day").unwrap().unwrap();
+    fs::write(af.join("notes.txt"), "admin").unwrap();
+    alice.workspace_save_version(&gid, "files", "v2").unwrap().unwrap();
+    workspace_exchange(&alice, &bob, &gid, "files");
+
+    let dir = PathBuf::from(bob.storage.get_workspace_repo(&gid, "files").unwrap().unwrap().published_path);
+    let line = || crate::app_workspace::test_own_line(&dir, "files");
+    assert_eq!(line().first().map(|(_, subject)| subject.clone()).as_deref(), Some("Bob's day"));
+    let kept = |what: &str| {
+        let day = line().into_iter().find(|(_, subject)| subject == "Bob's day").unwrap_or_else(|| panic!("{what}: Bob's version is on his line"));
+        assert!(crate::app_workspace::test_tree(&dir, "files", &day.0).contains_key("drawing.pdf"), "{what}");
+    };
+    command(&bob, serde_json::json!({"action":"choose","path":"part.prt","chosen":copy})).unwrap();
+    kept("a choice");
+    let now = crate::app_workspace::test_tree(&dir, "files", &line()[0].0);
+    assert!(now.contains_key("drawing.pdf") && !now.contains_key(copy), "chosen on top of his own version");
+
+    // The shared line goes on once more, so the lines part again.
+    fs::write(af.join("notes.txt"), "admin again").unwrap();
+    alice.workspace_save_version(&gid, "files", "v3").unwrap().unwrap();
+    workspace_exchange(&alice, &bob, &gid, "files");
+    command(&bob, serde_json::json!({"action":"restore","oid":v1})).unwrap();
+    kept("a restore");
+
+    // A third member's proposal, and Bob a custodian now: his own version is decided on first.
+    let carl = create_app_with_active_profile(isolated_test_db_path(dbs, "carl"), "Carl", "C");
+    group_join_for_real(&alice, &carl, &gid, "dialog:carl");
+    deliver_group_feed(&alice, &[&bob, &carl]);
+    workspace_fetch_metadata(&alice, &carl, &gid, "files");
+    let cf = root.join("carl");
+    carl.workspace_take_repo(&gid, "files", &cf.to_string_lossy()).unwrap();
+    workspace_exchange(&alice, &carl, &gid, "files");
+    fs::write(cf.join("carl.txt"), "carl").unwrap();
+    let proposal = carl.workspace_save_version(&gid, "files", "Carl's").unwrap().unwrap();
+    workspace_fetch_metadata(&carl, &bob, &gid, "files");
+    let bob_account = command(&bob, serde_json::json!({"action":"details"})).unwrap().members.into_iter().find(|m| m.is_me).unwrap().account_id;
+    command(&alice, serde_json::json!({"action":"nominate","account_id":bob_account})).unwrap();
+    workspace_exchange(&alice, &bob, &gid, "files");
+    let nomination = command(&bob, serde_json::json!({"action":"details"})).unwrap().members.into_iter().find(|m| m.is_me).unwrap().nomination.unwrap();
+    command(&bob, serde_json::json!({"action":"consent","nomination":nomination,"accepted":true,"folder":root.join("custody")})).unwrap();
+    let review = |oid: &str| command(&bob, serde_json::json!({"action":"review","oid":oid,"accepted":true}));
+    let error = review(&proposal).unwrap_err().to_string();
+    assert!(error.contains("a version of your own waits for review"), "{error}");
+    kept("an acceptance");
+    // Decided on: accepted himself, and Carl's goes in after it.
+    review(&line()[0].0).unwrap();
+    review(&proposal).unwrap();
+    kept("both accepted");
+    assert!(crate::app_workspace::test_tree(&dir, "files", &line()[0].0).contains_key("carl.txt"));
 }
 
 /// docs/bugs/workspace-keeper-save-rewrote-history.md: a member turned custodian saves from a folder

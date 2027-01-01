@@ -8,7 +8,7 @@ internal static partial class NativeWebRtcMediaEngine
 {
     // The one place in the shell; the probe reads it too (it had its own copy, and the two drifted
     // apart on the ABI 13 bump). A test holds it to the module's header.
-    internal const uint ExpectedAbiVersion = 39;
+    internal const uint ExpectedAbiVersion = 40;
 
     private const int MaxErrorBytes = 64 * 1024;
     private const int MaxStringBytes = 1_048_576;
@@ -490,7 +490,7 @@ internal static partial class NativeWebRtcMediaEngine
     internal delegate uint AbiVersionDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    internal delegate void ScreenFrameCallback(IntPtr context, IntPtr bgra, int width, int height, int stride, int changed);
+    internal delegate void ScreenFrameCallback(IntPtr context, IntPtr bgra, int left, int top, int width, int height, int stride, int changed);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void ScreenErrorCallback(IntPtr context, IntPtr message);

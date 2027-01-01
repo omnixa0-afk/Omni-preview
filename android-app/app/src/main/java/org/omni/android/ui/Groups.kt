@@ -118,7 +118,7 @@ internal fun GroupScreen(group: GroupInfo, details: GroupDetails, contacts: List
             onDismissRequest = { leaving = null },
             title = { Text(if (everyone) tr("Удалить группу для всех?") else tr("Выйти из группы?")) },
             text = { Text(if (everyone) tr("«{0}» перестанет работать у всех участников: писать в неё больше нельзя. У вас чат удалится сразу, у остальных останется до тех пор, пока они его не удалят.", group.name)
-                else tr("Переписка группы удалится с этого телефона. Вернуться можно только по новому приглашению.")) },
+                else tr("Вы выйдете на всех своих устройствах, и переписка группы с них удалится. Вернуться можно только по новому приглашению.")) },
             confirmButton = {
                 TextButton(enabled = !busy, onClick = { actions.leaveGroup(everyone); leaving = null }) {
                     Text(if (everyone) tr("Удалить") else tr("Выйти из группы"), color = MaterialTheme.colorScheme.error)

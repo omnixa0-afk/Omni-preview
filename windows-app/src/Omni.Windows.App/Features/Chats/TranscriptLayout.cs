@@ -1,3 +1,4 @@
+using Omni.Windows.App.Core;
 using Omni.Windows.App.Features.Shared;
 using Omni.Windows.App.Presentation;
 
@@ -36,5 +37,5 @@ internal static class TranscriptLayout
     private static DateTime? DayOf(ChatMessageListItem item)
         => item.CreatedAtUnixMs <= 0
             ? null
-            : DateTimeOffset.FromUnixTimeMilliseconds(item.CreatedAtUnixMs).ToLocalTime().Date;
+            : UnixTime.Local(item.CreatedAtUnixMs).Date;
 }

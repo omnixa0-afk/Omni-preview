@@ -6,8 +6,10 @@
 //! the broken side leaves the codec out of its passport until the call ends, the passport is
 //! announced again, and the pair moves to the next codec they share.
 //!
-//! H.264 is never struck: it is the floor every pair falls back to, and its own encoder already
-//! hands over to the software one inside the native session.
+//! H.264 has no software one either since 2026-10-18, but it is the floor most pairs stand on, and
+//! after a driver reset the card works again: its broken encoder is first made anew, and the codec is
+//! struck only when the new one breaks too and the pair has another one to go to. Its decoder is
+//! never struck.
 
 use crate::passport::CodecSupport;
 use omni_types::RealtimeVideoCodec;
@@ -25,6 +27,11 @@ pub const DECODE_FAILURES_WITHOUT_PROGRESS: u32 = 60;
 /// took 407 frames and put out none, a call without a picture until it ended).
 pub const ENCODER_FRAMES_WITHOUT_OUTPUT: u32 = 90;
 
+/// This many seconds of H.264 without a fault, and its next one is a first one again.
+const HEALTHY_AFTER_PASSES: u32 = 60;
+/// The longest pause between new H.264 encoders, in seconds, when there is no other codec to go to.
+const RESTART_PAUSE_MAX_PASSES: u32 = 64;
+
 /// What broke in this call, and the counters it judges by.
 #[derive(Clone, Debug, Default)]
 pub struct CodecHealth {
@@ -34,6 +41,11 @@ pub struct CodecHealth {
     failures_at_last_progress: u32,
     encoded_seen: u32,
     incoming_at_last_output: u32,
+    /// New H.264 encoders made because the last one broke, the passes before another may be asked
+    /// for, and the passes without a fault.
+    h264_restarts: u32,
+    h264_restart_pause: u32,
+    h264_healthy: u32,
 }
 
 impl CodecHealth {
@@ -66,6 +78,12 @@ impl CodecHealth {
         frames_in: u32,
         frames_out: u32,
     ) -> bool {
+        self.encoder_stalled(frames_in, frames_out)
+            && codec != RealtimeVideoCodec::H264
+            && self.failed_encode.insert(codec)
+    }
+
+    fn encoder_stalled(&mut self, frames_in: u32, frames_out: u32) -> bool {
         // A rebuilt sender starts its counters from zero: count from there.
         if frames_in < self.incoming_at_last_output
             || frames_out < self.encoded_seen
@@ -76,8 +94,38 @@ impl CodecHealth {
             return false;
         }
         frames_in - self.incoming_at_last_output >= ENCODER_FRAMES_WITHOUT_OUTPUT
-            && codec != RealtimeVideoCodec::H264
-            && self.failed_encode.insert(codec)
+    }
+
+    /// A new H.264 encoder was made not long ago: the next fault may cost the codec.
+    pub fn h264_restarted(&self) -> bool {
+        self.h264_restarts > 0
+    }
+
+    /// The H.264 encoder, once a second: (make it anew, the codec was just struck).
+    fn observe_h264_encoder(&mut self, faulty: bool, another_encoder: bool) -> (bool, bool) {
+        const H264: RealtimeVideoCodec = RealtimeVideoCodec::H264;
+        self.h264_restart_pause = self.h264_restart_pause.saturating_sub(1);
+        if !faulty {
+            self.h264_healthy += 1;
+            if self.h264_healthy >= HEALTHY_AFTER_PASSES {
+                self.h264_restarts = 0;
+            }
+            return (false, false);
+        }
+        self.h264_healthy = 0;
+        if self.failed_encode.contains(&H264) {
+            return (false, false);
+        }
+        if self.h264_restarts > 0 && another_encoder {
+            self.failed_encode.insert(H264);
+            return (false, true);
+        }
+        if self.h264_restart_pause > 0 {
+            return (false, false);
+        }
+        self.h264_restarts += 1;
+        self.h264_restart_pause = (1 << self.h264_restarts.min(6)).min(RESTART_PAUSE_MAX_PASSES);
+        (true, false)
     }
 
     /// The receiver's counters, sampled once a second. True the first time this codec failed
@@ -101,8 +149,14 @@ impl CodecHealth {
             && self.strike_decoder(codec)
     }
 
-    /// This codec no longer decodes here for the rest of the call (also used for a hung decoder
-    /// that was given up). True when it is news.
+    /// A receiver's hardware decoder that did not come back from a frame: the module left it and went
+    /// on with another one, but this codec hangs here. True the first time.
+    pub fn observe_decoder_hangs(&mut self, codec: RealtimeVideoCodec, hangs: u32) -> bool {
+        hangs > 0 && self.strike_decoder(codec)
+    }
+
+    /// This codec no longer decodes here for the rest of the call. True when it is news. Never
+    /// H.264: everyone has it, and there is nothing behind it.
     pub fn strike_decoder(&mut self, codec: RealtimeVideoCodec) -> bool {
         codec != RealtimeVideoCodec::H264 && self.failed_decode.insert(codec)
     }
@@ -129,39 +183,52 @@ impl CodecHealth {
 
     /// Once a second, from the negotiation monitor: did the codec of either direction break? A
     /// verdict with something broken means: announce the passport again without it. Ported from
-    /// `CallVideoService.DetectBrokenVideoCodec` after its hung-decoder check (which runs first
-    /// and, when it gives a receiver up, replaces this reading).
+    /// `CallVideoService.DetectBrokenVideoCodec`.
     ///
     /// `send_codec`/`receive_codec`: the codec of this side's running direction, `None` when it
     /// does not run. A direction with a codec but no session is judged on zero counters, as the
-    /// shell did (that resets the progress baselines).
+    /// shell did (that resets the progress baselines). `another_encoder`: the pair could go on with
+    /// something else than H.264 from this side.
     pub fn observe_session(
         &mut self,
         send_codec: Option<RealtimeVideoCodec>,
         sender: Option<&EncoderCounters>,
         receive_codec: Option<RealtimeVideoCodec>,
         receiver: Option<&DecoderCounters>,
+        another_encoder: bool,
     ) -> CodecHealthVerdict {
         let encoder = sender.copied().unwrap_or_default();
         let decoder = receiver.copied().unwrap_or_default();
         let frames_in = encoder.frames_owed();
+        let mut restart_encoder = false;
         let encoder_broke = send_codec.and_then(|codec| {
+            if codec == RealtimeVideoCodec::H264 {
+                let stalled = self.encoder_stalled(frames_in, encoder.encoded_frames);
+                let faulty = stalled || encoder.fallback_requests > 0;
+                let (restart, struck) = self.observe_h264_encoder(faulty, another_encoder);
+                restart_encoder = restart;
+                return struck.then_some(codec);
+            }
             // Both readings run: the progress baseline must move even when the fallback fired.
             let fell_back = self.observe_encoder(codec, encoder.fallback_requests);
             let stalled = self.observe_encoder_progress(codec, frames_in, encoder.encoded_frames);
             (fell_back | stalled).then_some(codec)
         });
         let decoder_broke = receive_codec.and_then(|codec| {
-            self.observe_decoder(codec, decoder.frames_decoded(), decoder.decode_failures)
-                .then_some(codec)
+            let hung = self.observe_decoder_hangs(codec, decoder.hangs);
+            let failing =
+                self.observe_decoder(codec, decoder.frames_decoded(), decoder.decode_failures);
+            (hung | failing).then_some(codec)
         });
         CodecHealthVerdict {
             encoder_broke,
             decoder_broke,
+            restart_encoder,
             frames_in,
             frames_out: encoder.encoded_frames,
             fallback_requests: encoder.fallback_requests,
             decode_failures: decoder.decode_failures,
+            decoder_hangs: decoder.hangs,
         }
     }
 }
@@ -173,10 +240,13 @@ pub struct CodecHealthVerdict {
     pub encoder_broke: Option<RealtimeVideoCodec>,
     /// The receive codec that just broke (news this call).
     pub decoder_broke: Option<RealtimeVideoCodec>,
+    /// The H.264 encoder broke and is to be made anew, on the same codec.
+    pub restart_encoder: bool,
     pub frames_in: u32,
     pub frames_out: u32,
     pub fallback_requests: u32,
     pub decode_failures: u32,
+    pub decoder_hangs: u32,
 }
 
 impl CodecHealthVerdict {
@@ -229,6 +299,8 @@ pub struct DecoderCounters {
     pub frames_decoded_hardware: u32,
     /// `decode_failures`.
     pub decode_failures: u32,
+    /// `call_hw_decoder_hangs`.
+    pub hangs: u32,
 }
 
 impl DecoderCounters {
@@ -241,6 +313,7 @@ impl DecoderCounters {
             frames_decoded_software: counter(&root, "frames_decoded"),
             frames_decoded_hardware: counter(&root, "hw_frames_decoded"),
             decode_failures: counter(&root, "decode_failures"),
+            hangs: counter(&root, "call_hw_decoder_hangs"),
         }
     }
 
@@ -250,17 +323,14 @@ impl DecoderCounters {
     }
 }
 
-/// Did the hardware fail this session: an encoder error, a request to fall back to the software encoder,
-/// or a hardware decode failure. The shell proves the codecs again after a call that had one.
+/// Did the hardware encoder fail this session: an error, or a request to fall back to the software one.
+/// The shell proves the codecs again after a call that had one. (Decoders are not proved, only asked for,
+/// so their faults are no reason to.)
 pub fn reported_hardware_fault(json: &str) -> bool {
     parse(json).is_some_and(|root| {
-        [
-            "mft_encode_fallback_requests",
-            "mft_encode_errors",
-            "hw_decode_failures",
-        ]
-        .iter()
-        .any(|name| counter(&root, name) > 0)
+        ["mft_encode_fallback_requests", "mft_encode_errors"]
+            .iter()
+            .any(|name| counter(&root, name) > 0)
     })
 }
 

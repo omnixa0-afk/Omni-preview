@@ -311,6 +311,13 @@ impl<'a> ProfileLifecycleCoordinator<'a> {
         // The mesh first (A55, audit 2026-11-09): left running, it kept carrying the profile's groups
         // and dialing its contacts until the shell stopped it. The shell starts it again on sign-in.
         self.app.stop_mesh();
+        // Whom this profile was to pair with: the next one dialed them, and answered with its own identity.
+        if let Ok(mut targets) = self.app.mesh_pairing_targets.lock() {
+            targets.clear();
+        }
+        if let Ok(mut invites) = self.app.mesh_bootstrap_invites.lock() {
+            invites.clear();
+        }
         self.app.clear_transport_local_identity();
         clear_profile_registries(&self.app.storage);
         Ok(())
@@ -658,6 +665,7 @@ pub(crate) fn clear_profile_registries(storage: &omni_storage::Storage) {
     crate::app_name_discovery::clear_name_discovery_for_profile(&db_path);
     crate::app_relay_directory::clear_relay_directory_for_profile(&db_path);
     crate::app_pinned_relay::clear_pinned_relay_for_profile(&db_path);
+    crate::app_meeting_relay::clear_meeting_relays_for_profile(&db_path);
     crate::clear_tcp_listener_hints_for_profile(&db_path);
     clear_account_mailbox_for_profile(&db_path);
     clear_account_passport_state_for_profile(&db_path);

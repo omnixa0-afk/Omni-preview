@@ -137,6 +137,14 @@ mod tests {
             self.holds.lock().unwrap().push(dialog_key.to_string());
             self.durable
         }
+
+        fn holds_durable(&self, dialog_key: &str, _envelope: &WireEnvelopeV1) -> bool {
+            self.holds.lock().unwrap().iter().any(|held| held == dialog_key)
+        }
+
+        fn has_link(&self, _dialog_key: &str) -> bool {
+            !matches!((self.outcome)(), PeerCarrierOutcome::NotConnected)
+        }
     }
 
     fn manager_with(carrier: Arc<FakeCarrier>) -> TransportManager {
@@ -199,6 +207,21 @@ mod tests {
             .unwrap();
         assert_eq!(delivery, WireEnvelopeDelivery::LiveUnconfirmed);
         assert_eq!(*carrier.holds.lock().unwrap(), vec!["dialog:peer".to_string()]);
+    }
+
+    #[test]
+    fn what_is_worth_something_only_now_is_never_held() {
+        let cases: [(fn() -> PeerCarrierOutcome, bool); 3] = [
+            (|| PeerCarrierOutcome::Sent, true),
+            (|| PeerCarrierOutcome::SentUnconfirmed, true),
+            (|| PeerCarrierOutcome::NotConnected, false),
+        ];
+        for (outcome, sent) in cases {
+            let carrier = FakeCarrier::new(outcome, true);
+            let manager = manager_with(Arc::clone(&carrier));
+            assert_eq!(manager.send_wire_envelope_now_or_never("dialog:peer", &text_envelope()).unwrap(), sent);
+            assert!(carrier.holds.lock().unwrap().is_empty());
+        }
     }
 
     #[test]

@@ -395,8 +395,8 @@ struct KnownCall {
     started_at_unix_ms: i64,
     /// Members heard in the call (Invite / Join / MediaState senders minus Leave senders).
     participants: BTreeSet<String>,
-    /// Learned from a fresh `Invite` (not a late `Join`) — only that rings.
-    rings: bool,
+    /// When a fresh `Invite` came (not a late `Join`), by our clock — only that rings.
+    invited_at_ms: Option<i64>,
     dismissed: bool,
     /// As [`GroupCallRuntime::rekeyed_at_ms`].
     rekeyed_at_ms: i64,
@@ -407,6 +407,19 @@ struct KnownCall {
 
 /// How long a group-call `Invite` rings before it becomes a quiet "call is on" indicator.
 const RING_WINDOW_MS: i64 = 45_000;
+
+/// An `Invite` of a call begun longer ago than this waited for us on the way: it is listed and does
+/// not ring. Wide, because the start is told by the caller's clock: compared with ours to the second,
+/// a caller whose clock was a minute behind rang on no device.
+const STALE_INVITE_MS: i64 = 5 * 60 * 1000;
+
+fn call_rings(call: &KnownCall, now_ms: i64) -> bool {
+    !call.dismissed
+        && call.invited_at_ms.is_some_and(|at| {
+            (0..RING_WINDOW_MS).contains(&now_ms.saturating_sub(at))
+                && at.saturating_sub(call.started_at_unix_ms) < STALE_INVITE_MS
+        })
+}
 
 /// Shell-facing: a group call we're in or could join (the chat-list indicator + the ring prompt).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -738,7 +751,7 @@ impl OmniApp {
                         started_by: String::new(),
                         started_at_unix_ms: runtime.started_at_unix_ms,
                         participants: others,
-                        rings: false,
+                        invited_at_ms: None,
                         dismissed: true,
                         rekeyed_at_ms: 0,
                         held_rekey: None,
@@ -900,9 +913,12 @@ impl OmniApp {
 
     /// Every group call we're in or could join — the chat-list call indicator and the ring prompt.
     pub fn group_call_inbox(&self) -> OmniResult<Vec<GroupCallNotice>> {
+        self.group_call_inbox_at(current_unix_ms())
+    }
+
+    pub(crate) fn group_call_inbox_at(&self, now: i64) -> OmniResult<Vec<GroupCallNotice>> {
         let _ = self.ensure_runtime_profile_active("group_call_inbox")?;
         let db_path = self.storage.db_path().to_string_lossy().to_string();
-        let now = current_unix_ms();
         let joined: Vec<(String, String, i64, usize)> = registry()
             .lock()
             .ok()
@@ -943,14 +959,15 @@ impl OmniApp {
                 .find(|m| m.member_pub == call.started_by)
                 .map(|m| m.display_name)
                 .unwrap_or_default();
+            let ringing = call_rings(&call, now);
             out.push(GroupCallNotice {
                 group_id,
                 group_name: group.name,
                 call_id: call.call_id,
                 started_by_name,
-                started_at_unix_ms: call.started_at_unix_ms,
+                started_at_unix_ms: omni_storage::shown_time(call.started_at_unix_ms, now),
                 participant_count: call.participants.len(),
-                ringing: call.rings && !call.dismissed && now.saturating_sub(call.started_at_unix_ms) < RING_WINDOW_MS,
+                ringing,
                 joined: false,
             });
         }
@@ -1596,7 +1613,7 @@ fn note_known_call(
                         // The call's own start: told by who joined late, the frame's time is not it.
                         started_at_unix_ms: call_started_ms(&control.call_id).unwrap_or(control.at_unix_ms),
                         participants: BTreeSet::new(),
-                        rings: invite,
+                        invited_at_ms: invite.then(current_unix_ms),
                         dismissed: false,
                         rekeyed_at_ms: 0,
                         held_rekey: None,
@@ -3469,7 +3486,7 @@ mod group_call_media_tests {
             started_by: String::new(),
             started_at_unix_ms: 0,
             participants,
-            rings: false,
+            invited_at_ms: None,
             dismissed: false,
             rekeyed_at_ms: 0,
             held_rekey: None,

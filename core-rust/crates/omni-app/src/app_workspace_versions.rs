@@ -327,6 +327,21 @@ pub(super) fn replay(dir: &Path, repo: &str, onto: &Content, mine: &str, left_ou
     Ok(tip)
 }
 
+/// Where our next version goes: our `line` when it leads from the shared version with nothing turned
+/// down on it, else the versions of it the shared line does not have again on top of the shared one
+/// ([`replay`]). One of ours that waits for review stays on our line this way, wherever the shared
+/// one went meanwhile (docs/bugs/a-restore-dropped-the-waiting-version.md).
+pub(super) fn line_onto_shared(dir: &Path, repo: &str, shared: &Content, line: &Content, rejected: &dyn Fn(&str) -> bool) -> OmniResult<Content> {
+    let (_, accepted, _) = chain(dir, repo, &shared.id)?;
+    let accepted: HashSet<String> = accepted.into_iter().collect();
+    let (_, ids, _) = chain(dir, repo, &line.id)?;
+    let ours = ids.iter().take_while(|id| !accepted.contains(*id)).count();
+    if ids.get(ours) == Some(&shared.id) && !ids[..ours].iter().any(|id| rejected(id)) {
+        return Ok(line.clone());
+    }
+    replay(dir, repo, shared, &line.id, rejected)
+}
+
 /// The name of a conflict copy of `path` that `taken` says no file has (letter case aside):
 /// `name (who, date).ext`, then `name (who 2, date).ext`, … — the shape [`conflict_base`] reads.
 pub(super) fn free_conflict_name(path: &str, who: &str, at_unix_ms: i64, taken: impl Fn(&str) -> bool) -> String {
@@ -397,20 +412,36 @@ pub(super) fn conflict_copies(tree: &Tree) -> BTreeMap<String, Vec<(String, Stri
 /// «Выбрать итоговую»: a version on top of the newer of the shared line and ours where `base` holds
 /// `keep`'s content (`keep` is `base` itself or one of its conflict copies) and its copies are gone.
 /// Nothing is overwritten in the folder by this: it follows the version, like any other.
-pub(super) fn choose_final(dir: &Path, repo: &str, base: &str, keep: &str, author: (&str, &str), message: &str, at_unix_ms: i64) -> OmniResult<Content> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choose_final(
+    dir: &Path,
+    repo: &str,
+    base: &str,
+    keep: &str,
+    rejected: &dyn Fn(&str) -> bool,
+    author: (&str, &str),
+    message: &str,
+    at_unix_ms: i64,
+) -> OmniResult<Content> {
     let shared = read_ref(dir, Ref::Shared)?.ok_or_else(|| OmniError::InvalidInput("the project has no accepted version yet".into()))?;
     let mine = read_ref(dir, Ref::Mine)?;
     let parent = match &mine {
-        Some(mine) if is_ancestor(dir, repo, &shared.id, &mine.id)? => mine.clone(),
-        _ => shared,
+        Some(mine) => line_onto_shared(dir, repo, &shared, mine, rejected)?,
+        None => shared.clone(),
     };
-    let from = tree(dir, repo, &parent.id)?;
-    let copies = conflict_copies(&from).remove(base).ok_or_else(|| OmniError::InvalidInput(format!("{base}: no conflict copies")))?;
+    // The copies chosen among are those of the line as it was: one that only our waiting version laid
+    // on the shared one made was not on the screen, and stays.
+    let seen = match &mine {
+        Some(mine) if parent == *mine => tree(dir, repo, &mine.id)?,
+        _ => tree(dir, repo, &shared.id)?,
+    };
+    let copies = conflict_copies(&seen).remove(base).ok_or_else(|| OmniError::InvalidInput(format!("{base}: no conflict copies")))?;
     if keep != base && !copies.iter().any(|(copy, _)| copy == keep) {
         return Err(OmniError::InvalidInput(format!("{keep}: not a copy of {base}")));
     }
+    let from = tree(dir, repo, &parent.id)?;
     let mut to = Arc::unwrap_or_clone(from.clone());
-    if let Some(chosen) = from.get(keep).filter(|_| keep != base) {
+    if let Some(chosen) = seen.get(keep).filter(|_| keep != base) {
         to.insert(base.to_string(), chosen.clone());
     }
     for (copy, _) in &copies {
@@ -1564,15 +1595,25 @@ pub(super) fn save(dir: &Path, repo: &str, work: &Path, author: (&str, &str), me
     Ok(Some(saved))
 }
 
-/// «Восстановить»: a version on top of our line (when it is ahead of the shared one) or the shared
-/// one, with exactly the files of `old`. `None` when they are the same already.
+/// «Восстановить»: a version on top of our line ([`line_onto_shared`]: what waits for review on it
+/// stays), or of the shared one, with exactly the files of `old`. `None` when they are the same already.
 /// Files of `old` whose content is `gone` (thinned out by a mask) stay as they are on our line.
-pub(super) fn restore(dir: &Path, repo: &str, old: &str, gone: &HashSet<Content>, author: (&str, &str), message: &str, at_unix_ms: i64) -> OmniResult<Option<Content>> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn restore(
+    dir: &Path,
+    repo: &str,
+    old: &str,
+    gone: &HashSet<Content>,
+    rejected: &dyn Fn(&str) -> bool,
+    author: (&str, &str),
+    message: &str,
+    at_unix_ms: i64,
+) -> OmniResult<Option<Content>> {
     let shared = read_ref(dir, Ref::Shared)?.ok_or_else(|| OmniError::InvalidInput("the project has no accepted version yet".into()))?;
     let mine = read_ref(dir, Ref::Mine)?;
     let base = match &mine {
-        Some(mine) if is_ancestor(dir, repo, &shared.id, &mine.id)? => mine.clone(),
-        _ => shared,
+        Some(mine) => line_onto_shared(dir, repo, &shared, mine, rejected)?,
+        None => shared,
     };
     let (from, to) = (tree(dir, repo, &base.id)?, tree(dir, repo, old)?);
     let mut to = Arc::unwrap_or_clone(to);

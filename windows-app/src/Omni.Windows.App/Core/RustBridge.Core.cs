@@ -173,7 +173,8 @@ internal sealed partial class RustBridge : IDisposable
 
         if (IsInitialized)
         {
-            string payload = CallRaw(
+            // The core copies the profile without its serializer; our lock would still hold the window.
+            string payload = CallRawLong(
                 () => NativeMethods.omni_identity_export_current_database_backup_bundle(handle, requestJson),
                 "identity_export_current_database_backup_bundle");
             ThrowIfRustError(payload, "identity_export_current_database_backup_bundle");

@@ -90,8 +90,12 @@ fn at(note: &Note) -> i64 {
     note.get("at").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+/// The most rounds of a session. The files are any member's to write: a number past it is read as it, or one
+/// absurd number would take the whole board from every shell that cannot hold it.
+const ROUNDS_MAX: u32 = 10;
+
 fn round_of(note: &Note) -> u32 {
-    note.get("round").and_then(|v| v.parse().ok()).unwrap_or(0)
+    note.get("round").and_then(|v| v.parse().ok()).unwrap_or(0).min(ROUNDS_MAX)
 }
 
 /// The task's latest session, if any.
@@ -125,7 +129,7 @@ impl Session {
     }
 
     fn rounds_max(&self) -> u32 {
-        self.head.get("rounds").and_then(|v| v.parse().ok()).unwrap_or(crate::app_workspace::agents::PAIR_ROUNDS)
+        self.head.get("rounds").and_then(|v| v.parse().ok()).unwrap_or(crate::app_workspace::agents::PAIR_ROUNDS).clamp(1, ROUNDS_MAX)
     }
 
     fn round(&self) -> u32 {
@@ -291,7 +295,7 @@ fn begin(db_path: &str, storage: &Storage, group: &GroupRecord, members: &[Group
     if latest(&work_folder(storage, group)?, task).is_some_and(|s| s.outcome.is_none() && s.status() == "working") {
         return Err(OmniError::InvalidInput(omni_types::ui_text("у задачи уже идёт проработка", &[])));
     }
-    let rounds = rounds.unwrap_or(crate::app_workspace::agents::PAIR_ROUNDS).clamp(1, 10);
+    let rounds = rounds.unwrap_or(crate::app_workspace::agents::PAIR_ROUNDS).clamp(1, ROUNDS_MAX);
     let id = format!("{}-{}", current_unix_ms(), short(&me));
     let header = vec![("at", current_unix_ms().to_string()), ("author", me.clone()), ("author_name", name), ("with", with.join(", ")), ("rounds", rounds.to_string())];
     write_and_save(
@@ -466,4 +470,25 @@ fn write_outcome(db_path: &str, storage: &Storage, group: &GroupRecord, members:
             _ => "лимит раундов",
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_absurd_round_in_a_members_file_is_read_as_the_last_one() {
+        let session = |rounds: &str| Session {
+            id: "s".into(),
+            head: parse(&format!("---\nrounds: {rounds}\n---\n")),
+            drafts: vec![("d".into(), parse("---\nround: 3000000000\n---\ntext"))],
+            remarks: Vec::new(),
+            answers: Vec::new(),
+            agrees: Vec::new(),
+            outcome: None,
+        };
+        assert_eq!((session("3000000000").rounds_max(), session("0").rounds_max()), (ROUNDS_MAX, 1));
+        assert_eq!(session("4").rounds_max(), 4);
+        assert_eq!(session("4").round(), ROUNDS_MAX);
+    }
 }

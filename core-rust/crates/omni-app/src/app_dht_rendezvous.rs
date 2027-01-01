@@ -311,15 +311,38 @@ fn save_dht_bootstrap_nodes(db_path: &str, nodes: &[String]) -> OmniResult<()> {
         .map_err(|e| OmniError::Storage(format!("failed to persist dht bootstrap nodes: {e}")))
 }
 
-/// Upper bound on the stored bootstrap list when merging nodes LEARNED automatically over the mesh
-/// (step B), so a churny/malicious peer can't grow the sidecar without bound. Manual/invite adds are
-/// user-driven and not subject to this. See docs/decisions/dht-bootstrap-mesh-propagation.md.
+/// Upper bound on the entry points LEARNT from peers and invites, so a churny/malicious peer can't grow the
+/// sidecar without bound. See docs/decisions/dht-bootstrap-mesh-propagation.md.
 const DHT_BOOT_LEARNED_STORE_CAP: usize = 64;
 
-/// Merge DHT bootstrap candidates LEARNED from a linked peer over the mesh (step B) into this profile's
-/// configured list: dedup against what we already have, bounded by `DHT_BOOT_LEARNED_STORE_CAP`, persist
-/// once. Candidates are already-validated `SocketAddr`s; a lying peer can only add junk that never dials
-/// (fail-closed). Returns how many new nodes were added. See docs/decisions/dht-bootstrap-mesh-propagation.md.
+/// How long what a peer named is taken for good before others are asked again.
+const DHT_BOOT_LEARNED_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Entry points a linked peer or an invite named, apart from the ones the person chose
+/// (`dht-bootstrap.json`): those REPLACE the global routers, and nobody chose these. Kept together, one dead or
+/// hostile address from any linked node cut Mainline off from the next start on.
+fn dht_learned_sidecar_path(db_path: &str) -> std::path::PathBuf {
+    crate::profile_sidecar_path(db_path, "dht-learned-nodes.json")
+}
+
+fn load_learned_dht_bootstrap_nodes(db_path: &str) -> Vec<String> {
+    std::fs::read_to_string(dht_learned_sidecar_path(db_path))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Whether there are learnt entry points, named within the last day.
+pub(crate) fn learned_dht_bootstrap_nodes_are_fresh(db_path: &str) -> bool {
+    std::fs::metadata(dht_learned_sidecar_path(db_path))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().unwrap_or_default() < DHT_BOOT_LEARNED_FRESH_FOR)
+}
+
+/// Merge DHT entry points LEARNT from a linked peer over the mesh (step B) or an invite into this profile's
+/// learnt list, the newest first, bounded by `DHT_BOOT_LEARNED_STORE_CAP`. Returns how many are new. They
+/// add to the global routers ([`dht_startup_extra_nodes`]) and are never passed on.
+/// See docs/decisions/dht-bootstrap-mesh-propagation.md.
 pub(crate) fn merge_learned_dht_bootstrap_nodes(
     db_path: &str,
     learned: &[std::net::SocketAddr],
@@ -327,20 +350,17 @@ pub(crate) fn merge_learned_dht_bootstrap_nodes(
     if learned.is_empty() {
         return 0;
     }
-    let mut nodes = load_dht_bootstrap_nodes(db_path);
-    let mut added = 0usize;
-    for addr in learned {
-        if nodes.len() >= DHT_BOOT_LEARNED_STORE_CAP {
-            break;
-        }
-        let candidate = addr.to_string();
-        if !nodes.iter().any(|existing| existing == &candidate) {
-            nodes.push(candidate);
-            added += 1;
+    let known = load_learned_dht_bootstrap_nodes(db_path);
+    let mut nodes: Vec<String> = Vec::new();
+    for addr in learned.iter().map(std::net::SocketAddr::to_string).chain(known.iter().cloned()) {
+        if nodes.len() < DHT_BOOT_LEARNED_STORE_CAP && !nodes.contains(&addr) {
+            nodes.push(addr);
         }
     }
-    if added > 0 {
-        let _ = save_dht_bootstrap_nodes(db_path, &nodes);
+    let added = nodes.iter().filter(|addr| !known.contains(addr)).count();
+    // Written with nothing new as well: named again, they are fresh again.
+    if let Ok(json) = serde_json::to_string(&nodes) {
+        let _ = std::fs::write(dht_learned_sidecar_path(db_path), json);
     }
     added
 }
@@ -398,7 +418,7 @@ pub(crate) fn save_dht_nodes_cache(db_path: &str, harvested: &[String]) -> usize
     nodes.len()
 }
 
-/// КУРИРУЕМЫЕ точки входа (manual/invite/mesh/bundle, `dht-bootstrap.json`), объединённые с кэшем
+/// КУРИРУЕМЫЕ точки входа (вписанные или импортированные человеком, `dht-bootstrap.json`), объединённые с кэшем
 /// ТОЛЬКО когда курируемые заданы. Этот набор ЗАМЕНЯЕТ глобальные роутеры — то есть выражает
 /// осознанный выбор «работаем в изолированном сегменте», где глобальные всё равно недостижимы.
 ///
@@ -418,8 +438,8 @@ pub(crate) fn dht_startup_bootstrap_set(db_path: &str) -> Vec<String> {
     set
 }
 
-/// ДОПОЛНИТЕЛЬНЫЕ точки входа поверх набора по умолчанию — авто-собранный кэш живых узлов, когда
-/// курируемых сидов нет.
+/// ДОПОЛНИТЕЛЬНЫЕ точки входа поверх набора по умолчанию — авто-собранный кэш живых узлов и узнанные от
+/// соседей и из приглашений, когда курируемых сидов нет.
 ///
 /// Почему не в общий набор: любой непустой набор ЗАМЕНЯЕТ глобальные роутеры. Кэш собран нами и
 /// протухает — узлы роя ротируются быстро. Узел, вернувшийся через неделю, получил бы список
@@ -432,7 +452,13 @@ pub(crate) fn dht_startup_extra_nodes(db_path: &str) -> Vec<String> {
     if !load_dht_bootstrap_nodes(db_path).is_empty() {
         return Vec::new();
     }
-    load_dht_nodes_cache(db_path)
+    let mut extra = load_dht_nodes_cache(db_path);
+    for node in load_learned_dht_bootstrap_nodes(db_path) {
+        if !extra.contains(&node) {
+            extra.push(node);
+        }
+    }
+    extra
 }
 
 /// Prefix for a shareable DHT bootstrap bundle (`om3dhtboot:` + base64url(JSON)). An UNSIGNED, versioned
@@ -618,6 +644,8 @@ mod dht_rendezvous_tests {
         let db = dir.join("omni.db");
         let db_str = db.to_string_lossy().to_string();
         let _ = std::fs::remove_file(dht_bootstrap_sidecar_path(&db_str));
+        let _ = std::fs::remove_file(dht_learned_sidecar_path(&db_str));
+        assert!(!learned_dht_bootstrap_nodes_are_fresh(&db_str));
 
         // Empty learned set → no-op.
         assert_eq!(merge_learned_dht_bootstrap_nodes(&db_str, &[]), 0);
@@ -626,19 +654,25 @@ mod dht_rendezvous_tests {
         let a: std::net::SocketAddr = "203.0.113.5:6881".parse().unwrap();
         let b: std::net::SocketAddr = "203.0.113.6:6881".parse().unwrap();
         assert_eq!(merge_learned_dht_bootstrap_nodes(&db_str, &[a, b]), 2);
-        assert_eq!(load_dht_bootstrap_nodes(&db_str).len(), 2);
+        assert_eq!(load_learned_dht_bootstrap_nodes(&db_str).len(), 2);
+        assert!(learned_dht_bootstrap_nodes_are_fresh(&db_str));
+
+        // They add to the global routers and never take their place, nor go on to others.
+        assert!(dht_startup_bootstrap_set(&db_str).is_empty());
+        assert!(load_dht_bootstrap_nodes(&db_str).is_empty());
+        assert_eq!(dht_startup_extra_nodes(&db_str).len(), 2);
 
         // Re-merging the same two + one new → only the new one is added (dedup).
         let c: std::net::SocketAddr = "203.0.113.7:6881".parse().unwrap();
         assert_eq!(merge_learned_dht_bootstrap_nodes(&db_str, &[a, b, c]), 1);
-        assert_eq!(load_dht_bootstrap_nodes(&db_str).len(), 3);
+        assert_eq!(load_learned_dht_bootstrap_nodes(&db_str).len(), 3);
 
         // Automatic growth is bounded by DHT_BOOT_LEARNED_STORE_CAP.
         let many: Vec<std::net::SocketAddr> = (0..(DHT_BOOT_LEARNED_STORE_CAP as u16 + 20))
             .map(|i| std::net::SocketAddr::from(([10, 0, 0, 1], 7000 + i)))
             .collect();
         merge_learned_dht_bootstrap_nodes(&db_str, &many);
-        assert!(load_dht_bootstrap_nodes(&db_str).len() <= DHT_BOOT_LEARNED_STORE_CAP);
+        assert_eq!(load_learned_dht_bootstrap_nodes(&db_str).len(), DHT_BOOT_LEARNED_STORE_CAP);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

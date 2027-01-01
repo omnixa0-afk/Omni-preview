@@ -29,6 +29,9 @@ import org.omni.android.core.*
 internal sealed interface Cleanup {
     data class History(val key: String, val name: String) : Cleanup
     data class Files(val key: String, val name: String) : Cleanup
+    data class File(val file: KeptFile) : Cleanup
+    /** The room files may take: [harmless] deletes nothing and is just taken. */
+    data class Room(val term: Term, val harmless: Boolean) : Cleanup
     /** [was], [becomes]: the terms in force before and after, in days (0: always). */
     data class Keep(val term: Term, val name: String?, val was: Int, val becomes: Int) : Cleanup
 }
@@ -41,6 +44,7 @@ internal fun StorageScreen(core: OmniCore, chats: List<Chat>, back: () -> Unit) 
     var round by remember { mutableIntStateOf(0) }
     var asked by remember { mutableStateOf<Cleanup?>(null) }
     var choosing by remember { mutableStateOf<Keeping?>(null) }
+    var limiting by remember { mutableStateOf(false) }
     androidx.activity.compose.BackHandler(onBack = back)
     LaunchedEffect(round) {
         try {
@@ -59,6 +63,10 @@ internal fun StorageScreen(core: OmniCore, chats: List<Chat>, back: () -> Unit) 
             asked = Cleanup.Keep(keeping.term.copy(days = days), keeping.name, keeping.now ?: every, days ?: every)
         }
     }
+    if (limiting) RoomDialog(storage?.maxFiles ?: 0, close = { limiting = false }) { was, chosen ->
+        limiting = false
+        asked = Cleanup.Room(Term("room", null, maxBytes = chosen), harmless = chosen == 0L || was != 0L && chosen > was)
+    }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(tr("Память"), back)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
@@ -67,10 +75,42 @@ internal fun StorageScreen(core: OmniCore, chats: List<Chat>, back: () -> Unit) 
             val shown = storage ?: return@Column
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                    Amount(tr("Сообщения"), size(shown.database))
-                    Amount(tr("Файлы, фото и голосовые"), size(shown.attachments))
+                    Amount(tr("Фото и видео"), size(shown.chats.sumOf { it.media }))
+                    Amount(tr("Файлы"), size(shown.chats.sumOf { it.files }))
+                    Amount(tr("Голосовые"), size(shown.chats.sumOf { it.voice }))
+                    Amount(tr("Сообщения"), size(shown.text))
+                    Amount(tr("Служебные данные"), size(shown.service), tr("Ключи, история звонков, сообщения в доставке."))
                     shown.free?.let { Amount(tr("Свободно на телефоне"), size(it)) }
                     if (shown.low) Hint(tr("Мало места. Новые фото и видео — по нажатию."), Modifier.padding(horizontal = 18.dp, vertical = 6.dp))
+                }
+            }
+            val names = remember(chats) { chats.associate { it.dialogKey to it.name } }
+            if (shown.largest.isNotEmpty()) {
+                Title(tr("Самые большие файлы"))
+                Surface(shape = RoundedCornerShape(20.dp)) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        shown.largest.forEach { file ->
+                            val date = java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT).format(java.util.Date(file.at))
+                            Amount(file.name, size(file.size), (names[file.chat] ?: tr("Чат без имени")) + " · " + date) { asked = Cleanup.File(file) }
+                        }
+                    }
+                }
+            }
+            Title(tr("Место для файлов"))
+            Surface(shape = RoundedCornerShape(20.dp)) {
+                Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                    Amount(tr("Занимать не больше"), roomName(shown.maxFiles), tr("Сверх этого удаляются старые полученные файлы.")) {
+                        limiting = true
+                    }
+                    Row(Modifier.fillMaxWidth().toggleable(shown.freesRoom, role = Role.Switch) {
+                        asked = Cleanup.Room(Term("low_disk", null, on = it), harmless = !it)
+                    }.heightIn(min = 48.dp).padding(horizontal = 18.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(tr("Освобождать место, когда его мало"))
+                            Hint(tr("Удалять старые полученные файлы, если диск заполняется."))
+                        }
+                        Switch(shown.freesRoom, null, Modifier.padding(start = 12.dp))
+                    }
                 }
             }
             Title(tr("Срок хранения"))
@@ -85,7 +125,6 @@ internal fun StorageScreen(core: OmniCore, chats: List<Chat>, back: () -> Unit) 
                 }
             }
             Title(tr("Чаты"))
-            val names = remember(chats) { chats.associate { it.dialogKey to it.name } }
             val rows = remember(shown) { shown.chats.filter { it.lines > 0 || it.total > 0 }.sortedByDescending { it.total } }
             if (rows.isEmpty()) Hint(tr("Переписки пока нет."), Modifier.padding(start = 6.dp))
             else Surface(shape = RoundedCornerShape(20.dp)) {
@@ -183,6 +222,22 @@ private fun TermDialog(keeping: Keeping, close: () -> Unit, choose: (Int?) -> Un
         }, confirmButton = { TextButton(close) { Text(tr("Отмена")) } })
 }
 
+/** How much files may take, in bytes; 0: any. */
+private val RoomLimits = listOf(0L, 5L shl 30, 20L shl 30, 50L shl 30)
+
+@Composable
+private fun roomName(bytes: Long) = if (bytes == 0L) tr("Без ограничения") else tr("{0} ГБ", bytes shr 30)
+
+/** [choose] is told the limit in force and the new one. */
+@Composable
+private fun RoomDialog(now: Long, close: () -> Unit, choose: (Long, Long) -> Unit) {
+    AlertDialog(onDismissRequest = close, title = { Text(tr("Занимать не больше")) }, text = {
+        Column(Modifier.selectableGroup().verticalScroll(rememberScrollState())) {
+            RoomLimits.forEach { limit -> Choice(roomName(limit), limit == now) { if (limit == now) close() else choose(now, limit) } }
+        }
+    }, confirmButton = { TextButton(close) { Text(tr("Отмена")) } })
+}
+
 @Composable
 private fun Choice(text: String, selected: Boolean, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().selectable(selected, role = Role.RadioButton, onClick = onClick).heightIn(min = 46.dp),
@@ -207,7 +262,7 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
         is Cleanup.History -> listOf(tr("Всю историю") to 0, tr("Старше месяца") to 1, tr("Старше 3 месяцев") to 3, tr("Старше года") to 12)
         is Cleanup.Files -> listOf(tr("Все файлы") to 0, tr("Старше месяца") to 1, tr("Старше 6 месяцев") to 6,
             tr("Крупнее 10 МБ") to -10, tr("Крупнее 100 МБ") to -100)
-        is Cleanup.Keep -> emptyList()
+        is Cleanup.Keep, is Cleanup.File, is Cleanup.Room -> emptyList()
     }
     fun before() = option.takeIf { it > 0 }?.let { ZonedDateTime.now().minusMonths(it.toLong()).toInstant().toEpochMilli() }
     fun atLeast() = option.takeIf { it < 0 }?.let { -it * 1024L * 1024 }
@@ -218,7 +273,9 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
                 when (ask) {
                     is Cleanup.History -> core.clearHistory(ask.key, before(), both)
                     is Cleanup.Files -> core.deleteChatFiles(ask.key, before(), atLeast())
+                    is Cleanup.File -> core.deleteChatFiles(ask.file.chat, null, null, ask.file.message)
                     is Cleanup.Keep -> core.keepFor(ask.term)
+                    is Cleanup.Room -> core.keepFor(ask.term)
                 }
                 close(true)
             } catch (e: IllegalStateException) {
@@ -229,7 +286,8 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
         }
     }
     // A longer term deletes nothing: it is just taken.
-    val harmless = ask is Cleanup.Keep && (ask.becomes == 0 || ask.was != 0 && ask.becomes >= ask.was)
+    val harmless = ask is Cleanup.Keep && (ask.becomes == 0 || ask.was != 0 && ask.becomes >= ask.was) ||
+        ask is Cleanup.Room && ask.harmless
     LaunchedEffect(ask, option) {
         if (harmless) return@LaunchedEffect act()
         ready = false
@@ -244,6 +302,21 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
                     val files = core.chatFiles(ask.key, before(), atLeast())
                     told = if (files.files == 0L) tr("Таких файлов здесь нет.") else describe(context, files)
                     ready = files.files > 0
+                }
+                is Cleanup.File -> {
+                    val file = core.chatFiles(ask.file.chat, null, null, ask.file.message)
+                    told = when {
+                        file.files == 0L -> tr("Файла здесь уже нет.")
+                        file.again > 0 -> tr("Сообщение останется. Скачать снова можно, пока файл есть у отправителя.")
+                        file.lost > 0 -> tr("Сообщение останется. Вернуть файл не получится.")
+                        else -> tr("Сообщение останется, и ваш исходный файл тоже.")
+                    }
+                    ready = file.files > 0
+                }
+                is Cleanup.Room -> {
+                    val files = core.termTakes(ask.term).second
+                    told = if (files.files == 0L) tr("Сейчас удалять нечего.") else describe(context, files)
+                    ready = true
                 }
                 is Cleanup.Keep -> {
                     val (lines, files) = core.termTakes(ask.term)
@@ -265,6 +338,9 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
             Text(when (ask) {
                 is Cleanup.History -> tr("Очистить историю: {0}?", ask.name)
                 is Cleanup.Files -> tr("Удалить файлы: {0}?", ask.name)
+                is Cleanup.File -> tr("Удалить файл?")
+                is Cleanup.Room -> if (ask.term.what == "room") tr("Занимать не больше {0}?", roomName(ask.term.maxBytes))
+                    else tr("Освобождать место автоматически?")
                 is Cleanup.Keep -> when {
                     keepsFiles -> tr("Хранить файлы {0}?", termAsked(ask.becomes))
                     ask.name == null -> tr("Хранить сообщения {0}?", termAsked(ask.becomes))
@@ -278,7 +354,14 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
                     options.forEach { (name, value) -> Choice(name, option == value) { if (!busy) option = value } }
                 }
                 when (ask) {
-                    is Cleanup.History -> Text(if (ask.key.startsWith(GROUP_PREFIX))
+                    is Cleanup.File -> Text(ask.file.name)
+                    is Cleanup.Room -> {
+                        Text(if (ask.term.what == "room") tr("Когда файлы займут больше, самые старые полученные удалятся сами.")
+                            else tr("Когда места станет мало, самые старые полученные файлы удалятся сами."))
+                        Text(tr("Сообщения, голосовые, закреплённое и отправленное вами останутся."))
+                    }
+                    is Cleanup.History -> Text(if (both) tr("Сообщения и файлы удалятся со всех ваших устройств.")
+                        else if (ask.key.startsWith(GROUP_PREFIX))
                         tr("Сообщения и файлы удалятся с этого устройства. У участников и на других ваших устройствах они останутся.")
                         else tr("Сообщения и файлы удалятся с этого устройства. На других ваших устройствах они останутся."))
                     is Cleanup.Files -> Hint(tr("Сообщения останутся. Файлы, которые вы сохранили в свои папки, не удаляются."))
@@ -302,7 +385,8 @@ internal fun CleanupDialog(core: OmniCore, ask: Cleanup, close: (Boolean) -> Uni
                 Text(when (ask) {
                     is Cleanup.History -> tr("Очистить")
                     is Cleanup.Files -> tr("Удалить файлы")
-                    is Cleanup.Keep -> tr("Включить")
+                    is Cleanup.File -> tr("Удалить")
+                    is Cleanup.Keep, is Cleanup.Room -> tr("Включить")
                 }, color = if (ready && !busy) MaterialTheme.colorScheme.error else LocalContentColor.current)
             }
         },

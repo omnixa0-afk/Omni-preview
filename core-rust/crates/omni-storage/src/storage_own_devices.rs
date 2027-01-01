@@ -134,6 +134,7 @@ impl Storage {
         if self.get_message_by_id(id).is_ok() {
             return Ok(false);
         }
+        let created_at_unix_ms = crate::shown_time(created_at_unix_ms, current_unix_ms());
         self.insert_outgoing_row(
             id,
             chat_dialog_key,

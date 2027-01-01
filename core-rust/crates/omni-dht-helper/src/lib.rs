@@ -39,7 +39,7 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mainline::{Dht, MutableItem, SigningKey};
+use mainline::{Dht, MutableItem, SigningKey, DEFAULT_BOOTSTRAP_NODES};
 use sha2::Digest as _;
 
 mod pkarr_shape;
@@ -63,6 +63,37 @@ fn slot_signer(seed: &[u8; 32], slot: &[u8]) -> SigningKey {
     hash.update(seed);
     hash.update(slot);
     SigningKey::from_bytes(&hash.finalize().into())
+}
+
+/// Extra entry nodes taken at one start. Mainline asks every bootstrap node whenever it finds fewer close
+/// nodes than the bootstrap list holds: with the whole cache in it, each put and get went to 200 strangers.
+const EXTRA_BOOTSTRAP_TAKEN: usize = 12;
+
+/// The nodes the engine joins through; empty: its own default, the public Mainline routers. The extra nodes
+/// come on top of the curated ones or of the routers. The routers are named here: mainline's own
+/// `extra_bootstrap` puts the extra nodes in their place.
+fn entry_nodes(curated: &[String], extra: &[String], pick: u64) -> Vec<String> {
+    if extra.is_empty() {
+        return curated.to_vec();
+    }
+    let mut nodes: Vec<String> = if curated.is_empty() {
+        DEFAULT_BOOTSTRAP_NODES.iter().map(|node| node.to_string()).collect()
+    } else {
+        curated.to_vec()
+    };
+    // Another part of the cache at each start: a dead part does not stay for good.
+    let from = (pick % extra.len() as u64) as usize;
+    let taken = extra.iter().cycle().skip(from).take(extra.len().min(EXTRA_BOOTSTRAP_TAKEN));
+    for node in taken {
+        if !nodes.contains(node) {
+            nodes.push(node.clone());
+        }
+    }
+    nodes
+}
+
+fn start_pick() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 /// The Mainline engine: one sync `Dht` client (its own actor thread) + a one-shot bootstrap gate.
@@ -90,16 +121,8 @@ impl DhtEngine {
         if nodes.is_empty() && extra.is_empty() {
             return Self::client();
         }
-        let mut builder = Dht::builder();
-        if !nodes.is_empty() {
-            builder.bootstrap(nodes);
-        }
-        if !extra.is_empty() {
-            // Поверх набора по умолчанию (или поверх кастомного, если он задан) — см. поле
-            // `extra_bootstrap`: кэш дополняет точки входа, а не подменяет их.
-            builder.extra_bootstrap(extra);
-        }
-        let dht = builder
+        let dht = Dht::builder()
+            .bootstrap(&entry_nodes(nodes, extra, start_pick()))
             .build()
             .map_err(|e| format!("dht client (custom bootstrap): {e}"))?;
         Ok(Self::from_dht(dht))
@@ -124,19 +147,15 @@ impl DhtEngine {
             return Self::with_bootstrap(&config.bootstrap, &config.extra_bootstrap);
         }
         let mut builder = Dht::builder();
+        let entry_nodes = entry_nodes(&config.bootstrap, &config.extra_bootstrap, start_pick());
         if config.genesis {
             // First node of a NEW isolated segment: NO bootstrap AND no global fallback, so this node's
             // routing table can never leak into the global swarm.
             builder.no_bootstrap();
-        } else if !config.bootstrap.is_empty() {
-            builder.bootstrap(&config.bootstrap);
+        } else if !entry_nodes.is_empty() {
+            builder.bootstrap(&entry_nodes);
         }
         // else: leave the default → the global Mainline routers.
-        if !config.genesis && !config.extra_bootstrap.is_empty() {
-            // Genesis намеренно исключён: он не должен видеть ничего, кроме себя, иначе таблица
-            // нового сегмента протечёт в глобальный рой.
-            builder.extra_bootstrap(&config.extra_bootstrap);
-        }
         if let Some(port) = config.port {
             builder.port(port);
         }
@@ -396,9 +415,15 @@ fn map_dht_port_upnp(lan_ip: Ipv4Addr, port: u16) -> Option<std::net::SocketAddr
             .ok()?,
     };
     match external.ip() {
-        std::net::IpAddr::V4(ip) if !ip.is_private() && !ip.is_loopback() => Some(external),
+        std::net::IpAddr::V4(ip) if reachable_from_the_internet(ip) => Some(external),
         _ => None,
     }
+}
+
+/// Not a router without an address yet (`0.0.0.0`), nor one behind another NAT (private, CGNAT `100.64.0.0/10`).
+fn reachable_from_the_internet(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    !(ip.is_unspecified() || ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && b & 0xc0 == 64))
 }
 
 /// Split a comma-separated `ip:port` list into trimmed, non-empty entries.
@@ -772,6 +797,32 @@ mod tests {
     use mainline::Testnet;
     use std::net::Ipv4Addr;
 
+    /// A cache of old nodes comes on top of the public routers, a few at a time: alone, a dead cache kept the
+    /// node out of the swarm for good (audit 2026-12-25).
+    #[test]
+    fn cached_nodes_come_on_top_of_the_routers() {
+        let cache: Vec<String> = (0..200).map(|i| format!("203.0.113.{i}:6881")).collect();
+        let curated = vec!["10.0.0.1:6881".to_string()];
+        let routers: Vec<String> = DEFAULT_BOOTSTRAP_NODES.iter().map(|node| node.to_string()).collect();
+        assert!(entry_nodes(&[], &[], 7).is_empty(), "the engine's default");
+        assert_eq!(entry_nodes(&curated, &[], 7), curated);
+        for pick in [0, 7, 195] {
+            let nodes = entry_nodes(&[], &cache, pick);
+            assert_eq!(nodes[..routers.len()], routers[..]);
+            assert_eq!(nodes.len(), routers.len() + EXTRA_BOOTSTRAP_TAKEN);
+        }
+        assert_ne!(entry_nodes(&[], &cache, 0), entry_nodes(&[], &cache, 7));
+        assert_eq!(entry_nodes(&curated, &cache[..2], 1).len(), 3, "a segment's own nodes, no routers");
+    }
+
+    #[test]
+    fn an_address_behind_another_nat_is_not_reachable_from_the_internet() {
+        for ip in ["0.0.0.0", "10.1.2.3", "100.64.0.9", "192.168.0.7", "169.254.1.1"] {
+            assert!(!reachable_from_the_internet(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(["100.63.0.1", "8.8.8.8"].iter().all(|ip| reachable_from_the_internet(ip.parse().unwrap())));
+    }
+
     #[test]
     fn a_failed_port_renewal_is_tried_again_soon_and_then_less_often() {
         let mut pause = upnp_pause(false, None);
@@ -789,13 +840,38 @@ mod tests {
     /// An engine whose `Dht` is bound to LOCALHOST so it can join the in-process testnet (mainline's
     /// own tests bind this way; without it the client never populates a routing table for the
     /// localhost swarm → `NoClosestNodes`). Production binds a real interface via `client()`.
+    ///
+    /// It answers queries, though our clients do not: the testnet's nodes start a network, and such a
+    /// node hands out everyone who asked it. A silent client among them costs every lookup the full
+    /// 2 s of waiting for it.
     fn engine_on(testnet: &Testnet) -> DhtEngine {
         let dht = Dht::builder()
             .bootstrap(&testnet.bootstrap)
             .bind_address(Ipv4Addr::LOCALHOST)
+            .server_mode()
             .build()
             .expect("build testnet-bound client");
         DhtEngine::from_dht(dht)
+    }
+
+    /// Every node of a quiet local network answers every lookup. The socket waits 50 ms at a time, and on
+    /// Windows a receive its timeout cancels loses the datagram arriving at that moment: one lookup in
+    /// 27 missed answers, up to all of them (docs/bugs/a-timed-out-receive-lost-the-datagram.md).
+    #[test]
+    fn a_lookup_loses_no_answer_to_the_sockets_own_timeout() {
+        let testnet = Testnet::builder(10).build().expect("spin up an in-process testnet");
+        let short: usize = std::thread::scope(|scope| {
+            let lookups: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| {
+                    let engine = engine_on(&testnet);
+                    engine.ensure_bootstrapped();
+                    (0..40).filter(|_| engine.dht.get_closest_nodes(mainline::Id::random()).len() < 10).count()
+                }))
+                .collect();
+            lookups.into_iter().map(|lookup| lookup.join().unwrap()).sum()
+        });
+        // One is allowed: a machine too busy to answer within 2 s.
+        assert!(short <= 1, "{short} of 160 lookups missed answers");
     }
 
     /// Engine A publishes a value to a slot; engine B (a separate client sharing the seed) reads it

@@ -37,6 +37,13 @@ const ENTRY_POLL: Duration = Duration::from_millis(20);
 /// The token line the helper sends first (64 hex digits and a newline; anything longer is not it).
 const TOKEN_LINE_MAX: usize = 128;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
+/// The most one fetch takes. It starts by itself, and git is not told a size ahead: a member could
+/// send for as long as the disk lasted (security review 2026-12-29).
+const FETCH_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// The free space is looked at every so many bytes, and this much must be there for the next ones.
+const FETCH_ROOM_EVERY: u64 = 64 * 1024 * 1024;
+/// A pack git was writing when it ended is not removed by git; one untouched for this long is nobody's.
+const ABANDONED_PACK_AFTER: Duration = Duration::from_secs(5 * 60);
 
 fn runtime() -> OmniResult<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
@@ -211,6 +218,8 @@ pub(crate) fn fetch_member_branches(
     nodes: &[MeshNodeAddress],
     open: &dyn Fn(MeshNodeAddress, [u8; 4]) -> OmniResult<BulkStream>,
 ) -> OmniResult<u64> {
+    remove_abandoned_packs(published);
+    crate::app_workspace::content::ensure_room_for(published, FETCH_ROOM_EVERY)?;
     let launch = crate::helper_launch("git")?;
     let entry = TcpListener::bind("127.0.0.1:0").map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
     entry.set_nonblocking(true).map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
@@ -246,7 +255,15 @@ pub(crate) fn fetch_member_branches(
         let mut last_error = OmniError::Transport("no linked node of the member".into());
         for node in nodes {
             match open(*node, GIT_BRIDGE_MAGIC) {
-                Ok(bulk) => return relay_entry(socket, bulk, &encode_request(group_id, repo)),
+                Ok(bulk) => {
+                    return relay_entry(
+                        socket,
+                        bulk,
+                        &encode_request(group_id, repo),
+                        published,
+                        FETCH_MAX_BYTES,
+                    )
+                }
                 Err(error) => last_error = error,
             }
         }
@@ -307,8 +324,16 @@ fn check_token(mut socket: &TcpStream, token: &str) -> OmniResult<()> {
 
 /// Entry ↔ stream until both ends are done: git's requests out (then the end of them), the pack
 /// back (its end ends the helper, and git with it).
-fn relay_entry(socket: TcpStream, bulk: BulkStream, request: &[u8]) -> OmniResult<u64> {
-    socket.set_nonblocking(true).map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
+fn relay_entry(
+    socket: TcpStream,
+    bulk: BulkStream,
+    request: &[u8],
+    published: &Path,
+    most: u64,
+) -> OmniResult<u64> {
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
     runtime()?.block_on(async move {
         let socket = tokio::net::TcpStream::from_std(socket).map_err(|e| OmniError::Transport(format!("git entry: {e}")))?;
         let _ = socket.set_nodelay(true);
@@ -321,18 +346,129 @@ fn relay_entry(socket: TcpStream, bulk: BulkStream, request: &[u8]) -> OmniResul
             copied
         };
         let back = async {
-            let copied = tokio::io::copy(&mut recv, &mut to_git).await;
+            let copied = take_pack(&mut recv, &mut to_git, published, most).await;
             let _ = to_git.shutdown().await;
             copied
         };
-        let (_, back) = tokio::join!(out, back);
-        back.map_err(|e| OmniError::Transport(format!("git stream: {e}")))
+        tokio::pin!(out, back);
+        // The pack's end is git's end; one refused half way does not wait for git's side.
+        tokio::select! {
+            taken = &mut back => {
+                if taken.is_ok() {
+                    let _ = out.await;
+                }
+                taken
+            }
+            _ = &mut out => back.await,
+        }
     })
+}
+
+/// The member's bytes on to git: at most `most`, and never into the last of the disk.
+async fn take_pack(
+    recv: &mut (impl tokio::io::AsyncRead + Unpin),
+    to_git: &mut (impl tokio::io::AsyncWrite + Unpin),
+    published: &Path,
+    most: u64,
+) -> OmniResult<u64> {
+    let failed = |e: std::io::Error| OmniError::Transport(format!("git stream: {e}"));
+    let mut buf = vec![0_u8; COPY_BUFFER_BYTES];
+    let (mut taken, mut room_until) = (0_u64, FETCH_ROOM_EVERY);
+    loop {
+        let n = recv.read(&mut buf).await.map_err(failed)?;
+        if n == 0 {
+            return Ok(taken);
+        }
+        taken += n as u64;
+        if taken > most {
+            return Err(OmniError::Storage(format!(
+                "the member's branches are over {most} bytes: not taken by itself"
+            )));
+        }
+        if taken > room_until {
+            crate::app_workspace::content::ensure_room_for(published, FETCH_ROOM_EVERY)?;
+            room_until = taken + FETCH_ROOM_EVERY;
+        }
+        to_git.write_all(&buf[..n]).await.map_err(failed)?;
+    }
+}
+
+fn remove_abandoned_packs(published: &Path) {
+    let git_dir = if is_bare_repository(published) {
+        published.to_path_buf()
+    } else {
+        published.join(".git")
+    };
+    let Ok(entries) = std::fs::read_dir(git_dir.join("objects").join("pack")) else {
+        return;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("tmp_pack_"))
+    {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > ABANDONED_PACK_AFTER)
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            crate::omni_app_trace_log("git/abandoned-pack", &entry.path().display().to_string());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A member's stream without end stops at the limit, git does not get what is past it; a pack left
+    /// by a git that died goes, one being written stays.
+    #[test]
+    fn a_pack_without_end_is_cut_and_a_dead_ones_leavings_go() {
+        let bare = std::env::temp_dir().join(format!("omni-git-endless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        let packs = bare.join("objects").join("pack");
+        std::fs::create_dir_all(&packs).unwrap();
+        std::fs::create_dir_all(bare.join("refs")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let mut git = Vec::new();
+        let taken = runtime().unwrap().block_on(take_pack(
+            &mut tokio::io::repeat(7),
+            &mut git,
+            &bare,
+            1_000_000,
+        ));
+        assert!(taken.is_err());
+        assert!(git.len() <= 1_000_000);
+        let short =
+            runtime()
+                .unwrap()
+                .block_on(take_pack(&mut &b"pack"[..], &mut git, &bare, 1_000_000));
+        assert_eq!(short.unwrap(), 4);
+
+        for (name, age) in [
+            ("tmp_pack_old", 600),
+            ("tmp_pack_now", 0),
+            ("pack-1.pack", 600),
+        ] {
+            let file = std::fs::File::create(packs.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        remove_abandoned_packs(&bare);
+        let left: std::collections::BTreeSet<_> = std::fs::read_dir(&packs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            left,
+            ["pack-1.pack", "tmp_pack_now"].map(String::from).into()
+        );
+        let _ = std::fs::remove_dir_all(&bare);
+    }
 
     /// Under `safe.bareRepository=explicit` git refuses a bare repository it finds from the folder
     /// (`git -C`), and [`git_in`] still reaches it; a working repository is reached as before.

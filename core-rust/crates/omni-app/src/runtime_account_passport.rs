@@ -44,6 +44,12 @@ const PASSPORT_RECONFIRM_EVERY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// A holder that has not confirmed for this long gives its place to another candidate.
 const PASSPORT_HOLDER_STALE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+/// One the passport was sent to that has never confirmed it — it may have no room — after this.
+const PASSPORT_HOLDER_NEVER_CONFIRMED_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+
+/// A version is the time it was written. One this far ahead is no slip of a clock.
+const PASSPORT_VERSION_AHEAD_MAX_MS: i64 = 10 * 365 * 24 * 60 * 60 * 1000;
+
 /// The sealed passport must fit one logical event.
 const PASSPORT_SEALED_MAX_BYTES: usize = omni_protocol::ACCOUNT_PASSPORT_SEALED_MAX_BYTES;
 
@@ -76,6 +82,9 @@ const RECOVERY_MARKS_READ_LATER_MS: i64 = 30 * 60 * 1000;
 
 /// A holder that has not answered is asked again after this.
 const RECOVERY_FETCH_AGAIN_MS: i64 = 60_000;
+
+/// One that said it keeps nothing, after this.
+const RECOVERY_NOTHING_KEPT_AGAIN_MS: i64 = 30 * 60 * 1000;
 
 const ACCOUNT_RECOVERY_META_KEY: &str = "account_recovery_v1";
 
@@ -193,7 +202,12 @@ struct AccountPassportState {
     /// Tries in a row that left a mark with no courier.
     marks_post_failures: u32,
     marks_read_at_unix_ms: i64,
+    /// Per device of a holder: when it was last asked, moved ahead by an answer «nothing kept».
     asked_at_unix_ms: HashMap<String, i64>,
+    /// Devices of holders that said what they keep for us, in this run.
+    answered: std::collections::HashSet<String>,
+    /// The avatar as the passport carries it, by the hash of the one it was made from.
+    avatar: Option<(String, Vec<u8>)>,
 }
 
 static ACCOUNT_PASSPORTS: std::sync::OnceLock<Mutex<HashMap<String, AccountPassportState>>> =
@@ -231,6 +245,10 @@ struct AccountRecoveryStateV1 {
     /// The horizon each of those was counted from; not listed: from the chat's start.
     #[serde(default)]
     fingerprint_horizons: Vec<(String, i64)>,
+    /// When the profile taken from a passport was last changed by its owner: an older passport that comes
+    /// later does not take it back.
+    #[serde(default)]
+    profile_changed_at_unix_ms: i64,
 }
 
 fn load_account_recovery(storage: &Storage) -> Option<AccountRecoveryStateV1> {
@@ -257,12 +275,25 @@ fn account_recovery_active(state: &AccountRecoveryStateV1, now_unix_ms: i64) -> 
 
 // --- owner ---------------------------------------------------------------------------------------
 
-/// The passport as this device would write it now, unsigned and without its chain.
+/// Made smaller once per picture: the passport is looked at every minute.
+fn passport_avatar(storage: &Storage, bytes: &[u8]) -> Vec<u8> {
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    let hash = hex::encode(Sha256::digest(bytes));
+    if let Some((_, small)) = with_account_passport_state(&db_path, |state| state.avatar.clone()).filter(|(of, _)| of == &hash) {
+        return small;
+    }
+    let small = omni_storage::shrink_avatar_for_passport(bytes, PASSPORT_AVATAR_MAX_BYTES);
+    with_account_passport_state(&db_path, |state| state.avatar = Some((hash, small.clone())));
+    small
+}
+
+/// The passport as this device would write it now, unsigned, without its chain and without the chats'
+/// fingerprints: those read every line of every chat and go in when it is written.
 fn current_passport_content(storage: &Storage, own_account_id: &AccountId) -> OmniResult<AccountPassportV1> {
     let profile = storage.get_local_public_profile_state().ok().map(|state| {
         let avatar = state
             .avatar_bytes
-            .map(|bytes| omni_storage::shrink_avatar_for_passport(&bytes, PASSPORT_AVATAR_MAX_BYTES))
+            .map(|bytes| passport_avatar(storage, &bytes))
             .filter(|bytes| !bytes.is_empty())
             .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes));
         PassportProfileV1 {
@@ -314,14 +345,12 @@ fn current_passport_content(storage: &Storage, own_account_id: &AccountId) -> Om
         }
     }
     contact_device_keys.sort();
-    let chat_fingerprints = passport_chat_fingerprints(storage, own_account_id, current_unix_ms());
     let chat_horizons = storage.list_chat_history_horizons()?;
     Ok(AccountPassportV1 {
         profile,
         contacts,
         groups,
         contact_device_keys,
-        chat_fingerprints,
         chat_horizons,
         ..Default::default()
     })
@@ -449,7 +478,7 @@ fn passport_holder_candidates(storage: &Storage, own_account_id: &AccountId) -> 
 }
 
 /// Keep up to [`PASSPORT_HOLDERS_WANTED`] holders: drop one that is no longer an approved contact,
-/// replace one silent for a month when a candidate is free, fill free places.
+/// replace one silent for a month, or one that never took it, when a candidate is free, fill free places.
 fn maintain_passport_holders(storage: &Storage, own_account_id: &AccountId, now_unix_ms: i64) -> OmniResult<Vec<PassportHolderRecord>> {
     let candidates = passport_holder_candidates(storage, own_account_id);
     let mut holders = storage.list_passport_holders()?;
@@ -469,13 +498,15 @@ fn maintain_passport_holders(storage: &Storage, own_account_id: &AccountId, now_
     let mut free = free.into_iter();
     for holder in &holders {
         let silent_since = holder.confirmed_at_unix_ms.max(holder.chosen_at_unix_ms);
-        if now_unix_ms - silent_since > PASSPORT_HOLDER_STALE_MS {
+        let never_took_it = holder.sent_version > 0 && holder.confirmed_version == 0;
+        let patience = if never_took_it { PASSPORT_HOLDER_NEVER_CONFIRMED_MS } else { PASSPORT_HOLDER_STALE_MS };
+        if now_unix_ms - silent_since > patience {
             if let Some(replacement) = free.next() {
                 storage.drop_passport_holder(&holder.account_id)?;
                 storage.choose_passport_holder(replacement, now_unix_ms)?;
                 omni_app_trace_log(
                     "passport/holders",
-                    &format!("{} silent for a month, replaced by {}", holder.account_id.0, replacement.0),
+                    &format!("{} silent, replaced by {}", holder.account_id.0, replacement.0),
                 );
             }
         }
@@ -493,20 +524,34 @@ fn maintain_passport_holders(storage: &Storage, own_account_id: &AccountId, now_
 /// Rebuild the passport if what it says changed (not more often than the rebuild floor).
 fn refresh_own_passport(storage: &Storage, secret: &[u8; 32], own_account_id: &AccountId, now_unix_ms: i64) -> OmniResult<Option<OwnPassportRecord>> {
     let existing = storage.get_own_passport()?;
-    let content = current_passport_content(storage, own_account_id)?;
+    // Too soon to write it again, whatever it says now.
+    if existing.as_ref().is_some_and(|existing| now_unix_ms - existing.built_at_unix_ms < PASSPORT_REBUILD_MIN_INTERVAL_MS) {
+        return Ok(existing);
+    }
+    let mut content = current_passport_content(storage, own_account_id)?;
     let fingerprint = passport_fingerprint(&content);
     if let Some(existing) = &existing {
         let age = now_unix_ms - existing.built_at_unix_ms;
-        // A change waits for the rebuild floor; the chat fingerprints alone, for a day.
-        if age < PASSPORT_REBUILD_MIN_INTERVAL_MS || (existing.fingerprint == fingerprint && age < PASSPORT_FINGERPRINTS_EVERY_MS) {
+        // The chat fingerprints alone wait for a day.
+        if existing.fingerprint == fingerprint && age < PASSPORT_FINGERPRINTS_EVERY_MS {
             return Ok(Some(existing.clone()));
         }
     }
+    content.chat_fingerprints = passport_chat_fingerprints(storage, own_account_id, now_unix_ms);
     let Some(sealed) = seal_passport_content(storage, secret, content, now_unix_ms)? else {
         return Ok(existing);
     };
-    // The version only grows, even if the clock went back.
-    let version = existing.as_ref().map_or(now_unix_ms, |existing| now_unix_ms.max(existing.version + 1));
+    // The version only grows, even if the clock went back — here, or on another device of ours that wrote
+    // with a clock ahead: a holder keeps that one until a greater comes.
+    let newest_known = storage
+        .list_passport_holders()?
+        .iter()
+        .map(|holder| holder.confirmed_version)
+        .chain(existing.as_ref().map(|existing| existing.version))
+        .filter(|version| *version <= now_unix_ms + PASSPORT_VERSION_AHEAD_MAX_MS)
+        .max()
+        .unwrap_or(0);
+    let version = now_unix_ms.max(newest_known + 1);
     let record = OwnPassportRecord { version, fingerprint, sealed, built_at_unix_ms: now_unix_ms };
     storage.store_own_passport(&record)?;
     omni_app_trace_log("passport/build", &format!("version={version} sealed={} bytes", record.sealed.len()));
@@ -516,35 +561,37 @@ fn refresh_own_passport(storage: &Storage, secret: &[u8; 32], own_account_id: &A
 /// A device of `account_id` we have a live link and a session with, if any — starting a session on
 /// a linked device that has none (the passport goes on a later tick).
 fn reachable_session_dialog(storage: &Storage, transport: &TransportManager, account_id: &AccountId) -> Option<String> {
-    let contact = storage.find_contact_by_remote_account_id(account_id).ok()??;
-    for link in storage.list_contact_device_dialogs(&contact.contact_id).ok()? {
-        if transport.connection_snapshot_for_dialog(&link.dialog_key).is_none() {
-            continue;
-        }
+    reachable_session_devices(storage, transport, account_id).next().map(|(_, dialog_key)| dialog_key)
+}
+
+/// Every such device, with its dialog.
+fn reachable_session_devices<'a>(
+    storage: &'a Storage,
+    transport: &'a TransportManager,
+    account_id: &'a AccountId,
+) -> impl Iterator<Item = (DeviceId, String)> + 'a {
+    let links = storage
+        .find_contact_by_remote_account_id(account_id)
+        .ok()
+        .flatten()
+        .and_then(|contact| storage.list_contact_device_dialogs(&contact.contact_id).ok())
+        .unwrap_or_default();
+    links.into_iter().filter_map(move |link| {
+        transport.connection_snapshot_for_dialog(&link.dialog_key)?;
         // A dialog whose device is not written down yet (the holder started the session before we
         // knew it): the session on it says which device it is.
-        let Some(device_id) = link.remote_device_id.clone().or_else(|| {
+        let device_id = link.remote_device_id.clone().or_else(|| {
             storage
                 .get_session_for_dialog(account_id, &link.dialog_key)
                 .ok()
                 .flatten()
                 .map(|session| session.session_address.remote_device_id)
-        }) else {
-            continue;
-        };
-        let device_id = &device_id;
-        if let Ok(Some(_)) = established_session_with_device(
-            storage,
-            transport,
-            account_id,
-            device_id,
-            &link.dialog_key,
-            "passport waits",
-        ) {
-            return Some(link.dialog_key);
-        }
-    }
-    None
+        })?;
+        established_session_with_device(storage, transport, account_id, &device_id, &link.dialog_key, "passport waits")
+            .ok()
+            .flatten()
+            .map(|_| (device_id, link.dialog_key))
+    })
 }
 
 /// One owner round: holders kept, passport rebuilt if due, sent to each holder that needs it.
@@ -562,14 +609,7 @@ fn account_passport_round(storage: &Storage, transport: &TransportManager, now_u
     if !due {
         return;
     }
-    // A restored device that has not got its passport back yet must not hand out its own: the
-    // holders keep only the newest version, and this one — nearly empty — would replace the real
-    // one before it came back.
-    if load_account_recovery(storage)
-        .is_some_and(|state| account_recovery_active(&state, now_unix_ms) && state.applied.is_empty())
-    {
-        return;
-    }
+    let restoring = load_account_recovery(storage).is_some_and(|state| account_recovery_active(&state, now_unix_ms));
     let (Ok(Some(account)), Ok(Some(secret))) = (storage.get_local_account(), storage.get_account_rendezvous_secret()) else {
         return;
     };
@@ -609,9 +649,16 @@ fn account_passport_round(storage: &Storage, transport: &TransportManager, now_u
         if !needs {
             continue;
         }
-        let Some(dialog_key) = reachable_session_dialog(storage, transport, &holder.account_id) else {
+        let Some((device_id, dialog_key)) = reachable_session_devices(storage, transport, &holder.account_id).next() else {
             continue;
         };
+        // While the account is being restored a holder is first asked what it keeps for us: it keeps only the
+        // newest version, and ours — poor, or made of an old passport another holder had — would replace the
+        // real one before it came back.
+        if restoring && !with_account_passport_state(&db_path, |state| state.answered.contains(&device_id.0)) {
+            ask_for_passport(storage, transport, &holder.account_id, &device_id, &dialog_key, &locator_hex, now_unix_ms);
+            continue;
+        }
         let message = omni_types::AccountPassportMessageV1::Store {
             locator_hex: locator_hex.clone(),
             version: passport.version,
@@ -765,8 +812,17 @@ fn handle_incoming_account_passport(
             let Some(mut state) = load_account_recovery(storage) else {
                 return Ok(()); // not restoring: nobody asked
             };
+            if !account_recovery_active(&state, now_unix_ms) {
+                return Ok(());
+            }
             let holder = from.remote_account_id.0.clone();
+            let device = from.remote_device_id.0.clone();
+            let db_path = storage.db_path().to_string_lossy().to_string();
+            with_account_passport_state(&db_path, |state| state.answered.insert(device.clone()));
             if *version == 0 {
+                with_account_passport_state(&db_path, |state| {
+                    state.asked_at_unix_ms.insert(device, now_unix_ms + RECOVERY_NOTHING_KEPT_AGAIN_MS - RECOVERY_FETCH_AGAIN_MS)
+                });
                 omni_app_trace_log("passport/recover", &format!("holder={holder} keeps nothing for us"));
                 return Ok(());
             }
@@ -781,7 +837,7 @@ fn handle_incoming_account_passport(
             };
             match open_and_verify_passport(storage, &secret, &sealed) {
                 Ok(passport) => {
-                    let applied = apply_recovered_passport(storage, &passport, &state, now_unix_ms);
+                    let applied = apply_recovered_passport(storage, &passport, &mut state, now_unix_ms);
                     for fingerprint in passport.chat_fingerprints.iter().take(5000) {
                         if fingerprint.2.len() != 32 {
                             continue;
@@ -849,7 +905,7 @@ fn open_and_verify_passport(storage: &Storage, secret: &[u8; 32], sealed: &[u8])
 fn apply_recovered_passport(
     storage: &Storage,
     passport: &AccountPassportV1,
-    recovery: &AccountRecoveryStateV1,
+    recovery: &mut AccountRecoveryStateV1,
     now_unix_ms: i64,
 ) -> String {
     let own_account_id = storage.get_local_account().ok().flatten().map(|account| account.descriptor.account_id);
@@ -883,24 +939,39 @@ fn apply_recovered_passport(
 
     let mut profile = "kept";
     if let (Some(incoming), Ok(local)) = (&passport.profile, storage.get_local_public_profile_state()) {
-        // The restore wrote the profile at its start; anything later is the user's own change.
-        if local.updated_at_unix_ms <= recovery.started_at_unix_ms + 60_000 {
+        // The restore wrote the profile at its start; anything later is the user's own change. Of two
+        // passports the later change of the profile stands, whichever comes first.
+        if local.updated_at_unix_ms <= recovery.started_at_unix_ms + 60_000
+            && incoming.updated_at_unix_ms >= recovery.profile_changed_at_unix_ms
+        {
             let avatar = incoming
                 .avatar_b64
                 .as_deref()
                 .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
                 .filter(|bytes| bytes.len() <= PASSPORT_AVATAR_MAX_BYTES);
             let avatar_hash = avatar.as_ref().map(|bytes| hex::encode(Sha256::digest(bytes)));
-            let taken = storage.adopt_public_profile_from_own_device(
-                Some(incoming.display_name.as_str()).filter(|name| !name.trim().is_empty()),
-                avatar_hash.as_deref(),
-                incoming.avatar_mime_type.as_deref().filter(|_| avatar.is_some()),
-                avatar.as_deref(),
-                incoming.updated_at_unix_ms.max(local.updated_at_unix_ms),
-            );
+            let mime_type = incoming.avatar_mime_type.as_deref().filter(|_| avatar.is_some());
+            let changed_at = incoming.updated_at_unix_ms.max(local.updated_at_unix_ms);
+            // The name, then the picture: together, the picture alone was taken.
+            let taken = storage
+                .adopt_public_profile_from_own_device(
+                    Some(incoming.display_name.as_str()).filter(|name| !name.trim().is_empty()),
+                    avatar_hash.as_deref(),
+                    mime_type,
+                    None,
+                    changed_at,
+                )
+                .and_then(|named| match &avatar {
+                    Some(bytes) => storage
+                        .adopt_public_profile_from_own_device(None, avatar_hash.as_deref(), mime_type, Some(bytes), changed_at)
+                        .map(|pictured| named || pictured),
+                    None => Ok(named),
+                });
             profile = match taken {
-                Ok(true) => "taken",
-                Ok(false) => "same",
+                Ok(changed) => {
+                    recovery.profile_changed_at_unix_ms = incoming.updated_at_unix_ms;
+                    if changed { "taken" } else { "same" }
+                }
                 Err(_) => "refused",
             };
         }
@@ -954,11 +1025,9 @@ fn adopt_passport_horizon(storage: &Storage, account_id: &AccountId, horizon: i6
     crate::app_message_actions::clear_chat_and_raise_horizon(storage, &chat_dialog_key, Some(account_id), horizon).map(|_| ())
 }
 
-/// A holder found by its mark is taken as an approved contact before the passport is in hand: it
-/// keeps the passport, and a restored device has no other contact to ask. The passport, signed by
-/// the account, then says who the contacts are. A holder it does not name kept only the mark's
-/// placeholder record (version 0) — any holder could post a mark for another account of its own,
-/// and it stayed an approved contact nobody chose (blind audit 2026-11-10). It goes again.
+/// A holder found by its mark is a pending contact until the passport is in hand. The passport, signed
+/// by the account, then says who the contacts are. A holder it does not name goes again: any holder
+/// could post a mark for another account of its own (blind audit 2026-11-10).
 fn drop_holders_the_passport_does_not_name(
     storage: &Storage,
     recovery: &AccountRecoveryStateV1,
@@ -967,8 +1036,7 @@ fn drop_holders_the_passport_does_not_name(
     let mut dropped = Vec::new();
     for holder in &recovery.holders {
         let account_id = AccountId(holder.clone());
-        // Named by the passport, it is approved by now; a holder still pending was not named — it
-        // was approved by its mark alone before (maintainers' decision 2026-11-11), and goes.
+        // Named by the passport, it is approved by now; one still pending was not named.
         let not_named = storage
             .find_contact_by_remote_account_id(&account_id)
             .ok()
@@ -977,26 +1045,13 @@ fn drop_holders_the_passport_does_not_name(
         if !not_named {
             continue;
         }
-        let removal = omni_storage::ContactSyncRecord {
-            account_id: account_id.clone(),
-            state: omni_storage::ContactSyncState::Removed,
-            state_version: 1,
-            state_writer: String::new(),
-            petname: holder.clone(),
-            petname_version: 0,
-            petname_writer: String::new(),
-            display_name: None,
-            seq: 0,
-        };
-        let forgotten = storage.merge_contact_sync_record(&removal, now_unix_ms).and_then(|_| {
-            match storage.find_contact_by_remote_account_id(&account_id)? {
-                Some(contact) => {
-                    let forgotten = storage.forget_contact(&contact.contact_id, now_unix_ms)?;
-                    storage.delete_session_state_for_remote_account(&account_id)?;
-                    Ok(Some(forgotten))
-                }
-                None => Ok(None),
-            }
+        // Nothing is written of it for our other devices: this passport may be older than the holder. Then
+        // its next mark brings it back, and its own passport, naming it, approves it.
+        let forgotten = storage.find_contact_by_remote_account_id(&account_id).and_then(|contact| {
+            let Some(contact) = contact else { return Ok(None) };
+            let forgotten = forget_contact_and_its_relays(storage, &contact.contact_id, now_unix_ms)?;
+            storage.delete_session_state_for_remote_account(&account_id)?;
+            Ok(Some(forgotten))
         });
         match forgotten {
             Ok(Some(contact)) => {
@@ -1092,41 +1147,61 @@ fn apply_recovery_round(storage: &Storage, transport: &TransportManager, now_uni
     let Ok(Some(secret)) = storage.get_account_rendezvous_secret() else {
         return;
     };
-    let db_path = storage.db_path().to_string_lossy().to_string();
     let locator_hex = hex::encode(omni_rendezvous::passport_locator(&secret));
     for holder in &state.holders {
         if state.applied.iter().any(|(applied_from, _)| applied_from == holder) {
             continue;
         }
-        let due = with_account_passport_state(&db_path, |passport_state| {
-            let last = passport_state.asked_at_unix_ms.get(holder).copied().unwrap_or(0);
-            now_unix_ms - last >= RECOVERY_FETCH_AGAIN_MS
-        });
-        if !due {
-            continue;
-        }
         let account_id = AccountId(holder.clone());
-        let Some(dialog_key) = reachable_session_dialog(storage, transport, &account_id) else {
-            continue;
-        };
-        with_account_passport_state(&db_path, |passport_state| {
-            passport_state.asked_at_unix_ms.insert(holder.clone(), now_unix_ms);
-        });
-        match send_account_event_to_dialog(
-            storage,
-            transport,
-            &account_id,
-            &dialog_key,
-            omni_types::LogicalEventEnvelopeV1::account_passport(omni_types::AccountPassportMessageV1::Fetch {
-                locator_hex: locator_hex.clone(),
-            }),
-            SecurityPayloadKind::AccountPassport,
-            "a passport request waits",
-        ) {
-            Ok(()) => omni_app_trace_log("passport/recover", &format!("asked holder={holder}")),
-            Err(error) => omni_app_trace_log("passport/recover", &format!("holder={holder} not asked: {error}")),
+        // Each of its devices: the passport is kept by the one it was handed to, and another says it has none.
+        for (device_id, dialog_key) in reachable_session_devices(storage, transport, &account_id) {
+            ask_for_passport(storage, transport, &account_id, &device_id, &dialog_key, &locator_hex, now_unix_ms);
         }
     }
+}
+
+/// Ask one device of a holder what it keeps for us, if it was not asked just now.
+fn ask_for_passport(
+    storage: &Storage,
+    transport: &TransportManager,
+    holder: &AccountId,
+    device_id: &DeviceId,
+    dialog_key: &str,
+    locator_hex: &str,
+    now_unix_ms: i64,
+) {
+    let due = with_account_passport_state(&storage.db_path().to_string_lossy(), |state| {
+        let due = now_unix_ms - state.asked_at_unix_ms.get(&device_id.0).copied().unwrap_or(0) >= RECOVERY_FETCH_AGAIN_MS;
+        if due {
+            state.asked_at_unix_ms.insert(device_id.0.clone(), now_unix_ms);
+        }
+        due
+    });
+    if !due {
+        return;
+    }
+    let asked = send_account_event_to_dialog(
+        storage,
+        transport,
+        holder,
+        dialog_key,
+        omni_types::LogicalEventEnvelopeV1::account_passport(omni_types::AccountPassportMessageV1::Fetch {
+            locator_hex: locator_hex.to_string(),
+        }),
+        SecurityPayloadKind::AccountPassport,
+        "a passport request waits",
+    );
+    match asked {
+        Ok(()) => omni_app_trace_log("passport/recover", &format!("asked holder={} device={}", holder.0, device_id.0)),
+        Err(error) => omni_app_trace_log("passport/recover", &format!("holder={} not asked: {error}", holder.0)),
+    }
+}
+
+/// Whose mark it is: the device's certificate chain, once the mark's signature holds.
+fn passport_mark_account(beacon: &omni_rendezvous::IdentityBeacon) -> OmniResult<omni_crypto::DeviceCertificateChainV1> {
+    let chain = identity_beacon_device_chain(beacon)?;
+    verify_identity_beacon(&omni_crypto::omni_id_bytes(&chain.working.master_public_key), beacon)?;
+    Ok(chain)
 }
 
 /// A holder's mark read at the couriers: make it our approved contact (it keeps our passport, so we
@@ -1136,9 +1211,7 @@ fn adopt_passport_holder_mark(
     beacon: &omni_rendezvous::IdentityBeacon,
     now_unix_ms: i64,
 ) -> OmniResult<bool> {
-    let chain = identity_beacon_device_chain(beacon)?;
-    let omni_id = omni_crypto::omni_id_bytes(&chain.working.master_public_key);
-    verify_identity_beacon(&omni_id, beacon)?;
+    let chain = passport_mark_account(beacon)?;
     let account_id = chain.account_id();
     let Some(account) = storage.get_local_account()? else {
         return Ok(false);
@@ -1295,7 +1368,10 @@ fn account_passport_courier_round(storage: &Storage, runtime: &Arc<MeshRuntime>,
                 else {
                     continue;
                 };
-                if !found.iter().any(|known: &omni_rendezvous::IdentityBeacon| known.node == beacon.node) {
+                // Checked before «one per node»: a forged mark with a holder's address hid the true one.
+                if passport_mark_account(&beacon).is_ok()
+                    && !found.iter().any(|known: &omni_rendezvous::IdentityBeacon| known.node == beacon.node)
+                {
                     found.push(beacon);
                 }
             }

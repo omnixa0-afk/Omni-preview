@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,7 +35,7 @@ internal fun AboutScreen(back: () -> Unit) {
     if (reading) return NoticesScreen { reading = false }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(tr("О приложении"), back)
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp), Arrangement.spacedBy(12.dp)) {
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column(Modifier.fillMaxWidth().padding(24.dp), Arrangement.spacedBy(6.dp), Alignment.CenterHorizontally) {
                     Image(painterResource(R.drawable.omni_mark), null, Modifier.size(72.dp))
@@ -43,6 +45,7 @@ internal fun AboutScreen(back: () -> Unit) {
                         Modifier.padding(top = 8.dp), textAlign = TextAlign.Center)
                 }
             }
+            UpdateSettings()
             Surface(shape = RoundedCornerShape(20.dp)) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 10.dp)) {

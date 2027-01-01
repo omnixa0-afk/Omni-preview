@@ -1018,9 +1018,21 @@ internal sealed partial class CallVideoService : IAsyncDisposable
         {
             Interlocked.Exchange(ref screenFramesSinceShareStart, 0);
             screenShareCaptureStartedAtMs = Environment.TickCount64;
+            // Clicks and the clipboard go where the picture is from: the monitor's place follows its
+            // resolution. Only this capture's own monitor is replaced, never one chosen since.
+            SharedMonitor captured = monitor;
             MonitorCaptureSource? monitorSource = MonitorCaptureSource.TryStart(
                 monitor,
-                frameCallback: (bgra, width, height, stride) => ProcessScreenFrame(bgra, width, height, stride, dialogKey),
+                frameCallback: (bgra, now, stride) =>
+                {
+                    if (now != captured &&
+                        ReferenceEquals(Interlocked.CompareExchange(ref sharedMonitor, now, captured), captured))
+                    {
+                        captured = now;
+                    }
+
+                    ProcessScreenFrame(bgra, now.Width, now.Height, stride, dialogKey);
+                },
                 errorCallback: message =>
                 {
                     RecordError(message);

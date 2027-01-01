@@ -107,6 +107,33 @@ impl OmniApp {
         Ok(snapshot)
     }
 
+    /// A new account by the phrase the person has just written down. Nothing is looked for: no device or
+    /// friend has heard of it yet.
+    pub fn create_account_from_mnemonic(
+        &self,
+        display_name: impl AsRef<str>,
+        mnemonic: impl AsRef<str>,
+        device_label: impl AsRef<str>,
+    ) -> OmniResult<LocalAccountSnapshot> {
+        // A new profile becomes the active one.
+        self.stop_the_active_profile_unless(None);
+        let snapshot = self
+            .storage
+            .create_local_account_from_mnemonic(display_name.as_ref(), mnemonic.as_ref(), device_label.as_ref(), current_unix_ms())
+            .map_err(|error| self.map_restore_mnemonic_error(error))?;
+        self.storage.ensure_local_crypto_foundation(current_unix_ms())?;
+        Ok(snapshot)
+    }
+
+    pub fn create_account_from_mnemonic_sanitized(
+        &self,
+        display_name: impl AsRef<str>,
+        mnemonic: impl AsRef<str>,
+        device_label: impl AsRef<str>,
+    ) -> OmniResult<SanitizedLocalAccountSnapshot> {
+        self.create_account_from_mnemonic(display_name, mnemonic, device_label).map(sanitize_local_account_snapshot)
+    }
+
     pub fn restore_account_from_mnemonic_sanitized(
         &self,
         display_name: impl AsRef<str>,
@@ -329,6 +356,7 @@ impl OmniApp {
             .into_omni_error());
         }
 
+        self.end_call_of_leaving_profile(profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_sign_out_profile(profile_id, None)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
@@ -352,6 +380,7 @@ impl OmniApp {
             .profile_lifecycle_coordinator()
             .current_profile_id_required()
             .map_err(ProfileLifecycleDomainError::into_omni_error)?;
+        self.end_call_of_leaving_profile(&profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_sign_out_profile(&profile_id, confirmation_token)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
@@ -362,6 +391,7 @@ impl OmniApp {
         profile_id: &LocalProfileId,
         confirmation_token: Option<&str>,
     ) -> OmniResult<LocalProfileSummary> {
+        self.end_call_of_leaving_profile(profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_sign_out_profile(profile_id, confirmation_token)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
@@ -541,6 +571,7 @@ impl OmniApp {
         profile_id: &LocalProfileId,
         confirmation_token: Option<&str>,
     ) -> OmniResult<()> {
+        self.end_call_of_leaving_profile(profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_delete_local_profile(profile_id, confirmation_token)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
@@ -554,6 +585,7 @@ impl OmniApp {
             .profile_lifecycle_coordinator()
             .current_profile_id_required()
             .map_err(ProfileLifecycleDomainError::into_omni_error)?;
+        self.end_call_of_leaving_profile(&profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_delete_local_profile(&profile_id, confirmation_token)
             .map_err(ProfileLifecycleDomainError::into_omni_error)
@@ -572,6 +604,7 @@ impl OmniApp {
             .into_omni_error());
         }
 
+        self.end_call_of_leaving_profile(profile_id);
         self.profile_lifecycle_coordinator()
             .confirm_delete_local_profile(profile_id, None)
             .map_err(ProfileLifecycleDomainError::into_omni_error)

@@ -22,11 +22,13 @@ members = [
     "crates/omni-mcp",
     "crates/omni-group-mls",
     "crates/omni-call-media",
+    "crates/omni-updates",
 ]
 # The vendored quinn-proto is not a member (its upstream code and dev-dependencies stay out of the
 # workspace's clippy gate and lockfile); its own tests run as a separate step:
 # `cargo test --manifest-path vendor/quinn-proto/Cargo.toml --lib` (scripts/test-core.ps1, CI).
-exclude = ["vendor/quinn-proto"]
+# The vendored mainline is not one either; its patch is tested from `omni-dht-helper`.
+exclude = ["vendor/quinn-proto", "vendor/mainline"]
 resolver = "2"
 
 # quinn-proto 0.11.19 with one change: while the current path delivers, a peer address whose path
@@ -36,8 +38,14 @@ resolver = "2"
 # Without it a NAT that sends one flow out of two ports, only one of which carries replies back,
 # makes the server migrate to the dead port on every packet from it. Drop the patch once upstream
 # has the same.
+#
+# mainline 8.0.1 with one change (`OMNI PATCH (lost datagrams)`): its socket waits with a peek. On
+# Windows a receive cancelled by its timeout loses the datagram that arrives at that moment, and the
+# library waits 50 ms at a time (docs/bugs/a-timed-out-receive-lost-the-datagram.md). Drop the patch once
+# upstream has the same.
 [patch.crates-io]
 quinn-proto = { path = "vendor/quinn-proto" }
+mainline = { path = "vendor/mainline" }
 
 [workspace.package]
 edition = "2021"

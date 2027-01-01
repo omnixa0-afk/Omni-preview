@@ -317,8 +317,10 @@ pub(crate) fn search_by_name_via(
             omni_id,
             whole_name: normalize_search_name(&beacon.display_name) == key,
             display_name: beacon.display_name,
-            photo_jpeg_b64: (!beacon.thumb_jpeg.is_empty())
-                .then(|| base64::engine::general_purpose::STANDARD.encode(&beacon.thumb_jpeg)),
+            // A stranger's bytes, which the screens draw at the size the picture names.
+            photo_jpeg_b64: omni_storage::photo::accepted_preview_b64(Some(
+                &base64::engine::general_purpose::STANDARD.encode(&beacon.thumb_jpeg),
+            )),
             is_contact: is_contact(&account_id),
             is_self: my_omni_id == Some(beacon.omni_id),
         });
@@ -453,6 +455,12 @@ mod tests {
         (chain, identity)
     }
 
+    fn picture(side: u32, format: image::ImageFormat) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(side, side).write_to(&mut bytes, format).unwrap();
+        bytes.into_inner()
+    }
+
     fn signed(
         chain: &omni_crypto::DeviceCertificateChainV1,
         identity: &omni_crypto::LocalIdentityKeyPair,
@@ -464,7 +472,7 @@ mod tests {
             omni_id: omni_crypto::omni_id_bytes(&chain.working.master_public_key),
             chain_compact: chain.to_compact(),
             display_name: name.to_string(),
-            thumb_jpeg: vec![0xFF, 0xD8, 1, 2, 3],
+            thumb_jpeg: picture(48, image::ImageFormat::Jpeg),
             ts_ms: now,
             ttl_secs: 3_600,
             seq: now + seq,
@@ -512,6 +520,27 @@ mod tests {
             whole.people[0].omni_id,
             format!("omni:{}", hex::encode(omni_crypto::omni_id_bytes(&laptop.working.master_public_key)))
         );
+    }
+
+    #[test]
+    fn a_person_with_a_picture_that_is_not_a_small_photo_is_found_without_it() {
+        // A small file whose header says 5000 x 5000.
+        let mut huge = picture(48, image::ImageFormat::Jpeg);
+        let frame = huge.windows(2).position(|marker| marker == [0xFF, 0xC0]).unwrap();
+        huge[frame + 5..frame + 9].copy_from_slice(&[0x13, 0x88, 0x13, 0x88]);
+        let pictures = [huge, picture(48, image::ImageFormat::Png), vec![0xFF, 0xD8, 1, 2, 3], Vec::new()];
+        for (root, thumb) in (10..).zip(pictures) {
+            let courier = Courier::new();
+            let (chain, key) = device(root, "pc");
+            let mut beacon = signed(&chain, &key, "Марк", 0);
+            beacon.thumb_jpeg = thumb;
+            beacon.signature =
+                omni_crypto::sign_message(&key.protected_signing_private_key, &name_beacon_signing_bytes(&beacon)).unwrap().bytes;
+            post(&courier, &beacon, &["марк".to_string()]);
+            let found = search_by_name_via(&courier, "марк", None, &nobody_is_a_contact).unwrap();
+            assert_eq!(found.people.len(), 1, "picture {root}");
+            assert_eq!(found.people[0].photo_jpeg_b64, None, "picture {root}");
+        }
     }
 
     #[test]

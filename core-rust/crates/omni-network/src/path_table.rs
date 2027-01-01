@@ -87,18 +87,20 @@ impl PathTable {
         make_room(&mut entries, &destination, now);
         let new = PathEntry {
             next_hop_interface,
-            next_hop_neighbor,
+            next_hop_neighbor: next_hop_neighbor.clone(),
             cost,
             last_seen: now,
             ttl,
         };
         match entries.get(&destination) {
             Some(current) if !current.is_expired(now) && current.cost <= cost => {
-                // Текущий путь лучше (или равный) и свежий — не меняем,
-                // но обновляем last_seen чтобы продлить TTL.
-                let mut refreshed = current.clone();
-                refreshed.last_seen = now;
-                entries.insert(destination, refreshed);
+                // Текущий путь лучше (или равный) и свежий — не меняем. Продлевает его только весть
+                // от него же: сосед B ничего не знает о том, жив ли путь через A.
+                if current.next_hop_neighbor == next_hop_neighbor {
+                    let mut refreshed = current.clone();
+                    refreshed.last_seen = now;
+                    entries.insert(destination, refreshed);
+                }
                 false
             }
             _ => {
@@ -140,11 +142,14 @@ impl PathTable {
             ttl,
         };
         match entries.get(&destination) {
-            // A genuinely better (strictly lower-cost) live route stays; just refresh it.
+            // A genuinely better (strictly lower-cost) live route stays; its term is renewed only by
+            // its own next hop.
             Some(current) if !current.is_expired(now) && current.cost < cost => {
-                let mut refreshed = current.clone();
-                refreshed.last_seen = now;
-                entries.insert(destination, refreshed);
+                if current.next_hop_neighbor == new.next_hop_neighbor {
+                    let mut refreshed = current.clone();
+                    refreshed.last_seen = now;
+                    entries.insert(destination, refreshed);
+                }
                 false
             }
             // Equal-or-worse cost (or expired/absent) → the live next-hop wins.
@@ -190,6 +195,11 @@ impl PathTable {
         let before = entries.len();
         entries.retain(|_, entry| &entry.next_hop_neighbor != neighbor);
         before - entries.len()
+    }
+
+    /// Forget the route to `destination`: nobody answers through it.
+    pub fn remove(&self, destination: &NodeAddress) {
+        self.entries.lock().remove(destination);
     }
 
     pub fn len(&self) -> usize {
@@ -434,6 +444,19 @@ mod tests {
             table.refresh_live(addr, iface(), neighbor("relay"), 2, Duration::from_secs(300), now);
         assert!(!changed, "a worse-cost route must not replace a strictly better live one");
         assert_eq!(table.lookup(&addr, now).unwrap().next_hop_neighbor.0, "direct");
+    }
+
+    #[test]
+    fn a_route_is_not_renewed_by_news_from_another_next_hop() {
+        type Put = fn(&PathTable, NodeAddress, InterfaceId, NeighborId, u8, Duration, Instant) -> bool;
+        for (put, cost) in [(PathTable::update as Put, 1), (PathTable::update, 2), (PathTable::refresh_live, 2)] {
+            let table = PathTable::new();
+            let (addr, t0, ttl) = (fresh_addr(), Instant::now(), Duration::from_millis(500));
+            table.update(addr, iface(), neighbor("dead relay"), 1, ttl, t0);
+            assert!(!put(&table, addr, iface(), neighbor("live relay"), cost, ttl, t0 + Duration::from_millis(400)));
+            assert_eq!(table.lookup(&addr, t0 + Duration::from_millis(450)).unwrap().next_hop_neighbor.0, "dead relay");
+            assert!(table.lookup(&addr, t0 + Duration::from_millis(600)).is_none(), "its term is over");
+        }
     }
 
     #[test]

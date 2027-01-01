@@ -1,6 +1,7 @@
 package org.omni.android
 
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -102,6 +103,24 @@ class ControlTest {
         input.stop()
         input.join()
         assertEquals(listOf("0 left true", "65535 left false", "65535 17 true", "65535 17 false"), sent.toList())
+    }
+
+    @Test fun a_press_made_before_the_cursor_had_a_place_does_not_hold_the_rest() {
+        val sent = CopyOnWriteArrayList<String>()
+        val (sending, go) = List(2) { CountDownLatch(1) }
+        val input = ControlInput { at, events ->
+            sending.countDown()
+            go.await()
+            events.forEach { sent += "${at?.get(0)} ${it.button?.wire} ${it.down}" }
+        }
+        sending.await()
+        input.button(MouseButton.LEFT, true)
+        input.point(1f, 1f)
+        input.button(MouseButton.LEFT, false)
+        input.stop()
+        go.countDown()
+        input.join()
+        assertEquals(listOf("null left true", "65535 left false"), sent.toList())
     }
 
     @Test fun a_letter_in_any_language_finds_its_key() {

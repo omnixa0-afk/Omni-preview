@@ -134,11 +134,12 @@ impl Storage {
         rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_error)
     }
 
-    /// Every device of every approved contact we hold a bundle for, as (account, the device's
+    /// Every device of every approved contact, and of everyone our own request still waits at, that we
+    /// hold a bundle for, as (account, the device's
     /// identity signing key — its mesh node): one query for the loops that keep a link with all of
     /// them. Walking the contacts and asking for each one's bundles was two queries per contact
     /// every tick. Contacts by name, each contact's devices newest first.
-    pub fn list_approved_contact_device_signing_keys(
+    pub fn list_wanted_contact_device_signing_keys(
         &self,
     ) -> OmniResult<Vec<(AccountId, omni_crypto::IdentitySigningPublicKey)>> {
         let profile_id = self.require_active_profile_id()?;
@@ -151,7 +152,8 @@ impl Storage {
                 JOIN remote_prekey_bundles b ON b.remote_account_id = c.remote_account_id
                 WHERE c.profile_id = ?1
                   AND c.removed_at_unix_ms IS NULL
-                  AND c.relationship_state = ?2
+                  AND (c.relationship_state = ?2
+                       OR (c.relationship_state = ?3 AND c.pending_request_direction = ?4))
                   AND NOT EXISTS (
                       SELECT 1 FROM device_revocations r
                       WHERE r.account_id = b.remote_account_id
@@ -165,7 +167,9 @@ impl Storage {
             .query_map(
                 params![
                     profile_id.0.as_str(),
-                    omni_identity::ContactRelationshipState::Approved.as_db_value()
+                    omni_identity::ContactRelationshipState::Approved.as_db_value(),
+                    omni_identity::ContactRelationshipState::Pending.as_db_value(),
+                    omni_identity::ContactRequestDirection::Outgoing.as_db_value()
                 ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
@@ -259,6 +263,27 @@ impl Storage {
             )
             .map_err(map_sqlite_error)?;
         Ok(())
+    }
+
+    /// Receipts of messages that are not here and did not come in `kept_for_ms`: a receipt may come
+    /// before the copy of a message sent from another device of ours, but not by weeks. A contact could
+    /// name any number of ids, and nothing removed them (security review 2026-12-29).
+    pub fn remove_receipts_of_unknown_messages(&self, now_unix_ms: i64, kept_for_ms: i64) -> OmniResult<usize> {
+        let before = now_unix_ms.saturating_sub(kept_for_ms);
+        let mut removed = 0;
+        for (table, at) in [("delivery_receipts", "recorded_at_unix_ms"), ("message_device_receipts", "delivered_at_unix_ms")] {
+            removed += self
+                .connection
+                .execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE {at} < ?1 AND NOT EXISTS (
+                            SELECT 1 FROM messages m WHERE m.id = {table}.message_id AND m.profile_id IS {table}.profile_id)"
+                    ),
+                    params![before],
+                )
+                .map_err(map_sqlite_error)?;
+        }
+        Ok(removed)
     }
 
     /// Outgoing chat messages of `dialog_key` since `since_unix_ms` that already left the queue

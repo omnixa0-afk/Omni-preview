@@ -89,8 +89,12 @@ pub const WORKSPACE_REPO_NAME_MAX: usize = 64;
 pub const WORKSPACE_REFS_MAX: usize = 256;
 /// A branch name (`refs/heads/...`).
 pub const WORKSPACE_REF_NAME_MAX: usize = 200;
-/// The announcement as JSON: 256 branches with their ids and a little more.
+/// The announcement as JSON, at most this much is taken. We send what a mesh frame holds:
+/// [`WORKSPACE_REFS_SENT_MAX_BYTES`].
 pub const WORKSPACE_REFS_MAX_BYTES: usize = 96 * 1024;
+
+/// Most JSON of the branches we announce: one mesh frame takes it after MLS and base64.
+pub const WORKSPACE_REFS_SENT_MAX_BYTES: usize = 36 * 1024;
 
 /// The sender's published branches in one workspace repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,7 +423,8 @@ pub struct GroupAppPayloadV1 {
     pub mentions: Vec<String>,
 }
 
-/// History for a newcomer: at most this many lines, at most this much JSON.
+/// History for a newcomer: at most this many lines, at most this much JSON over all its packets (one
+/// packet is what a mesh frame takes, omni-app `app_group_history.rs`).
 pub const GROUP_HISTORY_MAX_LINES: usize = 100;
 pub const GROUP_HISTORY_MAX_BYTES: usize = 96 * 1024;
 

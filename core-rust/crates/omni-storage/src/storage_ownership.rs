@@ -50,6 +50,11 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
         "groups on MLS: profile-scoped projection / queues (the MLS state itself is wiped separately)"
     ),
     ownership_entry!(
+        "group_opened_lines",
+        ProfileOwned,
+        "groups on MLS: profile-scoped projection / queues (the MLS state itself is wiped separately)"
+    ),
+    ownership_entry!(
         "group_outbox",
         ProfileOwned,
         "groups on MLS: profile-scoped projection / queues (the MLS state itself is wiped separately)"
@@ -138,6 +143,11 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
         "dialog_read_marks",
         ProfileOwned,
         "how far each chat of the profile is read"
+    ),
+    ownership_entry!(
+        "chat_state_changes",
+        ProfileOwned,
+        "what changed in the profile's chats, for its other devices"
     ),
     ownership_entry!(
         "message_replies",
@@ -246,8 +256,8 @@ pub const STORAGE_OWNERSHIP_MAP: &[StorageOwnershipEntry] = &[
     ),
     ownership_entry!(
         "mesh_bootstrap_invites",
-        DeviceScoped,
-        "mesh invites this node imported"
+        ProfileOwned,
+        "pairing invites the profile made or imported"
     ),
     ownership_entry!(
         "mls_storage_key",
@@ -536,6 +546,7 @@ const PROFILE_OWNED_TABLES: &[&str] = &[
     "group_members",
     "group_invites",
     "group_pending_inbound",
+    "group_opened_lines",
     "mls_storage_keys",
     "group_outbox",
     "group_own_changes",
@@ -555,6 +566,7 @@ const PROFILE_OWNED_TABLES: &[&str] = &[
     "peer_courier_sets",
     "allowed_pair_couriers",
     "dialog_read_marks",
+    "chat_state_changes",
     "message_deletions",
     "message_delete_requests",
     "workspace_repos",
@@ -635,6 +647,7 @@ pub const PROFILE_DELETE_TABLES: &[&str] = &[
     "group_members",
     "group_invites",
     "group_pending_inbound",
+    "group_opened_lines",
     "mls_storage_keys",
     "group_outbox",
     "group_own_changes",
@@ -654,6 +667,7 @@ pub const PROFILE_DELETE_TABLES: &[&str] = &[
     "peer_courier_sets",
     "allowed_pair_couriers",
     "dialog_read_marks",
+    "chat_state_changes",
     "message_deletions",
     "message_delete_requests",
     "workspace_repos",
@@ -688,6 +702,7 @@ pub const PROFILE_WIPE_TABLE_ORDER: &[&str] = &[
     "group_members",
     "group_invites",
     "group_pending_inbound",
+    "group_opened_lines",
     "mls_storage_keys",
     "group_outbox",
     "group_own_changes",
@@ -707,6 +722,7 @@ pub const PROFILE_WIPE_TABLE_ORDER: &[&str] = &[
     "peer_courier_sets",
     "allowed_pair_couriers",
     "dialog_read_marks",
+    "chat_state_changes",
     "message_deletions",
     "message_delete_requests",
     "workspace_repos",

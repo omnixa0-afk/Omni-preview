@@ -279,7 +279,8 @@ internal sealed record WorkspacePreview(
     [property: JsonPropertyName("oid")] string Oid,
     [property: JsonPropertyName("bytes")] long Bytes,
     [property: JsonPropertyName("file")] string? File = null,
-    [property: JsonPropertyName("pending")] bool Pending = false);
+    [property: JsonPropertyName("pending")] bool Pending = false,
+    [property: JsonPropertyName("opens_as_program")] bool OpensAsProgram = false);
 
 /// What a retention rule would take away against the confirmed one.
 internal sealed record WorkspaceThinningReport(

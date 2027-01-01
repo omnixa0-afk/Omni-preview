@@ -7,7 +7,8 @@ through one C header, `include/omni_webrtc_media.h`.
   RTP and RTCP packets go to the Rust core, which encrypts them and sends them as datagrams of the mesh.
 - Congestion control is GoogCC. All feedback is ordinary RTCP.
 - Sound is Opus with libwebrtc's audio processing; devices are WASAPI on Windows and AAudio on Android.
-- H.264 and HEVC are hardware only: NVENC and Media Foundation on Windows, MediaCodec on Android. AV1 also has a
+- H.264 and HEVC are hardware only: on Windows NVENC and Media Foundation encode, Media Foundation decodes H.264 and the
+  card itself HEVC (`src/omni_d3d11_hevc_decoder.h`); on Android MediaCodec does both. AV1 also has a
   software path. A codec is offered only when it works on the device; on Windows a short encode and decode test
   decides.
 

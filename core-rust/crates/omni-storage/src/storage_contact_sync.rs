@@ -136,7 +136,9 @@ impl Storage {
                         state_version: 1,
                         state_writer: writer.to_string(),
                         petname: contact.petname.clone(),
-                        petname_version: 1,
+                        // The account id in place of a name is nobody's word: any name given wins. As
+                        // version 1 it drew with the name in a passport, and could stay instead of it.
+                        petname_version: if contact.petname == account_id.0 { 0 } else { 1 },
                         petname_writer: writer.to_string(),
                         display_name: contact.public_display_name.clone(),
                         seq: 0,

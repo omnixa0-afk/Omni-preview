@@ -611,10 +611,12 @@ impl<'c, C: Codec> Engine<'c, C> {
         }
         let indices: Vec<LeafNodeIndex> = targets.iter().map(|(index, _)| *index).collect();
         let before = self.snapshot_rows(group_id)?;
-        let commit = if self.admin_check(&group).is_ok() {
-            let (commit, _welcome, _info) =
-                group.remove_members(&self.provider, &self.signer, &indices).map_err(mls)?;
-            wire(&commit)?
+        let meta = Self::meta_of(&group)?;
+        let removed: Vec<String> = targets.iter().map(|(_, card)| card.member_pub.clone()).collect();
+        let new_meta = if meta.admins.contains(&self.me.member_pub) {
+            // The admins taken out leave the list in the same Commit: a name left there made its owner
+            // an admin again the moment anyone let it back in (audit 2026-12-25, 07 G2).
+            Self::without_ghost_admins(&meta, &group, &removed)
         } else {
             let mine = self.verified_account(&self.me);
             let all_mine = targets.iter().all(|(_, card)| {
@@ -625,26 +627,33 @@ impl<'c, C: Codec> Engine<'c, C> {
             }
             // A revoked admin of our own account: we take its place in the same Commit, or a group
             // whose only admin it was would be left with none.
-            let meta = Self::meta_of(&group)?;
-            let removed: Vec<String> = targets.iter().map(|(_, card)| card.member_pub.clone()).collect();
-            let takeover = Self::admin_takeover(&meta, &removed, &self.me.member_pub);
-            let mut builder = group.commit_builder().propose_removals(indices);
-            if let Some(new_meta) = takeover {
-                builder = builder.propose_group_context_extensions(Self::context_extensions(&new_meta)?).map_err(mls)?;
-            }
-            let bundle = builder
-                .load_psks(self.provider.storage())
-                .map_err(mls)?
-                .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)
-                .map_err(mls)?
-                .stage_commit(&self.provider)
-                .map_err(mls)?;
-            wire(bundle.commit())?
+            Self::admin_takeover(&meta, &removed, &self.me.member_pub)
         };
+        let mut builder = group.commit_builder().propose_removals(indices);
+        if let Some(new_meta) = new_meta {
+            builder = builder.propose_group_context_extensions(Self::context_extensions(&new_meta)?).map_err(mls)?;
+        }
+        let bundle = builder
+            .load_psks(self.provider.storage())
+            .map_err(mls)?
+            .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)
+            .map_err(mls)?
+            .stage_commit(&self.provider)
+            .map_err(mls)?;
+        let commit = wire(bundle.commit())?;
         let rank = self.commit_rank_at(&group, Some(&self.me), &commit)?;
         group.merge_pending_commit(&self.provider).map_err(mls)?;
         self.save_snapshot(group_id, group.epoch().as_u64(), &rank, true, &before)?;
         Ok(commit)
+    }
+
+    /// The meta with only those admins who are in the group and not among `leaving`; `None` when that
+    /// changes nothing.
+    fn without_ghost_admins(meta: &GroupMeta, group: &MlsGroup, leaving: &[String]) -> Option<GroupMeta> {
+        let members: Vec<String> = group.members().filter_map(|m| Self::card_of(&m.credential)).map(|card| card.member_pub).collect();
+        let mut next = meta.clone();
+        next.admins.retain(|admin| members.contains(admin) && !leaving.contains(admin));
+        (next.admins != meta.admins).then_some(next)
     }
 
     /// The meta after a member takes out admins of its own account (`removed`): those admins go and
@@ -699,6 +708,7 @@ impl<'c, C: Codec> Engine<'c, C> {
         let mut group = self.load(group_id)?;
         let mut meta = self.admin_check(&group)?;
         change(&mut meta);
+        meta = Self::without_ghost_admins(&meta, &group, &[]).unwrap_or(meta);
         if meta.admins.is_empty() {
             return Err(GroupError::Invalid("a group keeps at least one admin".into()));
         }
@@ -717,15 +727,23 @@ impl<'c, C: Codec> Engine<'c, C> {
         Ok(commit)
     }
 
-    /// May we leave? The last admin of a group that still has others must hand over first. Leaving
+    /// May the person leave with these devices of theirs (`leaving`, ours among them)? The last admin of
+    /// a group that still has others must hand over first. Leaving
     /// itself is the app's: a signed "leaving" application message, then [`Engine::delete_group`]; an
-    /// admin then removes us with an ordinary Commit. Not an MLS self-remove proposal: a proposal
+    /// admin then removes them with an ordinary Commit. Not an MLS self-remove proposal: a proposal
     /// blocks every member from sending until somebody commits it, and the committer may be offline
     /// for days — the group would freeze.
-    pub fn can_leave(&self, group_id: &[u8]) -> Result<()> {
+    pub fn can_leave(&self, group_id: &[u8], leaving: &[String]) -> Result<()> {
         let group = self.load(group_id)?;
-        let meta = Self::meta_of(&group)?;
-        if meta.admins == [self.me.member_pub.clone()] && group.members().count() > 1 {
+        let admins = Self::meta_of(&group)?.admins;
+        let staying: Vec<String> = group
+            .members()
+            .filter_map(|m| Self::card_of(&m.credential))
+            .map(|card| card.member_pub)
+            .filter(|member| !leaving.contains(member))
+            .collect();
+        let an_admin_leaves = admins.iter().any(|admin| leaving.contains(admin));
+        if an_admin_leaves && !staying.is_empty() && !staying.iter().any(|member| admins.contains(member)) {
             return Err(GroupError::NotAllowed("the last admin must name another admin before leaving"));
         }
         Ok(())

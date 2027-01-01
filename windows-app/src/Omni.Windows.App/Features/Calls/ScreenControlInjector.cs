@@ -42,6 +42,8 @@ internal sealed class ScreenControlInjector : IDisposable
     private long injectedBatches;
     private long refusedBatches;
     private long releases;
+    private long stepsPastAdmin;
+    private long failedStepsPastAdmin;
     private (int X, int Y)? lastPointer;
     private SharedMonitor? lastMonitor;
     private SharedMonitor? desktop;
@@ -74,6 +76,7 @@ internal sealed class ScreenControlInjector : IDisposable
                 string metrics = $"{GetSystemMetrics(SmXVirtualScreen)},{GetSystemMetrics(SmYVirtualScreen)} " +
                                  $"{GetSystemMetrics(SmCxVirtualScreen)}x{GetSystemMetrics(SmCyVirtualScreen)}";
                 return $"injected={injectedBatches} refused={refusedBatches} yielded={yieldedBatches} releases={releases} kept_from_omni={protectedEvents} " +
+                       $"past_admin={stepsPastAdmin} past_admin_failed={failedStepsPastAdmin} " +
                        $"guard={(localInput.IsArmed ? "armed" : "off")} pointer={pointer} monitor={Rect(lastMonitor)} " +
                        $"desktop={Rect(desktop)} monitors={monitorCount} metrics={metrics} " +
                        $"lookalikes={ScreenShareCaptureSource.LastMatches}";
@@ -177,6 +180,11 @@ internal sealed class ScreenControlInjector : IDisposable
     {
         int px = monitor.Left + (int)((long)x * Math.Max(monitor.Width - 1, 0) / 65535);
         int py = monitor.Top + (int)((long)y * Math.Max(monitor.Height - 1, 0) / 65535);
+        PutPointer(monitor, px, py);
+    }
+
+    private void PutPointer(SharedMonitor monitor, int px, int py)
+    {
         // The desktop from the monitors' own rectangles, not GetSystemMetrics: one source for both
         // (owner, 2026-10-30: on a PC with two screens the pointer landed right of the viewer's).
         // Read again at most once a second — a monitor plugged in mid-share moves the desktop.
@@ -231,6 +239,11 @@ internal sealed class ScreenControlInjector : IDisposable
                     return; // a press on Omni, or the release of one that was dropped
                 }
 
+                if (down)
+                {
+                    StepPastAdminWindow();
+                }
+
                 Send(Mouse(0, 0, ButtonData(button), flags));
                 if (down)
                 {
@@ -277,6 +290,26 @@ internal sealed class ScreenControlInjector : IDisposable
                 }
 
                 break;
+        }
+    }
+
+    /// A press beside an administrator's window: that window is taken from the front first, and the
+    /// pointer, whose moves were dropped too, put where the viewer has it.
+    private void StepPastAdminWindow()
+    {
+        if (lastPointer is not { } at || lastMonitor is not { } monitor || !PastAdminWindow.Blocks(at.X, at.Y))
+        {
+            return;
+        }
+
+        if (PastAdminWindow.StepOut())
+        {
+            stepsPastAdmin++;
+            PutPointer(monitor, at.X, at.Y);
+        }
+        else
+        {
+            failedStepsPastAdmin++;
         }
     }
 

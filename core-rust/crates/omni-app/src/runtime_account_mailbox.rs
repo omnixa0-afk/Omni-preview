@@ -36,6 +36,8 @@ const ACCOUNT_MAILBOX_REPUBLISH_MS: i64 = 4 * 60 * 60 * 1000;
 
 /// How often the couriers are asked for the other devices' notes.
 const ACCOUNT_MAILBOX_READ_EVERY_MS: i64 = 10 * 60 * 1000;
+/// After a read no courier answered.
+const ACCOUNT_MAILBOX_READ_RETRY_MS: i64 = 60 * 1000;
 
 const ACCOUNT_MAILBOX_SIGNING_CONTEXT: &[u8] = b"omni-account-mailbox-note-v1\0";
 
@@ -169,18 +171,21 @@ fn publish_account_mailbox_with(
 }
 
 /// Every note the couriers hold for the account over the days a reader looks back, opened but not
-/// yet checked against our devices (that needs storage — see [`apply_account_mailbox_inbox`]).
+/// yet checked against our devices (that needs storage — see [`apply_account_mailbox_inbox`]). `None` —
+/// no courier answered: that is not an empty mailbox.
 fn read_account_mailbox_with(
     courier: &dyn RendezvousCourier,
     secret: &[u8; 32],
     now_unix_ms: i64,
-) -> Vec<AccountMailboxNoteV1> {
+) -> Option<Vec<AccountMailboxNoteV1>> {
     let mut notes: Vec<AccountMailboxNoteV1> = Vec::new();
+    let mut answered = false;
     for (topic, dht_key) in omni_rendezvous::mailbox_topics_with_keys(secret, now_unix_ms.max(0) as u64) {
         // The web couriers only: a note is not kept in the DHT (see `MAILBOX_NOTE_TTL_SECS`).
         let Ok(blobs) = courier.fetch(&topic.id(), &hex::encode(dht_key), CourierLegs::Web) else {
             continue;
         };
+        answered = true;
         for blob in blobs {
             let Some(content) = hex::decode(&blob)
                 .ok()
@@ -196,7 +201,7 @@ fn read_account_mailbox_with(
             }
         }
     }
-    notes
+    answered.then_some(notes)
 }
 
 /// One mailbox round for the profile, as due: post this device's note if it changed or the
@@ -249,7 +254,8 @@ fn account_mailbox_round(storage: &Storage, spawn_helper: bool) {
         });
         return;
     };
-    let _ = std::thread::Builder::new()
+    let profile = db_path.clone();
+    let spawned = std::thread::Builder::new()
         .name("omni-account-mailbox".to_string())
         .spawn(move || {
             let courier = rendezvous.helper.as_ref();
@@ -262,13 +268,30 @@ fn account_mailbox_round(storage: &Storage, spawn_helper: bool) {
                 note_account_mailbox_posted(&db_path, &content, posted);
             }
             if read {
-                let notes = read_account_mailbox_with(courier, &secret, now);
-                omni_app_trace_log("own_devices/mailbox", &format!("read {} note(s)", notes.len()));
-                if !notes.is_empty() {
-                    with_account_mailbox(&db_path, |state| state.inbox.extend(notes));
+                match read_account_mailbox_with(courier, &secret, now) {
+                    Some(notes) => {
+                        omni_app_trace_log("own_devices/mailbox", &format!("read {} note(s)", notes.len()));
+                        with_account_mailbox(&db_path, |state| state.inbox.extend(notes));
+                    }
+                    None => {
+                        omni_app_trace_log("own_devices/mailbox", "not read: no courier answered");
+                        note_account_mailbox_unread(&db_path, now);
+                    }
                 }
             }
         });
+    if spawned.is_err() {
+        with_account_mailbox(&profile, |state| state.published_fingerprint = 0);
+        note_account_mailbox_unread(&profile, now);
+    }
+}
+
+/// Not read after all: tried again in a minute, not after the whole read interval — the app starts before
+/// the network is up, and a block or a revocation made on another device waited ten minutes more.
+fn note_account_mailbox_unread(db_path: &str, now_unix_ms: i64) {
+    with_account_mailbox(db_path, |state| {
+        state.read_at_unix_ms = now_unix_ms - ACCOUNT_MAILBOX_READ_EVERY_MS + ACCOUNT_MAILBOX_READ_RETRY_MS;
+    });
 }
 
 /// A note no courier took is not published: the next round posts it again (blind audit 2026-11-11,

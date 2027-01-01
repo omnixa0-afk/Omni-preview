@@ -90,8 +90,9 @@ fn broadcast_device_revocation(
 }
 
 /// A revocation arrived over an established session. Only the account's own devices and its
-/// approved contacts are listened to, and only about the account they speak for: a contact
-/// cannot revoke anything of anybody else's.
+/// approved contacts are listened to: a contact only about its own account — it cannot revoke anything of
+/// anybody else's — and a device of ours also about a contact's, which it passes on
+/// ([`broadcast_device_revocation`]). The revocation is signed by the account it is of.
 fn handle_incoming_device_revocation(
     storage: &Storage,
     transport: &TransportManager,
@@ -118,7 +119,15 @@ fn handle_incoming_device_revocation(
             return Ok(());
         }
     };
-    if revocation.account_id != from.remote_account_id {
+    let passed_on_by_our_device = || {
+        from_own_device
+            && storage
+                .find_contact_by_remote_account_id(&revocation.account_id)
+                .ok()
+                .flatten()
+                .is_some_and(|contact| contact.relationship_state == ContactRelationshipState::Approved)
+    };
+    if revocation.account_id != from.remote_account_id && !passed_on_by_our_device() {
         omni_app_trace_log(
             "own_devices/revocation_in",
             "dropped: it speaks for another account than the one that sent it",
@@ -295,6 +304,9 @@ fn tell_contacts_about_revocations(
                 .is_ok()
                 {
                     told.insert(key);
+                    if let Some(device_id) = &device_dialog.remote_device_id {
+                        note_revocation_told(storage, device_id, &revocation.device_id);
+                    }
                     sent += 1;
                 }
             }

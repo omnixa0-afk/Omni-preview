@@ -74,7 +74,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -120,6 +120,9 @@ const CLOSE_FLUSH_LIMIT: Duration = Duration::from_secs(1);
 const BULK_PING_INTERVAL: Duration = Duration::from_millis(100);
 /// After this long without bulk traffic the keepalive cadence applies again.
 const BULK_ACTIVE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Control frames waiting for a peer that does not read: past this a new one is refused.
+const CONTROL_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 /// Which side of the hop this session is. Decides the parity of locally opened bulk stream ids:
 /// the dialer opens odd ids, the listener even ones.
@@ -436,13 +439,14 @@ impl HopSession {
         let media_in_tx = MediaSender(media_in_tx);
         let (bulk_in_tx, bulk_in_rx) = mpsc::channel(limits.bulk_accept_queue.max(1));
         let (closed_tx, closed_rx) = oneshot::channel();
-        let (control_tx, control_rx) = mpsc::channel::<OutControl>(limits.control_queue.max(1));
+        let (control_tx, control_rx) = mpsc::unbounded_channel::<OutControl>();
 
         let inner = Arc::new(Inner {
             role,
             limits,
             state: Mutex::new(State::new()),
             control_tx,
+            control_bytes: AtomicUsize::new(0),
             write_wake: Notify::new(),
             writer_stop: Notify::new(),
             reader_stop: Notify::new(),
@@ -480,7 +484,8 @@ impl HopSession {
         )
     }
 
-    /// Reliable, in-order control message. Awaits room in the bounded control queue.
+    /// Reliable, in-order control message. Never waits for the peer — one task answers all of them, and
+    /// one that does not read held it: past [`CONTROL_BYTES_MAX`] waiting the frame is refused.
     pub(crate) async fn send_control(&self, frame: &[u8]) -> io::Result<()> {
         if frame.len() > MAX_CONTROL_PAYLOAD {
             return Err(io::Error::new(
@@ -491,12 +496,6 @@ impl HopSession {
         if self.is_closed() {
             return Err(closed_error());
         }
-        let permit = self
-            .inner
-            .control_tx
-            .reserve()
-            .await
-            .map_err(|_| closed_error())?;
         // The final check and the send happen under the state lock, so `close()` can never
         // interleave between them: a frame that `send_control` accepted is already in the writer's
         // queue when the writer observes `closing`.
@@ -505,7 +504,12 @@ impl HopSession {
             if st.closed || st.closing {
                 return Err(closed_error());
             }
-            permit.send(OutControl::App(frame.to_vec()));
+            // Checked and added under the state lock, like every send: the limit holds.
+            if self.inner.control_bytes.load(Ordering::Relaxed) + frame.len() > CONTROL_BYTES_MAX {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the peer takes no more frames"));
+            }
+            self.inner.control_bytes.fetch_add(frame.len(), Ordering::Relaxed);
+            self.inner.control_tx.send(OutControl::App(frame.to_vec())).map_err(|_| closed_error())?;
         }
         self.inner.write_wake.notify_one();
         Ok(())
@@ -599,11 +603,8 @@ impl HopSession {
             s.out.clear_data();
             s.out.in_ready = false;
         }
-        // Enqueue GOAWAY behind every control frame `send_control` already accepted. If the queue
-        // is full, the flag makes the writer emit it after draining those frames instead.
-        if self.inner.control_tx.try_send(OutControl::Goaway).is_err() {
-            st.goaway_due = true;
-        }
+        // Enqueue GOAWAY behind every control frame `send_control` already accepted.
+        let _ = self.inner.control_tx.send(OutControl::Goaway); // no writer: the session has ended
         drop(st);
         self.inner.write_wake.notify_one();
         // Wake the timer so it switches to the earlier close deadline.
@@ -1112,7 +1113,9 @@ struct Inner {
     role: HopRole,
     limits: HopLimits,
     state: Mutex<State>,
-    control_tx: mpsc::Sender<OutControl>,
+    control_tx: mpsc::UnboundedSender<OutControl>,
+    /// Bytes of control frames waiting for the writer, up to [`CONTROL_BYTES_MAX`].
+    control_bytes: AtomicUsize,
     write_wake: Notify,
     writer_stop: Notify,
     reader_stop: Notify,
@@ -1156,7 +1159,6 @@ struct State {
     last_received: Instant,
     last_ping_sent: Option<Instant>,
     closing: bool,
-    goaway_due: bool,
     closed: bool,
     end_kind: Option<io::ErrorKind>,
     close_deadline: Option<Instant>,
@@ -1185,7 +1187,6 @@ impl State {
             last_received: Instant::now(),
             last_ping_sent: None,
             closing: false,
-            goaway_due: false,
             closed: false,
             end_kind: None,
             close_deadline: None,
@@ -1536,6 +1537,14 @@ impl Inner {
             .saturating_add(self.limits.max_bulk_streams)
             .saturating_add(64))
         .saturating_mul(4)
+    }
+
+    /// A control frame leaves the queue for the wire.
+    fn take_control(&self, item: OutControl) -> Vec<u8> {
+        if let OutControl::App(payload) = &item {
+            self.control_bytes.fetch_sub(payload.len(), Ordering::Relaxed);
+        }
+        encode_out_control(item)
     }
 
     fn pop_priority(&self) -> Option<Vec<u8>> {
@@ -2190,7 +2199,7 @@ fn accept_bulk_arc(
 async fn writer_task<W>(
     mut w: W,
     inner: Arc<Inner>,
-    mut control_rx: mpsc::Receiver<OutControl>,
+    mut control_rx: mpsc::UnboundedReceiver<OutControl>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -2220,7 +2229,7 @@ async fn writer_task<W>(
             if closing {
                 // Accepted control first, then GOAWAY and the other internal frames.
                 if let Ok(item) = control_rx.try_recv() {
-                    let frame = encode_out_control(item);
+                    let frame = inner.take_control(item);
                     HopCounters::add(&inner.counters.ctl_bytes, frame.len() as u64);
                     bytes.extend_from_slice(&frame);
                     progressed = true;
@@ -2241,7 +2250,7 @@ async fn writer_task<W>(
                 if acks > 0 || credits > 0 {
                     progressed = true;
                 } else if let Ok(item) = control_rx.try_recv() {
-                    let frame = encode_out_control(item);
+                    let frame = inner.take_control(item);
                     HopCounters::add(&inner.counters.ctl_bytes, frame.len() as u64);
                     bytes.extend_from_slice(&frame);
                     progressed = true;
@@ -2299,7 +2308,7 @@ async fn writer_task<W>(
             }
             match control_rx.try_recv() {
                 Ok(item) => {
-                    let frame = encode_out_control(item);
+                    let frame = inner.take_control(item);
                     HopCounters::add(&inner.counters.ctl_bytes, frame.len() as u64);
                     if write_raw(&mut w, &frame, &inner).await.is_err() {
                         inner.end_session(write_failed());
@@ -2314,26 +2323,6 @@ async fn writer_task<W>(
                 }
                 Err(mpsc::error::TryRecvError::Empty)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {}
-            }
-            let goaway_due = {
-                let mut st = inner.state.lock();
-                let due = st.goaway_due;
-                st.goaway_due = false;
-                due
-            };
-            if goaway_due {
-                let frame = encode_goaway();
-                HopCounters::add(&inner.counters.ctl_bytes, frame.len() as u64);
-                if write_raw(&mut w, &frame, &inner).await.is_err() {
-                    inner.end_session(write_failed());
-                    return;
-                }
-                if flush_stream(&mut w, &inner).await.is_err() {
-                    inner.end_session(write_failed());
-                    return;
-                }
-                inner.mark_frame_written(&frame);
-                continue;
             }
             // Everything accepted has been written; the timer cancels this at the close deadline.
             let _ = tokio::select! {
@@ -2359,7 +2348,7 @@ async fn writer_task<W>(
             }
             maybe = control_rx.recv() => {
                 if let Some(item) = maybe {
-                    let frame = encode_out_control(item);
+                    let frame = inner.take_control(item);
                     HopCounters::add(&inner.counters.ctl_bytes, frame.len() as u64);
                     if write_raw(&mut w, &frame, &inner).await.is_err() {
                         inner.end_session(write_failed());
@@ -3501,6 +3490,27 @@ mod tests {
 
         stalled.abort();
         let _ = stalled.await;
+    }
+
+    /// A peer that does not read holds nobody: its frames wait up to the limit, then a new one is refused.
+    #[tokio::test]
+    async fn control_to_a_peer_that_does_not_read_is_refused_not_waited_for() {
+        let (io, _peer_never_reads) = tokio::io::duplex(1024);
+        let (session, _inbound) = HopSession::start(io, HopRole::Dialer, HopLimits::default());
+        let frame = vec![1_u8; MAX_CONTROL_PAYLOAD];
+        let sends = async {
+            let mut taken = 0;
+            loop {
+                match session.send_control(&frame).await {
+                    Ok(()) => taken += 1,
+                    Err(error) => break (taken, error),
+                }
+            }
+        };
+        let (taken, refused) = timeout(Duration::from_secs(5), sends).await.expect("no send waits for the peer");
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        // The writer may have taken a few to its batch before it stuck.
+        assert!(taken >= CONTROL_BYTES_MAX / frame.len() && taken <= CONTROL_BYTES_MAX / frame.len() + 8, "{taken}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

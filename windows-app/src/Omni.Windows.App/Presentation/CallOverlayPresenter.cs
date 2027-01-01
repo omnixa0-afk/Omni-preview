@@ -417,9 +417,7 @@ internal static class CallOverlayPresenter
         if (string.Equals(summary.State, "reconnecting", StringComparison.OrdinalIgnoreCase) &&
             summary.ReconnectDeadlineUnixMs.HasValue)
         {
-            DateTimeOffset reconnectDeadline = DateTimeOffset
-                .FromUnixTimeMilliseconds(summary.ReconnectDeadlineUnixMs.Value)
-                .ToLocalTime();
+            DateTimeOffset reconnectDeadline = UnixTime.Local(summary.ReconnectDeadlineUnixMs.Value);
             return Loc.F("Восстанавливаем до {0:HH:mm:ss}", reconnectDeadline);
         }
 

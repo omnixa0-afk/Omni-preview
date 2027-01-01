@@ -182,7 +182,9 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(RemoteSessionControlButton, RemoteSessionControlText.Text);
         RemoteSessionControlButton.Visibility = ToggleRemoteScreenControlButton.Visibility;
         RemoteScreenControlSurface.Visibility = controlling1to1 ? Visibility.Visible : Visibility.Collapsed;
-        SessionClipboard.SetActive(live && (callScreenControlState.IGrant || callScreenControlState.PeerGrantsMe));
+        // The peer's grant alone is its word: ours is letting it in, controlling, or a session we asked for.
+        SessionClipboard.SetActive(live && (callScreenControlState.IGrant ||
+            (callScreenControlState.IControl && (controlling1to1 || inSession))));
         SyncScreenCursor(live && callScreenControlState.IGrant && callVideoService.SharedMonitor is not null,
             live && callScreenControlState.PeerGrantsMe);
     }

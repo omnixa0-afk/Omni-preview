@@ -19,11 +19,12 @@ import org.omni.android.core.*
 @Composable
 internal fun Conversation(state: UiState, actions: UiActions) {
     val context = LocalContext.current
-    val audio = rememberAudio(actions)
+    val audio = rememberAudio(state.dialogKey, actions)
     val list = rememberLazyListState()
     if (state.card != null) {
         LaunchedEffect(Unit) { audio.background() }
-        ContactCard(state.card, state.busy, actions)
+        ContactCard(state.card, state.busy, actions, state.presence(state.card.contact),
+            state.dialogLink?.takeIf { state.card.contact.id == state.dialogContact?.id }?.full)
         return
     }
     val group = state.dialogGroup
@@ -54,16 +55,19 @@ internal fun Conversation(state: UiState, actions: UiActions) {
     val openCard: () -> Unit = {
         if (group != null) actions.openGroup() else state.dialogContact?.let { actions.openCard(it.id) }
     }
-    val subtitle = if (group == null) state.dialogLink else when (group.status) {
+    val subtitle = if (group == null) state.dialogLink?.full else when (group.status) {
         "member" -> participants(group.members)
         "dissolved" -> tr("группа удалена")
         else -> tr("вы больше не участник")
     }
     Column(Modifier.fillMaxSize()) {
-        ScreenHeader(state.dialogName, actions::closeChat, subtitle = subtitle, onTitle = openCard, leading = {
+        ScreenHeader(state.dialogName, actions::closeChat, subtitle = subtitle,
+            shortSubtitle = state.dialogLink?.short, onTitle = openCard, leading = {
             IconButton(onClick = openCard) {
                 Avatar(state.dialogName, state.dialogContact?.seed ?: state.dialogGroup?.id, 38.dp,
-                    state.dialogContact?.avatar ?: state.dialogGroup?.avatar)
+                    state.dialogContact?.avatar ?: state.dialogGroup?.avatar,
+                    // The line beside it is read more often than the list: the dot follows the line.
+                    state.dialogLink?.presence?.takeIf { it.online } ?: state.presence(state.dialogContact))
             }
             Spacer(Modifier.width(6.dp))
         }) {

@@ -19,6 +19,15 @@ internal static class StoragePage
     /// <summary>How many chats are listed, the largest first.</summary>
     private const int ChatsShown = 30;
 
+    /// <summary>How much files may take, in gigabytes: finer where a gigabyte matters.</summary>
+    private static readonly long[] RoomStops = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100, 150, 200, 300, 500];
+
+    /// <summary>How long things may be kept, in days.</summary>
+    private static readonly long[] TermStops = [1, 3, 7, 14, 21, 30, 60, 90, 120, 150, 180, 270, 365, 730, 1095];
+
+    /// <summary>The same for one chat, in its menu; 0: always.</summary>
+    private static readonly int[] ChatTerms = [0, 7, 30, 90, 180, 365];
+
     /// <param name="chatName">A chat's name by its dialog key; null when the chat list does not know it.</param>
     internal static void Fill(PageColumns page, RustBridge bridge, Func<string, string?> chatName, XamlRoot root)
     {
@@ -39,35 +48,90 @@ internal static class StoragePage
         }
 
         Group(page, Loc.T("На этом устройстве"));
-        Row(page, Loc.T("Сообщения"), Loc.T("Переписка, звонки и всё служебное."), Size(overview.DatabaseBytes));
-        Row(page, Loc.T("Файлы, фото и голосовые"), Loc.T("Копии, сохранённые здесь."), Size((long)overview.AttachmentsFolderBytes));
+        long messageText = overview.Chats.Sum(chat => chat.TextBytes);
+        Row(page, Loc.T("Фото и видео"), null, Size(overview.Chats.Sum(chat => chat.MediaBytes)));
+        Row(page, Loc.T("Файлы"), null, Size(overview.Chats.Sum(chat => chat.FileBytes)));
+        Row(page, Loc.T("Голосовые"), null, Size(overview.Chats.Sum(chat => chat.VoiceBytes)));
+        Row(page, Loc.T("Сообщения"), null, Size(messageText));
+        Row(page, Loc.T("Служебные данные"), Loc.T("Ключи, история звонков, сообщения в доставке."), Size(Math.Max(0, overview.DatabaseBytes - messageText)));
         if (overview.DiskFreeBytes is ulong free)
         {
             Row(page, Loc.T("Свободно на диске"), overview.DiskLow ? Loc.T("Мало места. Новые фото и видео — по нажатию.") : null, Size((long)free));
         }
+
+        if (overview.Largest is { Count: > 0 } largest)
+        {
+            Group(page, Loc.T("Самые большие файлы"));
+            foreach (KeptFileView file in largest)
+            {
+                Button delete = new() { Content = Loc.T("Удалить…") };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(delete, Loc.F("Удалить: {0}", file.Name));
+                delete.Click += async (_, _) =>
+                {
+                    if (await ChatCleanupDialogs.DeleteFileAsync(bridge, file, root))
+                    {
+                        Fill(page, bridge, chatName, root);
+                    }
+                };
+                string date = DateTimeOffset.FromUnixTimeMilliseconds(file.MessageAtUnixMs).ToLocalTime().ToString("d");
+                page.Children.Add(new SettingRow
+                {
+                    Header = file.Name,
+                    Description = string.Join(" · ", Size(file.SizeBytes), chatName(file.DialogKey) ?? Loc.T("Чат без имени"), date),
+                    Control = delete,
+                });
+            }
+        }
+
+        Group(page, Loc.T("Место для файлов"));
+        page.Children.Add(StopSlider.Row(
+            Loc.T("Занимать не больше"),
+            Loc.T("Сверх этого удаляются старые полученные файлы."),
+            RoomStops.Select(gigabytes => gigabytes << 30),
+            overview.MaxFileBytes,
+            RoomWords,
+            async chosen =>
+            {
+                bool harmless = chosen == 0 || (overview.MaxFileBytes != 0 && chosen > overview.MaxFileBytes);
+                await ChatCleanupDialogs.SetRoomAsync(
+                    bridge, new("room", null, MaxBytes: chosen), harmless, Loc.F("Занимать не больше {0}?", RoomWords(chosen)), root);
+                // Also after a refusal: the slider goes back to the limit in force.
+                Fill(page, bridge, chatName, root);
+            }));
+        ToggleSwitch lowDisk = new() { IsOn = overview.FilesOnLowDisk, OnContent = string.Empty, OffContent = string.Empty, MinWidth = 0 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(lowDisk, Loc.T("Освобождать место, когда его мало"));
+        lowDisk.Toggled += async (_, _) =>
+        {
+            if (lowDisk.IsOn != overview.FilesOnLowDisk)
+            {
+                await ChatCleanupDialogs.SetRoomAsync(
+                    bridge, new("low_disk", null, On: lowDisk.IsOn), !lowDisk.IsOn, Loc.T("Освобождать место автоматически?"), root);
+                Fill(page, bridge, chatName, root);
+            }
+        };
+        page.Children.Add(new SettingRow
+        {
+            Header = Loc.T("Освобождать место, когда его мало"),
+            Description = Loc.T("Удалять старые полученные файлы, если диск заполняется."),
+            Control = lowDisk,
+        });
 
         Group(page, Loc.T("Срок хранения"));
         Term(page, Loc.T("Сообщения"), Loc.T("У чата может быть свой срок — в списке ниже."), "history", overview.HistoryDays);
         Term(page, Loc.T("Файлы"), Loc.T("Полученные и крупные отправленные. Закреплённые останутся."), "files", overview.FilesDays);
         void Term(PageColumns to, string header, string description, string what, int days)
         {
-            ComboBox box = new() { MinWidth = 160 };
-            foreach ((int value, string text, _) in ChatCleanupDialogs.Terms())
-            {
-                box.Items.Add(new ComboBoxItem { Content = text, Tag = value });
-            }
-            box.SelectedItem = box.Items.OfType<ComboBoxItem>().FirstOrDefault(item => (int)item.Tag == days);
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, header);
-            box.SelectionChanged += async (_, _) =>
-            {
-                if (box.SelectedItem is ComboBoxItem { Tag: int chosen } && chosen != days)
+            to.Children.Add(StopSlider.Row(
+                header,
+                description,
+                TermStops,
+                days,
+                chosen => ChatCleanupDialogs.TermName((int)chosen),
+                async chosen =>
                 {
-                    await ChatCleanupDialogs.SetTermAsync(bridge, new(what, chosen), days, chosen, null, root);
-                    // Also after a refusal: the box shows the term in force again.
+                    await ChatCleanupDialogs.SetTermAsync(bridge, new(what, (int)chosen), days, (int)chosen, null, root);
                     Fill(page, bridge, chatName, root);
-                }
-            };
-            to.Children.Add(new SettingRow { Header = header, Description = description, Control = box });
+                }));
         }
 
         Group(page, Loc.T("Чаты"));
@@ -121,9 +185,9 @@ internal static class StoragePage
             }
             AddTerm(Loc.T("Как у всех"), null);
             term.Items.Add(new MenuFlyoutSeparator());
-            foreach ((int days, string text, _) in ChatCleanupDialogs.Terms())
+            foreach (int days in ChatTerms)
             {
-                AddTerm(text, days);
+                AddTerm(ChatCleanupDialogs.TermName(days), days);
             }
             menu.Items.Add(term);
             clear.Flyout = menu;
@@ -151,10 +215,14 @@ internal static class StoragePage
         {
             parts.Add(Loc.F("хранить: {0}", days == 0
                 ? Loc.T("всегда")
-                : ChatCleanupDialogs.Terms().FirstOrDefault(term => term.Days == days).Asked ?? string.Empty));
+                : ChatCleanupDialogs.TermAsked(days)));
         }
         return string.Join(" · ", parts);
     }
+
+    /// <summary>A whole number of gigabytes without its «.0».</summary>
+    private static string RoomWords(long bytes)
+        => bytes == 0 ? Loc.T("Без ограничения") : bytes % (1L << 30) == 0 ? $"{bytes >> 30} GB" : Size(bytes);
 
     private static string Size(long bytes) => MainWindowPresentation.FormatFileSize(bytes);
 

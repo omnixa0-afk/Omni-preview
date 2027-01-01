@@ -72,15 +72,15 @@ fn ensure_send_ready_session_for_remote_account(
         ));
     };
 
-    let (session, bootstrap, observed_at) =
-        bootstrap_session_for_remote_bundle(storage, &remote_bundle, current_unix_ms())?;
+    let sent_at = current_unix_ms();
+    let (session, bootstrap) = bootstrap_session_for_remote_bundle(storage, &remote_bundle, sent_at)?;
     let envelope = omni_messaging::wrap_session_bootstrap(bootstrap)?;
     if let Some(dialog_key) = target_dialog_key {
         transport.send_wire_envelope_for_dialog_key(dialog_key, &envelope)?;
     } else {
         transport.send_wire_envelope(&envelope)?;
     }
-    Ok((session, Some(observed_at)))
+    Ok((session, Some(sent_at)))
 }
 
 fn prepare_encrypted_payload_for_remote_account(

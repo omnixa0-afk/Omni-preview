@@ -241,11 +241,11 @@ fn decode_options_without_cards_are_auto_and_software_only() {
 }
 
 /// Both cards encode H.264, but HEVC and AV1 were proven on the discrete card only.
-fn verified_on_discrete() -> HashMap<String, u32> {
+fn verified_on_discrete() -> HashMap<String, Vec<u32>> {
     HashMap::from([
-        ("h264".to_string(), NVIDIA),
-        ("h265".to_string(), NVIDIA),
-        ("av1".to_string(), NVIDIA),
+        ("h264".to_string(), vec![NVIDIA, INTEL]),
+        ("h265".to_string(), vec![NVIDIA]),
+        ("av1".to_string(), vec![NVIDIA]),
     ])
 }
 
@@ -275,6 +275,17 @@ fn explicit_integrated_card_is_marked_explicit_and_encodes_only_h264() {
             RealtimeVideoCodec::H265,
             RealtimeVideoCodec::Av1
         ]
+    );
+}
+
+/// The owner's laptop, 2026-12-27: the Intel card encodes HEVC, and the list offered it H.264 only.
+#[test]
+fn a_card_that_proved_hevc_itself_encodes_it_beside_the_other_card() {
+    let mut verified = verified_on_discrete();
+    verified.insert("h265".to_string(), vec![NVIDIA, INTEL]);
+    assert_eq!(
+        hardware_encode_codecs(INTEL, true, Some(&verified)),
+        vec![RealtimeVideoCodec::H264, RealtimeVideoCodec::H265]
     );
 }
 

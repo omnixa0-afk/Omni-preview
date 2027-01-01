@@ -224,14 +224,55 @@ fn a_changed_codec_rebuilds_only_that_senders_receiver() {
 }
 
 #[test]
-fn a_call_larger_than_the_limit_keeps_the_first_senders() {
+fn past_the_twelfth_a_sender_is_heard_and_gets_a_picture_when_one_leaves() {
     let call = start(video());
     call.tick();
     for index in 1..=13u8 {
         call.hear([index; 8], pt(H264));
     }
-    assert_eq!(call.conductor.snapshot().group_senders.len(), 12);
-    assert_eq!(call.engine.group_route([13; 8]), None);
+    assert_eq!(call.conductor.snapshot().group_senders.len(), 13);
+    let heard = call.engine.group_route([13; 8]).expect("wired");
+    assert!(
+        heard.0.is_none() && heard.1.is_some(),
+        "sound without a picture: {heard:?}"
+    );
+
+    // The first one leaves: their set is let go, and the thirteenth takes the place.
+    call.link
+        .set_group_senders((2..=13u8).map(|index| [index; 8]).collect());
+    call.advance(1_000);
+    call.advance(1_000);
+    assert_eq!(call.engine.group_route([1; 8]), None);
+    let seen = call.engine.group_route([13; 8]).expect("still wired");
+    assert!(seen.0.is_some());
+    assert_eq!(seen.1, heard.1, "the sound is the same one");
+    // Back again: a new set, heard at once.
+    call.link
+        .set_group_senders((1..=13u8).map(|index| [index; 8]).collect());
+    assert!(call
+        .hear([1; 8], pt(H264))
+        .is_some_and(|(_, audio)| audio.is_some()));
+    call.stop_and_check();
+}
+
+#[test]
+fn a_failed_rebuild_for_a_new_codec_is_tried_again() {
+    let call = start(video());
+    call.tick();
+    let (first, _) = call.hear(ANNA, pt(H264)).expect("wired");
+    call.engine.fail("session_create");
+    assert_eq!(
+        call.hear(ANNA, pt(RealtimeVideoCodec::Av1))
+            .expect("wired")
+            .0,
+        first,
+        "the old receiver stays"
+    );
+    call.engine.heal("session_create");
+    // The router does not ask again; the core sees the receiver is for another codec.
+    call.advance(1_000);
+    call.advance(1_000);
+    assert_ne!(call.engine.group_route(ANNA).expect("wired").0, first);
     call.stop_and_check();
 }
 
@@ -269,7 +310,7 @@ fn a_router_that_refuses_the_new_receiver_keeps_the_old_one() {
 }
 
 #[test]
-fn one_hung_decoder_costs_only_that_sender_and_is_replaced() {
+fn one_stuck_receiver_costs_only_that_sender_and_is_replaced() {
     let call = start(video());
     call.tick();
     let anna = call.hear(ANNA, pt(H264)).unwrap();
@@ -300,6 +341,25 @@ fn one_hung_decoder_costs_only_that_sender_and_is_replaced() {
         "a session a thread was stuck in is never destroyed"
     );
     call.assert_clean();
+}
+
+#[test]
+fn a_sender_whose_decoder_hung_costs_the_codec() {
+    let call = start(video());
+    call.tick();
+    let anna = call.hear(ANNA, pt(RealtimeVideoCodec::Av1)).unwrap();
+    let published = call.link.published().len();
+    call.engine
+        .set_receiver_diagnostics(r#"{"call_hw_decoder_hangs":1}"#);
+    call.advance(1_000);
+    assert_eq!(call.engine.group_route(ANNA), Some(anna));
+    assert!(call.link.published().len() > published);
+    assert!(call
+        .link
+        .traces()
+        .iter()
+        .any(|line| line.starts_with("media/decoder-hung") && line.contains("sender=")));
+    call.stop_and_check();
 }
 
 #[test]

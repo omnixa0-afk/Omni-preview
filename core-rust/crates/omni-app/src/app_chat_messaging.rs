@@ -223,39 +223,34 @@ impl OmniApp {
     /// Several files at once: albums of up to 12, photos apart from files, the caption and the answer
     /// with the first file (docs/decisions/multi-file-messages.md). Refused whole, before anything
     /// goes, when a file is missing; a file that fails later (a picture that cannot be read) stops
-    /// the rest, and what went stays — its album shows the files that are there.
+    /// the rest, and what went stays — its album shows the files that are there. The outcome names them.
     pub fn send_attachments(
         &self,
         request: omni_types::SendAttachmentsRequest,
-    ) -> OmniResult<Vec<ChatMessageRecord>> {
+    ) -> OmniResult<omni_types::SendAttachmentsOutcome> {
         let _ = self.ensure_runtime_profile_active("send_attachments")?;
         let paths: Vec<&str> = request.files.iter().map(|file| file.source_file_path.as_str()).collect();
         crate::app_attachment_albums::check_files_to_send(&paths)?;
         let shown: Vec<bool> = request.files.iter().map(omni_types::OutgoingFile::is_shown).collect();
-        let mut sent = Vec::with_capacity(request.files.len());
-        for planned in crate::app_attachment_albums::plan_albums(&shown) {
-            let marks = crate::app_attachment_albums::album_marks(planned.len());
-            for (index, album) in planned.into_iter().zip(marks) {
-                let file = &request.files[index];
-                let first = sent.is_empty();
-                sent.push(self.send_attachment_in_album(
-                    omni_types::SendAttachmentRequest {
-                        dialog_key: request.dialog_key.clone(),
-                        body: if first { request.body.clone() } else { String::new() },
-                        source_file_path: file.source_file_path.clone(),
-                        display_file_name: file.display_file_name.clone(),
-                        media_protection_mode: request.media_protection_mode,
-                        as_photo: file.as_photo,
-                        as_voice: false,
-                        as_video_note: false,
-                        video: file.video.clone(),
-                        reply_to: if first { request.reply_to.clone() } else { None },
-                    },
-                    album.as_ref(),
-                )?);
-            }
-        }
-        Ok(sent)
+        crate::app_attachment_albums::send_in_albums(&shown, |index, first, album| {
+            let file = &request.files[index];
+            self.send_attachment_in_album(
+                omni_types::SendAttachmentRequest {
+                    dialog_key: request.dialog_key.clone(),
+                    body: if first { request.body.clone() } else { String::new() },
+                    source_file_path: file.source_file_path.clone(),
+                    display_file_name: file.display_file_name.clone(),
+                    media_protection_mode: request.media_protection_mode,
+                    as_photo: file.as_photo,
+                    as_voice: false,
+                    as_video_note: false,
+                    video: file.video.clone(),
+                    reply_to: if first { request.reply_to.clone() } else { None },
+                },
+                album,
+            )
+            .map(|_| ())
+        })
     }
 
     fn send_attachment_in_album(
@@ -278,6 +273,13 @@ impl OmniApp {
             return Err(OmniError::InvalidInput(
                 "source_file_path must not be empty".to_string(),
             ));
+        }
+        // As a text's: our other devices refuse a longer one with the copy they get.
+        if body.len() > omni_protocol::CHAT_BODY_MAX_BYTES {
+            return Err(OmniError::InvalidInput(format!(
+                "message body exceeds the {} byte limit",
+                omni_protocol::CHAT_BODY_MAX_BYTES
+            )));
         }
 
         let requested_dialog_key =
@@ -375,35 +377,12 @@ impl OmniApp {
         self.request_attachment_download(id, path.to_string_lossy())
     }
 
-    #[cfg(target_os = "android")]
-    pub fn export_document(&self, id: &str, mut output: std::fs::File) -> OmniResult<()> {
-        let _ = self.ensure_runtime_profile_active("export_document")?;
-        let attachment = self.storage.get_message(id)?.attachment
-            .ok_or_else(|| OmniError::InvalidInput("missing attachment".into()))?;
-        let path = attachment.local_copy_path.map(std::path::PathBuf::from)
-            .filter(|p| self.storage.is_internal_media_path(p))
-            .ok_or_else(|| OmniError::InvalidInput("no internal copy".into()))?;
-        let mut input = self.storage.open_media_file(&path)?;
-        if input.len() != attachment.file_size_bytes as u64 {
-            return Err(OmniError::Storage("incomplete attachment".into()));
-        }
-        let n = std::io::copy(&mut input, &mut output)
-            .map_err(|_| OmniError::Storage("document write failed".into()))?;
-        if n != attachment.file_size_bytes as u64 {
-            return Err(OmniError::Storage("incomplete export".into()));
-        }
-        Ok(())
-    }
-
     pub fn request_attachment_download(
         &self,
         message_id: impl Into<String>,
         save_path: impl Into<String>,
     ) -> OmniResult<ChatMessageRecord> {
-        let _ = self.ensure_runtime_profile_active("request_attachment_download")?;
-        let message_id = message_id.into();
-        let save_path = save_path.into();
-        self.start_attachment_download(&message_id, Some(&save_path))
+        self.begin_attachment_download(message_id.into(), save_path.into())?.finish()
     }
 
     /// Fetch a photo, voice or video message the chat shows, to where one that asks for itself goes: a
@@ -426,7 +405,7 @@ impl OmniApp {
             .presentation
             .ok_or_else(|| OmniError::InvalidInput("the chat shows this file as a file: it needs a place to save to".into()))?;
         let path = self.storage.shown_file_download_path(message_id.trim(), shown.kind)?;
-        self.start_attachment_download(&message_id, Some(&path.to_string_lossy()))
+        self.begin_attachment_download(&message_id, path.to_string_lossy())?.finish()
     }
 
     pub fn resume_attachment_download(&self, message_id: impl Into<String>) -> OmniResult<ChatMessageRecord> {
@@ -434,11 +413,12 @@ impl OmniApp {
         self.start_attachment_download(&message_id.into(), None)
     }
 
-    fn start_attachment_download(
+    /// The message's file may be fetched (or copied) to `save_path`; its state now.
+    fn check_attachment_download(
         &self,
         message_id: &str,
         save_path: Option<&str>,
-    ) -> OmniResult<ChatMessageRecord> {
+    ) -> OmniResult<omni_storage::AttachmentRuntimeInfo> {
         crate::maintenance::interactive();
         let trimmed_message_id = message_id.trim();
         let save_path = save_path.map(str::trim);
@@ -500,14 +480,17 @@ impl OmniApp {
             }
         }
 
-        // A copy of a file that is already here: no transfer to coordinate, and a multi-GB copy must
-        // not hold the session lock every incoming frame and the queue tick wait on.
-        if let Some(save_path) = save_path {
-            if runtime.attachment.local_blob_available {
-                self.storage.save_attachment_copy_to_path(trimmed_message_id, Path::new(save_path), current_unix_ms())?;
-                return self.storage.get_message(trimmed_message_id);
-            }
-        }
+        Ok(runtime)
+    }
+
+    fn start_attachment_download(
+        &self,
+        message_id: &str,
+        save_path: Option<&str>,
+    ) -> OmniResult<ChatMessageRecord> {
+        let trimmed_message_id = message_id.trim();
+        let save_path = save_path.map(str::trim);
+        let _ = self.check_attachment_download(trimmed_message_id, save_path)?;
 
         let _session_guard = lock_app_session_guard(&self.session_lock)?;
         if let Some(save_path) = save_path {
@@ -643,32 +626,43 @@ impl OmniApp {
         // 2026-11-09 #6): without it a concurrent send made this write stale and the notice was lost
         // — or, with no session yet, two bootstraps raced.
         let _session_guard = lock_app_session_guard(&self.session_lock)?;
+        self.tell_attachment_access_revoked(&message)?;
+
+        self.storage.get_message(trimmed_message_id)
+    }
+
+    /// Every device of the contact, and ours: each of ours may hold the file and serve it. One that is away
+    /// finds the notice held for it.
+    fn tell_attachment_access_revoked(&self, message: &ChatMessageRecord) -> OmniResult<()> {
+        let mut to: Vec<(AccountId, String)> = Vec::new();
         if let Some(contact) = self.storage.resolve_contact_for_dialog(&message.dialog_key)? {
-            if let Some(remote_account_id) = contact.remote_account_id {
-                let payload = omni_types::WirePayloadV1::LogicalEvent(
-                    omni_types::LogicalEventEnvelopeV1::attachment_access_revoked(
-                        trimmed_message_id,
-                        current_unix_ms(),
-                    ),
-                );
-                if let Ok((mut outgoing, _bootstrap_sent_at)) = prepare_encrypted_payload_for_remote_account(
-                    &self.storage,
-                    &self.transport,
-                    &remote_account_id,
-                    Some(&message.dialog_key),
-                    &payload,
-                    SecurityPayloadKind::AttachmentAccessRevoked,
-                ) {
-                    if self.storage.store_session_record(&mut outgoing.updated_session).is_ok() {
-                        let _ = self
-                            .transport
-                            .send_wire_envelope_for_dialog_key(&message.dialog_key, &outgoing.envelope);
-                    }
+            if let Some(account) = contact.remote_account_id {
+                let devices = self.storage.list_contact_device_dialogs(&contact.contact_id)?;
+                to.extend(devices.into_iter().map(|device| (account.clone(), device.dialog_key)));
+                if to.is_empty() {
+                    to.push((account, message.dialog_key.clone()));
                 }
             }
         }
-
-        self.storage.get_message(trimmed_message_id)
+        if let Some(own) = self.storage.get_local_account()? {
+            let own = own.descriptor.account_id;
+            to.extend(self.storage.list_own_device_dialogs()?.into_iter().map(|(_, dialog_key)| (own.clone(), dialog_key)));
+        }
+        for (account, dialog_key) in to {
+            let sent = send_account_event_to_dialog(
+                &self.storage,
+                &self.transport,
+                &account,
+                &dialog_key,
+                omni_types::LogicalEventEnvelopeV1::attachment_access_revoked(message.id.clone(), current_unix_ms()),
+                SecurityPayloadKind::AttachmentAccessRevoked,
+                "a file's withdrawn access waits",
+            );
+            if let Err(error) = sent {
+                omni_app_trace_log("attachment/revoked", &format!("message={} to {dialog_key} not said: {error}", message.id));
+            }
+        }
+        Ok(())
     }
 }
 

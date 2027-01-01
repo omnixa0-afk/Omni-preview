@@ -20,7 +20,7 @@ class CallService : Service() {
         val view = session.calls.view.value
         val shown = view?.takeIf { it.ended == null }
         // A started service must show itself first, even one whose call has just ended.
-        val note = CallNotices(this).running(shown?.call, session.preview.value == "nothing")
+        val note = CallNotices(this).running(shown?.call, session.hidden)
         var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
         fun allowed(name: String) = checkSelfPermission(name) == PackageManager.PERMISSION_GRANTED
         if (Build.VERSION.SDK_INT >= 30 && shown?.call?.control == null) {

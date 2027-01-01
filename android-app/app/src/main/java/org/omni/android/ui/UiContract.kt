@@ -61,11 +61,11 @@ data class UiState(
     /** The account took this phone back and the profile was erased: said until the user closes it. */
     val takenBack: Boolean = false,
     val pinned: List<Quote> = emptyList(),
-    /** The contacts, by account, that are online now. */
-    val online: Set<String> = emptySet(),
+    /** The contacts, by account, that are online now, and how they are reached. */
+    val online: Map<String, org.omni.android.core.Presence> = emptyMap(),
     val dialogKey: String? = null,
     val dialogName: String = "",
-    val dialogLink: String? = null,
+    val dialogLink: org.omni.android.core.LinkLine? = null,
     val messages: List<Message> = emptyList(), // oldest first
     val hasOlder: Boolean = false,
     val draft: String = "",

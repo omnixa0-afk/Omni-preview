@@ -82,10 +82,7 @@ public sealed partial class MainWindow
             return;
         }
 
-        DataPackage package = new();
-        package.SetText(id);
-        Clipboard.SetContent(package);
-        SetDiscoverabilityStatus(Loc.T("Omni-ID скопирован. Дайте его собеседнику."));
+        SetDiscoverabilityStatus(Features.Shared.ClipboardText.Set(id) ? Loc.T("Omni-ID скопирован. Дайте его собеседнику.") : Features.Shared.ClipboardText.Busy);
     }
 
     private void OnDiscoverabilityToggled(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)

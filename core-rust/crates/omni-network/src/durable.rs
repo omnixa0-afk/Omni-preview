@@ -89,6 +89,13 @@ pub fn direct_feed_id(from: &NodeAddress, to: &NodeAddress) -> FeedId {
     bytes
 }
 
+/// The 1-on-1 feed toward `to` of whoever owns `feed`.
+pub(crate) fn direct_feed_id_from_owner_of(feed: &FeedId, to: &NodeAddress) -> FeedId {
+    let mut bytes = *feed;
+    bytes[FEED_OWNER_PREFIX_BYTES..].copy_from_slice(&to.as_bytes()[..16 - FEED_OWNER_PREFIX_BYTES]);
+    bytes
+}
+
 /// Deterministic per-entry msg_id for anti-entropy request matching.
 pub fn group_msg_id(feed: &FeedId, seq: u64) -> u64 {
     let mut hasher = blake3::Hasher::new();
@@ -167,6 +174,17 @@ impl FeedHeld {
         }
     }
 
+    /// Nothing up to `seq` is to come any more.
+    fn settle_up_to(&mut self, seq: u64) {
+        if seq > self.contiguous {
+            self.contiguous = seq;
+            self.past_gap = self.past_gap.split_off(&(seq + 1));
+            while self.past_gap.remove(&(self.contiguous + 1)) {
+                self.contiguous += 1;
+            }
+        }
+    }
+
     fn contains(&self, seq: u64) -> bool {
         (1..=self.contiguous).contains(&seq) || self.past_gap.contains(&seq)
     }
@@ -234,6 +252,15 @@ impl ReconcileEngine {
             }
         }
         self.feeds.entry(feed).or_default().insert(seq);
+    }
+
+    /// The frame `seq` of `feed` is past its time, so all before it are too, had or not: a gap among
+    /// them holds the mark back no longer.
+    pub fn settle_up_to(&mut self, feed: FeedId, seq: u64) {
+        self.insert(feed, seq);
+        if let Some(held) = self.feeds.get_mut(&feed) {
+            held.settle_up_to(seq);
+        }
     }
 
     /// Whether we hold `(feed, seq)`.
@@ -317,6 +344,12 @@ mod tests {
         assert!(engine.contains(&feed, 50_000) && engine.contains(&feed, 200_002));
         engine.insert(feed, 100_001);
         assert_eq!(engine.state().high_water(&feed), 100_001);
+        // One past the gap has run out: the mark goes on from it, over what follows it at once.
+        engine.insert(feed, 200_003);
+        engine.settle_up_to(feed, 200_002);
+        assert_eq!(engine.state().high_water(&feed), 200_004);
+        engine.settle_up_to(feed, 7);
+        assert_eq!(engine.state().high_water(&feed), 200_004, "never back");
     }
 
     #[test]

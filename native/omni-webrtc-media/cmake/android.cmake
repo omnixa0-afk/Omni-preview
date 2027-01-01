@@ -19,6 +19,8 @@ add_library(omni_webrtc_media SHARED
     src/omni_webrtc_media_googcc_diagnostics.cpp
 )
 target_include_directories(omni_webrtc_media PUBLIC include)
+# dav1d's API: the library is in libwebrtc.a (third_party/dav1d/README.md).
+target_include_directories(omni_webrtc_media SYSTEM PRIVATE third_party/dav1d/include)
 
 add_library(omni_webrtc_media_flags INTERFACE)
 target_compile_definitions(omni_webrtc_media_flags INTERFACE

@@ -57,9 +57,7 @@ public sealed partial class MainWindow
                 return;
             }
 
-            JsonObject document = ReadDevicePreferencesDocument();
-            document[Loc.PreferenceKey] = code;
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document[Loc.PreferenceKey] = code);
             Loc.Switch(code);
         };
     }
@@ -86,9 +84,7 @@ public sealed partial class MainWindow
             }
 
             Features.Shared.EmojiFonts.Set(style);
-            JsonObject document = ReadDevicePreferencesDocument();
-            document[Features.Shared.EmojiFonts.PreferenceKey] = style;
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document[Features.Shared.EmojiFonts.PreferenceKey] = style);
         };
     }
 
@@ -208,9 +204,7 @@ public sealed partial class MainWindow
 
         Features.Shared.SectionRail.Chosen += width =>
         {
-            JsonObject document = ReadDevicePreferencesDocument();
-            document["listWidth"] = width;
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document["listWidth"] = width);
         };
 
         // The other columns the person can size: each under its own key.
@@ -230,9 +224,7 @@ public sealed partial class MainWindow
 
             column.Chosen += width =>
             {
-                JsonObject document = ReadDevicePreferencesDocument();
-                document[column.PreferenceKey] = width;
-                WriteDevicePreferencesDocument(document);
+                SaveDevicePreferences(document => document[column.PreferenceKey] = width);
             };
         }
     }
@@ -257,8 +249,6 @@ public sealed partial class MainWindow
 
     private void SavePersistedThemeKey(string themeKey)
     {
-        JsonObject document = ReadDevicePreferencesDocument();
-        document["theme"] = themeKey;
-        WriteDevicePreferencesDocument(document);
+        SaveDevicePreferences(document => document["theme"] = themeKey);
     }
 }

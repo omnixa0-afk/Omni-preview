@@ -23,6 +23,9 @@ class OmniApplication : Application() {
     val operations = Mutex()
     val notices by lazy { DeliveryNotifications(this) }
     val calls by lazy { CallCenter(this) }
+    val updates by lazy { org.omni.android.core.Updates(this, scope) }
+    /** Whether something is written and not sent; asked before Omni restarts by itself. */
+    var unsent: () -> Boolean = { false }
     val enabled = MutableStateFlow(false)
     val internet = MutableStateFlow(true)
     val switching = MutableStateFlow(false)
@@ -45,6 +48,8 @@ class OmniApplication : Application() {
     var visible = false
         private set
     var parked = false
+    /** How many [finish] blocks run. */
+    private var unfinished = 0
     private var service = false
     private var connected = false
     /** On the screen, or in a call: the network is wanted now, whichever window is on top. */
@@ -115,6 +120,26 @@ class OmniApplication : Application() {
         internet.value = prefs.getBoolean("internet", true)
         if (prefs.getBoolean("trace", false)) setTracing(true)
     }
+
+    /** Whether a call must not say whose it is: «Ничего» chosen, or the setting cannot be read. */
+    suspend fun hidesCaller(): Boolean {
+        if (preview.value == null) try { preview.value = core.notificationPreview() } catch (e: IllegalStateException) {
+            if (e is CancellationException) throw e
+        }
+        return hidden
+    }
+    val hidden get() = preview.value.let { it == null || it == "nothing" }
+
+    /** Runs [block] to its end though the screen it was asked for on is gone; the core stays open for it. */
+    fun finish(block: suspend () -> Unit) {
+        scope.launch {
+            unfinished++
+            try { block() } finally { if (--unfinished == 0 && !visible) activity(false) }
+        }
+    }
+
+    /** A restart now would cut something off. */
+    fun busy() = calls.inCall || unfinished > 0 || unsent()
 
     fun readPreview() {
         scope.launch {
@@ -260,6 +285,7 @@ class OmniApplication : Application() {
         shown.value = show
         if (show) watchData()
         lan.visible(awake)
+        updates.visible(show)
         Trace.line("android/visible", if (show) "shown" else "hidden delivery=$receiving")
         watchRoute()
         park?.cancel()
@@ -312,8 +338,8 @@ class OmniApplication : Application() {
                         }
                         calls.watch()
                         core.startMesh(internet.value)
-                    } else if (!visible && calls.inCall) {
-                        // The call keeps the core; [callOver] closes it.
+                    } else if (!visible && (calls.inCall || unfinished > 0)) {
+                        // The call keeps the core, [callOver] closes it; so does what is being sent, see [finish].
                         listening.value = false
                     } else {
                         listening.value = false

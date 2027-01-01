@@ -283,7 +283,9 @@ internal sealed record CallScreenControlState(
     [property: JsonPropertyName("i_grant")] bool IGrant,
     [property: JsonPropertyName("peer_grants_me")] bool PeerGrantsMe,
     // What the sharer said about its side: "ready", "locked", "owner_active" (null: nothing said).
-    [property: JsonPropertyName("peer_state")] string? PeerState = null);
+    [property: JsonPropertyName("peer_state")] string? PeerState = null,
+    // We took the peer's grant up (or asked for the session): the clipboard is shared.
+    [property: JsonPropertyName("i_control")] bool IControl = false);
 
 /// A change from the peer (omni-app `CallClipboardIncoming`): `content` "text", "png" or "files"; a
 /// short text whole in `Text`, anything else an offer to read by `OfferId`. `DropAt`: files dropped

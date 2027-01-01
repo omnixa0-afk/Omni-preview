@@ -771,6 +771,8 @@ pub(crate) struct BulkServices {
     /// How this node, as a relay, opens onward. Set once by the runtime when its links exist;
     /// without it a relay request is refused.
     onward: std::sync::OnceLock<OnwardOpener>,
+    /// The owner's limit on what we carry for strangers.
+    carry_limit: std::sync::OnceLock<Arc<omni_network::CarryLimit>>,
     /// Our node key: the receiver's end of a relayed stream's TLS proves it. Without it a relayed
     /// stream is refused.
     identity: std::sync::OnceLock<ed25519_dalek::SigningKey>,
@@ -806,6 +808,7 @@ impl BulkServices {
             blocking: Mutex::new(Some(blocking)),
             blocking_handle,
             onward: std::sync::OnceLock::new(),
+            carry_limit: std::sync::OnceLock::new(),
             identity: std::sync::OnceLock::new(),
         }
     }
@@ -815,6 +818,11 @@ impl BulkServices {
     pub(crate) fn set_relaying(&self, identity: ed25519_dalek::SigningKey, onward: OnwardOpener) {
         let _ = self.identity.set(identity);
         let _ = self.onward.set(onward);
+    }
+
+    /// Keep the streams carried for strangers to `limit`.
+    pub(crate) fn set_carry_limit(&self, limit: Arc<omni_network::CarryLimit>) {
+        let _ = self.carry_limit.set(limit);
     }
 
     /// Our node key, once set.
@@ -1555,8 +1563,11 @@ async fn relay_stream(opener: MeshNodeAddress, mut stream: BulkStream, services:
     }
     omni_network::diag_trace("bulk/relay", &format!("from={opener} to={to} relays_left={relays_left} open"));
     let started = Instant::now();
-    let BulkStream { send: mut to_opener, recv: mut from_opener } = stream;
-    let BulkStream { send: mut to_receiver, recv: mut from_receiver } = onward;
+    let BulkStream { send: mut to_opener, recv: from_opener } = stream;
+    let BulkStream { send: mut to_receiver, recv: from_receiver } = onward;
+    let limit = services.carry_limit.get().cloned().unwrap_or_default();
+    let mut from_opener = omni_network::LimitedRead::new(from_opener, Arc::clone(&limit), opener, to);
+    let mut from_receiver = omni_network::LimitedRead::new(from_receiver, limit, opener, to);
     // Each direction ends on its own: a sender that finishes its half (a file sender does) must not
     // cut the receiver's answers that are still on their way back.
     let forward = async {

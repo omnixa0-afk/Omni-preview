@@ -50,6 +50,17 @@ public sealed partial class ProxySectionControl : UserControl
 
     internal void Attach(RustBridge rustBridge) => bridge = rustBridge;
 
+    /// The profile is left: its unsaved rules are not the next one's.
+    internal void Forget()
+    {
+        rules.Clear();
+        rulesLoaded = false;
+        rulesDirty = false;
+        chosenDevice = null;
+        snapshot = null;
+        connectSignature = settingsSignature = listsSignature = string.Empty;
+    }
+
     /// Show the section; `contactId` — open «Подключение» on that contact's device.
     internal void Activate(string? contactId = null)
     {
@@ -132,6 +143,12 @@ public sealed partial class ProxySectionControl : UserControl
         }
         catch (Exception ex)
         {
+            // Refused: the switches go back to what the core has.
+            connectSignature = settingsSignature = string.Empty;
+            if (snapshot is { } known)
+            {
+                Apply(known);
+            }
             ShowError(ex.Message);
         }
     }
@@ -303,9 +320,10 @@ public sealed partial class ProxySectionControl : UserControl
             Button copy = new() { Content = Loc.T("Скопировать настройки") };
             copy.Click += (_, _) =>
             {
-                var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-                package.SetText($"{client.ProxyHost}:{client.ProxyPort}");
-                global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+                if (!Shared.ClipboardText.Set($"{client.ProxyHost}:{client.ProxyPort}"))
+                {
+                    ShowError(Shared.ClipboardText.Busy);
+                }
             };
             ConnectPanel.Children.Add(copy);
             ConnectPanel.Children.Add(Note(Loc.T("Укажите этот адрес как SOCKS5 или HTTP-прокси в приложении. Адрес сохраняется между подключениями. Что идёт через друга, а что напрямую — на вкладке «Правила».")));
@@ -325,7 +343,8 @@ public sealed partial class ProxySectionControl : UserControl
             {
                 if (system.IsOn != client.SystemProxy)
                 {
-                    _ = RunAsync(b => b.SetSystemProxy(system.IsOn));
+                    bool on = system.IsOn; // here: from the pool the control throws
+                    _ = RunAsync(b => b.SetSystemProxy(on));
                 }
             };
             ConnectPanel.Children.Add(system);
@@ -343,7 +362,8 @@ public sealed partial class ProxySectionControl : UserControl
             {
                 if (couriers.IsOn != client.CouriersViaExit)
                 {
-                    _ = RunAsync(b => b.SetCouriersViaExit(couriers.IsOn));
+                    bool on = couriers.IsOn;
+                    _ = RunAsync(b => b.SetCouriersViaExit(on));
                 }
             };
             ConnectPanel.Children.Add(couriers);
@@ -408,7 +428,8 @@ public sealed partial class ProxySectionControl : UserControl
             {
                 return;
             }
-            _ = RunAsync(b => b.SetExitSettings(settings with { Paused = !open.IsOn }));
+            bool paused = !open.IsOn;
+            _ = RunAsync(b => b.SetExitSettings(settings with { Paused = paused }));
         };
         settingsHost.Children.Add(open);
     }

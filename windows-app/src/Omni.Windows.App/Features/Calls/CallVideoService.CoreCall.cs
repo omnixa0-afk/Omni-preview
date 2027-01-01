@@ -8,8 +8,8 @@ using WinRT;
 namespace Omni.Windows.App.Features.Calls;
 
 // A call's media, 1:1 or group, led by the core (docs/decisions/call-media-in-core.md, «Перевод оболочки»). The core
-// negotiates, builds the sessions, runs the sound, the ABR, the path watch and the hung-decoder
-// watchdog. The shell opens the video source the snapshot asks for, hands its frames to the sender
+// negotiates, builds the sessions, runs the sound, the ABR, the path watch and the watch
+// over broken codecs and stuck receivers. The shell opens the video source the snapshot asks for, hands its frames to the sender
 // lease and draws through the receiver lease — in a group, one lease per sender, each into its tile.
 //
 // Threads: the watcher waits on the snapshot; the presenter is the only thread that calls into the

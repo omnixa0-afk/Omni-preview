@@ -14,6 +14,7 @@
 // encrypted channel; trust gating живёт layer выше.
 
 use crate::cert::derive_cert_from_signing_key;
+use crate::inbound_limits::{AuthState, ConnCaps, Slot, AUTH_DEADLINE, MAX_INBOUND_CONNS, MAX_INBOUND_CONNS_PER_SOURCE};
 use crate::interface::{BulkStream, Interface, InterfaceId, InterfaceKind, NeighborId};
 use crate::stun_socket::StunSocket;
 use crate::tcp_trace::{tcp_trace, trace_enabled};
@@ -44,6 +45,11 @@ const UNI_STREAM_READ_LIMIT: Duration = Duration::from_secs(30);
 /// opener before any payload and verified by the acceptor, so a bi-stream opened for anything else
 /// is rejected rather than mis-read as transfer data.
 const BULK_STREAM_PREFACE: [u8; 4] = *b"OMNB";
+
+/// From this many handshakes under way at once, an address that has not shown it receives our packets
+/// is asked to (QUIC Retry, one more round trip) before it gets a slot. Without it forged source
+/// addresses could take every slot, or a chosen victim's share. Below the per-source cap for that reason.
+const RETRY_FROM_HANDSHAKES: usize = 32;
 
 /// ALPN for mesh QUIC connections. Set to `h3` (the HTTP/3 ALPN) so the QUIC ClientHello — which an
 /// on-path observer can read (QUIC v1 protects it only with the DCID-derived Initial secret) — carries
@@ -139,6 +145,12 @@ struct PathAnswer {
 
 /// Point-to-point QUIC interface. Binds UDP socket, accepts incoming
 /// connections, can dial outgoing.
+/// Frames waiting for room on one connection: a gossip answer of many frames fits, a peer that takes
+/// nothing costs no more than this.
+const PARKED_BYTES_MAX: usize = 16 * 1024 * 1024;
+/// And for this long: past it the frame is lost, as on a broken link, and asked for again.
+const PARKED_FOR_MAX: Duration = Duration::from_secs(30);
+
 pub struct QuicOverUdpInterface {
     id: InterfaceId,
     endpoint: Endpoint,
@@ -149,6 +161,13 @@ pub struct QuicOverUdpInterface {
     // Ключ — `connection_neighbor_id`: одно СОЕДИНЕНИЕ, а не адрес собеседника. `Arc` — чтобы
     // соединение убирало себя отсюда, когда закроется (см. `adopt_connection`).
     connections: Arc<SyncMutex<HashMap<NeighborId, quinn::Connection>>>,
+    /// Whether each connection has passed the identity challenge (see `mark_verified`). Leaves with
+    /// the connection.
+    auth: Arc<SyncMutex<HashMap<NeighborId, Arc<AuthState>>>>,
+    /// How long a connection may live without passing it.
+    auth_deadline: Duration,
+    /// Bytes of frames waiting for room on each connection (see `send_on`), by its `stable_id`.
+    parked: Arc<SyncMutex<HashMap<usize, usize>>>,
     /// Each connection's answer state (see `crate::path_liveness`): kept by `liveness_loop`, read
     /// by path choice on every send and by the call's «path down / up». Leaves with the connection.
     liveness: Arc<SyncMutex<HashMap<NeighborId, PathAnswer>>>,
@@ -194,6 +213,25 @@ pub struct QuicOverUdpInterface {
     rebuild_configs: Box<dyn Fn() -> io::Result<CarrierConfigs> + Send + Sync>,
 }
 
+/// What strangers may take of the interface; production uses the defaults.
+struct InboundLimits {
+    total: usize,
+    per_source: usize,
+    auth_deadline: Duration,
+    retry_from: usize,
+}
+
+impl Default for InboundLimits {
+    fn default() -> Self {
+        Self {
+            total: MAX_INBOUND_CONNS,
+            per_source: MAX_INBOUND_CONNS_PER_SOURCE,
+            auth_deadline: AUTH_DEADLINE,
+            retry_from: RETRY_FROM_HANDSHAKES,
+        }
+    }
+}
+
 /// The endpoint's configs.
 struct CarrierConfigs {
     server: quinn::ServerConfig,
@@ -236,7 +274,7 @@ impl QuicOverUdpInterface {
         server_name: ServerNamePolicy,
         signing_key: &SigningKey,
     ) -> io::Result<Arc<Self>> {
-        Self::bind_udp_configured(bind_addr, server_name, signing_key, None)
+        Self::bind_udp_configured(bind_addr, server_name, signing_key, None, InboundLimits::default())
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -245,7 +283,7 @@ impl QuicOverUdpInterface {
         signing_key: &SigningKey,
         timeout: Duration,
     ) -> io::Result<Arc<Self>> {
-        Self::bind_udp_configured(bind_addr, ServerNamePolicy::Standard, signing_key, Some(timeout))
+        Self::bind_udp_configured(bind_addr, ServerNamePolicy::Standard, signing_key, Some(timeout), InboundLimits::default())
     }
 
     fn bind_udp_configured(
@@ -253,6 +291,7 @@ impl QuicOverUdpInterface {
         server_name: ServerNamePolicy,
         signing_key: &SigningKey,
         ack_timeout_override: Option<Duration>,
+        limits: InboundLimits,
     ) -> io::Result<Arc<Self>> {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
@@ -343,6 +382,9 @@ impl QuicOverUdpInterface {
             endpoint: endpoint.clone(),
             inbound_rx: AsyncMutex::new(inbound_rx),
             connections: Arc::new(SyncMutex::new(HashMap::new())),
+            auth: Arc::default(),
+            auth_deadline: limits.auth_deadline,
+            parked: Arc::default(),
             liveness: Arc::new(SyncMutex::new(HashMap::new())),
             inbound_tx: inbound_tx.clone(),
             datagram_rx: AsyncMutex::new(datagram_rx),
@@ -368,23 +410,44 @@ impl QuicOverUdpInterface {
         // Spawn accept loop: новые incoming connections обрабатываются.
         {
             let iface_clone = Arc::clone(&iface);
+            let caps = ConnCaps::new(limits.total, limits.per_source);
             tokio::spawn(async move {
                 while let Some(incoming) = endpoint.accept().await {
                     let from = incoming.remote_address();
                     tcp_trace("quic/incoming", &format!("from={from}"));
+                    if caps.handshakes() >= limits.retry_from && !incoming.remote_address_validated() && incoming.may_retry() {
+                        tcp_trace("quic/retry", &format!("from={from}"));
+                        if let Err(e) = incoming.retry() {
+                            tcp_trace("quic/retry", &format!("from={from} err={e}"));
+                        }
+                        continue;
+                    }
+                    let slot = match caps.take(from.ip()) {
+                        Ok(slot) => slot,
+                        Err(why) => {
+                            tcp_trace("quic/refused", &why);
+                            incoming.refuse();
+                            continue;
+                        }
+                    };
+                    let handshake = caps.handshake();
                     let iface = Arc::clone(&iface_clone);
                     let accepted = incoming.accept();
                     tokio::spawn(async move {
                         let connected = match accepted {
-                            Ok(connecting) => connecting.await,
+                            // Dropping an unfinished `Connecting` closes it.
+                            Ok(connecting) => tokio::time::timeout(iface.auth_deadline, connecting)
+                                .await
+                                .unwrap_or(Err(quinn::ConnectionError::TimedOut)),
                             Err(e) => Err(e),
                         };
+                        drop(handshake);
                         match connected {
                             Ok(conn) => {
                                 spawn_conn_state_trace(conn.clone(), "in");
                                 let neighbor =
                                     connection_neighbor_id(conn.remote_address(), &conn);
-                                iface.adopt_connection(conn, neighbor);
+                                iface.adopt_connection(conn, neighbor, Some(slot));
                             }
                             Err(e) => {
                                 tcp_trace("quic/accept-fail", &format!("from={from} err={e}"));
@@ -503,7 +566,7 @@ impl QuicOverUdpInterface {
             .map_err(|e| io::Error::other(format!("connect: {e}")))?;
         spawn_conn_state_trace(conn.clone(), "out");
         let neighbor = connection_neighbor_id(addr, &conn);
-        self.adopt_connection(conn, neighbor.clone());
+        self.adopt_connection(conn, neighbor.clone(), None);
         Ok(neighbor)
     }
 
@@ -512,7 +575,14 @@ impl QuicOverUdpInterface {
     /// for its life. When it closes, the frame plane reports it on `closed_tx` and the entry is
     /// removed: with a key per connection nothing ever overwrites it, and a dead handle kept here
     /// would pin the connection's state for the life of the node.
-    fn adopt_connection(&self, conn: quinn::Connection, neighbor: NeighborId) {
+    ///
+    /// One that does not pass the identity challenge in time is closed, dialed or accepted: nothing
+    /// looks at it again otherwise, and its keep-alives hold it for good. `slot` is an accepted
+    /// connection's place in the caps.
+    fn adopt_connection(&self, conn: quinn::Connection, neighbor: NeighborId, slot: Option<Slot>) {
+        let auth = Arc::new(AuthState::pending());
+        self.auth.lock().insert(neighbor.clone(), Arc::clone(&auth));
+        tokio::spawn(Self::auth_deadline_task(conn.clone(), neighbor.clone(), auth, self.auth_deadline));
         self.connections.lock().insert(neighbor.clone(), conn.clone());
         tokio::spawn(Self::liveness_loop(
             conn.clone(),
@@ -531,11 +601,26 @@ impl QuicOverUdpInterface {
             self.bulk_tx.clone(),
         ));
         let connections = Arc::clone(&self.connections);
+        let auths = Arc::clone(&self.auth);
         let (inbound_tx, closed_tx) = (self.inbound_tx.clone(), self.closed_tx.clone());
         tokio::spawn(async move {
             Self::recv_loop(conn, neighbor.clone(), inbound_tx, closed_tx).await;
             connections.lock().remove(&neighbor);
+            auths.lock().remove(&neighbor);
+            drop(slot);
         });
+    }
+
+    /// Close `conn` at `deadline` unless the mesh has verified it by then.
+    async fn auth_deadline_task(conn: quinn::Connection, neighbor: NeighborId, auth: Arc<AuthState>, deadline: Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(deadline) => {}
+            _ = conn.closed() => return,
+        }
+        if auth.begin_abort() {
+            tcp_trace("quic/auth-timeout", &format!("{neighbor:?} not verified within {deadline:?}"));
+            conn.close(0u32.into(), b"unverified");
+        }
     }
 
     /// Watch whether the connection still answers, for its whole life (see `crate::path_liveness`).
@@ -720,6 +805,54 @@ impl QuicOverUdpInterface {
         result
     }
 
+    /// Send `frame` on a stream of its own, never waiting for the peer: one task answers all peers of
+    /// this interface, and a peer that gives no stream credit held it — and everyone else's frames —
+    /// for as long as it liked, before it had proved who it is (audit 2026-12-25, 05 №1). A frame the
+    /// connection has no room for now waits aside, up to [`PARKED_BYTES_MAX`] and [`PARKED_FOR_MAX`];
+    /// frames of one connection have no order anyway, each has its stream.
+    async fn send_on(&self, conn: quinn::Connection, frame: &[u8]) -> io::Result<()> {
+        let (id, bytes) = (conn.stable_id(), frame.len());
+        let frame = Bytes::copy_from_slice(frame);
+        let mut sending = Box::pin(async move {
+            let mut stream = conn.open_uni().await.map_err(|e| io::Error::other(format!("open_uni: {e}")))?;
+            stream.write_chunk(frame).await.map_err(|e| io::Error::other(format!("write: {e}")))?;
+            stream.finish().map_err(|e| io::Error::other(format!("finish: {e}")))
+        });
+        let at_once = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match std::future::Future::poll(sending.as_mut(), cx) {
+                std::task::Poll::Ready(sent) => Some(sent),
+                std::task::Poll::Pending => None,
+            })
+        });
+        if let Some(sent) = at_once.await {
+            return sent;
+        }
+        {
+            let mut parked = self.parked.lock();
+            let waiting = parked.entry(id).or_default();
+            if *waiting + bytes > PARKED_BYTES_MAX {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "the peer takes no more frames"));
+            }
+            *waiting += bytes;
+        }
+        let parked = self.parked.clone();
+        tokio::spawn(async move {
+            match tokio::time::timeout(PARKED_FOR_MAX, sending).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tcp_trace("net/parked-frame", &format!("dropped: {error}")),
+                Err(_) => tcp_trace("net/parked-frame", &format!("dropped: no room for {PARKED_FOR_MAX:?}")),
+            }
+            let mut parked = parked.lock();
+            if let Some(waiting) = parked.get_mut(&id) {
+                *waiting -= bytes;
+                if *waiting == 0 {
+                    parked.remove(&id);
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Close every connection: after the pin changes, each is redialed under the new one (a
     /// connection we accepted keeps answering from the address it was reached at otherwise).
     pub fn close_all_neighbors(&self) {
@@ -788,18 +921,7 @@ impl Interface for QuicOverUdpInterface {
                     format!("no connection to {neighbor:?}"),
                 )
             })?;
-        let mut stream = conn
-            .open_uni()
-            .await
-            .map_err(|e| io::Error::other(format!("open_uni: {e}")))?;
-        stream
-            .write_all(frame)
-            .await
-            .map_err(|e| io::Error::other(format!("write: {e}")))?;
-        stream
-            .finish()
-            .map_err(|e| io::Error::other(format!("finish: {e}")))?;
-        Ok(())
+        self.send_on(conn, frame).await
     }
 
     async fn recv_frame(&self) -> io::Result<(NeighborId, Vec<u8>)> {
@@ -818,13 +940,8 @@ impl Interface for QuicOverUdpInterface {
             .map(|(n, c)| (n.clone(), c.clone()))
             .collect();
         for (_neighbor, conn) in conns {
-            let mut stream = match conn.open_uni().await {
-                Ok(s) => s,
-                Err(_) => continue, // dead connection — skip
-            };
             crate::frame_tally::note_sent(frame);
-            let _ = stream.write_all(frame).await;
-            let _ = stream.finish();
+            let _ = self.send_on(conn, frame).await; // a dead or full connection — skip
         }
         Ok(())
     }
@@ -936,6 +1053,10 @@ impl Interface for QuicOverUdpInterface {
         if let Some(conn) = conn {
             conn.close(0u32.into(), b"direct-off");
         }
+    }
+
+    fn mark_verified(&self, neighbor: &NeighborId) -> bool {
+        self.auth.lock().get(neighbor).is_some_and(|auth| auth.mark_verified())
     }
 
     async fn recv_closed(&self) -> io::Result<NeighborId> {
@@ -1503,6 +1624,53 @@ mod tests {
         assert_eq!(got.len(), MAX_WIRE_FRAME);
     }
 
+    /// A peer that lets us open no stream costs the sender nothing but the frames it does not take:
+    /// the send returns at once, and past the limit it is refused.
+    #[tokio::test]
+    async fn a_peer_without_stream_credit_does_not_hold_the_sender() {
+        let alice = QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).unwrap();
+        let mute = QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).unwrap();
+        let bob = QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).unwrap();
+        let to_mute = alice.dial(mute.local_addr().unwrap()).await.expect("dial");
+        let to_bob = alice.dial(bob.local_addr().unwrap()).await.expect("dial");
+        // All the credit there is, taken and never given back.
+        let conn = alice.connections.lock().get(&to_mute).cloned().unwrap();
+        let mut held = Vec::new();
+        while let Ok(Ok(mut stream)) = tokio::time::timeout(Duration::from_millis(300), conn.open_uni()).await {
+            stream.write_all(b"x").await.unwrap();
+            held.push(stream);
+        }
+        let frame = vec![1_u8; 64 * 1024 - 64];
+        let sends = async {
+            let mut taken = 0;
+            let refused = loop {
+                match alice.send_frame(&to_mute, &frame).await {
+                    Ok(()) => taken += 1,
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(taken, PARKED_BYTES_MAX / frame.len());
+            alice.send_frame(&to_bob, b"for bob").await.expect("another peer is served");
+            bob.recv_frame().await.expect("recv ok").1
+        };
+        let got = tokio::time::timeout(Duration::from_secs(5), sends).await.expect("no send waits for the peer");
+        assert_eq!(got, b"for bob");
+        // What waited leaves as soon as there is room.
+        drop(held);
+        let (_, first) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let got = mute.recv_frame().await.expect("recv ok");
+                if got.1.len() == frame.len() {
+                    break got;
+                }
+            }
+        })
+        .await
+        .expect("a parked frame arrives");
+        assert_eq!(first, frame);
+    }
+
     #[tokio::test]
     async fn send_frame_to_unknown_neighbor_returns_error() {
         let key = fresh_signing_key();
@@ -1759,4 +1927,111 @@ mod tests {
     }
 
     mod path_flap;
+
+    fn bound_with(limits: InboundLimits) -> Arc<QuicOverUdpInterface> {
+        QuicOverUdpInterface::bind_udp_configured(loopback(0), ServerNamePolicy::Standard, &fresh_signing_key(), None, limits)
+            .expect("bind")
+    }
+
+    fn dialer() -> Arc<QuicOverUdpInterface> {
+        QuicOverUdpInterface::bind(loopback(0), &fresh_signing_key()).expect("bind")
+    }
+
+    /// With two connections held, the third is refused at once, for the total and for one source
+    /// alike; when one of the two ends, its place is free again. The server's own dials take none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connections_past_the_caps_are_refused_and_a_closed_one_gives_its_place_back() {
+        for (total, per_source) in [(2, 100), (100, 2)] {
+            let server = bound_with(InboundLimits { total, per_source, ..Default::default() });
+            let at = server.local_addr().unwrap();
+            let (a, b, c, reached) = (dialer(), dialer(), dialer(), dialer());
+            server.dial(reached.local_addr().unwrap()).await.expect("the server's own dial");
+            let held = a.dial(at).await.expect("first");
+            b.dial(at).await.expect("second");
+            let refused = tokio::time::timeout(Duration::from_secs(5), c.dial(at)).await.expect("refused at once, not timed out");
+            assert!(refused.is_err(), "caps {total}/{per_source}: the third is refused");
+
+            a.close_neighbor(&held);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while c.dial(at).await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the place of the closed connection is free again");
+        }
+    }
+
+    /// A connection that does not prove who it is ends at the deadline, however busy it is; a
+    /// verified one goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unverified_connection_ends_at_the_deadline_and_a_verified_one_goes_on() {
+        let deadline = Duration::from_millis(1500);
+        let server = bound_with(InboundLimits { auth_deadline: deadline, ..Default::default() });
+        let at = server.local_addr().unwrap();
+        let (known, stranger) = (dialer(), dialer());
+        let to_server = known.dial(at).await.expect("dial");
+        known.send_frame(&to_server, b"who I am").await.unwrap();
+        let (known_there, _) = tokio::time::timeout(Duration::from_secs(5), server.recv_frame()).await.unwrap().unwrap();
+        assert!(server.mark_verified(&known_there));
+
+        let from_stranger = stranger.dial(at).await.expect("dial");
+        let busy = Arc::clone(&stranger);
+        let on = from_stranger.clone();
+        tokio::spawn(async move {
+            while busy.send_frame(&on, b"hello").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        let closed = tokio::time::timeout(deadline + Duration::from_secs(5), stranger.recv_closed()).await
+            .expect("the stranger is let go at the deadline").unwrap();
+        assert_eq!(closed, from_stranger);
+        assert!(known.connections.lock().contains_key(&to_server), "the verified one goes on");
+        known.send_frame(&to_server, b"still here").await.expect("and carries frames");
+        assert_eq!(server.auth.lock().len(), 1, "nothing is kept of the stranger");
+        assert!(!server.mark_verified(&from_stranger), "a connection that is gone cannot be verified");
+    }
+
+    /// The deadline holds for a connection we dialed too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dialed_connection_left_unverified_is_closed() {
+        let peer = dialer();
+        let us = bound_with(InboundLimits { auth_deadline: Duration::from_millis(500), ..Default::default() });
+        let neighbor = us.dial(peer.local_addr().unwrap()).await.expect("dial");
+        let closed = tokio::time::timeout(Duration::from_secs(5), us.recv_closed()).await.expect("closed").unwrap();
+        assert_eq!(closed, neighbor);
+    }
+
+    /// Under a pile of handshakes a new address is asked to show it receives our packets, and an
+    /// ordinary dial passes that without noticing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dial_passes_the_address_check() {
+        let server = bound_with(InboundLimits { retry_from: 0, ..Default::default() });
+        let at = server.local_addr().unwrap();
+        // A wire between the two, which notes the server's first packet.
+        let wire = tokio::net::UdpSocket::bind(loopback(0)).await.unwrap();
+        let wire_at = wire.local_addr().unwrap();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut first_tx, mut client, mut buf) = (Some(first_tx), None, vec![0u8; 65536]);
+            while let Ok((len, from)) = wire.recv_from(&mut buf).await {
+                let to = if from == at {
+                    if let Some(first) = first_tx.take() {
+                        let _ = first.send(buf[0]);
+                    }
+                    client.expect("the client spoke first")
+                } else {
+                    client = Some(from);
+                    at
+                };
+                let _ = wire.send_to(&buf[..len], to).await;
+            }
+        });
+        let dialer = dialer();
+        let neighbor = dialer.dial(wire_at).await.expect("dial through a retry");
+        assert_eq!(first_rx.await.unwrap() & 0xF0, 0xF0, "the server's first packet is a QUIC Retry (RFC 9000, 17.2.5)");
+        dialer.send_frame(&neighbor, b"through").await.unwrap();
+        let (_, got) = tokio::time::timeout(Duration::from_secs(5), server.recv_frame()).await.unwrap().unwrap();
+        assert_eq!(got, b"through");
+    }
 }

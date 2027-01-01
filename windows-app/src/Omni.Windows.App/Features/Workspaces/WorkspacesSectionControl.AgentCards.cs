@@ -15,12 +15,18 @@ public sealed partial class WorkspacesSectionControl
 {
     /// What a card needs from its page: the core, the workspace, the page's way to run a command (it
     /// says what happened and redraws), and the page's one-dialog-at-a-time gate.
-    private sealed class CardHost(RustBridge core, string groupId, Func<WorkspaceAgentsRequest, string, Task<bool>> run)
+    private sealed class CardHost(RustBridge core, string groupId, Func<WorkspaceAgentsRequest, string, Task<string?>> write, Action<string> refused)
     {
         public RustBridge Core { get; } = core;
         public string GroupId { get; } = groupId;
         public bool DialogOpen { get; set; }
-        public Task<bool> Run(WorkspaceAgentsRequest request, string done) => run(request, done);
+        // For a dialog: why it was refused, to be said there; null — done.
+        public Task<string?> Write(WorkspaceAgentsRequest request, string done) => write(request, done);
+        // For a button: the page says why it was refused.
+        public async Task Run(WorkspaceAgentsRequest request, string done)
+        {
+            if (await write(request, done) is { } why) refused(why);
+        }
     }
 
     // An agent's question: into the shared version (what it brings, who checked it) or a yes/no.
@@ -99,6 +105,35 @@ public sealed partial class WorkspacesSectionControl
         return card;
     }
 
+    // What is typed in a dialog is lost with it: it closes on its main button only once `write` took it (null),
+    // and otherwise stays open and says why not.
+    private static void KeepOpenUntilWritten(ContentDialog dialog, FrameworkElement body, Func<Task<string?>> write)
+    {
+        InfoBar refused = new() { IsOpen = false, IsClosable = true, Severity = InfoBarSeverity.Error };
+        StackPanel content = new() { Spacing = 10 };
+        content.Children.Add(refused);
+        content.Children.Add(body);
+        dialog.Content = content;
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            args.Cancel = true;
+            ContentDialogButtonClickDeferral wait = args.GetDeferral();
+            dialog.IsPrimaryButtonEnabled = false;
+            try
+            {
+                string? why = await write();
+                args.Cancel = why is not null;
+                refused.Message = why ?? string.Empty;
+                refused.IsOpen = why is not null;
+            }
+            finally
+            {
+                dialog.IsPrimaryButtonEnabled = true;
+                wait.Complete();
+            }
+        };
+    }
+
     private async Task ReviewBackAsync(CardHost host, WorkspaceReviewAsk ask)
     {
         if (host.DialogOpen) return;
@@ -109,11 +144,11 @@ public sealed partial class WorkspacesSectionControl
             ContentDialog dialog = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = Loc.T("Вернуть на доработку"), Content = reason,
+                Title = Loc.T("Вернуть на доработку"),
                 PrimaryButtonText = Loc.T("Вернуть"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
             };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-                await host.Run(new("review", host.GroupId, Repo: ask.Repo, Branch: ask.Branch, Oid: ask.Oid, Accepted: false, Notes: reason.Text.Trim()), Loc.F("{0} получил изменения обратно с вашим комментарием.", ask.AuthorName));
+            KeepOpenUntilWritten(dialog, reason, () => host.Write(new("review", host.GroupId, Repo: ask.Repo, Branch: ask.Branch, Oid: ask.Oid, Accepted: false, Notes: reason.Text.Trim()), Loc.F("{0} получил изменения обратно с вашим комментарием.", ask.AuthorName)));
+            await dialog.ShowAsync();
         }
         finally { host.DialogOpen = false; }
     }
@@ -128,11 +163,11 @@ public sealed partial class WorkspacesSectionControl
             ContentDialog dialog = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = title, Content = reason,
+                Title = title,
                 PrimaryButtonText = primary, CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
             };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-                await host.Run(new("answer", host.GroupId, Id: ask.Id, Allow: false, Reason: reason.Text.Trim()), done);
+            KeepOpenUntilWritten(dialog, reason, () => host.Write(new("answer", host.GroupId, Id: ask.Id, Allow: false, Reason: reason.Text.Trim()), done));
+            await dialog.ShowAsync();
         }
         finally { host.DialogOpen = false; }
     }

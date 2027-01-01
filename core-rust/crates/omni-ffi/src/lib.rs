@@ -318,6 +318,8 @@ include!("ffi_exports_helpers.rs");
 
 include!("ffi_exports_trace.rs");
 
+mod ffi_exports_updates;
+
 #[no_mangle]
 // FFI free fn: C caller owns pointer validity; null-checked + catch_unwind. See `omni_app_free`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

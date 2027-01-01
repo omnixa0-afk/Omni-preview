@@ -17,7 +17,9 @@
 pub mod address;
 pub mod announce;
 pub mod cert;
+pub mod carry_limit;
 mod frame_tally;
+mod inbound_limits;
 pub mod interface;
 pub mod link_tunnel;
 pub mod media_datagram;
@@ -47,6 +49,7 @@ pub use announce::{
     Announce, AnnounceError, ANNOUNCE_CAP_DHT_PROXY, ANNOUNCE_CAP_FRIEND_EXIT,
     ANNOUNCE_CAP_FRIEND_RELAY, ANNOUNCE_WIRE_VERSION, MAX_HOP_COUNT,
 };
+pub use carry_limit::{CarryLimit, Carried, LimitedRead};
 pub use durable::{
     direct_feed_id, feed_is_bound_to, group_destination_address, group_feed_id, group_msg_id, FeedId,
     ReconcileEngine,
@@ -73,7 +76,7 @@ pub use protocol::{
     ChallengeRequest, ChallengeResponseFrame, DataFrame, DhtBootReqFrame, DhtBootRespFrame,
     DhtProxyOp, DhtProxyRequestFrame, DhtProxyResponseFrame, DurableDataFrame, FrameKind,
     NetworkFrame, NetworkFrameError, RelayCardReqFrame, pack_ipv4_peers, unpack_ipv4_peers, RelayCardRespFrame, DHT_BOOT_MAX_NODES,
-    MAX_DATA_PAYLOAD, RELAY_CARD_MAX,
+    MAX_DATA_PAYLOAD, MAX_DURABLE_PAYLOAD, RELAY_CARD_MAX,
 };
 pub use quic_interface::{QuicOverUdpInterface, ServerNamePolicy};
 pub use tcp_hop_interface::TcpHopInterface;

@@ -117,14 +117,16 @@ impl Storage {
     }
 
     /// A sent line the contact's copy shows it has: it was delivered.
-    pub fn mark_message_delivered_if_sent(&self, message_id: &str, now_unix_ms: i64) -> OmniResult<()> {
+    /// Of the chat it was told in only, as `record_delivery_receipt`: a contact naming our message to
+    /// somebody else used to stop its resending.
+    pub fn mark_message_delivered_if_sent(&self, message_id: &str, dialog_key: &str, now_unix_ms: i64) -> OmniResult<()> {
         self.connection
             .execute(
                 "
                 UPDATE messages SET status = 'delivered', remote_delivered_at_unix_ms = COALESCE(remote_delivered_at_unix_ms, ?2)
-                WHERE profile_id = ?3 AND id = ?1 AND direction = 'outgoing' AND status = 'sent'
+                WHERE profile_id = ?3 AND id = ?1 AND direction = 'outgoing' AND status = 'sent' AND dialog_key = ?4
                 ",
-                params![message_id, now_unix_ms, self.resolve_transition_profile_id()?.0],
+                params![message_id, now_unix_ms, self.resolve_transition_profile_id()?.0, omni_types::normalize_dialog_key(dialog_key)],
             )
             .map_err(map_sqlite_error)?;
         Ok(())

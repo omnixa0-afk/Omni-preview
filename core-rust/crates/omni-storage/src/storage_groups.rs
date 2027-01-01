@@ -184,6 +184,7 @@ impl Storage {
             group_id,
             &[
                 "group_pending_inbound",
+                "group_opened_lines",
                 "group_outbox",
                 "group_own_changes",
                 "group_sent_invites",
@@ -192,6 +193,7 @@ impl Storage {
                 "group_invites",
             ],
         )?;
+        self.remove_profile_meta(&format!("group_joined:{group_id}"))?;
         self.delete_group_workspace_rows(group_id)
     }
 
@@ -537,6 +539,74 @@ impl Storage {
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_sqlite_error)?;
         Ok(rows)
+    }
+
+    /// A line the group's keys opened, kept in the step that opened it until it is handled: the keys
+    /// open a frame once, and a process killed between the two lost the line (audit 2026-12-29).
+    pub fn keep_group_opened_line(&self, group_id: &str, frame_hash: &str, sender_json: &str, payload: &[u8], now: i64) -> OmniResult<()> {
+        let profile_id = self.require_active_profile_id()?;
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO group_opened_lines (profile_id, group_id, frame_hash, sender_json, payload, kept_at_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![profile_id.0, group_id, frame_hash, sender_json, payload, now],
+            )
+            .map_err(map_sqlite_error)?;
+        Ok(())
+    }
+
+    /// The line of a frame opened before and not handled yet: the sender's card (JSON) and the payload.
+    pub fn group_opened_line(&self, group_id: &str, frame_hash: &str) -> OmniResult<Option<(String, Vec<u8>)>> {
+        let profile_id = self.require_active_profile_id()?;
+        self.connection
+            .query_row(
+                "SELECT sender_json, payload FROM group_opened_lines WHERE profile_id = ?1 AND group_id = ?2 AND frame_hash = ?3",
+                params![profile_id.0, group_id, frame_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_error)
+    }
+
+    pub fn drop_group_opened_line(&self, group_id: &str, frame_hash: &str) -> OmniResult<()> {
+        let profile_id = self.require_active_profile_id()?;
+        self.connection
+            .execute(
+                "DELETE FROM group_opened_lines WHERE profile_id = ?1 AND group_id = ?2 AND frame_hash = ?3",
+                params![profile_id.0, group_id, frame_hash],
+            )
+            .map_err(map_sqlite_error)?;
+        Ok(())
+    }
+
+    /// The lines kept since before `before_unix_ms`, as (group, frame), each counted as tried now; one
+    /// tried `most_tries` times goes.
+    pub fn take_up_group_opened_lines(&self, before_unix_ms: i64, now: i64, most_tries: i64) -> OmniResult<Vec<(String, String)>> {
+        let profile_id = self.require_active_profile_id()?;
+        let mut statement = self
+            .connection
+            .prepare_cached("SELECT group_id, frame_hash FROM group_opened_lines WHERE profile_id = ?1 AND kept_at_unix_ms < ?2 ORDER BY kept_at_unix_ms, rowid")
+            .map_err(map_sqlite_error)?;
+        let lines = statement
+            .query_map(params![profile_id.0, before_unix_ms], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_error)?;
+        if !lines.is_empty() {
+            self.connection
+                .execute(
+                    "DELETE FROM group_opened_lines WHERE profile_id = ?1 AND kept_at_unix_ms < ?2 AND tries >= ?3",
+                    params![profile_id.0, before_unix_ms, most_tries],
+                )
+                .map_err(map_sqlite_error)?;
+            self.connection
+                .execute(
+                    "UPDATE group_opened_lines SET tries = tries + 1, kept_at_unix_ms = ?3 WHERE profile_id = ?1 AND kept_at_unix_ms < ?2",
+                    params![profile_id.0, before_unix_ms, now],
+                )
+                .map_err(map_sqlite_error)?;
+        }
+        Ok(lines)
     }
 
     /// One pending message off the queue. Whether it was there.

@@ -116,11 +116,16 @@ impl Storage {
         Ok(chats)
     }
 
+    /// The database file, its free pages included.
+    pub fn database_bytes(&self) -> OmniResult<i64> {
+        Ok(self.pragma_number("page_count")? * self.pragma_number("page_size")?)
+    }
+
     /// Measure this profile's storage (see [`StorageSummary`]).
     pub fn storage_summary(&self) -> OmniResult<StorageSummary> {
         let pragma = |name: &str| self.pragma_number(name);
         let page_size = pragma("page_size")?;
-        let database_bytes = pragma("page_count")? * page_size;
+        let database_bytes = self.database_bytes()?;
         let free_bytes = pragma("freelist_count")? * page_size;
         let mut wal = self.db_path().as_os_str().to_owned();
         wal.push("-wal");

@@ -23,7 +23,7 @@ internal sealed record NativeWebRtcMediaProbeResult(
     IReadOnlyList<string> SoftwareCodecs,
     string Diagnostics,
     IReadOnlyList<string>? HardwareDecodeCodecs = null,
-    IReadOnlyDictionary<string, uint>? HardwareEncoderVendors = null,
+    IReadOnlyDictionary<string, IReadOnlyList<uint>>? HardwareEncoderVendors = null,
     // The module's answer as it came: the core builds the 1:1 call's passport from it (PlatformFacts.probe).
     string? Json = null)
 {
@@ -515,19 +515,22 @@ internal static partial class NativeWebRtcMediaProbe
             : [fallbackCodec];
     }
 
-    // Codec -> PCI vendor of the hardware encoder that passed that codec's test (h264/h265/av1).
+    // Codec -> PCI vendors of the cards whose encoder passed that codec's test (h264/h265/av1).
     // Absent from an older native build: an explicitly chosen card is then trusted with H.264 only.
-    private static IReadOnlyDictionary<string, uint> ReadHardwareEncoderVendors(JsonElement root)
+    private static IReadOnlyDictionary<string, IReadOnlyList<uint>> ReadHardwareEncoderVendors(JsonElement root)
     {
-        Dictionary<string, uint> vendors = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, IReadOnlyList<uint>> vendors = new(StringComparer.OrdinalIgnoreCase);
         if (root.TryGetProperty("hardware_encoder_vendors", out JsonElement element) &&
             element.ValueKind == JsonValueKind.Object)
         {
             foreach (JsonProperty property in element.EnumerateObject())
             {
-                if (property.Value.ValueKind == JsonValueKind.Number && property.Value.TryGetUInt32(out uint vendor))
+                if (property.Value.ValueKind == JsonValueKind.Array)
                 {
-                    vendors[property.Name] = vendor;
+                    vendors[property.Name] = property.Value.EnumerateArray()
+                        .Where(item => item.ValueKind == JsonValueKind.Number && item.TryGetUInt32(out _))
+                        .Select(item => item.GetUInt32())
+                        .ToList();
                 }
             }
         }

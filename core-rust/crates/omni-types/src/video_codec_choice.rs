@@ -292,51 +292,67 @@ fn codec_label(codec: RealtimeVideoCodec) -> &'static str {
     }
 }
 
-/// Why the best codec (AV1) was not chosen (see [`CodecShortfall`]).
+/// Why no better codec was chosen (see [`CodecShortfall`]): a reason for EACH better one — naming
+/// AV1 alone hid why a pair that had HEVC went down to H.264 (live 2026-12-27). The note a person
+/// sees is the best codec's.
 fn why_not_better(
     sender: &RealtimeMediaCapabilitiesV1,
     receiver: &RealtimeMediaCapabilitiesV1,
     chosen: RealtimeVideoCodec,
     shape: &VideoStreamShape,
 ) -> CodecShortfall {
-    let traced = |why: String| CodecShortfall { note: String::new(), why };
-    for better in ALL_VIDEO_CODECS
+    let mut reasons = ALL_VIDEO_CODECS
         .iter()
         .copied()
         .filter(|codec| video_codec_rank(*codec) > video_codec_rank(chosen))
-    {
-        let label = codec_label(better);
-        if above_ceiling(receiver, better) {
-            return CodecShortfall {
-                note: crate::ui_text("{0} отключён настройкой «Кодек» у получателя", &[label]),
-                why: format!("{label}: above the receiver's codec setting"),
-            };
-        }
-        if above_ceiling(sender, better) {
-            return CodecShortfall {
-                note: crate::ui_text("{0} отключён настройкой «Кодек» у отправителя", &[label]),
-                why: format!("{label}: above the sender's codec setting"),
-            };
-        }
-        let encodes = codec_entry(sender, better).and_then(|entry| entry.encode.as_ref());
-        let Some(encode) = encodes else {
-            return traced(format!("{label}: the sender does not encode it"));
-        };
-        let decodes = codec_entry(receiver, better).and_then(|entry| entry.decode.as_ref());
-        if decodes.is_none() {
-            return traced(format!("{label}: the receiver does not decode it"));
-        }
-        if !encode.hardware && has_hardware_path(sender, receiver, shape) {
-            return traced(format!("{label}: the sender encodes it in software only, and has a hardware encoder for another"));
-        }
-        if !encode.hardware && encode_cost(sender, better, false, shape).is_none() {
-            return traced(format!("{label}: the sender encodes it in software only, and its processor is busy or the picture large"));
-        }
-        if score_video_codec(sender, receiver, better, shape).is_some() {
-            return traced(format!("{label}: costlier for this pair"));
-        }
+        .filter_map(|better| why_not_this_one(sender, receiver, better, shape));
+    let Some(mut shortfall) = reasons.next() else {
+        return CodecShortfall { note: String::new(), why: "the best possible".to_string() };
+    };
+    for lesser in reasons {
+        shortfall.why = format!("{}; {}", shortfall.why, lesser.why);
     }
-    traced("the best possible".to_string())
+    shortfall
+}
+
+fn why_not_this_one(
+    sender: &RealtimeMediaCapabilitiesV1,
+    receiver: &RealtimeMediaCapabilitiesV1,
+    better: RealtimeVideoCodec,
+    shape: &VideoStreamShape,
+) -> Option<CodecShortfall> {
+    let traced = |why: String| Some(CodecShortfall { note: String::new(), why });
+    let label = codec_label(better);
+    if above_ceiling(receiver, better) {
+        return Some(CodecShortfall {
+            note: crate::ui_text("{0} отключён настройкой «Кодек» у получателя", &[label]),
+            why: format!("{label}: above the receiver's codec setting"),
+        });
+    }
+    if above_ceiling(sender, better) {
+        return Some(CodecShortfall {
+            note: crate::ui_text("{0} отключён настройкой «Кодек» у отправителя", &[label]),
+            why: format!("{label}: above the sender's codec setting"),
+        });
+    }
+    let encodes = codec_entry(sender, better).and_then(|entry| entry.encode.as_ref());
+    let Some(encode) = encodes else {
+        return traced(format!("{label}: the sender does not encode it"));
+    };
+    let decodes = codec_entry(receiver, better).and_then(|entry| entry.decode.as_ref());
+    if decodes.is_none() {
+        return traced(format!("{label}: the receiver does not decode it"));
+    }
+    if !encode.hardware && has_hardware_path(sender, receiver, shape) {
+        return traced(format!("{label}: the sender encodes it in software only, and has a hardware encoder for another"));
+    }
+    if !encode.hardware && encode_cost(sender, better, false, shape).is_none() {
+        return traced(format!("{label}: the sender encodes it in software only, and its processor is busy or the picture large"));
+    }
+    if score_video_codec(sender, receiver, better, shape).is_some() {
+        return traced(format!("{label}: costlier for this pair"));
+    }
+    None
 }
 
 /// The codec for one direction S → R (1:1, or one pair of a group before the budget).

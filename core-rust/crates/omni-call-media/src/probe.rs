@@ -27,10 +27,10 @@ pub struct NativeProbe {
     pub software: Vec<String>,
     /// `video_devices`: the cards and what each does for H.264.
     pub video_devices: Vec<VideoDevice>,
-    /// `hardware_encoder_vendors`: codec name (lowercase) -> PCI vendor of the encoder that passed
-    /// that codec's test. Absent from an older module: an explicitly chosen card is then trusted
+    /// `hardware_encoder_vendors`: codec name (lowercase) -> PCI vendors of the cards whose
+    /// encoder passed that codec's test, the one a call takes unasked first. Absent from an older module: an explicitly chosen card is then trusted
     /// with H.264 only.
-    pub hardware_encoder_vendors: HashMap<String, u32>,
+    pub hardware_encoder_vendors: HashMap<String, Vec<u32>>,
 }
 
 impl NativeProbe {
@@ -159,15 +159,19 @@ fn string_array(root: &Value, name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn encoder_vendors(root: &Value) -> HashMap<String, u32> {
+fn encoder_vendors(root: &Value) -> HashMap<String, Vec<u32>> {
     root.get("hardware_encoder_vendors")
         .and_then(Value::as_object)
         .map(|object| {
             object
                 .iter()
                 .filter_map(|(codec, vendor)| {
-                    let vendor = u32::try_from(vendor.as_u64()?).ok()?;
-                    Some((codec.to_ascii_lowercase(), vendor))
+                    let vendors: Vec<u32> = vendor
+                        .as_array()?
+                        .iter()
+                        .filter_map(|vendor| u32::try_from(vendor.as_u64()?).ok())
+                        .collect();
+                    (!vendors.is_empty()).then(|| (codec.to_ascii_lowercase(), vendors))
                 })
                 .collect()
         })

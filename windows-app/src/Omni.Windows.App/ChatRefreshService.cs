@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -11,7 +12,9 @@ internal sealed class ChatRefreshService
     internal const int TranscriptSoftItemLimit = 250;
     internal const int TranscriptHardItemLimit = 400;
 
-    private readonly Dictionary<string, DialogDeltaCursor> dialogDeltaCursors = new(StringComparer.Ordinal);
+    /// How far each chat has been SHOWN, not read from the core: moved by <see cref="MarkApplied"/>. Moved when
+    /// read, it stayed ahead of a refresh a newer one threw away, and the new message never came into the open chat.
+    private readonly ConcurrentDictionary<string, DialogDeltaCursor> dialogDeltaCursors = new(StringComparer.Ordinal);
 
     private static string BuildMessageRefreshSignature(DialogMessageRefreshSummary summary)
         => string.Join(
@@ -355,7 +358,6 @@ internal sealed class ChatRefreshService
         string latestSignature = BuildMessageRefreshSignature(latestSummary);
         if (string.Equals(latestSignature, initialSignature, StringComparison.Ordinal))
         {
-            dialogDeltaCursors[payload.Cursor.DialogKey] = payload.Cursor;
             return payload;
         }
 
@@ -404,8 +406,12 @@ internal sealed class ChatRefreshService
             return;
         }
 
-        dialogDeltaCursors.Remove(dialogKey);
+        dialogDeltaCursors.TryRemove(dialogKey, out _);
     }
+
+    /// The payload is on screen: the next one starts after it.
+    public void MarkApplied(MessageRefreshPayload payload)
+        => dialogDeltaCursors[payload.Cursor.DialogKey] = payload.Cursor;
 
     public void ClearDialog(string? dialogKey)
         => InvalidateDialog(dialogKey);

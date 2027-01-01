@@ -348,6 +348,10 @@ public sealed partial class MainWindow
     private Features.Shared.PageColumns SettingsStoragePage => ResolveSectionElement<Features.Shared.PageColumns>(SettingsSectionHost, "SettingsSection_storage");
     private Features.Shared.PageColumns SettingsNotificationsPage => ResolveSectionElement<Features.Shared.PageColumns>(SettingsSectionHost, "SettingsSection_notifications");
     private ToggleSwitch SettingsRunInBackgroundToggle => ResolveSectionElement<ToggleSwitch>(SettingsSectionHost, nameof(SettingsRunInBackgroundToggle));
+    private ComboBox SettingsUpdateModeComboBox => ResolveSectionElement<ComboBox>(SettingsSectionHost, nameof(SettingsUpdateModeComboBox));
+    private Button SettingsUpdateButton => ResolveSectionElement<Button>(SettingsSectionHost, nameof(SettingsUpdateButton));
+    private TextBlock SettingsUpdateVersionTextBlock => ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsUpdateVersionTextBlock));
+    private TextBlock SettingsUpdateStatusTextBlock => ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsUpdateStatusTextBlock));
     private ToggleSwitch SettingsTraceLogToggle => ResolveSectionElement<ToggleSwitch>(SettingsSectionHost, nameof(SettingsTraceLogToggle));
     private ToggleSwitch SettingsProxyFeatureToggle => ResolveSectionElement<ToggleSwitch>(SettingsSectionHost, nameof(SettingsProxyFeatureToggle));
     private TextBlock SettingsTraceLogStatusTextBlock => ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsTraceLogStatusTextBlock));

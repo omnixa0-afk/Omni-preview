@@ -76,6 +76,11 @@ internal sealed partial class ShellRailItem : Button
         ActualThemeChanged += (_, _) => Paint();
         Click += (_, _) =>
         {
+            if (!OpensSection)
+            {
+                return;
+            }
+
             DependencyObject? up = VisualTreeHelper.GetParent(this);
             while (up is not null and not ShellRail)
             {
@@ -93,6 +98,9 @@ internal sealed partial class ShellRailItem : Button
         Content = stack;
         Paint();
     }
+
+    /// <summary>False: a button among the sections, not one of them.</summary>
+    public bool OpensSection { get; set; } = true;
 
     public IconElement? Icon
     {

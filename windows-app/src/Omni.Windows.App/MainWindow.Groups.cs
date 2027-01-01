@@ -81,6 +81,7 @@ public sealed partial class MainWindow
         WireProxySection();
         WorkspacesSectionHost.PickPeople = PickPeopleForGroupAsync;
         WorkspacesSectionHost.PickFolder = PickFolderAsync;
+        WorkspacesSectionHost.ConfirmOpenProgram = ConfirmOpenProgramAsync;
         WorkspacesSectionHost.PickSaveFile = name => ShowDesktopSaveFileDialog(Loc.T("Скачать файл проекта"), name,
             [new DesktopFileDialogFilter(Loc.T("Все файлы"), "*.*")]);
         SettingsSectionHost.ConfigureWorkspaceFolders(rustBridge, PickFolderAsync);
@@ -445,15 +446,28 @@ public sealed partial class MainWindow
         try
         {
             GroupSummary created = rustBridge.CreateGroup(nameBox.Text.Trim());
+            Exception? notInvited = null;
             if (model.Selected.Count > 0)
             {
-                rustBridge.InviteToGroup(created.GroupId, model.SelectedDialogKeys);
+                // The group is made either way: "not made" would have the person make a second one.
+                try
+                {
+                    rustBridge.InviteToGroup(created.GroupId, model.SelectedDialogKeys);
+                }
+                catch (Exception ex)
+                {
+                    notInvited = ex;
+                }
             }
             RefreshChatsList(force: true, selectDialogKey: created.DialogKey);
             ChatThreadListItem? row = chatThreadItems.FirstOrDefault(i => i.DialogKey == created.DialogKey);
             if (row is not null)
             {
                 OpenGroupRow(row);
+            }
+            if (notInvited is not null)
+            {
+                await ShowGroupErrorAsync(Loc.T("Группа создана, но приглашения не ушли"), notInvited);
             }
         }
         catch (Exception ex)

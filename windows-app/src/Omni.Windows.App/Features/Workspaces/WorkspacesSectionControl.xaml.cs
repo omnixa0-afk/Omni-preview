@@ -73,6 +73,9 @@ public sealed partial class WorkspacesSectionControl : UserControl
     public Func<Task<string?>>? PickFolder { get; set; }
     public Func<string, string?>? PickSaveFile { get; set; }
 
+    /// The window's question before a file that runs as a program (its name → run it).
+    public Func<string, Task<bool>>? ConfirmOpenProgram { get; set; }
+
     /// The window's people picker (group id, group name → chosen 1:1 dialog keys, null = cancelled).
     public Func<string, string, Task<IReadOnlyList<string>?>>? PickPeople { get; set; }
 
@@ -133,18 +136,39 @@ public sealed partial class WorkspacesSectionControl : UserControl
         refreshTimer.Stop();
     }
 
+    /// The profile is left: the open page is of a workspace the next one may not be in.
+    internal void Forget()
+    {
+        groupId = null;
+        pageOf = null;
+        group = null;
+        LeavePage();
+        items.Clear();
+        WorkspacePage.Visibility = Visibility.Collapsed;
+        WorkspaceNothingSelected.Visibility = Visibility.Visible;
+    }
+
+    // The workspace the page on screen is of.
+    private string? pageOf;
+
+    private void LeavePage()
+    {
+        if (ProjectOpen) BackToCards();
+        screen = null;
+        signature = string.Empty;
+        WorkspaceCodePanel.Children.Clear();
+        SetStatus(null);
+    }
+
     /// Open one workspace (from a group's page, the test channel) — a group without code yet too:
     /// its page offers to bind a folder.
     internal void Select(string id)
     {
         if (groupId != id)
         {
-            if (ProjectOpen) BackToCards();
             groupId = id;
-            screen = null;
-            signature = string.Empty;
-            WorkspaceCodePanel.Children.Clear();
-            SetStatus(null);
+            pageOf = id;
+            LeavePage();
             _ = ShowOverviewAsync();
         }
         Refresh();
@@ -221,6 +245,14 @@ public sealed partial class WorkspacesSectionControl : UserControl
         {
             groupId = null;
         }
+        else if (pageOf is not null && pageOf != groupId)
+        {
+            // Left or removed from the workspace whose page is open: another one's header must not stand over it.
+            pageOf = groupId;
+            LeavePage();
+            _ = ShowOverviewAsync();
+        }
+        pageOf ??= groupId;
 
         selectingFromCode = true;
         WorkspacesList.SelectedItem = items.FirstOrDefault(i => i.GroupId == groupId);
@@ -650,8 +682,12 @@ public sealed partial class WorkspacesSectionControl : UserControl
                 Button? go = null;
                 async Task SaveAndClear()
                 {
-                    await SaveVersionAsync(repo.Repo, draft.Text, go, draft.Give ? repo.Taken : null);
-                    draft.Text = string.Empty;
+                    string said = draft.Text;
+                    if (!await SaveVersionAsync(repo.Repo, said, go, draft.Give ? repo.Taken : null))
+                    {
+                        return; // Not saved: the description waits for the next press.
+                    }
+                    if (draft.Text == said) draft.Text = string.Empty;
                     draft.Give = false;
                 }
                 go = PlainButton(Loc.T("Сохранить версию"), accent: true, () => _ = SaveAndClear());
@@ -1027,11 +1063,12 @@ public sealed partial class WorkspacesSectionControl : UserControl
     }
 
     /// «Сохранить версию» of a files repository.
-    internal async Task SaveVersionAsync(string repo, string message, Button? pressed = null, List<string>? give = null)
+    /// True — there is a new version; false — not saved, or nothing to save.
+    internal async Task<bool> SaveVersionAsync(string repo, string message, Button? pressed = null, List<string>? give = null)
     {
         if (bridge is null || groupId is null)
         {
-            return;
+            return false;
         }
 
         string id = groupId;
@@ -1043,12 +1080,14 @@ public sealed partial class WorkspacesSectionControl : UserControl
             pressed.Content = Loc.T("Сохраняю…");
         }
 
+        bool made = false;
         try
         {
             string? saved = await Task.Run(() => core.SaveWorkspaceVersion(id, repo, message));
             if (saved is null) SetStatus(Loc.T("Сохранять нечего: в папке ничего не изменилось."));
             else
             {
+                made = true;
                 WorkspaceFilesDetails details = await Task.Run(() => core.WorkspaceFiles(new("details", id, repo)));
                 bool waiting = details.Proposals.Any(p => p.Oid == saved && !p.Accepted);
                 string outcome = waiting ? Loc.T("Версия сохранена и ждёт принятия админом или хранителем.") : Loc.T("Версия принята. Участники получат её по настройкам загрузки.");
@@ -1069,6 +1108,7 @@ public sealed partial class WorkspacesSectionControl : UserControl
         }
         signature = string.Empty;
         await LoadAsync();
+        return made;
     }
 
     internal async Task TakeFromDeviceAsync(string repo, WorkspaceDeviceBranch theirs)

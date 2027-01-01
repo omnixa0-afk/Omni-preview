@@ -46,19 +46,33 @@ internal sealed record ChatStorageView(
 /// What the storage screen shows (`omni_storage_overview`).
 internal sealed record StorageOverviewView(
     [property: JsonPropertyName("database_bytes")] long DatabaseBytes,
-    [property: JsonPropertyName("attachments_folder_bytes")] ulong AttachmentsFolderBytes,
     [property: JsonPropertyName("disk_free_bytes")] ulong? DiskFreeBytes,
     [property: JsonPropertyName("chats")] List<ChatStorageView> Chats,
     [property: JsonPropertyName("history_days")] int HistoryDays = 0,
     [property: JsonPropertyName("files_days")] int FilesDays = 0,
-    [property: JsonPropertyName("disk_low")] bool DiskLow = false);
+    [property: JsonPropertyName("disk_low")] bool DiskLow = false,
+    // How much files, photos and voice messages may take (0: any).
+    [property: JsonPropertyName("max_file_bytes")] long MaxFileBytes = 0,
+    // The oldest received ones go when the disk runs low.
+    [property: JsonPropertyName("files_on_low_disk")] bool FilesOnLowDisk = false,
+    [property: JsonPropertyName("largest")] List<KeptFileView>? Largest = null);
+
+/// One of the largest files kept here.
+internal sealed record KeptFileView(
+    [property: JsonPropertyName("message_id")] string MessageId,
+    [property: JsonPropertyName("dialog_key")] string DialogKey,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("size_bytes")] long SizeBytes,
+    [property: JsonPropertyName("message_at_unix_ms")] long MessageAtUnixMs);
 
 /// A change of how long things are kept, in days (0: always): `history`, `files`, or one `chat`'s
-/// messages (null days: as every chat does).
+/// messages (null days: as every chat does); or of the room files may take: `room`, `low_disk`.
 internal sealed record RetentionChange(
     [property: JsonPropertyName("what")] string What,
     [property: JsonPropertyName("days")] int? Days,
-    [property: JsonPropertyName("dialog_key")] string? DialogKey = null);
+    [property: JsonPropertyName("dialog_key")] string? DialogKey = null,
+    [property: JsonPropertyName("max_bytes")] long MaxBytes = 0,
+    [property: JsonPropertyName("on")] bool On = false);
 
 /// What a change of the terms takes right away.
 internal sealed record RetentionPreviewView(
@@ -281,7 +295,9 @@ internal sealed partial class RustBridge
     internal sealed record ChatFilesRequest(
         [property: JsonPropertyName("dialog_key")] string DialogKey,
         [property: JsonPropertyName("up_to_unix_ms")] long? UpToUnixMs,
-        [property: JsonPropertyName("at_least_bytes")] long? AtLeastBytes);
+        [property: JsonPropertyName("at_least_bytes")] long? AtLeastBytes,
+        // Only this message's file.
+        [property: JsonPropertyName("message_id")] string? MessageId = null);
 
     internal sealed record MessageDeleteRequest(
         [property: JsonPropertyName("message_id")] string MessageId,
@@ -313,6 +329,31 @@ internal sealed partial class RustBridge
         [property: JsonPropertyName("reply_to")] string? ReplyTo = null,
         [property: JsonPropertyName("as_voice")] bool AsVoice = false,
         [property: JsonPropertyName("as_video_note")] bool AsVideoNote = false);
+
+    /// What became of a send of several files: the places of those that went, and the one it stopped at.
+    internal sealed record SendAttachmentsOutcome(
+        [property: JsonPropertyName("sent")] List<int> Sent,
+        [property: JsonPropertyName("stopped")] SendAttachmentsStop? Stopped = null)
+    {
+        internal List<string> PathsOf(IReadOnlyList<OutgoingFile> files) => Sent.Select(index => files[index].SourceFilePath).ToList();
+
+        /// What the person reads when not all went; null — all did.
+        internal string? Partly(IReadOnlyList<OutgoingFile> files, string operation)
+        {
+            if (Stopped is not { } stop)
+            {
+                return null;
+            }
+
+            OutgoingFile failed = files[stop.File];
+            string name = failed.DisplayFileName ?? System.IO.Path.GetFileName(failed.SourceFilePath);
+            return Loc.F("Отправлено {0} из {1}. «{2}» не отправился: {3}", Sent.Count, files.Count, name, MapRustErrorToRussian(stop.Reason, operation));
+        }
+    }
+
+    internal sealed record SendAttachmentsStop(
+        [property: JsonPropertyName("file")] int File,
+        [property: JsonPropertyName("reason")] RustError Reason);
 
     internal sealed record SendAttachmentsRequest(
         [property: JsonPropertyName("peer_addr")] string PeerAddr,

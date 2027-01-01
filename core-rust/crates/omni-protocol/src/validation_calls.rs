@@ -24,10 +24,10 @@ pub fn validate_call_invite_v1(invite: &CallInviteV1) -> OmniResult<()> {
     validate_non_empty_field("call invite call_id", &invite.call_id)?;
     validate_non_empty_field("call invite dialog_key", &invite.dialog_key)?;
     validate_max_utf8_len("call invite call_id", &invite.call_id, CALL_ID_MAX_BYTES)?;
-    if invite.participants.len() != CALL_PARTICIPANT_COUNT_V1 {
+    // Every build names the one it calls and not itself.
+    if invite.participants.is_empty() || invite.participants.len() > CALL_PARTICIPANT_COUNT_V1 {
         return Err(OmniError::InvalidInput(format!(
-            "call invite participants must contain exactly {} items in v1",
-            CALL_PARTICIPANT_COUNT_V1
+            "call invite must name between 1 and {CALL_PARTICIPANT_COUNT_V1} participants"
         )));
     }
     for participant in &invite.participants {

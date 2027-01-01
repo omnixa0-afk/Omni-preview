@@ -30,6 +30,7 @@ namespace Omni.Windows.App
             {
                 return; // a canonically-named instance was started; this launcher exits.
             }
+            Core.AppUpdate.WaitForPrevious(args);
             global::WinRT.ComWrappersSupport.InitializeComWrappers();
             if (RedirectToRunningInstance())
             {
@@ -81,6 +82,13 @@ namespace Omni.Windows.App
             });
         }
 
+        // A hard link has the size and the time of its file, and File.Copy keeps the time.
+        internal static bool IsSameBuild(string one, string other)
+        {
+            FileInfo a = new(one), b = new(other);
+            return a.Length == b.Length && a.LastWriteTimeUtc == b.LastWriteTimeUtc;
+        }
+
         // Returns true if a canonically-named process was started (this one should exit); false to run
         // in-place. Best-effort: any failure (read-only folder, cross-volume, blocked) falls through to
         // running in-place — no worse than before, and the crash log still lands in OmniData\logs.
@@ -105,6 +113,23 @@ namespace Omni.Windows.App
                 }
 
                 string canonical = Path.Combine(dir, CanonicalName + ".exe");
+                string? dataDirectory = null;
+                // A newer one there is this very program after an update: it is the one to start.
+                if (File.Exists(canonical) && !IsSameBuild(canonical, exePath) && !Core.AppUpdate.IsNewerFile(canonical, exePath))
+                {
+                    // Another version stands there: a new release downloaded next to the old one, which the
+                    // browser named "Omni (1).exe". Started by its name, the old one came up in place of the
+                    // new. Ours goes under a folder of its own, on the same profile data.
+                    dataDirectory = App.ResolveAppDirectory(Environment.GetCommandLineArgs());
+                    string own = Path.Combine(dataDirectory, "run");
+                    Directory.CreateDirectory(own);
+                    canonical = Path.Combine(own, CanonicalName + ".exe");
+                    if (File.Exists(canonical) && !IsSameBuild(canonical, exePath) && !Core.AppUpdate.IsNewerFile(canonical, exePath))
+                    {
+                        File.Delete(canonical);
+                    }
+                }
+
                 if (!File.Exists(canonical))
                 {
                     // Prefer a hardlink (same bytes, same volume, no duplication); fall back to a copy.
@@ -123,6 +148,11 @@ namespace Omni.Windows.App
                 foreach (string arg in args)
                 {
                     psi.ArgumentList.Add(arg);
+                }
+                if (dataDirectory is not null && !args.Contains("--app-dir", StringComparer.OrdinalIgnoreCase))
+                {
+                    psi.ArgumentList.Add("--app-dir");
+                    psi.ArgumentList.Add(dataDirectory);
                 }
                 Process.Start(psi);
                 return true;

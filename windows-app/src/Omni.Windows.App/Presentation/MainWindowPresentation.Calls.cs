@@ -125,8 +125,8 @@ internal static partial class MainWindowPresentation
     {
         if (history.ConnectedAtUnixMs is long connected && history.EndedAtUnixMs is long ended)
         {
-            string from = DateTimeOffset.FromUnixTimeMilliseconds(connected).ToLocalTime().ToString("HH:mm");
-            string to = DateTimeOffset.FromUnixTimeMilliseconds(ended).ToLocalTime().ToString("HH:mm");
+            string from = UnixTime.Local(connected).ToString("HH:mm");
+            string to = UnixTime.Local(ended).ToString("HH:mm");
             return Loc.F("Сеанс управления {0}–{1}", from, to);
         }
 

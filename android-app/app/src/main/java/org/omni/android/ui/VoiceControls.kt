@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.widget.Toast
 import android.util.Base64
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -48,8 +49,9 @@ private class StreamSource(private val file: MediaFile) : MediaDataSource() {
 internal class ChatAudio(
     private val app: Context,
     private val actions: UiActions,
-    private val scope: CoroutineScope,
 ) {
+    // Its own, not the screen's: a turn of the phone makes the screen anew, the recording goes on.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     var recording by mutableStateOf(false)
         private set
     var draft by mutableStateOf<ParcelFileDescriptor?>(null)
@@ -164,13 +166,15 @@ internal class ChatAudio(
 
     fun seekOrPlay(id: String, part: Float, length: Int) = if (playing == id) seek(part, length) else toggle(id)
 
+    /** The chat is not in front any more: what was recorded so far waits as a draft. */
     fun background() {
-        capture?.cancel()
+        if (recording && !finish) finishRecording(send = false)
         stopPlayer()
     }
 
     fun discard() {
-        background()
+        capture?.cancel()
+        stopPlayer()
         draft?.close()
         draft = null
     }
@@ -234,25 +238,44 @@ internal class ChatAudio(
         }
     }
 
-    companion object { const val DRAFT = "draft" }
+    companion object {
+        const val DRAFT = "draft"
+        /** Handed from the screen a turn of the phone closes to the one it opens, with its chat. */
+        private var kept: Pair<String?, ChatAudio>? = null
+
+        fun of(chat: String?, app: Context, actions: UiActions): ChatAudio {
+            val (from, audio) = kept ?: return ChatAudio(app, actions)
+            kept = null
+            if (from == chat && audio.actions === actions) return audio
+            audio.discard()
+            return ChatAudio(app, actions)
+        }
+
+        fun keep(chat: String?, audio: ChatAudio) {
+            kept?.second?.discard()
+            kept = chat to audio
+        }
+    }
 }
 
 @Composable
-internal fun rememberAudio(actions: UiActions): ChatAudio {
+internal fun rememberAudio(chat: String?, actions: UiActions): ChatAudio {
     val app = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    val audio = remember(actions) { ChatAudio(app, actions, scope) }
+    val activity = LocalActivity.current
+    val audio = remember(actions) { ChatAudio.of(chat, app, actions) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(audio, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) audio.background()
+            if (event == Lifecycle.Event.ON_STOP && activity?.isChangingConfigurations != true) audio.background()
         }
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
-            audio.discard()
+            if (activity?.isChangingConfigurations == true) ChatAudio.keep(chat, audio) else audio.discard()
         }
     }
+    // A locked recording has no finger on the screen: it went off, and the recording with it.
+    if (audio.recording) KeepOn()
     return audio
 }
 

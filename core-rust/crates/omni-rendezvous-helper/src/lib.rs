@@ -382,7 +382,12 @@ const ROUND_AFTER_HIT: Duration = Duration::from_millis(700);
 /// …and in any case until this long after it started: the couriers that answer at all answer within
 /// it, and the slow tail (a relay that does not take the connection — offchain.pub, 10 s on the stand,
 /// 2026-10-27, while the beacon had come from two others in 0.1 s) no longer holds the dial behind it.
-const ROUND_FLOOR: Duration = Duration::from_millis(1500);
+/// One second is what the STUN probe beside this round takes at best on a poor network, so waiting
+/// less would not start the dial sooner.
+const ROUND_FLOOR: Duration = Duration::from_millis(1000);
+/// A round nobody has answered with a hit ends after this, with what the others said: the core waits for
+/// the reply 30 s, and past that «nobody has it» was lost as «could not look».
+const ROUND_LONGEST: Duration = Duration::from_secs(25);
 
 /// [`fan_out_among`] whose `op` also gets the courier's index — for work that differs per courier.
 ///
@@ -458,16 +463,14 @@ fn fan_out_among_indexed<T: Send + 'static>(
 
     let mut slots: Vec<Option<Slot<T>>> = (0..providers.len()).map(|_| None).collect();
     let mut pending = probe.len();
-    let mut cutoff: Option<Instant> = None;
+    let mut cutoff = started + ROUND_LONGEST;
+    let mut hit = false;
     while pending > 0 {
-        let received = match cutoff {
-            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())).ok(),
-            None => rx.recv().ok(),
-        };
-        let Some((i, slot)) = received else { break };
+        let Ok((i, slot)) = rx.recv_timeout(cutoff.saturating_duration_since(Instant::now())) else { break };
         pending -= 1;
-        if cutoff.is_none() && matches!(slot.0, CourierResult::Hit) {
-            cutoff = Some((Instant::now() + ROUND_AFTER_HIT).max(started + ROUND_FLOOR));
+        if !hit && matches!(slot.0, CourierResult::Hit) {
+            hit = true;
+            cutoff = cutoff.min((Instant::now() + ROUND_AFTER_HIT).max(started + ROUND_FLOOR));
         }
         slots[i] = Some(slot);
     }

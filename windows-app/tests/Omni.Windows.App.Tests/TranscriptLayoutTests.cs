@@ -9,6 +9,18 @@ public sealed class TranscriptLayoutTests
 {
     private static readonly DateTime Today = new(2026, 10, 10);
 
+    /// The other side names the time of its lines: one no calendar holds closed the app with the chat.
+    [Theory]
+    [InlineData(long.MaxValue)]
+    [InlineData(long.MinValue)]
+    public void A_time_no_calendar_holds_is_drawn_and_does_not_throw(long unixMs)
+    {
+        Assert.NotEmpty(MainWindowPresentation.FormatBubbleTime(unixMs));
+        Assert.NotEmpty(MainWindowPresentation.FormatMessageTime(unixMs));
+        Assert.NotEmpty(MainWindowPresentation.FormatHumanDate(unixMs));
+        Assert.NotEmpty(MainWindowPresentation.FormatDayHeader(unixMs, Today));
+    }
+
     [Fact]
     public void Only_the_first_message_of_each_day_carries_the_header()
     {

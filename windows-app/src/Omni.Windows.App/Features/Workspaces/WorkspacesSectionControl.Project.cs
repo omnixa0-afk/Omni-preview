@@ -276,12 +276,7 @@ public sealed partial class WorkspacesSectionControl
         }
         panes.SizeChanged += (_, _) => Arrange();
         panes.Children.Add(new Features.Shared.RailSplitter { Source = Features.Shared.ColumnWidth.PageList });
-        void FollowWidth()
-        {
-            if (!Live()) { Features.Shared.ColumnWidth.PageList.Changed -= FollowWidth; return; }
-            Arrange();
-        }
-        Features.Shared.ColumnWidth.PageList.Changed += FollowWidth;
+        Features.Shared.ColumnWidth.PageList.Follow(panes, () => { if (Live()) Arrange(); });
         void ShowDetails()
         {
             narrowShowsDetails = true;
@@ -1025,6 +1020,10 @@ public sealed partial class WorkspacesSectionControl
                     if (!Live()) return;
                     if (ready?.File is { } file)
                     {
+                        // A member put it there, maybe in a proposal nobody accepted. The name without the
+                        // characters that hide its ending.
+                        string name = string.Concat(Path.GetFileName(path).Where(c => char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format));
+                        if (ready.OpensAsProgram && (ConfirmOpenProgram is null || !await ConfirmOpenProgram(name) || !Live())) return;
                         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo { FileName = file, UseShellExecute = true });
                         Say(oid is null ? Loc.F("Открыт {0}.", path) : Loc.F("Открыта {0}{1} — копия только для чтения.", which, path));
                         return;

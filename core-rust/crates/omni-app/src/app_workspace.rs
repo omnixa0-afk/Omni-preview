@@ -29,7 +29,7 @@ use omni_group_mls::MemberCard;
 use omni_mesh_runtime::{MeshNodeAddress, MeshRuntime};
 use omni_protocol::{
     validate_workspace_approval_v1, validate_workspace_refs_v1, validate_workspace_repo_name, GroupAppKindV1, GroupAppPayloadV1,
-    WorkspaceApprovalV1, WorkspaceRefV1, WorkspaceRefsV1, WorkspaceRuleV1, WORKSPACE_REFS_MAX,
+    WorkspaceApprovalV1, WorkspaceRefV1, WorkspaceRefsV1, WorkspaceRuleV1, WORKSPACE_REFS_MAX, WORKSPACE_REFS_SENT_MAX_BYTES,
 };
 use omni_storage::{GroupMemberRecord, GroupRecord, Storage, WorkspaceMemberRefRecord, WorkspaceMainRuleRecord, WorkspaceRepoRecord};
 use omni_types::{OmniError, OmniResult};
@@ -67,8 +67,52 @@ pub use view::{
 };
 use crate::{current_unix_ms, omni_app_trace_log, OmniApp};
 
-/// A fetch that failed (the member's node went away mid-way, git refused) is tried again after this.
+/// A fetch that failed (the member's node went away mid-way, git refused) or did not bring all that was
+/// announced is tried again after this, then after twice as long each time.
 const FETCH_RETRY_AFTER: Duration = Duration::from_secs(30);
+const FETCH_RETRY_AT_MOST: Duration = Duration::from_secs(60 * 60);
+
+/// Why a member's branches are not fetched now: what was asked of whom brought not all of it. Anything
+/// new — another commit announced, another node linked — is asked at once.
+struct FetchRest {
+    asked: u64,
+    since: Instant,
+    pause: Duration,
+}
+
+/// What a fetch would ask for, and whom.
+fn fetch_ask(branches: &[WorkspaceMemberRefRecord], nodes: &[MeshNodeAddress]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut wanted: Vec<(&str, &str)> = branches
+        .iter()
+        .map(|b| (b.ref_name.as_str(), b.oid.as_str()))
+        .collect();
+    wanted.sort_unstable();
+    let mut of: Vec<&[u8; 20]> = nodes.iter().map(MeshNodeAddress::as_bytes).collect();
+    of.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (wanted, of).hash(&mut hasher);
+    hasher.finish()
+}
+
+impl FetchRest {
+    /// After a round that asked `asked` and did not bring all of it.
+    fn after(previous: Option<&Self>, asked: u64) -> Self {
+        let pause = match previous {
+            Some(rest) if rest.asked == asked => (rest.pause * 2).min(FETCH_RETRY_AT_MOST),
+            _ => FETCH_RETRY_AFTER,
+        };
+        Self {
+            asked,
+            since: Instant::now(),
+            pause,
+        }
+    }
+
+    fn holds(&self, asked: u64) -> bool {
+        self.asked == asked && self.since.elapsed() < self.pause
+    }
+}
 
 /// The branch the workspace shares, and where each node keeps its shared value.
 const MAIN: &str = "refs/heads/main";
@@ -106,7 +150,7 @@ struct ProfileWorkspaces {
     /// Fetches under way.
     fetching: HashSet<FetchKey>,
     /// When a fetch last failed.
-    failed_at: HashMap<FetchKey, Instant>,
+    fetch_rests: HashMap<FetchKey, FetchRest>,
     /// What the shared `main` was last worked out from (rule, maintainers, their fetched `main`,
     /// approvals, our branches): unchanged, nothing to do.
     main_seen: HashMap<RepoKey, u64>,
@@ -391,6 +435,14 @@ pub(crate) fn test_object_path(published: &Path, work: Option<&Path>, id: &str) 
 #[cfg(test)]
 pub(crate) fn test_tree(published: &Path, repo: &str, id: &str) -> std::collections::BTreeMap<String, String> {
     versions::tree(published, repo, id).unwrap().iter().map(|(p, c)| (p.clone(), c.id.clone())).collect()
+}
+
+/// Tests: the versions of this node's own line, newest first, as (id, message).
+#[cfg(test)]
+pub(crate) fn test_own_line(published: &Path, repo: &str) -> Vec<(String, String)> {
+    let mine = versions::read_ref(published, versions::Ref::Mine).unwrap().expect("a line of our own");
+    let (line, ids, _) = versions::chain(published, repo, &mine.id).unwrap();
+    ids.into_iter().zip(line.iter().map(|version| version.message.clone())).collect()
 }
 
 fn with_profile<T>(db_path: &str, f: impl FnOnce(&mut ProfileWorkspaces) -> T) -> Option<T> {
@@ -721,7 +773,21 @@ fn published_branches(published: &Path) -> OmniResult<Vec<WorkspaceRefV1>> {
             refs.push(one);
         }
     }
-    refs.truncate(WORKSPACE_REFS_MAX);
+    let listed = refs.len();
+    let mut bytes = 0;
+    let kept = refs
+        .iter()
+        .take(WORKSPACE_REFS_MAX)
+        .take_while(|one| {
+            // Its names and quotes; inside the group's payload each quote takes one byte more.
+            bytes += one.name.len() + one.oid.len() + 40;
+            bytes <= WORKSPACE_REFS_SENT_MAX_BYTES
+        })
+        .count();
+    refs.truncate(kept);
+    if kept < listed {
+        omni_app_trace_log("workspace/announce", &format!("{} of {listed} branches announced: the rest do not fit", kept));
+    }
     Ok(refs)
 }
 
@@ -1268,7 +1334,7 @@ fn start_due_fetches(
         wanted.entry(r.account_id.clone()).or_default().push(r);
     }
     for (account_id, branches) in wanted {
-        // The device that announced first, then the account's other devices: all hold the branches.
+        // The device that announced first, then the account's other devices, which may hold them too.
         let announcer = branches[0].member_pub.clone();
         let mut devices: Vec<&GroupMemberRecord> = members
             .iter()
@@ -1281,19 +1347,29 @@ fn start_due_fetches(
             nodes.dedup();
             nodes
         };
-        // No link to the member's devices (two agents, members who are not contacts): from another
-        // member who took the branches already — only the commits its author announced are kept.
-        let mut nodes = linked(&mut devices.iter().copied());
-        let through_holder = nodes.is_empty();
-        if through_holder {
-            nodes = linked(&mut members.iter().filter(|m| m.status == "member" && m.account_id != account_id && m.member_pub != group.my_member_pub));
-        }
-        if nodes.is_empty() {
+        let own = linked(&mut devices.iter().copied());
+        // What they do not give (two agents, members who are not contacts, a device that has not that
+        // branch): from another member who took the branches already — only the commits their author
+        // announced are kept.
+        let holders = linked(&mut members.iter().filter(|m| {
+            m.status == "member"
+                && m.account_id != account_id
+                && m.member_pub != group.my_member_pub
+        }));
+        if own.is_empty() && holders.is_empty() {
             continue;
         }
-        let key = (group.group_id.clone(), record.repo.clone(), account_id.clone());
+        let asked = fetch_ask(&branches, &[own.as_slice(), holders.as_slice()].concat());
+        let key = (
+            group.group_id.clone(),
+            record.repo.clone(),
+            account_id.clone(),
+        );
         let begun = with_profile(db_path, |p| {
-            let resting = p.failed_at.get(&key).is_some_and(|at| at.elapsed() < FETCH_RETRY_AFTER);
+            let resting = p
+                .fetch_rests
+                .get(&key)
+                .is_some_and(|rest| rest.holds(asked));
             !resting && p.fetching.insert(key.clone())
         });
         if begun != Some(true) {
@@ -1302,12 +1378,12 @@ fn start_due_fetches(
         let (db, mesh, record, thread_key) = (db_path.to_string(), Arc::clone(mesh), record.clone(), key.clone());
         let spawned = std::thread::Builder::new().name("omni-workspace-fetch".to_string()).spawn(move || {
             let key = thread_key;
-            let outcome = fetch_and_mark(&db, &mesh, &record, &account_id, &branches, &nodes, through_holder);
-            let ok = outcome.is_ok();
+            let outcome = fetch_and_mark(&db, &mesh, &record, &account_id, &branches, &own, &holders);
+            let ok = matches!(outcome, Ok((_, true)));
             match outcome {
-                Ok(received) => omni_app_trace_log(
+                Ok((received, all_here)) => omni_app_trace_log(
                     "workspace/fetch",
-                    &format!("group={} repo={} account={account_id} received={received} through_holder={through_holder}", record.group_id, record.repo),
+                    &format!("group={} repo={} account={account_id} received={received} all_here={all_here}", record.group_id, record.repo),
                 ),
                 Err(error) => omni_app_trace_log(
                     "workspace/fetch",
@@ -1317,9 +1393,10 @@ fn start_due_fetches(
             with_profile(&db, |p| {
                 p.fetching.remove(&key);
                 if ok {
-                    p.failed_at.remove(&key);
+                    p.fetch_rests.remove(&key);
                 } else {
-                    p.failed_at.insert(key.clone(), Instant::now());
+                    let rest = FetchRest::after(p.fetch_rests.get(&key), asked);
+                    p.fetch_rests.insert(key.clone(), rest);
                 }
             });
         });
@@ -1377,16 +1454,17 @@ fn ask_own_devices(db_path: &str, mesh: &Arc<MeshRuntime>, group: &GroupRecord, 
     }
 }
 
-/// Fetch one member's branches, then mark those whose commit is here now.
+/// Fetch one member's branches from its `own` linked devices, then from `holders` what those did not
+/// give; mark those whose commit is here now. The bytes that came, and whether all are here.
 fn fetch_and_mark(
     db_path: &str,
     mesh: &Arc<MeshRuntime>,
     record: &WorkspaceRepoRecord,
     account_id: &str,
     branches: &[WorkspaceMemberRefRecord],
-    nodes: &[MeshNodeAddress],
-    through_holder: bool,
-) -> OmniResult<u64> {
+    own: &[MeshNodeAddress],
+    holders: &[MeshNodeAddress],
+) -> OmniResult<(u64, bool)> {
     let published = Path::new(&record.published_path);
     let open = |node: MeshNodeAddress, tag: [u8; 4]| {
         mesh.open_bulk_stream(node, tag).map_err(|e| OmniError::Transport(format!("git stream to the member: {e}"))).map(omni_mesh_runtime::OpenedBulkStream::into_stream)
@@ -1401,19 +1479,45 @@ fn fetch_and_mark(
         }
         Ok(())
     };
-    if !through_holder {
+    let all_in = |present: &HashSet<String>| branches.iter().all(|b| present.contains(&b.oid));
+    let mut received = 0;
+    let mut last_error = None;
+    if !own.is_empty() {
         let refspec = format!("+refs/heads/{prefix}*:refs/omni/members/{segment}/heads/{prefix}*");
-        let received = crate::app_git_bridge::fetch_member_branches(published, &record.group_id, &record.repo, &refspec, nodes, &open)?;
-        mark(&commits_present(published, branches.iter().map(|b| b.oid.as_str()))?)?;
-        return Ok(received);
+        match crate::app_git_bridge::fetch_member_branches(
+            published,
+            &record.group_id,
+            &record.repo,
+            &refspec,
+            own,
+            &open,
+        ) {
+            Ok(bytes) => {
+                received += bytes;
+                let present = commits_present(published, branches.iter().map(|b| b.oid.as_str()))?;
+                mark(&present)?;
+                if all_in(&present) {
+                    return Ok((received, true));
+                }
+            }
+            Err(error) => last_error = Some(error),
+        }
     }
     // From a holder: its copy of the member's branches lands aside; a branch takes the commit its
     // author announced, never the holder's word for it.
-    let refspec = format!("+refs/omni/members/{segment}/heads/{prefix}*:refs/omni/relay/{segment}/heads/{prefix}*");
-    let mut received = 0;
-    let mut last_error = None;
-    for node in nodes {
-        match crate::app_git_bridge::fetch_member_branches(published, &record.group_id, &record.repo, &refspec, &[*node], &open) {
+    let refspec = format!(
+        "+refs/omni/members/{segment}/heads/{prefix}*:refs/omni/relay/{segment}/heads/{prefix}*"
+    );
+    let mut all_here = false;
+    for node in holders {
+        match crate::app_git_bridge::fetch_member_branches(
+            published,
+            &record.group_id,
+            &record.repo,
+            &refspec,
+            &[*node],
+            &open,
+        ) {
             Ok(bytes) => received += bytes,
             Err(error) => {
                 last_error = Some(error);
@@ -1422,13 +1526,14 @@ fn fetch_and_mark(
         }
         let present = keep_announced(published, &segment, branches)?;
         mark(&present)?;
-        if branches.iter().all(|b| present.contains(&b.oid)) {
+        if all_in(&present) {
+            all_here = true;
             break;
         }
     }
     match last_error {
         Some(error) if received == 0 => Err(error),
-        _ => Ok(received),
+        _ => Ok((received, all_here)),
     }
 }
 
@@ -1600,6 +1705,48 @@ mod tests {
         assert_eq!(
             branches_line("Аня", "api", &HashMap::new(), &many).map(|line| omni_types::ui_text_russian(&line)).as_deref(),
             Some("Аня · api: новые ветки b1, b2, b3 и ещё 2")
+        );
+    }
+
+    /// Security review 2026-12-29: a commit nobody had was asked for on every tick, for good.
+    #[test]
+    fn a_fetch_that_does_not_bring_all_rests_longer_each_time_until_something_is_new() {
+        let branch = |oid: &str| WorkspaceMemberRefRecord {
+            account_id: "ann".into(),
+            member_pub: "m".into(),
+            ref_name: "refs/heads/feat".into(),
+            oid: oid.into(),
+            announced_at_unix_ms: 1,
+            fetched: false,
+        };
+        let node = |n: u8| MeshNodeAddress::from_bytes([n; 20]);
+        let asked = fetch_ask(&[branch("a")], &[node(1), node(2)]);
+        assert_eq!(
+            asked,
+            fetch_ask(&[branch("a")], &[node(2), node(1)]),
+            "the order says nothing"
+        );
+        let mut rest = FetchRest::after(None, asked);
+        assert!(rest.holds(asked));
+        assert!(
+            !rest.holds(fetch_ask(&[branch("b")], &[node(1), node(2)])),
+            "another commit is asked for at once"
+        );
+        assert!(
+            !rest.holds(fetch_ask(&[branch("a")], &[node(1), node(2), node(3)])),
+            "and another member linked"
+        );
+        for expected in [60, 120, 240] {
+            rest = FetchRest::after(Some(&rest), asked);
+            assert_eq!(rest.pause, Duration::from_secs(expected));
+        }
+        for _ in 0..10 {
+            rest = FetchRest::after(Some(&rest), asked);
+        }
+        assert_eq!(rest.pause, FETCH_RETRY_AT_MOST);
+        assert_eq!(
+            FetchRest::after(Some(&rest), asked + 1).pause,
+            FETCH_RETRY_AFTER
         );
     }
 

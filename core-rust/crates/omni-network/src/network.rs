@@ -129,9 +129,16 @@ const MAX_PENDING_DATA_FRAMES: usize = 64;
 /// two bounds (см. ADR mesh-multihop-identity-delivery.md + external review §3.4).
 /// Deferring allocation entirely until app-accept (review §3.4 item 3) is the
 /// end-state follow-up; idle-eviction is intentionally NOT done here — it would
-/// race a live-but-idle conversation's inbox (see commit message).
+/// race a live-but-idle conversation's inbox. An origin with no path left gives its place back.
 const MAX_MULTIHOP_ORIGINS_TOTAL: usize = 256;
-const MAX_MULTIHOP_ORIGINS_PER_RELAY: usize = 8;
+/// Not a handful: a person whose contacts all come through the one public relay they sit on has them
+/// all behind it, and the ninth contact must get in too.
+const MAX_MULTIHOP_ORIGINS_PER_RELAY: usize = 64;
+
+/// A path request we cannot answer goes on to the neighbours only while there are this many at most.
+/// A relay with hundreds of strangers on it would send every one of them every search; it answers from
+/// its own table — its neighbours are all there — or not at all.
+const PATH_REQUEST_FORWARD_NEIGHBOURS: usize = 32;
 
 /// Size of the recently-seen-frame dedup window (origin + msg_id). Bounds the
 /// memory of the replay / fan-out guard; oldest entries evicted FIFO. A short
@@ -162,6 +169,13 @@ const MAX_ANNOUNCE_TTL_SECONDS: u32 = 600;
 /// announce goes first.
 const MAX_PEER_BOOK_ENTRIES: usize = 4096;
 
+/// The first pause before a path request is sent again, doubled each time.
+const PATH_REQUEST_AGAIN: Duration = Duration::from_millis(400);
+
+/// Most sought peers one new neighbour is asked for (`Network::seek`). Asked twice, they still leave
+/// room in what it admits from us (`PATH_CONTROL_RATE_MAX`).
+const SOUGHT_AT_ONCE: usize = 24;
+
 /// Poll cadence while waiting for the discovered route to appear in the path table.
 const PATH_REQUEST_POLL: Duration = Duration::from_millis(50);
 
@@ -189,6 +203,8 @@ const SAME_OFFER_PAUSE_MIN: Duration = Duration::from_secs(60);
 const SAME_OFFER_PAUSE_MAX: Duration = Duration::from_secs(10 * 60);
 /// How many handled frames are remembered past their place in the store (`durable_done`).
 const MAX_DURABLE_DONE: usize = 4 * MAX_DURABLE_FRAMES;
+/// How long a feed's last frame past its time is remembered: from it our mark goes on after a restart.
+const FEED_FLOOR_KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 /// How many durable frames may be on their way through the app at once (see `durable_in_flight`).
 const DURABLE_IN_FLIGHT_MAX: usize = 4096;
 
@@ -534,6 +550,8 @@ struct HeldFrame {
 #[derive(Default)]
 struct DurableStore {
     frames: HashMap<(FeedId, u64), HeldFrame>,
+    /// Those dropped at their time, with it in UNIX seconds, until `settle_expired_durable` takes them.
+    expired: Vec<((FeedId, u64), u64)>,
     /// Arrival counter handed to each newly stored frame; strictly increasing within this store.
     next_arrival: u64,
 }
@@ -658,9 +676,16 @@ impl DurableStore {
             .retain(|(feed, seq), held| held.frame.to != *destination || *seq > marks.high_water(feed));
     }
 
-    /// Drop entries whose TTL has elapsed at `now`.
+    /// Drop entries whose TTL has elapsed at `now`; they are told of in `expired`.
     fn gc(&mut self, now: Instant) {
-        self.frames.retain(|_, held| held.expires_at > now);
+        let expired = &mut self.expired;
+        self.frames.retain(|key, held| {
+            let lives = held.expires_at > now;
+            if !lives {
+                expired.push((*key, held.expiry_unix));
+            }
+            lives
+        });
     }
 
     #[cfg(test)]
@@ -734,6 +759,7 @@ struct OutboundChallenge {
     role: ChallengeRole,
     observed: Option<ObservedAddressFrame>,
     have: Option<AntiEntropyHaveFrame>,
+    dial_back: Option<DialBackRequestFrame>,
 }
 
 /// Owns an adopted connection until its verified path is committed.
@@ -916,7 +942,12 @@ pub struct Network {
     peer_book: Arc<SyncMutex<HashMap<NodeAddress, PeerRecord>>>,
     /// One dial at a time per destination (see [`Network::dial`]): a second dial waits for the first
     /// and then takes the connection it made. An entry lives while someone holds or waits for it.
-    dial_turns: SyncMutex<HashMap<NodeAddress, Arc<AsyncMutex<()>>>>,
+    dial_turns: SyncMutex<HashMap<NodeAddress, Arc<DialTurn>>>,
+    /// The peers we want a way to ([`Network::seek`]): each new neighbour is asked for them at once.
+    sought: SyncMutex<Vec<NodeAddress>>,
+    /// A neighbour answered with a way to a sought peer that has no link (`next_found_way`).
+    found_ways_tx: mpsc::UnboundedSender<NodeAddress>,
+    found_ways_rx: AsyncMutex<mpsc::UnboundedReceiver<NodeAddress>>,
     /// Hole-punch attempts a `PunchSync` started that are still under way ([`PUNCH_ATTEMPTS_AT_ONCE`]).
     punch_attempts: Arc<std::sync::atomic::AtomicUsize>,
     /// The same-segment dials of relayed peers (`punch_upgrade_peer`): which addresses of each peer were
@@ -978,10 +1009,11 @@ pub struct Network {
     pending_data: Arc<SyncMutex<PendingDataFrames>>,
     /// Origins for which we created an incoming multi-hop Link on-demand (peers
     /// we never dialed, whose Data reached us relayed by a verified neighbor),
-    /// mapped to the relay neighbor that introduced each. Bounded per-relay and
+    /// mapped to the relay that introduced each. Bounded per relay and
     /// globally (`MAX_MULTIHOP_ORIGINS_*`) to cap injection-spam — one bad relay
-    /// can't exhaust the pool for everyone.
-    multihop_origins: Arc<SyncMutex<HashMap<NodeAddress, NeighborId>>>,
+    /// can't exhaust the pool for everyone. An origin without a path left gives
+    /// its place back.
+    multihop_origins: Arc<SyncMutex<HashMap<NodeAddress, IntroducedBy>>>,
     /// Recently-seen frame identities (origin + msg_id) for mesh-level dedup —
     /// drops replays and duplicate multi-hop fan-out before deliver/forward.
     seen_frames: Arc<SyncMutex<SeenFrames>>,
@@ -1003,6 +1035,8 @@ pub struct Network {
     /// that neighbour saw us connect from). Aggregated by `infer_reflexive` to
     /// learn our external endpoint + NAT class without STUN. P1 / review §4.1A.
     reflexive_observations: Arc<SyncMutex<HashMap<NeighborId, SocketAddr>>>,
+    /// Neighbours we are dialing back right now (`handle_dial_back_request`).
+    dial_backs: Arc<SyncMutex<HashSet<NeighborId>>>,
     /// Per-peer transport path sets (PeerLink). Each peer's `Link` shares its
     /// `PathSet` so adding a better path silently upgrades the live Link's sends.
     /// P2 / docs/decisions/mesh-peer-link-multipath.md.
@@ -1197,6 +1231,8 @@ pub struct Network {
     /// The owner's per-exit speed cap, as bytes per second; 0 means none. Set from
     /// `exit_settings.limit_mbit` (omni-app).
     friend_exit_rate_limit: std::sync::atomic::AtomicU64,
+    /// The owner's limit on what we forward for strangers; none by default.
+    carry_limit: Arc<crate::carry_limit::CarryLimit>,
     /// Event-driven AutoNAT wake (Phase B). Fired when a neighbour is freshly VERIFIED — the moment a
     /// new WAN UDP verifier (the relay's UDP transport) may have appeared — so the self-reachability loop
     /// can `request_dial_back` IMMEDIATELY instead of waiting up to a full `announce_interval`. The
@@ -1309,30 +1345,38 @@ fn media_source_admissible(from: NodeAddress, arrival: NodeAddress, carries: imp
     from == arrival || carries()
 }
 
+/// The relay an on-demand multi-hop origin came through: the connection its frames arrive on, and the
+/// identity the relay proved there. The bound counts the identity: a connection is made anew for free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntroducedBy {
+    neighbor: NeighborId,
+    relay: NodeAddress,
+}
+
 /// Decide whether to admit an on-demand multi-hop origin — a peer we never dialed
-/// whose Data reached us relayed by the verified neighbor `relay`. Pure → unit-
-/// testable. Bounded **per-relay** (so one malicious verified relay is capped to
+/// whose Data reached us relayed by the verified neighbor `by`. Pure → unit-
+/// testable. Bounded **per relay** (so one malicious verified relay is capped to
 /// `per_relay_cap` and can't exhaust the pool for everyone) **and globally** (so
-/// total on-demand state is memory-bounded). Already-known origins are re-admitted
-/// idempotently. On admit, records `origin → relay`. См. external review §3.4.
+/// total on-demand state is memory-bounded). Only origins that `has_path` hold a
+/// place. A known origin is admitted again, and moves to the relay it comes through
+/// now. См. external review §3.4.
 fn admit_multihop_origin(
-    origins: &mut HashMap<NodeAddress, NeighborId>,
+    origins: &mut HashMap<NodeAddress, IntroducedBy>,
     origin: NodeAddress,
-    relay: &NeighborId,
+    by: IntroducedBy,
+    has_path: impl Fn(&NodeAddress) -> bool,
     per_relay_cap: usize,
     total_cap: usize,
 ) -> bool {
-    if origins.contains_key(&origin) {
+    if let Some(known) = origins.get_mut(&origin) {
+        *known = by;
         return true;
     }
-    if origins.len() >= total_cap {
+    origins.retain(|known, _| has_path(known));
+    if origins.len() >= total_cap || origins.values().filter(|other| other.relay == by.relay).count() >= per_relay_cap {
         return false;
     }
-    let from_this_relay = origins.values().filter(|r| *r == relay).count();
-    if from_this_relay >= per_relay_cap {
-        return false;
-    }
-    origins.insert(origin, relay.clone());
+    origins.insert(origin, by);
     true
 }
 
@@ -1455,6 +1499,7 @@ impl Network {
         let (dht_proxy_request_tx, dht_proxy_request_rx) = mpsc::channel(64);
         let (dht_boot_request_tx, dht_boot_request_rx) = mpsc::channel(64);
         let (relay_upgrade_tx, relay_upgrade_rx) = mpsc::unbounded_channel();
+        let (found_ways_tx, found_ways_rx) = mpsc::unbounded_channel();
         let (bulk_stream_tx, bulk_stream_rx) = mpsc::channel(32);
         let (verified_hops_tx, verified_hops_rx) = mpsc::channel(256);
         Self {
@@ -1485,6 +1530,7 @@ impl Network {
             path_request_seq: std::sync::atomic::AtomicU64::new(current_unix_ms() as u64),
             path_control_quota: Arc::new(SyncMutex::new(HashMap::new())),
             reflexive_observations: Arc::new(SyncMutex::new(HashMap::new())),
+            dial_backs: Arc::new(SyncMutex::new(HashSet::new())),
             peer_paths: Arc::new(SyncMutex::new(HashMap::new())),
             reachability: Arc::new(SyncMutex::new(ReachabilityTracker::default())),
             tcp_reachability: SyncMutex::new(TcpReachability::default()),
@@ -1530,6 +1576,9 @@ impl Network {
             udp_timeout_cooldown: UDP_DEMOTE_DURATION,
             verified_hops_tx,
             dial_turns: SyncMutex::new(HashMap::new()),
+            sought: SyncMutex::new(Vec::new()),
+            found_ways_tx,
+            found_ways_rx: AsyncMutex::new(found_ways_rx),
             verified_hops_rx: AsyncMutex::new(verified_hops_rx),
             capabilities: std::sync::atomic::AtomicU8::new(0),
             tcp_listener_hints: TcpListenerHints::default(),
@@ -1539,6 +1588,7 @@ impl Network {
             exit_consent: SyncMutex::new(std::collections::HashSet::new()),
             friend_exit_serve_log: SyncMutex::new(HashMap::new()),
             friend_exit_rate_limit: std::sync::atomic::AtomicU64::new(0),
+            carry_limit: Arc::default(),
             autonat_trigger: tokio::sync::Notify::new(),
             outbound_challenges: Arc::new(SyncMutex::new(HashMap::new())),
             pending_data: Arc::new(SyncMutex::new(HashMap::new())),
@@ -1581,6 +1631,7 @@ impl Network {
                     if let Some(have) = have {
                         net.handle_anti_entropy_have(have, &neighbor, &iface).await;
                     }
+                    net.ask_for_sought(neighbor, iface);
                 }
             }
         }));
@@ -1930,6 +1981,9 @@ impl Network {
     /// GC later) — acceptable. See docs/bugs/relay-presence-false-online-dead-peer.md.
     fn prune_relay_only_peer(&self, peer: NodeAddress) {
         self.peer_paths.lock().remove(&peer);
+        // The route it was silent on too, or the next dial takes it again instead of looking for one
+        // through another relay.
+        self.path_table.remove(&peer);
         self.peer_ping_nonce.lock().remove(&peer);
         self.peer_ping_sent.lock().remove(&peer);
         let _ = self.peer_down_tx.try_send(peer);
@@ -2030,7 +2084,17 @@ impl Network {
         if destination == self.local_address {
             return Err(NetworkError::DialSelf);
         }
-        self.in_dial_turn(destination, || self.dial_in_turn(destination)).await
+        let direct = self
+            .in_dial_turn(destination, &[], |turn| async move {
+                self.dial_in_turn(destination, &turn).await
+            })
+            .await;
+        match direct {
+            Ok(link) => Ok(link),
+            // After the turn: the search for a route waits seconds for an answer, and the addresses of a
+            // fresh beacon stood behind it (stand 2026-12-29, 3.3 s of a cold start).
+            Err(error) => self.dial_relay_fallback(destination).await.ok_or(error),
+        }
     }
 
     /// Run a direct dial to `destination` in its turn: one at a time per destination, across every
@@ -2040,14 +2104,28 @@ impl Network {
     /// QUIC connections to one neighbour (stand 2026-12-21, after every network change; the beacon's
     /// `dial_udp_direct` still raced `dial` after the turn first went in). The next one waits and
     /// takes the first one's connection (`reuse_live_direct_link`, first thing in each body).
-    async fn in_dial_turn<T, F, Fut>(&self, destination: NodeAddress, body: F) -> T
+    ///
+    /// Its `endpoints` do not wait: they join the race that is running, which may be spending a whole
+    /// handshake timeout on addresses the peer has left.
+    async fn in_dial_turn<T, F, Fut>(
+        &self,
+        destination: NodeAddress,
+        endpoints: &[SocketAddr],
+        body: F,
+    ) -> T
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Arc<DialTurn>) -> Fut,
         Fut: std::future::Future<Output = T>,
     {
         let turn = Arc::clone(self.dial_turns.lock().entry(destination).or_default());
-        let held = turn.lock().await;
-        let result = body().await;
+        let held = match turn.running.try_lock() {
+            Ok(held) => held,
+            Err(_) => {
+                turn.join(endpoints);
+                turn.running.lock().await
+            }
+        };
+        let result = body(Arc::clone(&turn)).await;
         drop(held);
         {
             let mut turns = self.dial_turns.lock();
@@ -2059,8 +2137,11 @@ impl Network {
         result
     }
 
-    async fn dial_in_turn(&self, destination: NodeAddress) -> Result<Link, NetworkError> {
-
+    async fn dial_in_turn(
+        &self,
+        destination: NodeAddress,
+        turn: &DialTurn,
+    ) -> Result<Link, NetworkError> {
         // Connection coalescing (#61): if we ALREADY have a live, verified DIRECT connection to
         // `destination`, reuse it instead of opening a duplicate. A re-dial (the autoconnect /
         // maintenance sweep, or a bootstrap relay re-dial) otherwise piles up parallel QUIC
@@ -2121,10 +2202,22 @@ impl Network {
                     .map(move |addr| (Arc::clone(iface), addr.to_string(), None))
             })
             .collect();
-        match self.dial_direct_candidates(destination, &mut candidates).await {
-            Ok(link) => Ok(link),
-            Err(error) => self.dial_relay_fallback(destination).await.ok_or(error),
-        }
+        // Who joins brings UDP addresses: nothing to do for a dial over TCP, or for a peer we refuse.
+        let arrivals =
+            (!tcp_hops && !self.direct_refused(&destination)).then(|| self.udp_arrivals(turn));
+        self.dial_direct_candidates(destination, &mut candidates, arrivals)
+            .await
+    }
+
+    /// The addresses joining a race of UDP dials that holds `turn`.
+    fn udp_arrivals<'a>(&self, turn: &'a DialTurn) -> Arrivals<'a> {
+        let ifaces = self
+            .interfaces
+            .iter()
+            .filter(|iface| iface.kind() == InterfaceKind::QuicOverUdp)
+            .cloned()
+            .collect();
+        Arrivals { turn, ifaces }
     }
 
     /// Discover or reuse a route after the direct dial finishes.
@@ -2140,14 +2233,15 @@ impl Network {
         // when the route is unusable lets a re-dial (e.g. the autoconnect sweep) rebuild the relay
         // route so the link stays durable. Gated by `relay_enabled`. See omni-network-model.md (D6) +
         // docs/bugs/relay-pairing-approval-gap.md.
-        let needs_path_discovery = match self.path_table.lookup(&destination, Instant::now()) {
-            None => true,
-            Some(entry) => !self
-                .verified_neighbors
-                .lock()
-                .contains_key(&entry.next_hop_neighbor),
-        };
-        if self.relay_enabled && needs_path_discovery {
+        if self.relay_enabled && !self.has_usable_route(&destination) {
+            // The stale one goes first: the table keeps an unexpired route over a new one of the same
+            // cost, and the search below took it for its answer — the way through another relay was
+            // not found for as long as the dead one was remembered. By its next hop, not by its
+            // destination: another dial of the same peer may have just found a good one.
+            let stale = self.path_table.lookup(&destination, Instant::now()).map(|entry| entry.next_hop_neighbor);
+            if let Some(gone) = stale.filter(|hop| !self.verified_neighbors.lock().contains_key(hop)) {
+                self.path_table.remove_via_neighbor(&gone);
+            }
             self.discover_path(destination).await;
         }
 
@@ -2163,13 +2257,16 @@ impl Network {
         &self,
         destination: NodeAddress,
         candidates: &mut VecDeque<(InterfaceHandle, String, Option<Duration>)>,
+        arrivals: Option<Arrivals<'_>>,
     ) -> Result<Link, NetworkError> {
         let mut last_error: Option<NetworkError> = None;
         // Why each endpoint gave no connection — `NoAnswer` when nothing else fails. Without it a dial
         // whose every handshake timed out came out as `NoPathToDestination`, «no address known»,
         // while the addresses were known and tried.
         let mut unanswered: Vec<String> = Vec::new();
-        while let Some((iface, neighbor)) = race_connect(candidates, &mut unanswered).await {
+        while let Some((iface, neighbor)) =
+            race_connect(candidates, &mut unanswered, arrivals.as_ref()).await
+        {
             match self
                 .challenge_and_register_direct(&iface, neighbor, destination)
                 .await
@@ -2209,7 +2306,8 @@ impl Network {
         // network is usually silent, so bound those attempts well under the QUIC handshake timeout.
         // Reflexive/forwarded candidates are WAN and keep `None` (the full handshake timeout):
         // address class separates the two, no extra parameter needed.
-        self.in_dial_turn(destination, || async {
+        let joined = &endpoints;
+        self.in_dial_turn(destination, &endpoints, |turn| async move {
             // A dial that waited its turn behind one that connected has nothing left to open. Only
             // QUIC counts: this is also the leg that brings a peer held over TCP back to QUIC.
             if self.has_live_direct_path(&destination, InterfaceKind::QuicOverUdp) {
@@ -2217,12 +2315,18 @@ impl Network {
             }
             let mut candidates = self.interfaces.iter()
                 .filter(|iface| iface.kind() == InterfaceKind::QuicOverUdp)
-                .flat_map(|iface| endpoints.iter().map(move |addr| {
-                    let deadline = is_local_dial_address(addr.ip()).then_some(LOCAL_DIAL_TIMEOUT);
-                    (Arc::clone(iface), addr.to_string(), deadline)
-                }))
+                .flat_map(|iface| {
+                    joined.iter().map(move |addr| {
+                        let deadline =
+                            is_local_dial_address(addr.ip()).then_some(LOCAL_DIAL_TIMEOUT);
+                        (Arc::clone(iface), addr.to_string(), deadline)
+                    })
+                })
                 .collect();
-            self.dial_direct_candidates(destination, &mut candidates).await.map(Some)
+            let arrivals = self.udp_arrivals(&turn);
+            self.dial_direct_candidates(destination, &mut candidates, Some(arrivals))
+                .await
+                .map(Some)
         })
         .await
     }
@@ -2417,6 +2521,9 @@ impl Network {
         drop(challenges);
         if let Some(observed) = challenge.observed {
             self.handle_observed_address(observed, neighbor);
+        }
+        if let Some(request) = challenge.dial_back {
+            self.handle_dial_back_request(request, iface, neighbor);
         }
         if iface.kind() == InterfaceKind::Tcp {
             self.request_udp_upgrade(peer, false);
@@ -2683,7 +2790,8 @@ impl Network {
                 (Arc::clone(&iface), addr.to_string(), deadline)
             })
             .collect();
-        self.dial_direct_candidates(peer, &mut candidates).await
+        self.dial_direct_candidates(peer, &mut candidates, None)
+            .await
     }
 
     /// FIRST CONTACT (or an explicit user action) over one TCP listener. Thin wrapper over
@@ -2858,22 +2966,24 @@ impl Network {
     /// Unicast `wire` to every verified path-neighbour except `exclude` (the arrival hop). Mirrors
     /// `liveness_plan`'s neighbour enumeration (peer_paths → one iface per neighbour). Best-effort.
     async fn broadcast_to_verified_neighbours(&self, wire: &[u8], exclude: Option<&NeighborId>) {
-        let targets: Vec<(NeighborId, InterfaceHandle)> = {
-            let mut map: HashMap<NeighborId, InterfaceHandle> = HashMap::new();
-            let paths = self.peer_paths.lock();
-            for set in paths.values() {
-                for path in &set.lock().paths {
-                    map.entry(path.neighbor.clone())
-                        .or_insert_with(|| path.iface.clone());
-                }
+        for (neighbor, iface) in self.neighbours_on_paths() {
+            if exclude != Some(&neighbor) {
+                let _ = iface.send_frame(&neighbor, wire).await;
             }
-            map.into_iter()
-                .filter(|(neighbor, _)| exclude != Some(neighbor))
-                .collect()
-        };
-        for (neighbor, iface) in targets {
-            let _ = iface.send_frame(&neighbor, wire).await;
         }
+    }
+
+    /// Every neighbour some path goes over, with its interface.
+    fn neighbours_on_paths(&self) -> HashMap<NeighborId, InterfaceHandle> {
+        let mut map: HashMap<NeighborId, InterfaceHandle> = HashMap::new();
+        let paths = self.peer_paths.lock();
+        for set in paths.values() {
+            for path in &set.lock().paths {
+                map.entry(path.neighbor.clone())
+                    .or_insert_with(|| path.iface.clone());
+            }
+        }
+        map
     }
 
     /// Flood a PathRequest for `target` and wait (bounded) for a PathReply to fill its route. Called
@@ -2885,6 +2995,93 @@ impl Network {
         if self.verified_neighbors.lock().is_empty() {
             return;
         }
+        let started = Instant::now();
+        let deadline = started + PATH_REQUEST_TIMEOUT;
+        // Asked again while waiting: a relay we linked to a moment ago drops a request that comes before
+        // it has verified us, and one lost frame would cost the whole wait and the relay's good name.
+        let mut ask_at = started;
+        let mut ask_again_in = PATH_REQUEST_AGAIN;
+        while Instant::now() < deadline {
+            if Instant::now() >= ask_at {
+                self.send_path_request(target).await;
+                ask_at = Instant::now() + ask_again_in;
+                ask_again_in *= 2;
+            }
+            if self.has_usable_route(&target) {
+                net_trace(&format!("PATH_REQ target={target:?} learned in {}ms", started.elapsed().as_millis()));
+                return; // route learned → dial_multihop can proceed
+            }
+            tokio::time::sleep(PATH_REQUEST_POLL).await;
+        }
+        net_trace(&format!("PATH_REQ target={target:?} TIMEOUT"));
+    }
+
+    /// Whether a route to `target` is known and its next hop is still our neighbour.
+    fn has_usable_route(&self, target: &NodeAddress) -> bool {
+        self.path_table
+            .lookup(target, Instant::now())
+            .is_some_and(|entry| self.verified_neighbors.lock().contains_key(&entry.next_hop_neighbor))
+    }
+
+    /// Ask every neighbour once for a way to `target`.
+    async fn send_path_request(&self, target: NodeAddress) {
+        let wire = self.path_request_wire(target);
+        self.broadcast_to_verified_neighbours(&wire, None).await;
+        net_trace(&format!(
+            "PATH_REQ target={target:?} neighbours={}",
+            self.verified_neighbors.lock().len()
+        ));
+    }
+
+    /// The peers we want a way to, most wanted first — the whole list each time. Whoever becomes our
+    /// neighbour is asked for the ones without a link right away: on a start in a new network the first
+    /// contact to link often knows the others, and that is many seconds sooner than the couriers.
+    /// A peer that was not on the list is asked for at the neighbours we already have.
+    pub fn seek(self: &Arc<Self>, peers: Vec<NodeAddress>) {
+        let is_new = {
+            let mut sought = self.sought.lock();
+            let is_new = peers.iter().any(|peer| !sought.contains(peer));
+            *sought = peers;
+            is_new
+        };
+        if is_new {
+            for (neighbour, iface) in self.neighbours_on_paths() {
+                self.ask_for_sought(neighbour, iface);
+            }
+        }
+    }
+
+    /// The next sought peer a neighbour has a way to; `None` once the network is gone.
+    pub async fn next_found_way(&self) -> Option<NodeAddress> {
+        self.found_ways_rx.lock().await.recv().await
+    }
+
+    fn ask_for_sought(self: &Arc<Self>, neighbor: NeighborId, iface: InterfaceHandle) {
+        if !self.relay_enabled || !self.allows_routes() || self.sought.lock().is_empty() {
+            return;
+        }
+        let net = Arc::clone(self);
+        self.spawn_dial_work(async move {
+            // Twice: a neighbour that has not verified us yet drops the first.
+            for pause in [Duration::ZERO, PATH_REQUEST_AGAIN] {
+                tokio::time::sleep(pause).await;
+                let sought = net.sought.lock().clone();
+                let without_way = sought
+                    .into_iter()
+                    .filter(|peer| {
+                        net.peer_link_quality(peer).is_none() && !net.has_usable_route(peer)
+                    })
+                    .take(SOUGHT_AT_ONCE);
+                for peer in without_way {
+                    let _ = iface
+                        .send_frame(&neighbor, &net.path_request_wire(peer))
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn path_request_wire(&self, target: NodeAddress) -> Vec<u8> {
         let nonce = self
             .path_request_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2901,20 +3098,7 @@ impl Network {
             signature: Vec::new(),
         };
         request.sign(&self.identity);
-        let wire = NetworkFrame::PathRequest(request).encode_to_wire();
-        self.broadcast_to_verified_neighbours(&wire, None).await;
-        let started = Instant::now();
-        net_trace(&format!("PATH_REQ target={target:?} nonce={nonce} neighbours={}", self.verified_neighbors.lock().len()));
-
-        let deadline = started + PATH_REQUEST_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.path_table.lookup(&target, Instant::now()).is_some() {
-                net_trace(&format!("PATH_REQ target={target:?} learned in {}ms", started.elapsed().as_millis()));
-                return; // route learned → dial_multihop can proceed
-            }
-            tokio::time::sleep(PATH_REQUEST_POLL).await;
-        }
-        net_trace(&format!("PATH_REQ target={target:?} TIMEOUT"));
+        NetworkFrame::PathRequest(request).encode_to_wire()
     }
 
     /// Remember a PathRequest we sent or relayed, so its replies are taken (`path_reply_expected`).
@@ -3013,7 +3197,7 @@ impl Network {
             return;
         }
         // No answer — re-broadcast onward (TTL-bounded), never back to the arrival neighbour.
-        if req.hop_limit > 0 {
+        if req.hop_limit > 0 && self.direct_neighbour_count() <= PATH_REQUEST_FORWARD_NEIGHBOURS {
             self.note_pending_path_request(req.origin, req.nonce, req.target);
             let fwd = NetworkFrame::PathRequest(PathRequestFrame {
                 hop_limit: req.hop_limit - 1,
@@ -3058,7 +3242,14 @@ impl Network {
         self.path_table
             .update(rep.target, iface.id(), neighbor.clone(), our_cost, ttl, now);
         if rep.origin == self.local_address {
-            return; // we initiated — the route is in the table; `discover_path` polling picks it up
+            // We initiated — the route is in the table; a dial waiting in `discover_path` picks it up,
+            // and one we asked for on our own goes to the runtime.
+            if self.sought.lock().contains(&rep.target)
+                && self.peer_link_quality(&rep.target).is_none()
+            {
+                let _ = self.found_ways_tx.send(rep.target);
+            }
+            return;
         }
         // Forward toward origin over the reverse route, never back to the arrival neighbour.
         if let Some(entry) = self.path_table.lookup(&rep.origin, now) {
@@ -3423,6 +3614,7 @@ impl Network {
                 role: ChallengeRole::Dialer { waker: Some(waker_tx) },
                 observed: None,
                 have: None,
+                dial_back: None,
             },
         );
 
@@ -3580,7 +3772,11 @@ impl Network {
                     }
                 }
                 NetworkFrame::DialBackRequest(req) => {
-                    self.handle_dial_back_request(req, &iface, &neighbor);
+                    if let Some(req) = self.verified_or_buffer(&neighbor, req, |challenge, frame| {
+                        challenge.dial_back = Some(frame);
+                    }) {
+                        self.handle_dial_back_request(req, &iface, &neighbor);
+                    }
                 }
                 NetworkFrame::DialBackProbe(probe) => {
                     self.reachability.lock().on_probe(probe.nonce);
@@ -3712,7 +3908,7 @@ impl Network {
                 .path_table
                 .lookup(origin, Instant::now())
                 .is_some_and(|entry| &entry.next_hop_neighbor == neighbor)
-            || self.multihop_origins.lock().get(origin) == Some(neighbor)
+            || self.multihop_origins.lock().get(origin).is_some_and(|by| &by.neighbor == neighbor)
     }
 
     /// Relay a media datagram toward `to`, never back to `arrival`.
@@ -3809,7 +4005,11 @@ impl Network {
                     crate::media_order::note_forward(crate::media_order::Forward::HopLimit);
                     continue;
                 };
-                self.forward_media_datagram(datagram.to, &neighbor, &forwarded.encode()).await;
+                let wire = forwarded.encode();
+                if !self.carry_limit.admit(crate::Carried::Media, arrival, datagram.to, wire.len()) {
+                    continue;
+                }
+                self.forward_media_datagram(datagram.to, &neighbor, &wire).await;
             }
         }
     }
@@ -3925,6 +4125,8 @@ impl Network {
         let own_identity = self.verified_neighbors.lock().remove(neighbor);
         self.last_offers.lock().remove(neighbor);
         self.last_seen.lock().remove(neighbor);
+        self.path_control_quota.lock().remove(neighbor);
+        self.reflexive_observations.lock().remove(neighbor);
         // Clear every routing-table entry that forwards over this dead neighbour, too — otherwise
         // `decide_data_forward` (which routes purely by `path_table.lookup`) keeps choosing the dead
         // next-hop and forwarding into a black hole. The liveness seed re-points to the peer's live
@@ -3998,6 +4200,7 @@ impl Network {
         // Surface fully-unreachable peers so the app clears stale session state and the next
         // message falls through to durable instead of a dead link.
         for peer in newly_unreachable {
+            crate::diag_trace("net/peer-down", &format!("peer={peer:?} lost={}", neighbor.0));
             let _ = self.peer_down_tx.try_send(peer);
             self.app_ready.notify_one();
         }
@@ -4278,6 +4481,7 @@ impl Network {
     /// `DialBackProbe`. **Anti-amplification:** only probe when the candidate IP
     /// matches the source IP the request arrived from — so we can never be tricked
     /// into flooding a third party (the requester must be asking about itself).
+    /// One dial at a time for each neighbour: a request of 60 bytes costs us a handshake.
     fn handle_dial_back_request(
         &self,
         req: DialBackRequestFrame,
@@ -4285,18 +4489,24 @@ impl Network {
         neighbor: &NeighborId,
     ) {
         match iface.remote_addr(neighbor) {
-            Some(src) if src.ip() == req.candidate.ip() => {}
+            // A dual-stack socket reports an IPv4 source as `::ffff:a.b.c.d`.
+            Some(src) if unmap_ipv4_mapped(src).ip() == unmap_ipv4_mapped(req.candidate).ip() => {}
             // Mismatched or unknown source — refuse (would be an amplifier to a victim).
             _ => return,
+        }
+        if !self.dial_backs.lock().insert(neighbor.clone()) {
+            return;
         }
         let iface = Arc::clone(iface);
         let candidate = req.candidate;
         let nonce = req.nonce;
+        let (dial_backs, neighbor) = (Arc::clone(&self.dial_backs), neighbor.clone());
         tokio::spawn(async move {
             if let Ok(target) = iface.connect_endpoint(&candidate.to_string()).await {
                 let probe = NetworkFrame::DialBackProbe(DialBackProbeFrame { nonce });
                 let _ = iface.send_frame(&target, &probe.encode_to_wire()).await;
             }
+            dial_backs.lock().remove(&neighbor);
         });
     }
 
@@ -4490,6 +4700,24 @@ impl Network {
     /// `PathQuality` to the public `LinkQuality`. See docs/decisions/omni-network-model.md.
     pub fn peer_link_quality(&self, peer: &NodeAddress) -> Option<LinkQuality> {
         self.peer_link_quality_at(peer, Instant::now())
+    }
+
+    /// Let go of `link`'s inboxes unless the peer is back: the link rides the peer's current path set
+    /// and that set holds a usable path. `false` — it is back, and nothing was released. For acting on
+    /// a `peer_down`, which waited in a queue.
+    ///
+    /// The look and the release are one step for whoever registers a path (`registration_stopped`):
+    /// between them a new Link would take over the inbox we are about to drop.
+    pub fn release_down_link(&self, link: &Link) -> bool {
+        let _registration = self.registration_stopped.lock();
+        let peer = &link.destination;
+        let current = self.peer_paths.lock().get(peer).is_some_and(|set| Arc::ptr_eq(set, &link.paths));
+        let reachable = self.peer_link_quality(peer).is_some();
+        if !reachable {
+            self.release_link_channels(peer);
+        }
+        // Reachable over another path set: this Link is dead, but the inboxes serve the next one.
+        !(current && reachable)
     }
 
     /// `peer_link_quality` with an injected `now` (unit-testable). A `Relay` best-path is reported as
@@ -5013,15 +5241,26 @@ impl Network {
         self.durable_store.lock().get(&(*feed, seq)).is_some()
     }
 
+    /// Whether a frame of this feed with exactly this content is held and has not expired: holding the
+    /// same bytes again would only spend the quota of the frames that are still to be delivered.
+    pub fn holds_durable_content(&self, feed: &FeedId, ciphertext: &[u8]) -> bool {
+        let now = Instant::now();
+        self.durable_store
+            .lock()
+            .frames
+            .iter()
+            .any(|((held_feed, _), held)| {
+                held_feed == feed && held.expires_at > now && held.frame.ciphertext == ciphertext
+            })
+    }
+
     /// How many durable frames handed to the app it has not settled yet.
     pub fn durable_in_flight(&self) -> usize {
         self.durable_in_flight.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The app has finished handling a durable frame addressed to us (the pump calls this when the
-    /// app answers `Handled`, omni-mesh-runtime). From now on the frame is exported, so our high-water
-    /// survives a restart.
-    pub fn note_durable_handled(&self, feed: FeedId, seq: u64) {
+    /// Mark a group's frame, held on for the other members, as handled.
+    fn note_durable_handled(&self, feed: FeedId, seq: u64) {
         // Marks only frames still held, and no more than the store holds: a mark outlived its frame
         // (gone by TTL or quota) and was swept only by an export that ran when the store changed — a
         // peer sending short-lived frames grew the marks for good (blind audit 2026-11-11, L2).
@@ -5036,19 +5275,21 @@ impl Network {
         }
     }
 
-    /// [`Self::note_durable_handled`] for a frame at hand, remembered also when the store has let it go.
+    /// The app has finished handling a frame (the pump calls this when the app answers `Handled`,
+    /// omni-mesh-runtime). It is remembered, so our high-water survives a restart. One addressed to us
+    /// is not held any more: nobody else is to have it.
     pub fn note_durable_frame_handled(&self, frame: &DurableDataFrame) {
-        self.note_durable_handled(frame.feed_id, frame.seq);
+        if frame.to == self.local_address {
+            self.durable_store.lock().frames.remove(&(frame.feed_id, frame.seq));
+        } else {
+            self.note_durable_handled(frame.feed_id, frame.seq);
+        }
         self.remember_durable_done([((frame.feed_id, frame.seq), durable_expiry_unix(frame))]);
     }
 
     fn remember_durable_done(&self, frames: impl IntoIterator<Item = ((FeedId, u64), u64)>) {
-        let now = unix_now_secs();
         let mut done = self.durable_done.lock();
-        done.extend(frames.into_iter().filter(|(_, expires_at)| *expires_at > now));
-        if done.len() > MAX_DURABLE_DONE {
-            done.retain(|_, expires_at| *expires_at > now);
-        }
+        done.extend(frames);
         if done.len() > MAX_DURABLE_DONE {
             // Those that would be forgotten first anyway; a tenth at once, not a sort per frame.
             let mut by_expiry: Vec<(u64, (FeedId, u64))> = done.iter().map(|(key, at)| (*at, *key)).collect();
@@ -5059,13 +5300,45 @@ impl Network {
         }
     }
 
-    /// The handled frames the store no longer holds, `(feed, seq, expires at)`: persisted beside
-    /// `export_durable`, which speaks for the ones it holds.
-    pub fn export_durable_done(&self) -> Vec<(FeedId, u64, u64)> {
+    /// Our mark in a feed stops below the first frame we never got. A frame past its time comes from
+    /// nobody, nor does any before it in its feed (sent earlier, all with the same term): the mark goes
+    /// on from there. Without this one lost frame, or a restart that no longer knew the feed's first
+    /// frames, held the mark back for good: holders kept everything delivered for its whole term and
+    /// offered it again and again (docs/bugs/delivered-frames-held-for-a-week.md).
+    fn settle_expired_durable(&self) {
+        let expired = {
+            let mut store = self.durable_store.lock();
+            store.gc(Instant::now());
+            std::mem::take(&mut store.expired)
+        };
+        self.remember_durable_done(expired);
         let now = unix_now_secs();
+        let mut floors: HashMap<FeedId, u64> = HashMap::new();
+        {
+            let mut done = self.durable_done.lock();
+            for ((feed, seq), expires_at) in done.iter() {
+                if *expires_at <= now {
+                    let floor = floors.entry(*feed).or_insert(*seq);
+                    *floor = (*floor).max(*seq);
+                }
+            }
+            // The floor of each feed stays, as long as the feed may still go on.
+            done.retain(|(feed, seq), expires_at| {
+                *expires_at > now || (floors.get(feed) == Some(seq) && expires_at.saturating_add(FEED_FLOOR_KEPT_SECS) > now)
+            });
+        }
+        let mut reconcile = self.durable_reconcile.lock();
+        for (feed, seq) in floors {
+            reconcile.settle_up_to(feed, seq);
+        }
+    }
+
+    /// The handled frames the store no longer holds and each feed's last one past its time, `(feed, seq,
+    /// expires at)`: persisted beside `export_durable`, which speaks for the ones it holds.
+    pub fn export_durable_done(&self) -> Vec<(FeedId, u64, u64)> {
+        self.settle_expired_durable();
         let store = self.durable_store.lock();
-        let mut done = self.durable_done.lock();
-        done.retain(|_, expires_at| *expires_at > now);
+        let done = self.durable_done.lock();
         done.iter()
             .filter(|(key, _)| store.get(key).is_none())
             .map(|((feed, seq), expires_at)| (*feed, *seq, *expires_at))
@@ -5074,8 +5347,7 @@ impl Network {
 
     /// Put back what `export_durable_done` gave: these frames are had, and are not taken in again.
     pub fn restore_durable_done(&self, rows: impl IntoIterator<Item = (FeedId, u64, u64)>) {
-        let now = unix_now_secs();
-        let rows: Vec<_> = rows.into_iter().filter(|(_, _, expires_at)| *expires_at > now).take(MAX_DURABLE_DONE).collect();
+        let rows: Vec<_> = rows.into_iter().take(MAX_DURABLE_DONE).collect();
         {
             let mut reconcile = self.durable_reconcile.lock();
             for (feed, seq, _) in &rows {
@@ -5083,6 +5355,7 @@ impl Network {
             }
         }
         self.durable_done.lock().extend(rows.into_iter().map(|(feed, seq, expires_at)| ((feed, seq), expires_at)));
+        self.settle_expired_durable();
     }
 
     /// The app could not take this frame yet and it is no longer offered in this run: kept to be
@@ -5149,9 +5422,8 @@ impl Network {
         let handled = self.durable_handled.lock();
         let mut keys: Vec<(FeedId, u64, bool)> = store
             .frames()
-            .map(|f| (f.feed_id, f.seq, handled.contains(&(f.feed_id, f.seq)), f.to))
-            .filter(|(_, _, marked, to)| *to != me || *marked)
-            .map(|(feed, seq, marked, _)| (feed, seq, marked))
+            .filter(|f| f.to != me)
+            .map(|f| (f.feed_id, f.seq, handled.contains(&(f.feed_id, f.seq))))
             .collect();
         keys.sort_unstable();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -5162,12 +5434,12 @@ impl Network {
     }
 
     /// Snapshot, for the app to persist (omni-storage) so it survives a restart: the store-and-
-    /// forward frames we hold **for others** (`to != us`), plus the frames addressed to us that the
-    /// app has already HANDLED. The latter restore our high-water on import, so holders stop
-    /// re-offering a week of conversation after every restart — re-offers the app can recognise as
-    /// duplicates only within its replay window, and otherwise reads as a broken session
-    /// (docs/bugs/receipt-after-restart-fails-to-decrypt.md). A frame for us that the app had not
-    /// handled is left out on purpose: the holder offers it again and it is delivered then.
+    /// forward frames we hold **for others** (`to != us`). Those addressed to us that the app has
+    /// handled are not held, only remembered (`export_durable_done`), so holders do not re-offer a week
+    /// of conversation after every restart — re-offers the app can recognise as duplicates only within
+    /// its replay window, and otherwise reads as a broken session
+    /// (docs/bugs/receipt-after-restart-fails-to-decrypt.md). One for us that the app had not handled is
+    /// left out on purpose: the holder offers it again and it is delivered then.
     /// omni-network stays storage-agnostic; the app owns where these bytes live (Android-portable).
     /// См. mesh-durable-delivery.md.
     pub fn export_durable(&self) -> Vec<DurableDataFrame> {
@@ -5178,7 +5450,7 @@ impl Network {
         handled.retain(|key| store.get(key).is_some());
         store
             .frames()
-            .filter(|f| f.to != me || handled.contains(&(f.feed_id, f.seq)))
+            .filter(|f| f.to != me)
             .cloned()
             .collect()
     }
@@ -5199,11 +5471,17 @@ impl Network {
         let now_unix = unix_now_secs();
         // Handled in an earlier run, and remembered apart from the frame as those of this run are: newer
         // frames push it out of the store, and its holder then offered it again at the start after next.
+        // Those that ran out while the app was closed are how far their feeds are settled. A frame for us
+        // is here only from a version that held them on.
         let had: Vec<((FeedId, u64), u64)> = {
             let handled = self.durable_handled.lock();
             frames
                 .iter()
-                .filter(|frame| frame.to == self.local_address || handled.contains(&(frame.feed_id, frame.seq)))
+                .filter(|frame| {
+                    frame.to == self.local_address
+                        || handled.contains(&(frame.feed_id, frame.seq))
+                        || durable_expiry_unix(frame) <= now_unix
+                })
                 .map(|frame| ((frame.feed_id, frame.seq), durable_expiry_unix(frame)))
                 .collect()
         };
@@ -5214,10 +5492,12 @@ impl Network {
             }
         }
         self.remember_durable_done(had);
+        self.settle_expired_durable();
         let stored: Vec<DurableDataFrame> = {
             let mut store = self.durable_store.lock();
             frames
                 .into_iter()
+                .filter(|frame| frame.to != self.local_address)
                 .filter(|frame| {
                     store.insert(
                         frame.clone(),
@@ -5391,6 +5671,13 @@ impl Network {
             for frame in store.frames() {
                 map.entry(frame.feed_id).or_insert(frame.to);
             }
+            // The feeds to us, whose frames are gone from here once handled: their senders drop theirs
+            // by our mark.
+            for (feed, _) in self.durable_done.lock().keys() {
+                if *feed == crate::durable::direct_feed_id_from_owner_of(feed, &self.local_address) {
+                    map.entry(*feed).or_insert(self.local_address);
+                }
+            }
             map
         };
         // Filter by relevance FIRST (locks group_subscriptions), then read high-water (locks
@@ -5446,6 +5733,7 @@ impl Network {
     /// a fresh link comes up. See mesh-durable-delivery.md §anti-entropy.
     pub async fn reconcile_all_peers(&self) {
         crate::frame_tally::report_if_due();
+        self.settle_expired_durable();
         let targets: Vec<(NodeAddress, NeighborId, InterfaceHandle)> = {
             let map = self.peer_paths.lock();
             map.iter()
@@ -5560,6 +5848,42 @@ impl Network {
             .collect();
         for (neighbor, peer) in closing {
             crate::tcp_trace::tcp_trace("net/direct-refused", &format!("closing neighbor={neighbor:?} peer={peer:?}"));
+            for iface in &self.interfaces {
+                iface.close_neighbor(&neighbor);
+            }
+            self.prune_path(&neighbor);
+        }
+    }
+
+    /// Forget the way to `peer` through a relay that proved not to carry to it: the next dial looks for
+    /// another. A peer we also reach directly keeps everything.
+    pub fn forget_relayed_path(&self, peer: &NodeAddress) {
+        let direct = self
+            .peer_paths
+            .lock()
+            .get(peer)
+            .is_some_and(|set| set.lock().paths.iter().any(|path| matches!(path.quality, PathQuality::Direct)));
+        if !direct {
+            self.prune_relay_only_peer(*peer);
+        }
+    }
+
+    /// How many nodes are connected to us directly.
+    pub fn direct_neighbour_count(&self) -> usize {
+        self.verified_neighbors.lock().values().collect::<std::collections::HashSet<_>>().len()
+    }
+
+    /// Close our direct connections with `peer` (a relay nobody needs any more). Nothing is refused:
+    /// either side may connect again.
+    pub fn close_direct_with(&self, peer: &NodeAddress) {
+        let closing: Vec<NeighborId> = self
+            .verified_neighbors
+            .lock()
+            .iter()
+            .filter(|(_, verified)| *verified == peer)
+            .map(|(neighbor, _)| neighbor.clone())
+            .collect();
+        for neighbor in closing {
             for iface in &self.interfaces {
                 iface.close_neighbor(&neighbor);
             }
@@ -6066,6 +6390,11 @@ impl Network {
     pub fn set_friend_exit_rate_limit(&self, bytes_per_second: Option<u64>) {
         self.friend_exit_rate_limit
             .store(bytes_per_second.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The limit on what we forward for strangers: set by the app, kept by every way of forwarding.
+    pub fn carry_limit(&self) -> &Arc<crate::carry_limit::CarryLimit> {
+        &self.carry_limit
     }
 
     /// Friend-proxy responder (Axis 2): a consenting friend carries `carry.payload` toward `carry.to`
@@ -6916,6 +7245,7 @@ impl Network {
                 role: ChallengeRole::Responder,
                 observed: None,
                 have: None,
+                dial_back: None,
             });
         }
         let back = NetworkFrame::ChallengeRequest(ChallengeRequest {
@@ -7390,14 +7720,22 @@ impl Network {
                 // path without us dialing it (an inbound multi-hop conversation).
                 // Admit a bounded number of distinct unsolicited origins, capped
                 // per-relay so one bad verified neighbor can't exhaust the pool.
+                let Some(relay) = self.verified_neighbors.lock().get(neighbor).copied() else {
+                    return;
+                };
                 let admit = admit_multihop_origin(
                     &mut self.multihop_origins.lock(),
                     data.from,
-                    neighbor,
+                    IntroducedBy { neighbor: neighbor.clone(), relay },
+                    |origin| self.peer_paths.lock().get(origin).is_some_and(|set| set.lock().best().is_some()),
                     MAX_MULTIHOP_ORIGINS_PER_RELAY,
                     MAX_MULTIHOP_ORIGINS_TOTAL,
                 );
                 if !admit {
+                    crate::tcp_trace::tcp_trace(
+                        "net/multihop-origin-refused",
+                        &format!("from={:?} relay={relay:?}", data.from),
+                    );
                     return;
                 }
                 let stopped = self.registration_stopped.lock();
@@ -7463,10 +7801,18 @@ impl Network {
                 neighbor: next_hop,
                 frame,
             } => {
+                let to = frame.to;
+                let wire = NetworkFrame::Data(frame).encode_to_wire();
+                // The pair is counted by who really sent it here, not by the frame's own `from`.
+                let Some(arrival) = self.verified_neighbors.lock().get(neighbor).copied() else {
+                    return;
+                };
+                if !self.carry_limit.admit(crate::Carried::Messages, arrival, to, wire.len()) {
+                    net_trace(&format!("forward to {to:?} over the owner's limit -> DROP"));
+                    return;
+                }
                 if let Some(iface) = self.interfaces.iter().find(|i| i.id() == interface) {
-                    let send_result = iface
-                        .send_frame(&next_hop, &NetworkFrame::Data(frame).encode_to_wire())
-                        .await;
+                    let send_result = iface.send_frame(&next_hop, &wire).await;
                     // The forwarding DECISION was logged FORWARD above, but the actual wire send can
                     // still fail when the next-hop connection is dead (peer churn: a re-dial opened a
                     // new connection and the old one — which a stale route still points at — closed,
@@ -7931,6 +8277,64 @@ pub fn is_local_dial_address(ip: IpAddr) -> bool {
 /// списка всё ещё стоит времени до соединения, а не только памяти.
 const MAX_PEER_ADVERTISED_ADDRESSES: usize = 8;
 
+type DialCandidate = (InterfaceHandle, String, Option<Duration>);
+
+/// The turn to dial one peer directly, and the addresses of those who wait for it.
+#[derive(Default)]
+struct DialTurn {
+    running: AsyncMutex<()>,
+    waiting: SyncMutex<Vec<SocketAddr>>,
+    joined: tokio::sync::Notify,
+}
+
+impl DialTurn {
+    fn join(&self, endpoints: &[SocketAddr]) {
+        if endpoints.is_empty() {
+            return;
+        }
+        self.waiting.lock().extend_from_slice(endpoints);
+        self.joined.notify_one();
+    }
+}
+
+/// What a race takes from the ones waiting for its turn: their UDP addresses, over `ifaces`.
+struct Arrivals<'a> {
+    turn: &'a DialTurn,
+    ifaces: Vec<InterfaceHandle>,
+}
+
+impl Arrivals<'_> {
+    /// Puts the addresses that came at the front of `candidates`, in their order: they are fresher than
+    /// what the race began with. How many the race did not know.
+    fn take_into(
+        &self,
+        candidates: &mut VecDeque<DialCandidate>,
+        started: &[(usize, DialCandidate)],
+    ) -> usize {
+        let came = std::mem::take(&mut *self.turn.waiting.lock());
+        let mut added = 0;
+        for addr in came.into_iter().rev() {
+            let endpoint = addr.to_string();
+            if started
+                .iter()
+                .any(|(_, (_, running, _))| *running == endpoint)
+            {
+                continue;
+            }
+            let known = candidates.len();
+            candidates.retain(|(_, queued, _)| *queued != endpoint);
+            if candidates.len() == known {
+                added += self.ifaces.len();
+            }
+            let deadline = is_local_dial_address(addr.ip()).then_some(LOCAL_DIAL_TIMEOUT);
+            for iface in &self.ifaces {
+                candidates.push_front((Arc::clone(iface), endpoint.clone(), deadline));
+            }
+        }
+        added
+    }
+}
+
 /// Happy Eyeballs (RFC 8305) over a dial's `candidates`: start the first connect, start the next
 /// one every `DIAL_ATTEMPT_DELAY` (or at once when an attempt fails), and return the FIRST endpoint
 /// that connects. The same race as libp2p's concurrent dial, iroh's probing of every path and
@@ -7946,6 +8350,7 @@ const MAX_PEER_ADVERTISED_ADDRESSES: usize = 8;
 async fn race_connect(
     candidates: &mut VecDeque<(InterfaceHandle, String, Option<Duration>)>,
     failures: &mut Vec<String>,
+    arrivals: Option<&Arrivals<'_>>,
 ) -> Option<(InterfaceHandle, NeighborId)> {
     async fn attempt(
         id: usize,
@@ -7967,7 +8372,7 @@ async fn race_connect(
     }
 
     let race_started = Instant::now();
-    let total = candidates.len();
+    let mut total = candidates.len();
     let mut in_flight = FuturesUnordered::new();
     // The candidates behind `in_flight`, in start order — the futures own their copies.
     let mut started: Vec<(usize, (InterfaceHandle, String, Option<Duration>))> = Vec::new();
@@ -7983,6 +8388,7 @@ async fn race_connect(
     };
 
     loop {
+        total += arrivals.map_or(0, |arrivals| arrivals.take_into(candidates, &started));
         if in_flight.is_empty() {
             if candidates.is_empty() {
                 return None;
@@ -8026,6 +8432,14 @@ async fn race_connect(
                             start_next(&mut in_flight, &mut started, candidates);
                         }
                     }
+                }
+            }
+            // Addresses newer than the ones being tried: the first of them starts now, whatever is in flight.
+            _ = async { arrivals.expect("guarded").turn.joined.notified().await }, if arrivals.is_some() => {
+                let added = arrivals.map_or(0, |arrivals| arrivals.take_into(candidates, &started));
+                total += added;
+                if added > 0 {
+                    start_next(&mut in_flight, &mut started, candidates);
                 }
             }
             _ = tokio::time::sleep(DIAL_ATTEMPT_DELAY),
@@ -8450,48 +8864,49 @@ mod tests {
         assert!(!media_source_admissible(other, neighbour, || false), "posing as another source");
     }
 
-    #[test]
-    fn admit_origin_caps_per_relay_then_rejects() {
-        let mut origins = HashMap::new();
-        let relay = NeighborId("relayA".into());
-        for _ in 0..8 {
-            assert!(admit_multihop_origin(&mut origins, node(), &relay, 8, 256));
-        }
-        // 9th from the same relay rejected — one relay can't exceed its cap.
-        assert!(!admit_multihop_origin(&mut origins, node(), &relay, 8, 256));
-        assert_eq!(origins.len(), 8);
+    fn by(relay: u8, connection: &str) -> IntroducedBy {
+        IntroducedBy { neighbor: NeighborId(connection.into()), relay: NodeAddress::from_bytes([relay; 20]) }
     }
 
     #[test]
-    fn admit_origin_per_relay_cap_is_independent_across_relays() {
+    fn admit_origin_caps_a_relay_over_all_its_connections() {
         let mut origins = HashMap::new();
-        let (a, b) = (NeighborId("A".into()), NeighborId("B".into()));
-        for _ in 0..8 {
-            assert!(admit_multihop_origin(&mut origins, node(), &a, 8, 256));
+        for connection in 0..8 {
+            assert!(admit_multihop_origin(&mut origins, node(), by(1, &connection.to_string()), |_| true, 8, 256));
         }
-        // A is full, but B still has its own budget — one bad relay doesn't
-        // starve others.
-        assert!(!admit_multihop_origin(&mut origins, node(), &a, 8, 256));
-        assert!(admit_multihop_origin(&mut origins, node(), &b, 8, 256));
+        // The 9th is refused on a new connection too; another relay has places of its own.
+        assert!(!admit_multihop_origin(&mut origins, node(), by(1, "new"), |_| true, 8, 256));
+        assert_eq!(origins.len(), 8);
+        assert!(admit_multihop_origin(&mut origins, node(), by(2, "other"), |_| true, 8, 256));
     }
 
     #[test]
     fn admit_origin_global_cap_rejects_even_with_relay_budget() {
         let mut origins = HashMap::new();
-        for i in 0..3 {
-            assert!(admit_multihop_origin(&mut origins, node(), &NeighborId(format!("r{i}")), 100, 3));
+        for relay in 0..3 {
+            assert!(admit_multihop_origin(&mut origins, node(), by(relay, "c"), |_| true, 100, 3));
         }
-        assert!(!admit_multihop_origin(&mut origins, node(), &NeighborId("r-new".into()), 100, 3));
+        assert!(!admit_multihop_origin(&mut origins, node(), by(9, "c"), |_| true, 100, 3));
     }
 
     #[test]
-    fn admit_origin_known_origin_is_idempotent() {
+    fn an_origin_without_a_path_gives_its_place_back() {
         let mut origins = HashMap::new();
-        let relay = NeighborId("r".into());
-        let o = node();
-        assert!(admit_multihop_origin(&mut origins, o, &relay, 1, 1));
-        // Same origin again: re-admitted without consuming more budget.
-        assert!(admit_multihop_origin(&mut origins, o, &relay, 1, 1));
+        let (gone, live, new) = (node(), node(), node());
+        assert!(admit_multihop_origin(&mut origins, gone, by(1, "c"), |_| true, 2, 2));
+        assert!(admit_multihop_origin(&mut origins, live, by(1, "c"), |_| true, 2, 2));
+        assert!(!admit_multihop_origin(&mut origins, new, by(1, "c"), |_| true, 2, 2));
+        assert!(admit_multihop_origin(&mut origins, new, by(1, "c"), |origin| *origin != gone, 2, 2));
+        assert!(!origins.contains_key(&gone) && origins.contains_key(&live));
+    }
+
+    #[test]
+    fn admit_origin_known_origin_moves_to_its_relay_of_now() {
+        let mut origins = HashMap::new();
+        let origin = node();
+        assert!(admit_multihop_origin(&mut origins, origin, by(1, "old"), |_| true, 1, 1));
+        assert!(admit_multihop_origin(&mut origins, origin, by(1, "new"), |_| true, 1, 1));
+        assert_eq!(origins.get(&origin), Some(&by(1, "new")));
         assert_eq!(origins.len(), 1);
     }
 
@@ -8801,10 +9216,12 @@ mod tests {
     #[test]
     fn a_handled_mark_is_kept_only_for_a_frame_still_held() {
         let net = Network::new(fresh_signing(), vec![]);
+        let group_dest = crate::durable::group_destination_address("gid-held");
+        net.subscribe_group_destination(group_dest, vec![]);
         net.note_durable_handled([4u8; 16], 1);
         assert!(!net.durable_frame_handled(&[4u8; 16], 1), "no frame held: no mark");
         net.handle_durable_data(DurableDataFrame {
-            to: net.local_address(),
+            to: group_dest,
             from: node(),
             feed_id: [4u8; 16],
             seq: 2,
@@ -9054,19 +9471,14 @@ mod tests {
         let got: Vec<DurableDataFrame> = std::iter::from_fn(|| net.try_recv_durable()).collect();
         assert_eq!(got.len() as u64, ours);
         for frame in &got {
-            net.note_durable_handled(frame.feed_id, frame.seq);
+            net.note_durable_frame_handled(frame);
         }
 
-        let exported = net.export_durable();
-        let marks: Vec<(FeedId, u64)> = exported
-            .iter()
-            .filter(|f| net.durable_frame_handled(&f.feed_id, f.seq))
-            .map(|f| (f.feed_id, f.seq))
-            .collect();
-        assert_eq!(marks.len() as u64, ours, "every frame to us keeps its mark");
+        let (exported, done) = (net.export_durable(), net.export_durable_done());
+        assert_eq!(done.len() as u64, ours, "every frame to us keeps its mark");
 
         let restarted = Network::new(signing, vec![]);
-        restarted.restore_durable_handled(marks);
+        restarted.restore_durable_done(done);
         restarted.import_durable(exported);
         for seq in 3..3 + ours {
             restarted.handle_durable_data(to_us(seq));
@@ -9099,7 +9511,7 @@ mod tests {
             net.note_durable_frame_handled(&frame);
         }
         let (exported, done) = (net.export_durable(), net.export_durable_done());
-        assert_eq!((exported.len(), done.len()), (MAX_DURABLE_FRAMES_PER_SOURCE, 95));
+        assert_eq!((exported.len(), done.len() as u64), (0, sent), "remembered, not held");
 
         let restarted = Network::new(signing, vec![]);
         restarted.restore_durable_done(done);
@@ -9109,7 +9521,7 @@ mod tests {
         }
         assert!(restarted.try_recv_durable().is_none(), "none handed to the app again");
         assert_eq!(restarted.durable_reconcile.lock().state().high_water(&[2u8; 16]), sent, "the holder may drop them");
-        assert_eq!(restarted.export_durable_done().len(), 95, "remembered over the next restart too");
+        assert_eq!(restarted.export_durable_done().len() as u64, sent, "remembered over the next restart too");
 
         // The frames that came from the disk are pushed out by newer ones: still remembered.
         for seq in sent + 1..=sent + MAX_DURABLE_FRAMES_PER_SOURCE as u64 {
@@ -9120,11 +9532,53 @@ mod tests {
         let third = Network::new(fresh_signing(), vec![]);
         third.restore_durable_done(restarted.export_durable_done());
         let seen = third.durable_reconcile.lock().state().high_water(&[2u8; 16]);
-        assert_eq!(seen, sent, "every one of the first two runs");
+        assert_eq!(seen, sent + MAX_DURABLE_FRAMES_PER_SOURCE as u64, "every one of the first two runs");
+    }
 
-        // Remembered no longer than the frame lives.
-        restarted.restore_durable_done([([3u8; 16], 1, now - 1)]);
-        assert!(!restarted.durable_reconcile.lock().contains(&[3u8; 16], 1));
+    /// Live 2026-12-29: a feed older than a frame's term started past its first numbers after a restart, so
+    /// our mark in it read nothing, and its sender kept and offered a week of what we had. What has run
+    /// out comes from nobody: the mark goes on from the last such frame, over a lost one too, and over
+    /// restarts — also of a profile from a version that held the frames on.
+    #[test]
+    fn the_mark_goes_on_past_frames_that_ran_out() {
+        let signing = fresh_signing();
+        let net = Network::new(signing.clone(), vec![]);
+        let (me, now) = (net.local_address(), unix_now_secs());
+        let feed = [2u8; 16];
+        let high_water = |net: &Network| net.durable_reconcile.lock().state().high_water(&feed);
+        let frame = |to: NodeAddress, seq: u64, age: u64| DurableDataFrame {
+            to,
+            from: node(),
+            feed_id: feed,
+            seq,
+            msg_id: seq,
+            ttl_secs: 3600,
+            sent_at_unix_secs: now - age,
+            ciphertext: vec![2],
+            signature: vec![],
+        };
+        // 891 frames ran out before; 893 was lost and is not past its time yet.
+        net.restore_durable_done([(feed, 890, now - 5), (feed, 891, now - 5), (feed, 892, now + 60), (feed, 894, now + 60)]);
+        assert_eq!(high_water(&net), 892, "a frame that may still come is waited for");
+        net.handle_durable_data(frame(me, 893, 10));
+        net.note_durable_frame_handled(&net.try_recv_durable().expect("the late one is taken"));
+        assert_eq!(high_water(&net), 894);
+        assert!(net.durable_store.lock().frames.is_empty(), "handled, not held");
+        let done = net.export_durable_done();
+        assert_eq!(done.iter().filter(|(_, _, at)| *at <= now).count(), 1, "one floor to a feed");
+
+        let later = Network::new(signing.clone(), vec![]);
+        later.restore_durable_done(done);
+        assert_eq!(high_water(&later), 894);
+        // A floor of a feed long silent goes.
+        later.restore_durable_done([([3u8; 16], 5, now - FEED_FLOOR_KEPT_SECS - 1)]);
+        assert!(!later.export_durable_done().iter().any(|(feed, _, _)| *feed == [3u8; 16]));
+
+        let updated = Network::new(signing, vec![]);
+        updated.import_durable(vec![frame(me, 700, 7200), frame(me, 701, 10), frame(me, 702, 10)]);
+        assert_eq!(high_water(&updated), 702);
+        assert!(updated.export_durable().is_empty(), "nor held on any more");
+        assert!(updated.try_recv_durable().is_none());
     }
 
     #[test]
@@ -9226,18 +9680,15 @@ mod tests {
         net.handle_durable_data(mk(1));
         net.handle_durable_data(mk(2));
         let first = net.try_recv_durable().expect("seq 1 reaches the app");
-        net.note_durable_handled(first.feed_id, first.seq);
+        net.note_durable_frame_handled(&first);
         // seq 2 is still waiting in the inbox when the node stops.
 
-        let exported = net.export_durable();
-        assert_eq!(
-            exported.iter().map(|f| f.seq).collect::<Vec<_>>(),
-            vec![1],
-            "only the handled frame for us is exported"
-        );
+        assert!(net.export_durable().is_empty());
+        let done = net.export_durable_done();
+        assert_eq!(done.iter().map(|(_, seq, _)| *seq).collect::<Vec<_>>(), vec![1], "only the handled one");
 
         let restarted = Network::new(signing, vec![]);
-        restarted.import_durable(exported);
+        restarted.restore_durable_done(done);
         assert!(restarted.try_recv_durable().is_none(), "a handled frame is not delivered again");
         let state = restarted.durable_reconcile.lock().state();
         assert_eq!(state.high_water(&feed), 1, "our high-water covers seq 1");
@@ -9248,7 +9699,7 @@ mod tests {
         holder.insert(feed, 2);
         assert_eq!(holder.offers_for(&state), vec![(feed, 2)]);
         assert_eq!(
-            restarted.export_durable().len(),
+            restarted.export_durable_done().len(),
             1,
             "the mark is carried into the next export"
         );
@@ -9541,7 +9992,7 @@ mod tests {
         b.reconcile_all_peers().await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(a.durable_store.lock().get(&key).is_some(), "not handled yet: the holder keeps it");
-        b.note_durable_handled(got.feed_id, got.seq);
+        b.note_durable_frame_handled(&got);
         b.reconcile_all_peers().await;
         timeout(Duration::from_secs(5), async {
             while a.durable_store.lock().get(&key).is_some() {
@@ -10816,7 +11267,7 @@ mod tests {
         let mut failures = Vec::new();
         let start = tokio::time::Instant::now();
 
-        let won = race_connect(&mut candidates, &mut failures).await;
+        let won = race_connect(&mut candidates, &mut failures, None).await;
         let elapsed = start.elapsed();
 
         let (_, neighbor) = won.expect("the working public candidate wins");
@@ -10922,7 +11373,7 @@ mod tests {
         let mut failures = Vec::new();
         let start = tokio::time::Instant::now();
 
-        let won = race_connect(&mut candidates, &mut failures).await;
+        let won = race_connect(&mut candidates, &mut failures, None).await;
         let elapsed = start.elapsed();
 
         let (_, neighbor) = won.expect("the working local listener wins");
@@ -10988,7 +11439,7 @@ mod tests {
         let mut failures = Vec::new();
         let start = tokio::time::Instant::now();
 
-        let won = race_connect(&mut candidates, &mut failures).await;
+        let won = race_connect(&mut candidates, &mut failures, None).await;
         let elapsed = start.elapsed();
 
         assert!(won.is_some(), "a public candidate has no short deadline and is not cut at 3 s");
@@ -12417,7 +12868,9 @@ mod tests {
 
         // Pruned; its frames come back through the relay and re-register the path. It is asked
         // first, not pruned on sight (that kept a peer reachable only through a relay «down» for good).
+        net.path_table.update(peer, sim_iface.id(), relay_n.clone(), 1, Duration::from_secs(300), Instant::now());
         net.prune_relay_only_peer(peer);
+        assert!(net.path_table.lookup(&peer, Instant::now()).is_none(), "the next dial looks for another relay");
         let _ = net.register_path(peer, relay_n.clone(), sim_iface.clone() as InterfaceHandle, PathQuality::Relay { hops: 1 }, false);
         let (probe, prune) = net.relay_peer_liveness_plan(t0 + RELAY_PEER_DEAD_AFTER + Duration::from_secs(2));
         assert!(prune.is_empty(), "a re-registered silent peer is probed before any prune");
@@ -13225,6 +13678,12 @@ mod tests {
 
         assert_eq!(n.reachability_state(), ReachabilityState::Unknown);
 
+        // V does not dial for a neighbour that has not proven who it is.
+        n.request_dial_back(&v_node, n_addr).await.expect("send dial-back request");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(n.reachability_state(), ReachabilityState::Unknown);
+        v.verified_neighbors.lock().insert(NeighborId(n_addr.to_string()), n.local_address());
+
         // N asks V to dial it back at its own public address.
         n.request_dial_back(&v_node, n_addr)
             .await
@@ -13833,6 +14292,107 @@ mod tests {
         bob.shutdown();
     }
 
+    /// A beacon's address does not wait for a dial that is busy with an address the peer has left: it
+    /// joins that dial's race (stand 2026-12-29: 3.3 s of a cold start).
+    #[tokio::test]
+    async fn a_fresh_address_joins_the_dial_that_is_running() {
+        let (alice_key, bob_key) = (fresh_signing(), fresh_signing());
+        let bob_pub = bob_key.verifying_key();
+        let (alice_quic, bob_quic) = (bind_quic(&alice_key), bind_quic(&bob_key));
+        let bob_addr = bob_quic.local_addr().unwrap();
+        let black_hole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let alice = Arc::new(Network::new(
+            alice_key,
+            vec![alice_quic as Arc<dyn Interface>],
+        ));
+        let bob = Arc::new(Network::new(bob_key, vec![bob_quic as Arc<dyn Interface>]));
+        seed_peer(&alice, bob_pub, vec![black_hole.local_addr().unwrap()]);
+        alice.start();
+        bob.start();
+        let bob_node = bob.local_address();
+        let stale = {
+            let alice = Arc::clone(&alice);
+            tokio::spawn(async move { alice.dial(bob_node).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !stale.is_finished(),
+            "the dead address holds the first dial"
+        );
+        let fresh = timeout(
+            Duration::from_secs(2),
+            alice.dial_udp_direct(bob_node, vec![bob_addr]),
+        )
+        .await
+        .expect("the fresh address does not wait out the dead one")
+        .expect("dialed");
+        assert!(
+            fresh.is_none(),
+            "the running dial took it and holds the link"
+        );
+        assert_eq!(
+            stale
+                .await
+                .unwrap()
+                .expect("the running dial won with it")
+                .destination(),
+            bob_node
+        );
+        assert!(alice.dial_turns.lock().is_empty());
+        alice.shutdown();
+        bob.shutdown();
+    }
+
+    /// Who becomes a neighbour is asked for the contacts we have no link to, with no dial of ours: on a
+    /// cold start the first to link knows the way to the rest. One put on the list later is asked for at
+    /// the neighbours already there; one with a link is not asked for.
+    #[tokio::test]
+    async fn a_new_neighbour_is_asked_for_the_sought_peers() {
+        let (a_key, b_key, c_key) = (fresh_signing(), fresh_signing(), fresh_signing());
+        let (b_pub, c_pub) = (b_key.verifying_key(), c_key.verifying_key());
+        let (a_quic, b_quic, c_quic) = (bind_quic(&a_key), bind_quic(&b_key), bind_quic(&c_key));
+        let (b_addr, c_addr) = (b_quic.local_addr().unwrap(), c_quic.local_addr().unwrap());
+        let a = Arc::new(Network::new(a_key, vec![a_quic as Arc<dyn Interface>]));
+        let b = Arc::new(Network::new(b_key, vec![b_quic as Arc<dyn Interface>]));
+        let c = Arc::new(Network::new(c_key, vec![c_quic as Arc<dyn Interface>]));
+        seed_peer(&a, b_pub, vec![b_addr]);
+        seed_peer(&b, c_pub, vec![c_addr]);
+        for net in [&a, &b, &c] {
+            net.start();
+        }
+        let (b_node, c_node) = (b.local_address(), c.local_address());
+        let _b_to_c = b.dial(c_node).await.expect("B dials C");
+        a.seek(vec![b_node, c_node]);
+        let _a_to_b = a.dial(b_node).await.expect("A dials B");
+        let found = timeout(Duration::from_secs(3), a.next_found_way())
+            .await
+            .expect("B told the way");
+        assert_eq!(found, Some(c_node));
+        let through = a
+            .dial_relay_fallback(c_node)
+            .await
+            .expect("a link over that way");
+        assert_eq!(through.destination(), c_node);
+        assert_eq!(
+            a.peer_link_quality(&c_node),
+            Some(LinkQuality::Relay { hops: 1 })
+        );
+
+        let asked = || b.seen_path_requests.lock().seen.len();
+        let before = asked();
+        a.seek(vec![node(), c_node]);
+        timeout(Duration::from_secs(3), async {
+            while asked() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("asked at the neighbour already there");
+        for net in [&a, &b, &c] {
+            net.shutdown();
+        }
+    }
+
     /// Relay directory stage 2: a searcher holding only `ip:port` (Mainline shelf) dials «whoever you
     /// are», learns the relay's identity from its key and gets its card; a node that is not a relay
     /// tells it nothing and closes at once.
@@ -13906,6 +14466,127 @@ mod tests {
         a.shutdown();
         r.shutdown();
         c.shutdown();
+    }
+
+    /// A public relay with a crowd of strangers on it: two of them, both behind symmetric NATs, still
+    /// find each other through it, and none of the others hears whom they were looking for. Leaving the
+    /// relay closes the connection on its side too.
+    #[tokio::test]
+    async fn a_crowded_relay_joins_two_strangers_and_tells_the_others_nothing() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let node = |addr: String, nat: NatModel| {
+            let key = fresh_signing();
+            let public = key.verifying_key();
+            let iface = fabric.interface(addr.parse().unwrap(), nat) as Arc<dyn Interface>;
+            let network = Arc::new(Network::new(key, vec![iface]));
+            network.start();
+            (network, public)
+        };
+        let relay_addr: SocketAddr = "20.0.0.1:1".parse().unwrap();
+        let (relay, relay_pub) = node(relay_addr.to_string(), NatModel::Public);
+        let relay_node = relay.local_address();
+        let mut crowd = Vec::new();
+        for n in 0..=PATH_REQUEST_FORWARD_NEIGHBOURS {
+            let (stranger, _) = node(format!("30.0.0.{}:1", n + 1), NatModel::Public);
+            seed_peer(&stranger, relay_pub, vec![relay_addr]);
+            stranger.dial(relay_node).await.expect("a stranger sits on the relay");
+            crowd.push(stranger);
+        }
+        let symmetric = |ip: &str| NatModel::Symmetric { external_ip: ip.parse().unwrap(), base_port: 40_000 };
+        let (a, _) = node("10.0.0.1:1".into(), symmetric("203.0.113.1"));
+        let (b, _) = node("10.0.0.2:1".into(), symmetric("203.0.113.2"));
+        for side in [&a, &b] {
+            seed_peer(side, relay_pub, vec![relay_addr]);
+            side.dial(relay_node).await.expect("links to the relay");
+        }
+        timeout(Duration::from_secs(5), async {
+            while relay.direct_neighbour_count() < crowd.len() + 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay sees them all");
+
+        let nobody = NodeAddress::from_bytes([0xEE; 20]);
+        a.discover_path(nobody).await;
+        assert!(
+            crowd.iter().all(|stranger| stranger.seen_path_requests.lock().seen.is_empty()),
+            "a search the relay cannot answer is not sent round the crowd"
+        );
+        a.discover_path(b.local_address()).await;
+        let hop = a.path_table.lookup(&b.local_address(), Instant::now()).expect("the relay knew the way");
+        assert_eq!(hop.cost, 1, "through one relay");
+
+        // A remembered route through a relay that is gone neither stands for the answer nor keeps the
+        // new one out.
+        let gone = NeighborId("20.0.0.9:1".into());
+        a.path_table.remove(&b.local_address());
+        a.path_table.update(b.local_address(), a.interfaces[0].id(), gone, 1, Duration::from_secs(300), Instant::now());
+        assert!(a.dial_relay_fallback(b.local_address()).await.is_some(), "through the relay that is there");
+
+        a.close_direct_with(&relay_node);
+        timeout(Duration::from_secs(5), async {
+            while relay.direct_neighbour_count() > crowd.len() + 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay's side is closed too");
+        for network in crowd.iter().chain([&a, &b, &relay]) {
+            network.shutdown();
+        }
+    }
+
+    /// The owner's limit holds back the messages of two strangers who meet on this node,
+    /// and not those of a pair the owner knows one of.
+    #[tokio::test]
+    async fn a_limited_relay_holds_strangers_back_and_not_a_contact() {
+        use crate::sim::{NatModel, SimFabric};
+        let fabric = SimFabric::new();
+        let relay_addr: SocketAddr = "20.0.0.1:1".parse().unwrap();
+        let relay_key = fresh_signing();
+        let relay_pub = relay_key.verifying_key();
+        let node = |key: SigningKey, addr: SocketAddr| {
+            let network = Arc::new(Network::new(key, vec![fabric.interface(addr, NatModel::Public) as Arc<dyn Interface>]));
+            network.start();
+            network
+        };
+        let relay = node(relay_key, relay_addr);
+        let a = node(fresh_signing(), "30.0.0.1:1".parse().unwrap());
+        let b = node(fresh_signing(), "30.0.0.2:1".parse().unwrap());
+        for side in [&a, &b] {
+            seed_peer(side, relay_pub, vec![relay_addr]);
+            side.dial(relay.local_address()).await.expect("links to the relay");
+        }
+        timeout(Duration::from_secs(5), async {
+            while relay.direct_neighbour_count() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay sees both");
+        let to_b = a.dial_relay_fallback(b.local_address()).await.expect("a way through the relay");
+        to_b.send(b"first").await.unwrap();
+        let from_a = timeout(Duration::from_secs(5), b.accept()).await.expect("b hears a").expect("a link");
+        assert_eq!(timeout(Duration::from_secs(5), from_a.recv()).await.unwrap().unwrap(), b"first");
+
+        // A byte a second, and the budget is spent.
+        let spend = |known: std::collections::HashSet<NodeAddress>| {
+            relay.carry_limit().set(Some(1), known);
+            let nobody = |n: u8| NodeAddress::from_bytes([n; 20]);
+            while relay.carry_limit().admit(crate::Carried::Messages, nobody(0xE1), nobody(0xE2), 100_000) {}
+        };
+        spend(Default::default());
+        to_b.send(b"held back").await.unwrap();
+        assert!(timeout(Duration::from_millis(500), from_a.recv()).await.is_err(), "a message over the limit");
+
+        spend([b.local_address()].into_iter().collect());
+        to_b.send(b"to a contact").await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(5), from_a.recv()).await.unwrap().unwrap(), b"to a contact");
+        for network in [&a, &b, &relay] {
+            network.shutdown();
+        }
     }
 
     /// The other way round: A, going only through its relay R, dials a contact C linked to R — by
@@ -14433,6 +15114,16 @@ mod tests {
             .expect("C receives relayed media datagram within 5s")
             .expect("recv_datagram ok");
         assert_eq!(got_media, media, "relayed media bytes preserved over A→B→C");
+
+        // With B's owner's limit spent, a call between strangers is held back; with one of them known to
+        // the owner it goes on.
+        for (known, passes) in [(None, false), (Some(c.local_address()), true)] {
+            b.carry_limit().set(Some(1), known.into_iter().collect());
+            let nobody = |n: u8| NodeAddress::from_bytes([n; 20]);
+            while b.carry_limit().admit(crate::Carried::Messages, nobody(0xE1), nobody(0xE2), 100_000) {}
+            a_to_c.send_datagram(&media).await.unwrap();
+            assert_eq!(timeout(Duration::from_secs(1), c_from_a.recv_datagram()).await.is_ok(), passes);
+        }
 
         a.shutdown();
         b.shutdown();

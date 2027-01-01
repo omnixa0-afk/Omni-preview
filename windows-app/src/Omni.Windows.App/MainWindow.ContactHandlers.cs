@@ -401,6 +401,7 @@ public sealed partial class MainWindow
             return;
         }
 
+        string asked = windowState.SelectedContactId;
         if (!await ConfirmForgetContactAsync(selectedContactCard is { } card ? MainWindowPresentation.ContactTitle(card.Contact) : null))
         {
             return;
@@ -408,7 +409,7 @@ public sealed partial class MainWindow
 
         try
         {
-            ContactSnapshot contact = rustBridge.ForgetContact(windowState.SelectedContactId);
+            ContactSnapshot contact = rustBridge.ForgetContact(asked);
             CloseChatContactInfo();
             if (IsActiveChatForContact(contact))
             {

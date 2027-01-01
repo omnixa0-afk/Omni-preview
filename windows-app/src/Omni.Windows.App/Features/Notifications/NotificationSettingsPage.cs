@@ -14,8 +14,9 @@ namespace Omni.Windows.App.Features.Notifications;
 /// </summary>
 internal static class NotificationSettingsPage
 {
-    /// <summary>Fill <paramref name="page"/> (its title stays) from the core's settings.</summary>
-    internal static void Fill(PageColumns page, RustBridge bridge, Action<NotificationSettingsRecord> saved)
+    /// <summary>Fill <paramref name="page"/> (its title stays) from the core's settings; <paramref name="refused"/>:
+    /// why the last change was not taken.</summary>
+    internal static void Fill(PageColumns page, RustBridge bridge, Action<NotificationSettingsRecord> saved, string? refused = null)
     {
         while (page.Children.Count > 1)
         {
@@ -42,8 +43,21 @@ internal static class NotificationSettingsPage
             }
             catch (Exception ex)
             {
+                // The switch shows what was not taken: the page is drawn again from what is in force, once the
+                // control that called this is done.
                 AppTrace.Write("notify/settings", ex.Message);
+                _ = page.DispatcherQueue.TryEnqueue(() => Fill(page, bridge, saved, ex.Message));
             }
+        }
+
+        if (refused is not null)
+        {
+            page.Children.Add(new InfoBar
+            {
+                IsOpen = true,
+                Severity = InfoBarSeverity.Error,
+                Message = Loc.F("Не удалось сохранить настройку: {0}", refused),
+            });
         }
 
         Group(page, Loc.T("Что приходит"));

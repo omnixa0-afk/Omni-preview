@@ -145,16 +145,16 @@ fn collect_backup_files(root: &Path, prefix: &str, out: &mut Vec<(String, PathBu
 /// wraps, so one profile's export handed over the others (blind audit 2026-11-13, pass 23). A copy
 /// of the whole install is `export_database_backup_bundle_at_path`. The files the kept profile's
 /// messages name are returned.
-pub(crate) fn keep_active_profile_in_copy(storage: &Storage, copy_db: &Path) -> OmniResult<Vec<PathBuf>> {
-    let profile = storage
-        .get_active_profile_id()?
-        .ok_or_else(|| OmniError::InvalidInput("open a profile first".to_string()))?;
-    crate::app_groups::keep_own_mls_in_copy(storage, &Storage::open(copy_db)?)?;
-    Storage::keep_one_profile_in_copy(copy_db, storage.db_path(), &profile)
+fn keep_own_profile_in_copy(own: &ProfileFiles, copy_db: &Path) -> OmniResult<Vec<PathBuf>> {
+    crate::app_groups::keep_own_mls_in_copy(&own.storage, &Storage::open(copy_db)?)?;
+    // The rows kept were chosen by the key of the profile open now: it must still be this one.
+    own.ensure_still_open()?;
+    Storage::keep_one_profile_in_copy(copy_db, own.storage.db_path(), &own.profile)
 }
 
 /// Filter the installation copy locally before writing anything to the chosen destination.
-fn export_plain_profile_copy(storage: &Storage, destination: &Path) -> OmniResult<Vec<PathBuf>> {
+fn export_plain_profile_copy(own: &ProfileFiles, destination: &Path) -> OmniResult<Vec<PathBuf>> {
+    let storage = &own.storage;
     Storage::confine_destructive_path_for_callers(destination)?;
     let root = omni_storage::backup_staging_root(storage.db_path())?;
     remove_stale_backup_staging(&root);
@@ -165,13 +165,14 @@ fn export_plain_profile_copy(storage: &Storage, destination: &Path) -> OmniResul
     let _cleanup = RemoveOnDrop(staging.clone());
     let staged_db = staging.join(BACKUP_DB_ENTRY);
     storage.export_database_backup(&staged_db)?;
-    let files = keep_active_profile_in_copy(storage, &staged_db)?;
+    let files = keep_own_profile_in_copy(own, &staged_db)?;
     Storage::open(&staged_db)?.export_database_backup(destination)?;
     Ok(files)
 }
 
 /// Write the encrypted backup file of this profile at `destination`.
-pub(crate) fn write_encrypted_backup(storage: &Storage, destination: &Path) -> OmniResult<()> {
+fn write_encrypted_backup(own: &ProfileFiles, destination: &Path) -> OmniResult<()> {
+    let storage = &own.storage;
     let account = storage
         .get_local_account()?
         .ok_or_else(|| OmniError::InvalidInput("open a profile first".to_string()))?;
@@ -181,6 +182,8 @@ pub(crate) fn write_encrypted_backup(storage: &Storage, destination: &Path) -> O
     let secret = storage
         .get_account_rendezvous_secret()?
         .ok_or_else(|| OmniError::InvalidInput("the account key is locked: unlock the profile first".to_string()))?;
+    // The keys are those of the profile open now: they must be of this one.
+    own.ensure_still_open()?;
     let key = omni_crypto::backup_file_key(&secret)?;
     let parent = destination
         .parent()
@@ -201,8 +204,9 @@ pub(crate) fn write_encrypted_backup(storage: &Storage, destination: &Path) -> O
     storage.export_database_backup(&staged_db)?;
     // The copy is this profile's: the install's other profiles leave it, with their key wraps, and
     // of the files only those this profile's messages name are packed (pass 14).
-    let own_files = keep_active_profile_in_copy(storage, &staged_db)?;
+    let own_files = keep_own_profile_in_copy(own, &staged_db)?;
     export_backup_bundle_contents(storage.db_path(), &staged_db, Some(&own_files))?;
+    own.ensure_still_open()?;
 
     // The encrypted file is written next to its final name under a name of its own, made new here: a
     // `report.part` of the person's beside `report.omnibak` was emptied and then removed (F05, audit
@@ -235,6 +239,7 @@ pub(crate) fn write_encrypted_backup(storage: &Storage, destination: &Path) -> O
         .map_err(|error| OmniError::Storage(format!("backup file: {error}")))?
         .sync_all()
         .map_err(io_storage)?;
+    own.ensure_still_open()?;
     fs::rename(&part, destination).map_err(io_storage)?;
     part_cleanup.keep();
     storage.record_backup_saved(&account.descriptor.account_id, current_unix_ms())?;

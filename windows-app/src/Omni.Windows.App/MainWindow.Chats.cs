@@ -109,6 +109,7 @@ public sealed partial class MainWindow
         TranscriptScrollAnchor? anchor = shouldAutoScroll ? null : CaptureTranscriptScrollAnchor();
         activeChatTranscriptState.DialogKey = GetResolvedCurrentDialogKey() ?? payload.DialogKey;
         activeChatTranscriptState.LiveCursor = payload.Cursor;
+        chatRefreshService.MarkApplied(payload);
         activeChatTranscriptState.ServerHasOlderMessages = payload.ServerHasOlderMessages;
         windowState.LastRenderedMessageSignature = payload.RenderSignature;
         if (payload.IsFullReload)
@@ -309,6 +310,8 @@ public sealed partial class MainWindow
             cancellation);
     }
 
+    private static readonly TimeSpan TranscriptLoadRetryDelay = TimeSpan.FromMilliseconds(400);
+
     private async Task LoadTailWindowAsync(
         string dialogKey,
         string lastRenderedSignature,
@@ -318,20 +321,40 @@ public sealed partial class MainWindow
     {
         try
         {
-            MessageRefreshPayload? payload = await Task.Run(() => chatRefreshService.FetchTailWindow(
-                rustBridge,
-                dialogKey,
-                lastRenderedSignature,
-                loadVersion,
-                currentLoadedCount,
-                cancellation.Token),
-                cancellation.Token);
-            if (payload is null)
+            // Until the first load is on screen no refresh reads this chat (LiveCursor), so one that came to
+            // nothing is made again: the chat moved while it was read (a file on its way), or the core refused.
+            while (true)
             {
-                return;
-            }
+                MessageRefreshPayload? payload = null;
+                try
+                {
+                    payload = await Task.Run(() => chatRefreshService.FetchTailWindow(
+                        rustBridge,
+                        dialogKey,
+                        lastRenderedSignature,
+                        loadVersion,
+                        currentLoadedCount,
+                        cancellation.Token),
+                        cancellation.Token);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    AppTrace.Write("chat/open", ex.Message);
+                }
 
-            DispatcherQueue.TryEnqueue(() => ApplyMessageRefreshPayload(payload));
+                if (payload is not null)
+                {
+                    DispatcherQueue.TryEnqueue(() => ApplyMessageRefreshPayload(payload));
+                    return;
+                }
+
+                if (activeChatTranscriptState.LiveCursor is not null || !IsTranscriptResultCurrent(dialogKey, loadVersion))
+                {
+                    return;
+                }
+
+                await Task.Delay(TranscriptLoadRetryDelay, cancellation.Token);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -519,7 +542,8 @@ public sealed partial class MainWindow
         string query = chatThreadSearchQuery.Trim();
         if (query.Length > 0)
         {
-            threads = threads.Where(thread => ChatThreadMatchesQuery(thread, query)).ToList();
+            // The chat being opened (a notification, a call, a contact) shows whatever is searched for.
+            threads = threads.Where(thread => ChatThreadMatchesQuery(thread, query) || thread.DialogKey == selectDialogKey).ToList();
         }
         // Query is part of the signature so a query change re-patches (otherwise an unchanged
         // projection set would short-circuit and the filter wouldn't apply).
@@ -570,6 +594,13 @@ public sealed partial class MainWindow
                 return;
             }
 
+            // The search hides the open chat's row, not the chat.
+            if (query.Length > 0 && !chatThreadItems.Any(item => string.Equals(item.DialogKey, requestedDialogKey, StringComparison.Ordinal)))
+            {
+                ChatsListView.SelectedItem = null;
+                return;
+            }
+
             ChatThreadListItem? currentSelected = ChatsListView.SelectedItem as ChatThreadListItem;
             ChatThreadListItem? selected = chatThreadItems.FirstOrDefault(item =>
                 string.Equals(item.DialogKey, requestedDialogKey, StringComparison.Ordinal))
@@ -585,6 +616,8 @@ public sealed partial class MainWindow
                     return;
                 }
 
+                chatTexts.Renamed(windowState.CurrentPeerKey, selected.DialogKey);
+                unsentRecordings.Renamed(windowState.CurrentPeerKey, selected.DialogKey);
                 windowState.CurrentPeerKey = selected.DialogKey;
 
                 if (!string.Equals(currentSelected?.DialogKey, selected.DialogKey, StringComparison.Ordinal))
@@ -689,8 +722,10 @@ public sealed partial class MainWindow
             ClearPendingAttachmentDraft(preserveStatusText: true);
         }
 
+        MessageInputTextBox.Text = chatTexts.Open(dialogKey, MessageInputTextBox.Text);
         windowState.CurrentPeerKey = dialogKey;
         windowState.CurrentTransportPeerKey = dialogKey;
+        ShowUnsentRecording();
         windowState.SelectedContactId = string.IsNullOrWhiteSpace(contactId) ? null : contactId;
         if (!string.Equals(previousContactId, windowState.SelectedContactId, StringComparison.Ordinal))
         {
@@ -787,6 +822,10 @@ public sealed partial class MainWindow
         WakeChatRefresh();
         await Task.Delay(TimeSpan.FromSeconds(6));
         ReconnectContactButton.IsEnabled = true;
+        // Nothing found leaves the header's facts as they were, and an unchanged header is not drawn
+        // again: «Подключаюсь…» stood there for good.
+        lastRenderedChatHeaderSignature = string.Empty;
+        RefreshChatHeaderSummary();
     }
 
     private void ShowChatsSection()
@@ -849,7 +888,7 @@ public sealed partial class MainWindow
         ChatGroupRows? groupRows = null)
     {
         Dictionary<string, ChatThreadListItem> items = new(StringComparer.Ordinal);
-        HashSet<string> linkedAccountIds = CurrentlyLinkedAccountIds();
+        Dictionary<string, ContactPresenceDotKind> linkedAccounts = CurrentlyLinkedAccounts();
         int partners = 0;
         NoteContactPhotos(projections.Select(projection => projection.Contact));
 
@@ -883,7 +922,7 @@ public sealed partial class MainWindow
 
             try
             {
-                ChatThreadListItem item = BuildChatThreadItem(projection, linkedAccountIds);
+                ChatThreadListItem item = BuildChatThreadItem(projection, linkedAccounts);
                 items[item.DialogKey] = item;
             }
             catch (Exception ex)
@@ -922,7 +961,7 @@ public sealed partial class MainWindow
             .ThenBy(item => item.Title, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
     }
-    private ChatThreadListItem BuildChatThreadItem(RustBridge.ChatThreadProjection projection, IReadOnlySet<string> linkedAccountIds)
+    private ChatThreadListItem BuildChatThreadItem(RustBridge.ChatThreadProjection projection, IReadOnlyDictionary<string, ContactPresenceDotKind> linkedAccounts)
     {
         ContactSnapshot contact = projection.Contact;
         string dialogKey = ResolveChatDialogKey(contact)
@@ -947,7 +986,7 @@ public sealed partial class MainWindow
 
         long nowPresenceUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         ContactPresenceDotKind presenceDotKind =
-            MainWindowPresentation.MapContactPresenceDotKind(contact, nowPresenceUnixMs, linkedAccountIds);
+            MainWindowPresentation.MapContactPresenceDotKind(contact, nowPresenceUnixMs, linkedAccounts);
         (Visibility presenceDotVisibility, Brush presenceDotBrush) =
             MainWindowPresentation.MapContactPresenceDot(presenceDotKind);
 

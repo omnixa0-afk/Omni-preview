@@ -132,6 +132,8 @@ public sealed partial class MainWindow
     {
         if (!string.Equals(windowState.CurrentPeerKey, payload.DialogKey, StringComparison.Ordinal))
         {
+            chatTexts.Renamed(windowState.CurrentPeerKey, payload.DialogKey);
+            unsentRecordings.Renamed(windowState.CurrentPeerKey, payload.DialogKey);
             windowState.CurrentPeerKey = payload.DialogKey;
         }
         if (!string.Equals(windowState.CurrentTransportPeerKey, payload.DialogKey, StringComparison.Ordinal))
@@ -371,15 +373,17 @@ public sealed partial class MainWindow
 
     // The account-ids we hold a LIVE mesh link to right now (online_direct / online_via_relay), from
     // the honest connection-state DTO. The presence dot uses this as the single source of "online"
-    // (green) — so the dot can't say green while the link is actually down (a peer that went offline).
+    // (green — direct, blue — through other nodes) — so the dot can't say green while the link is actually down (a peer that went offline).
     // One FFI read per render; empty on any error (mesh not started / transient).
-    private HashSet<string> CurrentlyLinkedAccountIds() => LinkedAccountIdsOf(CurrentMeshContacts());
+    private Dictionary<string, ContactPresenceDotKind> CurrentlyLinkedAccounts() => LinkedAccountsOf(CurrentMeshContacts());
 
-    private static HashSet<string> LinkedAccountIdsOf(IReadOnlyDictionary<string, ContactConnectionDto> contacts)
+    private static Dictionary<string, ContactPresenceDotKind> LinkedAccountsOf(IReadOnlyDictionary<string, ContactConnectionDto> contacts)
         => contacts.Values
             .Where(c => c.Link is "online_direct" or "online_via_relay")
-            .Select(c => c.AccountId)
-            .ToHashSet(StringComparer.Ordinal);
+            .ToDictionary(
+                c => c.AccountId,
+                c => c.Link is "online_direct" ? ContactPresenceDotKind.Live : ContactPresenceDotKind.Routed,
+                StringComparer.Ordinal);
 
     // Every contact's connection state by account id — one FFI read; empty on any error, as above.
     private Dictionary<string, ContactConnectionDto> CurrentMeshContacts()
@@ -411,7 +415,7 @@ public sealed partial class MainWindow
             "approved",
             StringComparison.OrdinalIgnoreCase);
         bool linked = !string.IsNullOrWhiteSpace(accountId)
-            && CurrentlyLinkedAccountIds().Contains(accountId);
+            && CurrentlyLinkedAccounts().ContainsKey(accountId);
         ReconnectContactButton.Visibility = approved && !string.IsNullOrWhiteSpace(accountId) && !linked
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -457,7 +461,7 @@ public sealed partial class MainWindow
             : MainWindowPresentation.BuildContactStatus(
                 selected,
                 nowUnixMs,
-                LinkedAccountIdsOf(connections),
+                LinkedAccountsOf(connections),
                 selected.RemoteAccountId is { } selectedAccount ? connections.GetValueOrDefault(selectedAccount) : null);
         SelectedContactConnectionTextBlock.Text = string.Empty;
         SelectedContactConnectionDetailTextBlock.Text = string.Empty;
@@ -624,7 +628,7 @@ public sealed partial class MainWindow
     };
 
     // Presence dot overlay on an avatar — mirrors the contact-list dot so you can tell at a
-    // glance whether the person is online (green) / recently active (amber). Shared by the
+    // glance whether the person is online (green, blue) / recently active (amber). Shared by the
     // chat header and the contact detail card. MapContactPresenceDot gates it to approved + met
     // contacts (local-only / pending / never-met have no online state to show).
     /// <summary>
@@ -645,7 +649,7 @@ public sealed partial class MainWindow
         ContactPresenceDotKind kind = MainWindowPresentation.MapContactPresenceDotKind(
             contact,
             System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            CurrentlyLinkedAccountIds());
+            CurrentlyLinkedAccounts());
         (Visibility dotVisibility, Brush dotBrush) = MainWindowPresentation.MapContactPresenceDot(kind);
         dotBorder.Visibility = dotVisibility;
         if (dotVisibility == Visibility.Visible)
@@ -774,10 +778,11 @@ public sealed partial class MainWindow
             return null;
         }
 
-        string? fallbackContactId =
-            selectedContactCard?.Contact.ContactId ??
-            currentChatHeaderSummary?.ContactCard?.Contact.ContactId ??
-            windowState.SelectedContactId;
+        // The person of the open chat, not the one last looked at on «Контакты»: that one's chat took the
+        // place of the open one while its messages stayed on screen.
+        string? fallbackContactId = currentChatHeaderSummary is { } header
+            ? header.ContactCard?.Contact.ContactId
+            : selectedContactCard?.Contact.ContactId ?? windowState.SelectedContactId;
         if (string.IsNullOrWhiteSpace(fallbackContactId))
         {
             return null;

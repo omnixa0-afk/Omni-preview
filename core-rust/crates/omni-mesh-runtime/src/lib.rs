@@ -32,7 +32,10 @@ pub use dial::{DirectDialRace, DirectDialTargets};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dial::UdpUpgradeEvent;
 mod port_lease;
-use port_lease::{keep_port, Answer};
+mod router_ports;
+use igd_next::PortMappingProtocol;
+use port_lease::keep_port;
+use router_ports::{map_port, open_ipv6_port};
 
 /// Re-export so omni-app maps contacts ↔ addresses without depending on
 /// omni-network directly.
@@ -42,6 +45,7 @@ pub use omni_network::path_liveness::set_idle_sampling;
 pub use omni_network::media_order;
 /// The largest data frame a mesh link carries; a bigger one is dropped by the receiver.
 pub use omni_network::MAX_DATA_PAYLOAD as MESH_DATA_FRAME_MAX_BYTES;
+pub use omni_network::MAX_DURABLE_PAYLOAD as MESH_DURABLE_MAX_BYTES;
 pub use omni_network::{is_local_dial_address, pack_ipv4_peers, DhtProxyOp as MeshDhtProxyOp};
 /// Re-export the public connectivity-state types so omni-app builds the honest
 /// connection-state DTO without depending on omni-network directly.
@@ -782,9 +786,6 @@ const RELIABLE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// inner QUIC, seconds at most on a slow path).
 const TUNNEL_CLOSE_DRAIN: Duration = Duration::from_secs(5);
 
-/// The term we ask the router to forward a port for, seconds.
-const MESH_UPNP_LEASE_SECS: u32 = port_lease::LEASE.as_secs() as u32;
-
 /// Why the router did or did not give us a port: stderr for the headless harness, `trace.log`
 /// (`net/port-map`) for the app, which has no stderr. Stand 2026-11-08: neither side got a TCP listener,
 /// the trace said only `mapped_tcp=None`, and the reason — no gateway, a refused mapping, a non-public
@@ -801,96 +802,6 @@ fn tcp_listener_trace(message: &str) {
     omni_net_primitives::trace_line("net/tcp-listener", message);
 }
 
-/// Best-effort: ask the local router (UPnP-IGD) to forward a UDP port to our mesh QUIC
-/// `internal_port` on `lan_ip`, answering with the **public** external endpoint to advertise,
-/// or that no IGD gateway answered or the request failed, or that the external IP isn't
-/// internet-public (CGNAT — inbound still blocked upstream). This makes a node behind a
-/// UPnP-capable router directly dialable even on an otherwise-symmetric NAT, so the peer
-/// connects OUT to it without a relay. See docs/decisions/serverless-bootstrap-rendezvous.md.
-async fn map_upnp(
-    lan_ip: Ipv4Addr,
-    internal_port: u16,
-    protocol: igd_next::PortMappingProtocol,
-) -> Answer {
-    let options = igd_next::SearchOptions {
-        bind_addr: SocketAddr::new(IpAddr::V4(lan_ip), 0),
-        timeout: Some(Duration::from_secs(4)),
-        ..Default::default()
-    };
-    // Instrumented (silent `.ok()?` swallowed the reason live): the automatic UPnP TCP listener is the
-    // relay-less target path, so each failure point must be visible in the harness (daemon stderr).
-    let gateway = match igd_next::aio::tokio::search_gateway(options).await {
-        Ok(gateway) => gateway,
-        Err(error) => {
-            port_map_trace(&format!("{protocol:?}: no IGD gateway on {lan_ip} ({error})"));
-            return Answer::Failed;
-        }
-    };
-    let local = SocketAddr::new(IpAddr::V4(lan_ip), internal_port);
-    // Request a STABLE external port EQUAL to the internal one (AddPortMapping) rather than letting
-    // the router pick (AddAnyPortMapping): some routers hand out a NEW external port on every
-    // refresh, so the TCP listener we advertised goes stale within one announce cycle and the peer's dial
-    // times out (live harness finding: router rotated 57169→54046→46919→… every cycle). A fixed
-    // external port keeps the advertised TCP listener valid across refreshes. Fall back to any-port only if
-    // the specific port is rejected (already mapped / router policy).
-    let external = match gateway
-        .add_port(protocol, internal_port, local, MESH_UPNP_LEASE_SECS, "Omni mesh")
-        .await
-    {
-        Ok(()) => match gateway.get_external_ip().await {
-            Ok(ip) => SocketAddr::new(ip, internal_port),
-            Err(error) => {
-                port_map_trace(&format!("{protocol:?}: mapped {internal_port} but get_external_ip failed ({error})"));
-                return Answer::Failed;
-            }
-        },
-        Err(add_error) => match gateway
-            .get_any_address(protocol, local, MESH_UPNP_LEASE_SECS, "Omni mesh")
-            .await
-        {
-            Ok(external) => {
-                port_map_trace(&format!("{protocol:?}: fixed-port add_port({internal_port}) rejected ({add_error}); router chose {external} (may rotate)"));
-                external
-            }
-            Err(error) => {
-                port_map_trace(&format!("{protocol:?}: AddPortMapping+AddAnyPortMapping both failed ({error})"));
-                return Answer::Failed;
-            }
-        },
-    };
-    match external.ip() {
-        // A private/CGNAT external means inbound from the internet is still blocked by an upstream
-        // NAT: the mapping would not help a remote peer reach us.
-        ip @ IpAddr::V4(_) if omni_net_primitives::is_public_ip(ip) => {
-            port_map_trace(&format!("{protocol:?}: mapped {lan_ip}:{internal_port} -> {external} (public)"));
-            Answer::Mapped(external)
-        }
-        other => {
-            port_map_trace(&format!("{protocol:?}: external {other} is not internet-public (CGNAT) — withheld"));
-            Answer::NotPublic
-        }
-    }
-}
-
-/// Ask the router for one port: UPnP-IGD, then NAT-PMP, so a router with either is reached.
-async fn map_port(lan_ip: Ipv4Addr, internal_port: u16, protocol: igd_next::PortMappingProtocol) -> Answer {
-    let upnp = map_upnp(lan_ip, internal_port, protocol).await;
-    if let Answer::Mapped(_) = upnp {
-        return upnp;
-    }
-    // Asked for each time: it changes on roaming.
-    let Some(gateway) = detect_default_gateway_ipv4() else {
-        port_map_trace(&format!("{protocol:?}: no default IPv4 gateway — NAT-PMP not tried"));
-        return upnp;
-    };
-    map_nat_pmp(lan_ip, gateway, internal_port, protocol).await.map_or(upnp, Answer::Mapped)
-}
-
-/// NAT-PMP (RFC 6886) wire helpers — pure encode/decode, no I/O. NAT-PMP is the simple
-/// predecessor to PCP; some routers offer it instead of UPnP-IGD (notably Apple, and
-/// security setups with UPnP off), so trying it as a fallback reaches more home routers —
-/// the same "any reachable path" approach a torrent client takes. The UDP exchange +
-/// gateway discovery are in `map_nat_pmp_udp`. Encoding is fixed-width + big-endian.
 mod bulk_guard;
 pub use bulk_guard::{
     is_bulk_busy, is_bulk_unknown_service, AsyncBulkServiceHandler, AsyncBulkStream,
@@ -914,207 +825,6 @@ pub struct BulkServiceRegistration {
 }
 mod tcp_punch;
 pub use tcp_punch::{tcp_punch_epoch, tcp_punch_role, TcpPunchRole, TcpPunchStart, TCP_PUNCH_EPOCH_SECS};
-
-mod nat_pmp {
-    use std::net::Ipv4Addr;
-
-    /// NAT-PMP listens on the default gateway, UDP.
-    pub const PORT: u16 = 5351;
-    const VERSION: u8 = 0;
-    const OP_EXTERNAL_ADDR: u8 = 0;
-    /// Map-request opcodes (RFC 6886): 1 = UDP, 2 = TCP. `pub` so the protocol-generic
-    /// `map_nat_pmp` can pass the matching op to `parse_map_response`.
-    pub const OP_MAP_UDP: u8 = 1;
-    pub const OP_MAP_TCP: u8 = 2;
-    /// A response op is the request op + 128.
-    const RESPONSE_FLAG: u8 = 128;
-
-    /// "Public address request" packet: `[version=0, op=0]`.
-    pub fn external_address_request() -> [u8; 2] {
-        [VERSION, OP_EXTERNAL_ADDR]
-    }
-
-    /// Parse the public-address response (≥12 bytes: `ver, op, result(2), epoch(4), ip(4)`).
-    /// Returns the external IPv4 on result-code 0, else None.
-    pub fn parse_external_address_response(buf: &[u8]) -> Option<Ipv4Addr> {
-        if buf.len() < 12 || buf[0] != VERSION || buf[1] != OP_EXTERNAL_ADDR + RESPONSE_FLAG {
-            return None;
-        }
-        if u16::from_be_bytes([buf[2], buf[3]]) != 0 {
-            return None; // non-zero result code
-        }
-        Some(Ipv4Addr::new(buf[8], buf[9], buf[10], buf[11]))
-    }
-
-    /// "Map port" request: `ver, op, reserved(2)=0, internal(2), suggested_external(2),
-    /// lifetime(4)`. `op` selects the protocol (`OP_MAP_UDP` / `OP_MAP_TCP`).
-    fn map_request(op: u8, internal_port: u16, suggested_external: u16, lifetime_secs: u32) -> [u8; 12] {
-        let internal = internal_port.to_be_bytes();
-        let external = suggested_external.to_be_bytes();
-        let lifetime = lifetime_secs.to_be_bytes();
-        [
-            VERSION, op, 0, 0, internal[0], internal[1], external[0], external[1],
-            lifetime[0], lifetime[1], lifetime[2], lifetime[3],
-        ]
-    }
-
-    /// Map a UDP port (op 1) — the QUIC endpoint.
-    pub fn map_udp_request(internal_port: u16, suggested_external: u16, lifetime_secs: u32) -> [u8; 12] {
-        map_request(OP_MAP_UDP, internal_port, suggested_external, lifetime_secs)
-    }
-
-    /// Map a TCP port (op 2) — the direct-TCP listener (task 3 NAT-PMP fallback).
-    pub fn map_tcp_request(internal_port: u16, suggested_external: u16, lifetime_secs: u32) -> [u8; 12] {
-        map_request(OP_MAP_TCP, internal_port, suggested_external, lifetime_secs)
-    }
-
-    /// Parse the map response (≥16 bytes: `ver, op, result(2), epoch(4), internal(2),
-    /// external(2), lifetime(4)`). `op` is the request op (`OP_MAP_UDP` / `OP_MAP_TCP`); the
-    /// response op must be `op + 128` (so a UDP response can't satisfy a TCP map and vice
-    /// versa). Returns the mapped external port on result-code 0 with a matching internal port.
-    pub fn parse_map_response(buf: &[u8], op: u8, expected_internal: u16) -> Option<u16> {
-        if buf.len() < 16 || buf[0] != VERSION || buf[1] != op + RESPONSE_FLAG {
-            return None;
-        }
-        if u16::from_be_bytes([buf[2], buf[3]]) != 0 {
-            return None; // non-zero result code
-        }
-        if u16::from_be_bytes([buf[8], buf[9]]) != expected_internal {
-            return None; // response is for a different internal port
-        }
-        Some(u16::from_be_bytes([buf[10], buf[11]]))
-    }
-}
-
-/// The IPv4 default gateway (router) — needed to address NAT-PMP requests. Windows:
-/// `GetBestRoute` for the default route (dest `0.0.0.0`); its next-hop is the gateway. Raw
-/// `iphlpapi` (no Windows crate, per CONTRIBUTING.md §Android readiness). Other platforms return
-/// None (fail-closed — the host supplies routing later), so NAT-PMP simply doesn't run there.
-#[cfg(windows)]
-fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
-    // MIB_IPFORWARDROW (Win32) — all DWORDs; we only read `next_hop` (network byte order).
-    #[repr(C)]
-    struct MibIpForwardRow {
-        dest: u32,
-        mask: u32,
-        policy: u32,
-        next_hop: u32,
-        if_index: u32,
-        fwd_type: u32,
-        proto: u32,
-        age: u32,
-        next_hop_as: u32,
-        metric1: u32,
-        metric2: u32,
-        metric3: u32,
-        metric4: u32,
-        metric5: u32,
-    }
-    #[link(name = "iphlpapi")]
-    extern "system" {
-        fn GetBestRoute(dest_addr: u32, source_addr: u32, best_route: *mut MibIpForwardRow) -> u32;
-    }
-    let mut row: MibIpForwardRow = unsafe { std::mem::zeroed() };
-    // dest 0.0.0.0 → the default route; src 0 → let the stack choose. NO_ERROR == 0.
-    if unsafe { GetBestRoute(0, 0, &mut row) } != 0 {
-        return None;
-    }
-    // `next_hop` is a network-order DWORD; its native bytes are the octets in order.
-    let gateway = Ipv4Addr::from(row.next_hop.to_ne_bytes());
-    if gateway.is_unspecified() || gateway.is_loopback() {
-        None
-    } else {
-        Some(gateway)
-    }
-}
-
-#[cfg(not(windows))]
-fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
-    None
-}
-
-/// Best-effort NAT-PMP port-map fallback (when UPnP-IGD didn't answer): ask the default
-/// `gateway` to forward our `internal_port` for `protocol` (UDP = the QUIC endpoint, TCP = the
-/// direct-TCP listener), returning the **public** external endpoint to advertise. `None` if
-/// the gateway doesn't speak NAT-PMP, the request times out, or the external IP isn't
-/// internet-public (CGNAT — inbound still blocked upstream). Mirrors `map_upnp`.
-/// See docs/decisions/mesh-network-binding.md.
-async fn map_nat_pmp(
-    lan_ip: Ipv4Addr,
-    gateway: Ipv4Addr,
-    internal_port: u16,
-    protocol: igd_next::PortMappingProtocol,
-) -> Option<SocketAddr> {
-    match try_map_nat_pmp(lan_ip, gateway, internal_port, protocol).await {
-        Ok(external) => {
-            port_map_trace(&format!(
-                "{protocol:?}: NAT-PMP mapped {lan_ip}:{internal_port} -> {external} (public)"
-            ));
-            Some(external)
-        }
-        Err(reason) => {
-            port_map_trace(&format!("{protocol:?}: NAT-PMP via {gateway}: {reason}"));
-            None
-        }
-    }
-}
-
-/// [`map_nat_pmp`] with the step that failed named.
-async fn try_map_nat_pmp(
-    lan_ip: Ipv4Addr,
-    gateway: Ipv4Addr,
-    internal_port: u16,
-    protocol: igd_next::PortMappingProtocol,
-) -> Result<SocketAddr, String> {
-    let socket = tokio::net::UdpSocket::bind(SocketAddr::new(IpAddr::V4(lan_ip), 0))
-        .await
-        .map_err(|e| format!("bind on {lan_ip} failed ({e})"))?;
-    socket
-        .connect(SocketAddr::new(IpAddr::V4(gateway), nat_pmp::PORT))
-        .await
-        .map_err(|e| format!("connect failed ({e})"))?;
-    let mut buf = [0u8; 32];
-
-    // 1. Learn our public IP (a non-NAT-PMP gateway never answers → timeout).
-    socket
-        .send(&nat_pmp::external_address_request())
-        .await
-        .map_err(|e| format!("send failed ({e})"))?;
-    let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
-        .await
-        .map_err(|_| "no answer in 2 s (no NAT-PMP on this gateway)".to_string())?
-        .map_err(|e| format!("recv failed ({e})"))?;
-    let external_ip = nat_pmp::parse_external_address_response(&buf[..n])
-        .ok_or_else(|| "unreadable external-address answer".to_string())?;
-    if !omni_net_primitives::is_public_ip(IpAddr::V4(external_ip)) {
-        // CGNAT external — the mapping wouldn't be reachable from the internet.
-        return Err(format!("external {external_ip} is not internet-public (CGNAT) — withheld"));
-    }
-
-    // 2. Map the port for the requested protocol (suggest the same external port; lifetime = the
-    // refresh lease). The response op must match, so a UDP gateway reply can't satisfy a TCP map.
-    let (request, op) = match protocol {
-        igd_next::PortMappingProtocol::TCP => (
-            nat_pmp::map_tcp_request(internal_port, internal_port, MESH_UPNP_LEASE_SECS),
-            nat_pmp::OP_MAP_TCP,
-        ),
-        _ => (
-            nat_pmp::map_udp_request(internal_port, internal_port, MESH_UPNP_LEASE_SECS),
-            nat_pmp::OP_MAP_UDP,
-        ),
-    };
-    socket
-        .send(&request)
-        .await
-        .map_err(|e| format!("map send failed ({e})"))?;
-    let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf))
-        .await
-        .map_err(|_| "no answer to the map request in 2 s".to_string())?
-        .map_err(|e| format!("map recv failed ({e})"))?;
-    let external_port = nat_pmp::parse_map_response(&buf[..n], op, internal_port)
-        .ok_or_else(|| "mapping refused or unreadable answer".to_string())?;
-    Ok(SocketAddr::new(IpAddr::V4(external_ip), external_port))
-}
 
 /// This host's primary LAN IPv4 — the source address the OS would use to reach the internet RIGHT NOW.
 /// Re-evaluated each announce cycle so it FOLLOWS a network change (Wi-Fi → mobile, dock, VPN): a node
@@ -1625,6 +1335,7 @@ impl MeshRuntime {
                 let addresses = Arc::clone(&addresses);
                 move || bound_v4.or_else(|| addresses.mapping_lan_v4())
             };
+            let key = Arc::new(SigningKey::from_bytes(&config.signing_key_bytes));
             // Each port is kept by a task of its own: a router that does not answer for one must not
             // hold up the other.
             let slot = Arc::clone(&mapped_external);
@@ -1632,9 +1343,25 @@ impl MeshRuntime {
             background.push(runtime.spawn(keep_port(
                 lan_source(),
                 announce_interval,
-                move |ip| map_port(ip, internal_port, igd_next::PortMappingProtocol::UDP),
+                {
+                    let key = Arc::clone(&key);
+                    move |ip| map_port(ip, internal_port, PortMappingProtocol::UDP, Arc::clone(&key))
+                },
                 move |external| *slot.lock() = external,
             )));
+            // IPv6 needs no mapping, but the router's firewall drops what comes in unasked. Only a socket
+            // that listens on IPv6 can be reached there; the TCP listener is IPv4 only.
+            if quic_addr.is_ipv6() {
+                let addresses = Arc::clone(&addresses);
+                let key = Arc::clone(&key);
+                background.push(runtime.spawn(keep_port(
+                    move || addresses.global_v6(),
+                    announce_interval,
+                    move |ip| open_ipv6_port(ip, internal_port, PortMappingProtocol::UDP, Arc::clone(&key)),
+                    // The address is named to peers whether or not the router answers.
+                    |_| {},
+                )));
+            }
             // The TCP listener's port too, so a peer can dial us over TCP when UDP is throttled.
             match tcp_listen_internal {
                 Some(port) => {
@@ -1642,7 +1369,10 @@ impl MeshRuntime {
                     background.push(runtime.spawn(keep_port(
                         lan_source(),
                         announce_interval,
-                        move |ip| map_port(ip, port, igd_next::PortMappingProtocol::TCP),
+                        {
+                            let key = Arc::clone(&key);
+                            move |ip| map_port(ip, port, PortMappingProtocol::TCP, Arc::clone(&key))
+                        },
                         move |external| net.set_mapped_tcp_address(external),
                     )));
                 }
@@ -1772,6 +1502,19 @@ impl MeshRuntime {
             }));
         }
 
+        // A contact a new neighbour has a way to: linked through it at once. Going direct is the
+        // relay upgrade's part above, which the new link sets off.
+        {
+            let owner = dialer.clone();
+            dialer.tasks.spawn(None, async move {
+                while let Some(peer) = owner.network.next_found_way().await {
+                    if owner.network.peer_link_quality(&peer).is_none() {
+                        owner.relay_fallback(peer, None).await;
+                    }
+                }
+            });
+        }
+
         // Accept loop: register inbound Links and pump both planes.
         {
             let owner = dialer.clone();
@@ -1808,6 +1551,7 @@ impl MeshRuntime {
             // forwards for others at all, the same gate as relayed frames and media.
             let links = Arc::clone(&links);
             let net = Arc::clone(&network);
+            bulk_services.set_carry_limit(Arc::clone(network.carry_limit()));
             bulk_services.set_relaying(SigningKey::from_bytes(&config.signing_key_bytes), Arc::new(move |to, relays_left| {
                 let link = links.lock().get(&to).cloned();
                 let relaying = net.relay_enabled();
@@ -1928,7 +1672,9 @@ impl MeshRuntime {
                     // route, then let the app clear its stale session state — so the
                     // next message falls through to durable without a process restart.
                     while let Some(peer) = net.try_recv_peer_down() {
-                        links_for_down.lock().remove(&peer);
+                        if !let_go_of_down_link(&links_for_down, &net, &peer) {
+                            continue;
+                        }
                         if let Some(on_peer_down) = on_peer_down.as_ref() {
                             on_peer_down(peer);
                         }
@@ -2107,6 +1853,26 @@ impl MeshRuntime {
     pub fn keep_direct_links_only_with(&self, allowed: Option<std::collections::HashSet<MeshNodeAddress>>) {
         let network = Arc::clone(&self.network);
         self.runtime.spawn(async move { network.keep_direct_only_with(allowed).await });
+    }
+
+    /// Forget the way to `peer` through a relay that does not carry to it. See omni-network
+    /// `Network::forget_relayed_path`.
+    pub fn forget_relayed_path(&self, peer: MeshNodeAddress) {
+        self.network.forget_relayed_path(&peer);
+    }
+
+    /// How many nodes are connected to us directly (a public relay's load).
+    pub fn direct_neighbour_count(&self) -> usize {
+        self.network.direct_neighbour_count()
+    }
+
+    /// Close our direct connections with `peer` and forget the link; either side may connect again.
+    pub fn close_direct_with(&self, peer: MeshNodeAddress) {
+        self.drop_link(&peer);
+        // Applied before this returns: spawned, a search already under way found its way back through
+        // the relay being left. `run_blocking` is safe from any thread.
+        let network = Arc::clone(&self.network);
+        self.run_blocking(async move { network.close_direct_with(&peer) });
     }
 
     /// Hold no direct link with `refused` (blocked contacts' nodes), whatever else allows it: theirs
@@ -2532,6 +2298,12 @@ impl MeshRuntime {
     /// [`set_relay_consents`](Self::set_relay_consents)).
     pub fn set_exit_consents(&self, peers: std::collections::HashSet<MeshNodeAddress>) {
         self.network.set_exit_consents(peers);
+    }
+
+    /// The owner's limit on what we forward for strangers, as bytes per second; `None` — no limit (the
+    /// default). `known` — the nodes it does not concern. See `omni_network::CarryLimit`.
+    pub fn set_carry_limit(&self, bytes_per_second: Option<u64>, known: std::collections::HashSet<MeshNodeAddress>) {
+        self.network.carry_limit().set(bytes_per_second, known);
     }
 
     /// The owner's per-exit speed cap as bytes per second (`exit_settings.limit_mbit`); `None` — no
@@ -3129,6 +2901,12 @@ impl MeshRuntime {
         })
     }
 
+    /// Whether these very bytes already wait for `to` in our durable store.
+    pub fn holds_durable(&self, to: &MeshNodeAddress, ciphertext: &[u8]) -> bool {
+        self.network
+            .holds_durable_content(&omni_network::direct_feed_id(&self.local_address, to), ciphertext)
+    }
+
     /// True if a verified Link to `peer` exists AND is reachable (call before routing media). The
     /// `links` map membership alone is not enough: a relay-only peer's path can be re-added (autoconnect
     /// re-dial / transport upgrade) after the peer died, so we also require `peer_link_quality` to report
@@ -3328,13 +3106,16 @@ impl MeshRuntime {
         self.network.set_durable_carriers(carriers);
     }
 
-    pub fn subscribe_group_destination(
-        &self,
-        group_id: &str,
-        members: Vec<MeshNodeAddress>,
-    ) {
-        self.network
-            .subscribe_group_destination(omni_network::group_destination_address(group_id), members);
+    /// The contacts we want a way to, most wanted first. See omni-network `Network::seek`.
+    pub fn seek(&self, peers: Vec<MeshNodeAddress>) {
+        self.network.seek(peers);
+    }
+
+    pub fn subscribe_group_destination(&self, group_id: &str, members: Vec<MeshNodeAddress>) {
+        self.network.subscribe_group_destination(
+            omni_network::group_destination_address(group_id),
+            members,
+        );
     }
 
     pub fn unsubscribe_group_destination(&self, group_id: &str) {
@@ -3493,6 +3274,26 @@ fn register_dialed_link(
     }
     register_link(link, &owner.links, &owner.callbacks, &owner.tasks, true);
     Ok(())
+}
+
+/// Act on a `peer_down`: drop the Link we hold to `peer`, unless it has a path again. The event waits
+/// in a queue, and a peer changing its hop closes the old one as soon as it has proven the new: the new
+/// Link was registered meanwhile, and the old event took it away with a live connection under it
+/// (docs/bugs/a-late-peer-down-dropped-the-new-link.md). `false` — the peer is not down.
+///
+/// The Link's inboxes go with it, as in `drop_link`: kept, its pump handed the app the first frame of
+/// the new connection before the new Link was in the map, and the app had nothing to answer on.
+///
+/// Decided under the links lock: a Link is registered only once its path is up, so one that comes
+/// after this look is put in after the removal.
+fn let_go_of_down_link(links: &LinkMap, network: &Network, peer: &MeshNodeAddress) -> bool {
+    let mut links = links.lock();
+    if links.get(peer).is_some_and(|link| !network.release_down_link(link)) {
+        omni_network::diag_trace("mesh/peer-down-stale", &format!("peer={peer:?} has a path again; link kept"));
+        return false;
+    }
+    links.remove(peer);
+    true
 }
 
 fn register_link(
@@ -3798,46 +3599,6 @@ mod tests {
         assert_eq!(tcp, vec!["127.0.0.1:8443".parse().unwrap()]);
     }
 
-    #[test]
-    fn nat_pmp_requests_and_responses_round_trip() {
-        // The public-address request is the fixed 2-byte probe.
-        assert_eq!(nat_pmp::external_address_request(), [0, 0]);
-        // Public-address response: IP on result 0; non-zero result / wrong op / truncated → None.
-        let addr_ok = [0u8, 128, 0, 0, 0, 0, 0, 1, 203, 0, 113, 7];
-        assert_eq!(
-            nat_pmp::parse_external_address_response(&addr_ok),
-            Some(Ipv4Addr::new(203, 0, 113, 7))
-        );
-        let addr_err = [0u8, 128, 0, 1, 0, 0, 0, 1, 203, 0, 113, 7]; // result code 1
-        assert_eq!(nat_pmp::parse_external_address_response(&addr_err), None);
-        let addr_wrong_op = [0u8, 129, 0, 0, 0, 0, 0, 1, 203, 0, 113, 7];
-        assert_eq!(nat_pmp::parse_external_address_response(&addr_wrong_op), None);
-        assert_eq!(nat_pmp::parse_external_address_response(&[0, 128]), None);
-
-        // Map request encodes op + internal/external ports + lifetime big-endian (3600 = 0x0E10).
-        assert_eq!(
-            nat_pmp::map_udp_request(0x1234, 0x5678, 3600),
-            [0, 1, 0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x0E, 0x10]
-        );
-        // The TCP map request is identical but op = 2 (the direct-TCP listener's NAT-PMP fallback).
-        assert_eq!(
-            nat_pmp::map_tcp_request(0x1234, 0x5678, 3600),
-            [0, 2, 0, 0, 0x12, 0x34, 0x56, 0x78, 0, 0, 0x0E, 0x10]
-        );
-        // Map response: external port on result 0 + matching internal + matching op; else None.
-        let map_ok = [0u8, 129, 0, 0, 0, 0, 0, 1, 0x12, 0x34, 0x9A, 0xBC, 0, 0, 0x0E, 0x10];
-        assert_eq!(nat_pmp::parse_map_response(&map_ok, nat_pmp::OP_MAP_UDP, 0x1234), Some(0x9ABC));
-        assert_eq!(nat_pmp::parse_map_response(&map_ok, nat_pmp::OP_MAP_UDP, 0x0001), None); // wrong internal
-        // A UDP response (op 129) must NOT satisfy a TCP map (expects op 130), and vice versa.
-        assert_eq!(nat_pmp::parse_map_response(&map_ok, nat_pmp::OP_MAP_TCP, 0x1234), None);
-        let map_tcp_ok = [0u8, 130, 0, 0, 0, 0, 0, 1, 0x12, 0x34, 0x9A, 0xBC, 0, 0, 0x0E, 0x10];
-        assert_eq!(nat_pmp::parse_map_response(&map_tcp_ok, nat_pmp::OP_MAP_TCP, 0x1234), Some(0x9ABC));
-        assert_eq!(nat_pmp::parse_map_response(&map_tcp_ok, nat_pmp::OP_MAP_UDP, 0x1234), None);
-        let map_err = [0u8, 129, 0, 2, 0, 0, 0, 1, 0x12, 0x34, 0x9A, 0xBC, 0, 0, 0x0E, 0x10];
-        assert_eq!(nat_pmp::parse_map_response(&map_err, nat_pmp::OP_MAP_UDP, 0x1234), None); // result code 2
-        assert_eq!(nat_pmp::parse_map_response(&[0, 129], nat_pmp::OP_MAP_UDP, 1), None);
-    }
-
     // Test helper: the return tuple bundles the callbacks + their capture channels.
     #[allow(clippy::type_complexity)]
     fn recording_callbacks(
@@ -3866,17 +3627,43 @@ mod tests {
         (callbacks, wire_rx, media_rx)
     }
 
+    /// Take a port that was free a moment ago. Between the look and the take another test or program
+    /// may get it, and then the next port is tried; `take` says `None` when it did not get the port.
+    fn on_a_free_port<T>(free: impl Fn() -> SocketAddr, mut take: impl FnMut(SocketAddr) -> Option<T>) -> (SocketAddr, T) {
+        (0..10)
+            .find_map(|_| {
+                let addr = free();
+                take(addr).map(|taken| (addr, taken))
+            })
+            .expect("one of ten free ports is taken")
+    }
+
+    fn free_tcp_port() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+    }
+
+    /// A mesh started with `configure`, kept only if `got_it`.
+    fn mesh_if(configure: impl FnOnce(&mut MeshConfig), got_it: impl FnOnce(&MeshRuntime) -> bool) -> Option<MeshRuntime> {
+        let mut config = MeshConfig::same_host(fresh_key_bytes());
+        configure(&mut config);
+        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
+        let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts");
+        got_it(&mesh).then_some(mesh)
+    }
+
     /// The mesh comes back on the port of its previous run when it is free, and on any port when it
     /// is not — a restart must keep the address peers remember, and must never fail on it.
     #[test]
     fn mesh_takes_the_preferred_port_when_free_and_any_port_when_taken() {
-        // A port that is free right now: bind, read it, let go.
-        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut config = MeshConfig::same_host(fresh_key_bytes());
-        config.preferred_quic_port = Some(free);
-        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
-        let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts on the free preferred port");
-        assert_eq!(mesh.quic_addr().port(), free, "the preferred port, not a random one");
+        // The preferred port, not a random one.
+        let (free, mesh) = on_a_free_port(
+            || std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap(),
+            |free| mesh_if(
+                |config| config.preferred_quic_port = Some(free.port()),
+                |mesh| mesh.quic_addr().port() == free.port(),
+            ),
+        );
+        let free = free.port();
 
         // Negative half: that port is now held (by this mesh), so a second mesh asking for it must
         // still start — elsewhere — instead of failing or sharing the socket.
@@ -3923,13 +3710,11 @@ mod tests {
             "relay-hop",
         )
         .expect("relay hop");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind probe");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-
-        let _serve = serve_relay_tcp_listener(Arc::clone(&relay_hop), addr)
-            .await
-            .expect("the relay listener binds");
+        let (addr, _serve) = on_a_free_port(free_tcp_port, |addr| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(serve_relay_tcp_listener(Arc::clone(&relay_hop), addr))
+            }).ok()
+        });
 
         let client_hop =
             TcpHopInterface::new(&SigningKey::from_bytes(&fresh_key_bytes()), "client-hop")
@@ -3977,12 +3762,6 @@ mod tests {
         let relay_key = SigningKey::from_bytes(&fresh_key_bytes());
         let relay_addr = node_address_from_ed25519_pubkey(relay_key.verifying_key().to_bytes())
             .expect("relay address");
-        // A free loopback port for the relay's TCP listener (bound by `serve_relay_tcp_listener`).
-        let tcp_addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-
         let relay_rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -3997,9 +3776,9 @@ mod tests {
             network.start();
             (hop, network)
         };
-        relay_rt
-            .block_on(serve_relay_tcp_listener(Arc::clone(&relay_hop), tcp_addr))
-            .expect("the relay's TCP listener binds");
+        let (tcp_addr, _serve) = on_a_free_port(free_tcp_port, |addr| {
+            relay_rt.block_on(serve_relay_tcp_listener(Arc::clone(&relay_hop), addr)).ok()
+        });
 
         let mut config = MeshConfig::same_host(fresh_key_bytes());
         config.transport_policy = omni_types::TransportPolicy::Quic;
@@ -4054,18 +3833,11 @@ mod tests {
     /// not reach its TCP hop.
     #[test]
     fn a_relay_server_ignores_set_server_name_policy() {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay_addr = probe.local_addr().unwrap();
-        drop(probe);
-        let mut config = MeshConfig::same_host(fresh_key_bytes());
-        config.relay_tcp_listen = Some(relay_addr);
-        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
-        let mesh = MeshRuntime::start(config, callbacks).expect("relay starts");
-        assert_eq!(
-            mesh.tcp_listen_port(),
-            Some(relay_addr.port()),
-            "the relay serves its listener as its TCP listener"
-        );
+        // The relay serves its listener as its TCP listener.
+        let (_relay_addr, mesh) = on_a_free_port(free_tcp_port, |addr| mesh_if(
+            |config| config.relay_tcp_listen = Some(addr),
+            |mesh| mesh.tcp_listen_port() == Some(addr.port()),
+        ));
 
         mesh.set_server_name_policy(&omni_types::TlsServerName::Random);
         let hop = mesh.tcp_hop.as_ref().expect("the relay has a TCP hop");
@@ -4114,12 +3886,15 @@ mod tests {
     /// taken — the TCP twin of the QUIC test above.
     #[test]
     fn the_tcp_listener_takes_the_preferred_port_when_free_and_any_port_when_taken() {
-        let free = std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap().port();
-        let mut config = MeshConfig::same_host(fresh_key_bytes());
-        config.preferred_tcp_listen_port = Some(free);
-        let (callbacks, _wire, _media) = recording_callbacks(b"hello".to_vec());
-        let mesh = MeshRuntime::start(config, callbacks).expect("mesh starts");
-        assert_eq!(mesh.tcp_listen_port(), Some(free), "the preferred TCP listener port, not a random one");
+        // The preferred TCP listener port, not a random one.
+        let (free, mesh) = on_a_free_port(
+            || std::net::TcpListener::bind("0.0.0.0:0").unwrap().local_addr().unwrap(),
+            |free| mesh_if(
+                |config| config.preferred_tcp_listen_port = Some(free.port()),
+                |mesh| mesh.tcp_listen_port() == Some(free.port()),
+            ),
+        );
+        let free = free.port();
 
         // Negative half: held by the first mesh, so the second one's TCP listener lands elsewhere.
         let mut second = MeshConfig::same_host(fresh_key_bytes());
@@ -4237,6 +4012,31 @@ mod tests {
 
         alice.shutdown();
         bob.shutdown();
+    }
+
+    /// A `peer_down` queued before the peer came back over another hop is no reason to drop the Link
+    /// that rides the new one.
+    #[test]
+    fn a_late_peer_down_leaves_the_link_of_a_peer_that_is_back() {
+        let (alice_cb, _alice_wire, _alice_media) = recording_callbacks(Vec::new());
+        let (bob_cb, bob_wire, _bob_media) = recording_callbacks(Vec::new());
+        let alice = MeshRuntime::start(MeshConfig::same_host(fresh_key_bytes()), alice_cb).unwrap();
+        let bob = MeshRuntime::start(MeshConfig::same_host(fresh_key_bytes()), bob_cb).unwrap();
+        let bob_node = bob.node_address();
+        alice.dial_at(bob_node, vec![bob.quic_addr()]).unwrap();
+
+        assert!(!let_go_of_down_link(&alice.links, &alice.network, &bob_node), "the peer has a path");
+        alice.send_wire(bob_node, b"still here").unwrap();
+        assert_eq!(bob_wire.recv_timeout(Duration::from_secs(10)).unwrap(), (alice.node_address(), b"still here".to_vec()));
+
+        bob.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while alice.holds_link(&bob_node) {
+            assert!(Instant::now() < deadline, "a peer really gone loses its link");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(let_go_of_down_link(&alice.links, &alice.network, &bob_node), "no link, no path: down");
+        alice.shutdown();
     }
 
     #[test]
@@ -4619,7 +4419,7 @@ mod tests {
             })
             .expect("bob's app is offered the durable frame");
         assert_eq!(first, b"offline-message");
-        assert!(bob.export_durable_rows().is_empty(), "answered Retry: not handled, not exported");
+        assert!(bob.export_durable_done_rows().is_empty(), "answered Retry: not handled, not remembered as such");
         assert_eq!(bob.network.durable_in_flight(), 1, "and still on its way through the app, counted (L1)");
 
         let again = offer_rx
@@ -4627,10 +4427,11 @@ mod tests {
             .expect("offered again after the first pause");
         assert_eq!(again, b"offline-message");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while bob.export_durable_rows().is_empty() {
-            assert!(Instant::now() < deadline, "answered Handled: marked and exported");
+        while bob.export_durable_done_rows().is_empty() {
+            assert!(Instant::now() < deadline, "answered Handled: remembered");
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(bob.export_durable_rows().is_empty(), "and held no more");
         // The frame is marked first and let go of right after: under load the count is seen a moment
         // before it drops.
         while bob.network.durable_in_flight() != 0 {

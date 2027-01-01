@@ -718,29 +718,6 @@ impl OmniApp {
         Ok(people)
     }
 
-    /// Every device of the person `member_pub` belongs to, still in the group (a person is removed or
-    /// made an admin with all their devices).
-    fn person_pubs(&self, group_id: &str, member_pub: &str) -> OmniResult<Vec<String>> {
-        let members = self.storage.list_group_members(group_id)?;
-        let account = members
-            .iter()
-            .find(|m| m.member_pub == member_pub)
-            .map(|m| m.account_id.clone())
-            .filter(|account| !account.is_empty());
-        let mut pubs: Vec<String> = match account {
-            Some(account) => members
-                .into_iter()
-                .filter(|m| m.account_id == account && m.status == "member")
-                .map(|m| m.member_pub)
-                .collect(),
-            None => Vec::new(),
-        };
-        if !pubs.iter().any(|p| p == member_pub) {
-            pubs.push(member_pub.to_string());
-        }
-        Ok(pubs)
-    }
-
     /// The group thread with authors (the generic chat list sees only the text).
     pub fn list_group_messages(&self, group_id: &str) -> OmniResult<Vec<GroupMessageView>> {
         let _ = self.ensure_runtime_profile_active("list_group_messages")?;
@@ -903,31 +880,25 @@ impl OmniApp {
         body: &str,
         files: &[omni_types::OutgoingFile],
         reply_to: Option<&str>,
-    ) -> OmniResult<()> {
+    ) -> OmniResult<omni_types::SendAttachmentsOutcome> {
         let _ = self.ensure_runtime_profile_active("send_group_attachments")?;
         let paths: Vec<&str> = files.iter().map(|file| file.source_file_path.as_str()).collect();
         crate::app_attachment_albums::check_files_to_send(&paths)?;
         let shown: Vec<bool> = files.iter().map(omni_types::OutgoingFile::is_shown).collect();
-        let mut first = true;
-        for planned in crate::app_attachment_albums::plan_albums(&shown) {
-            let marks = crate::app_attachment_albums::album_marks(planned.len());
-            for (index, album) in planned.into_iter().zip(marks) {
-                let file = &files[index];
-                self.send_group_attachment_in_album(
-                    group_id,
-                    if first { body } else { "" },
-                    &file.source_file_path,
-                    file.display_file_name.as_deref(),
-                    file.as_photo,
-                    None,
-                    if first { reply_to } else { None },
-                    album.as_ref(),
-                    file.video.as_ref(),
-                )?;
-                first = false;
-            }
-        }
-        Ok(())
+        crate::app_attachment_albums::send_in_albums(&shown, |index, first, album| {
+            let file = &files[index];
+            self.send_group_attachment_in_album(
+                group_id,
+                if first { body } else { "" },
+                &file.source_file_path,
+                file.display_file_name.as_deref(),
+                file.as_photo,
+                None,
+                if first { reply_to } else { None },
+                album,
+                file.video.as_ref(),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1101,6 +1072,7 @@ impl OmniApp {
             .get_group_invite(group_id)?
             .ok_or_else(|| OmniError::InvalidInput("no such invitation".into()))?;
         let _session_guard = crate::lock_app_session_guard(&self.session_lock)?;
+        self.storage.note_group_presence(group_id, false, current_unix_ms())?;
         accept_invite_via(&self.storage, &self.transport, &invite)
     }
 
@@ -1123,8 +1095,9 @@ impl OmniApp {
         Ok(())
     }
 
-    /// Leave and delete the chat. Still in: tell the group (an admin removes us with a Commit) and
-    /// drop the MLS state. Then the conversation goes from this device — a left group is not kept
+    /// Leave and delete the chat. The person leaves, with every device of theirs (maintainers' decision
+    /// 2026-12-29): the group is told (an admin removes them all with one Commit), our other devices hear
+    /// it from the group or from us (`runtime_chat_state`), and here the MLS state is dropped. Then the conversation goes from this device — a left group is not kept
     /// as a dead chat. A group we were removed from, or one an admin deleted, is only deleted here.
     /// The last admin of a group with others must name another admin, or delete it for everyone.
     pub fn leave_group(&self, group_id: &str) -> OmniResult<()> {
@@ -1135,8 +1108,10 @@ impl OmniApp {
             .ok_or_else(|| OmniError::InvalidInput("unknown group".into()))?;
         if group.my_status == "member" {
             let gid = group_id_bytes(group_id)?;
-            with_engine(&self.storage, |engine| engine.can_leave(&gid))?;
+            let leaving = person_pubs(&self.storage, group_id, &group.my_member_pub)?;
+            with_engine(&self.storage, |engine| engine.can_leave(&gid, &leaving))?;
             self.say_to_group(group_id, GroupAppKindV1::Leave)?;
+            self.storage.note_group_presence(group_id, true, current_unix_ms())?;
         }
         self.delete_group_here(&group)
     }
@@ -1159,37 +1134,20 @@ impl OmniApp {
     }
 
     fn say_to_group(&self, group_id: &str, kind: GroupAppKindV1) -> OmniResult<()> {
-        let payload = GroupAppPayloadV1 {
-            message_id: random_id("g-"),
-            kind,
-            body: String::new(),
-            authored_at_unix_ms: current_unix_ms(),
-            signature_b64: None,
-            reply_to: None,
-            mentions: Vec::new(),
-        };
-        send_app_payload(&self.storage, group_id, &payload)?;
+        say_bare(&self.storage, group_id, kind)?;
         self.flush_group_feed();
         Ok(())
     }
 
     fn delete_group_here(&self, group: &GroupRecord) -> OmniResult<()> {
-        crate::app_group_calls::end_group_call_here(&self.storage.db_path().to_string_lossy(), &group.group_id);
-        let gid = group_id_bytes(&group.group_id)?;
-        with_engine(&self.storage, |engine| engine.delete_group(&gid))?;
-        // Out of the group: stop taking its frames (re-subscribing with no members, as before,
-        // kept every frame of the left group flowing into our inbox).
-        if let Some(mesh) = self.mesh_runtime() {
-            mesh.unsubscribe_group_destination(&group.group_id);
-        }
-        forget_group_chat(&self.storage, group)
+        delete_group_with_chat(&self.storage, self.mesh_runtime().as_deref(), group)
     }
 
     pub fn remove_group_member(&self, group_id: &str, member_pub: &str) -> OmniResult<()> {
         let _ = self.ensure_runtime_profile_active("remove_group_member")?;
         self.active_group(group_id)?;
         let gid = group_id_bytes(group_id)?;
-        let pubs = self.person_pubs(group_id, member_pub)?;
+        let pubs = person_pubs(&self.storage, group_id, member_pub)?;
         self.own_commit(group_id, OwnChange::Remove { member_pubs: pubs.clone() }, |engine| engine.remove_members(&gid, &pubs))
     }
 
@@ -1241,7 +1199,7 @@ impl OmniApp {
             return Err(OmniError::InvalidInput("агент не может быть админом".into()));
         }
         let gid = group_id_bytes(group_id)?;
-        let targets = self.person_pubs(group_id, member_pub)?;
+        let targets = person_pubs(&self.storage, group_id, member_pub)?;
         // The admins after the change are what the Commit makes them, and they are only known inside it.
         let after = std::cell::RefCell::new(Vec::new());
         self.own_commit_with(
@@ -1491,6 +1449,81 @@ fn resubscribe_group_via(storage: &Storage, mesh: &omni_mesh_runtime::MeshRuntim
 /// The chat of a group the user left or deleted goes from this device: its lines, files, meta and
 /// invitation. Whatever is still queued for its feed (the farewell, sent offline) keeps the row
 /// until it is out — [`finish_deleted_groups`].
+/// Every device of the person `member_pub` belongs to, still in the group: a person is removed, made an
+/// admin and leaves with all their devices. By the account the card's device chain proves.
+fn person_pubs(storage: &Storage, group_id: &str, member_pub: &str) -> OmniResult<Vec<String>> {
+    let members = storage.list_group_members(group_id)?;
+    let account = members
+        .iter()
+        .find(|m| m.member_pub == member_pub)
+        .map(|m| m.account_id.clone())
+        .filter(|account| !account.is_empty());
+    let mut pubs: Vec<String> = match account {
+        Some(account) => members
+            .into_iter()
+            .filter(|m| m.account_id == account && m.status == "member")
+            .map(|m| m.member_pub)
+            .collect(),
+        None => Vec::new(),
+    };
+    if !pubs.iter().any(|p| p == member_pub) {
+        pubs.push(member_pub.to_string());
+    }
+    Ok(pubs)
+}
+
+/// A payload that says all it has to by its kind.
+fn say_bare(storage: &Storage, group_id: &str, kind: GroupAppKindV1) -> OmniResult<()> {
+    let payload = GroupAppPayloadV1 {
+        message_id: random_id("g-"),
+        kind,
+        body: String::new(),
+        authored_at_unix_ms: current_unix_ms(),
+        signature_b64: None,
+        reply_to: None,
+        mentions: Vec::new(),
+    };
+    send_app_payload(storage, group_id, &payload).map(|_| ())
+}
+
+fn delete_group_with_chat(storage: &Storage, mesh: Option<&omni_mesh_runtime::MeshRuntime>, group: &GroupRecord) -> OmniResult<()> {
+    crate::app_group_calls::end_group_call_here(&storage.db_path().to_string_lossy(), &group.group_id);
+    let gid = group_id_bytes(&group.group_id)?;
+    with_engine(storage, |engine| engine.delete_group(&gid))?;
+    // Out of the group: stop taking its frames (re-subscribing with no members, as before,
+    // kept every frame of the left group flowing into our inbox).
+    if let Some(mesh) = mesh {
+        mesh.unsubscribe_group_destination(&group.group_id);
+    }
+    forget_group_chat(storage, group)
+}
+
+/// The person left these groups on another device of theirs: they go from here too. The group hears it
+/// from this device as well, for the members whose version takes out only the device that says so.
+pub(crate) fn drop_groups_left(storage: &Storage, mesh: Option<&omni_mesh_runtime::MeshRuntime>) {
+    let drop_left = || -> OmniResult<()> {
+        for group_id in storage.list_groups_left()? {
+            let Some(group) = storage.get_group(&group_id)?.filter(|group| group.my_status != "deleted") else {
+                continue;
+            };
+            if group.my_status == "member" {
+                if let Err(error) = say_bare(storage, &group_id, GroupAppKindV1::Leave) {
+                    crate::omni_app_trace_log("group/left", &format!("group={group_id} not said: {error}"));
+                }
+                if let Some(mesh) = mesh {
+                    flush_group_feed_outbox(storage, mesh);
+                }
+            }
+            delete_group_with_chat(storage, mesh, &group)?;
+            crate::omni_app_trace_log("group/left", &format!("group={group_id} left on our other device: gone from here"));
+        }
+        Ok(())
+    };
+    if let Err(error) = drop_left() {
+        crate::omni_app_trace_log("group/left", &format!("FAILED: {error}"));
+    }
+}
+
 fn forget_group_chat(storage: &Storage, group: &GroupRecord) -> OmniResult<()> {
     storage.delete_dialog_history(&group.dialog_key)?;
     storage.delete_group_chat_rows(&group.group_id)?;
@@ -1529,6 +1562,33 @@ pub(crate) fn flush_group_feed_outbox(storage: &Storage, mesh: &omni_mesh_runtim
     finish_deleted_groups(storage, Some(mesh));
 }
 
+/// One queued MLS message as the mesh carries it.
+fn group_feed_frame(group_id: &str, mls: &[u8]) -> OmniResult<Vec<u8>> {
+    let item = GroupFeedItemV2 {
+        version: GROUP_WIRE_VERSION_V2,
+        group_id: group_id.to_string(),
+        mls_b64: B64.encode(mls),
+    };
+    let item_json = serde_json::to_string(&item).map_err(|e| OmniError::Internal(e.to_string()))?;
+    serde_json::to_vec(&omni_transport::TransportRequestEnvelopeV1::group_feed("mls", item_json))
+        .map_err(|e| OmniError::Internal(e.to_string()))
+}
+
+/// Whether one mesh frame takes this MLS message.
+pub(crate) fn fits_group_feed(group_id: &str, mls: &[u8]) -> OmniResult<bool> {
+    Ok(group_feed_frame(group_id, mls)?.len() <= omni_mesh_runtime::MESH_DURABLE_MAX_BYTES)
+}
+
+/// The only way into the group queue: what no mesh frame takes is refused here, where the caller hears
+/// of it. In the queue it stopped every group's messages behind it for good.
+/// docs/bugs/a-large-group-item-stopped-every-group.md.
+pub(crate) fn queue_group_feed(storage: &Storage, group_id: &str, mls: &[u8], now: i64) -> OmniResult<()> {
+    if !fits_group_feed(group_id, mls)? {
+        return Err(OmniError::InvalidInput(format!("a group message of {} bytes does not fit one mesh frame", mls.len())));
+    }
+    storage.enqueue_group_feed(group_id, mls, now)
+}
+
 fn publish_group_feed_outbox(storage: &Storage, mesh: &omni_mesh_runtime::MeshRuntime) {
     let Ok(queued) = storage.list_group_feed_outbox(64) else {
         return;
@@ -1538,19 +1598,16 @@ fn publish_group_feed_outbox(storage: &Storage, mesh: &omni_mesh_runtime::MeshRu
             let _ = storage.delete_group_feed_outbox(row);
             continue;
         };
+        let Ok(ciphertext) = group_feed_frame(&group_id, &mls) else {
+            continue;
+        };
+        // Queued before `queue_group_feed` looked at the size: it can never go, and those behind it can.
+        if ciphertext.len() > omni_mesh_runtime::MESH_DURABLE_MAX_BYTES {
+            crate::omni_app_trace_log("group/publish", &format!("group={group_id} an item of {} bytes no frame takes: dropped", mls.len()));
+            let _ = storage.delete_group_feed_outbox(row);
+            continue;
+        }
         resubscribe_group_via(storage, mesh, &group_id);
-        let item = GroupFeedItemV2 {
-            version: GROUP_WIRE_VERSION_V2,
-            group_id: group_id.clone(),
-            mls_b64: B64.encode(&mls),
-        };
-        let Ok(item_json) = serde_json::to_string(&item) else {
-            continue;
-        };
-        let frame = omni_transport::TransportRequestEnvelopeV1::group_feed("mls", item_json);
-        let Ok(ciphertext) = serde_json::to_vec(&frame) else {
-            continue;
-        };
         let feed_id = omni_mesh_runtime::MeshRuntime::group_feed_id_for(
             "omni.group.feed",
             &group_id,
@@ -1656,7 +1713,7 @@ pub(crate) fn act_and_say<T>(
             return Err(OmniError::Storage("test: the group's queue does not take the line".into()));
         }
         storage.record_group_outbox(group_id, epoch, &payload.message_id, &json, now)?;
-        storage.enqueue_group_feed(group_id, &mls, now)?;
+        queue_group_feed(storage, group_id, &mls, now)?;
         Ok(done)
     })
 }
@@ -1688,7 +1745,7 @@ pub(crate) fn own_commit_bookkeeping(storage: &Storage, group_id: &str, commit: 
         view.epoch,
         &serde_json::to_string(change).map_err(|e| OmniError::Internal(e.to_string()))?,
     )?;
-    storage.enqueue_group_feed(group_id, commit, now)?;
+    queue_group_feed(storage, group_id, commit, now)?;
     apply_view(storage, group_id, &view, now)?;
     Ok(())
 }
@@ -1837,6 +1894,32 @@ pub(crate) fn insert_system_line(storage: &Storage, group_id: &str, text: &str, 
     })
 }
 
+/// Who added us and at which epoch, noted at the join ([`joined_note`]).
+fn joined_key(group_id: &str) -> String {
+    format!("group_joined:{group_id}")
+}
+
+fn joined_note(epoch: u64, dialog_key: &str) -> String {
+    format!("{epoch}|{dialog_key}")
+}
+
+/// Whether a member takes a renewed invitation: the branch it was added in lost, and the one who added
+/// it makes the Add again and asks for a fresh KeyPackage. Only that one, and only while no Commit has
+/// come since its Welcome: later it could pull the member out of the real group.
+pub(crate) fn may_join_again(
+    storage: &Storage,
+    group_id: &str,
+    from_dialog_key: &str,
+) -> OmniResult<bool> {
+    let gid = group_id_bytes(group_id)?;
+    let epoch = with_engine(storage, |engine| engine.view(&gid))?.epoch;
+    Ok(storage.get_profile_meta(&joined_key(group_id))?
+        == Some(joined_note(epoch, from_dialog_key)))
+}
+
+/// How long an accepted invitation waits for its Welcome before another member's may replace it.
+const WELCOME_AWAITED_MS: i64 = 10 * 60 * 1000;
+
 fn accept_invite_via(
     storage: &Storage,
     transport: &crate::TransportManager,
@@ -1848,8 +1931,19 @@ fn accept_invite_via(
         group_id: invite.group_id.clone(),
         key_package_b64: B64.encode(key_package),
     };
-    send_control_1to1(storage, transport, &invite.inviter_dialog_key, GroupControlKind::InviteAccept, &accept)?;
-    storage.upsert_group_invite(&GroupInviteRecord { status: "accepted".into(), ..invite.clone() })
+    send_control_1to1(
+        storage,
+        transport,
+        &invite.inviter_dialog_key,
+        GroupControlKind::InviteAccept,
+        &accept,
+    )?;
+    // From here on the time says since when its Welcome is awaited.
+    storage.upsert_group_invite(&GroupInviteRecord {
+        status: "accepted".into(),
+        received_at_unix_ms: current_unix_ms(),
+        ..invite.clone()
+    })
 }
 
 /// Ingest one MLS message from a group feed (live gossip and store-and-forward alike).
@@ -1880,14 +1974,68 @@ pub(crate) fn ingest_group_feed_item(
     receive_mls(storage, transport, &group_id, &mls, false)
 }
 
-/// A line's time as kept and shown: its author's, but not more than an hour past ours — a line dated
-/// far ahead stayed the newest of the chat for good (code audit 2026-11-09, OMNI-03). Its signed copy
-/// keeps the author's time as signed.
+/// A line's time as kept and shown ([`omni_storage::shown_time`]). Its signed copy keeps the author's
+/// time as signed.
 pub(crate) fn shown_line_time(authored_at_unix_ms: i64, now_unix_ms: i64) -> i64 {
-    authored_at_unix_ms.min(now_unix_ms.saturating_add(omni_storage::PIN_CLOCK_AHEAD_MS))
+    omni_storage::shown_time(authored_at_unix_ms, now_unix_ms)
 }
 
 /// What [`receive_mls`] took in its transaction: a Commit, done there, or anything else, handled after.
+fn frame_hash(mls: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(mls))
+}
+
+/// Handle a line kept by [`Storage::keep_group_opened_line`]. It stays only when a passing reason (the
+/// database, the engine, a send) stopped it.
+fn handle_opened_line(
+    storage: &Storage,
+    group_id: &str,
+    frame: &str,
+    sender: &omni_group_mls::MemberCard,
+    payload: &[u8],
+) -> OmniResult<()> {
+    let handled = take_group_line(storage, group_id, sender, payload, current_unix_ms());
+    if !matches!(
+        handled,
+        Err(OmniError::Storage(_) | OmniError::Internal(_) | OmniError::Transport(_))
+    ) {
+        storage.drop_group_opened_line(group_id, frame)?;
+    }
+    handled
+}
+
+/// Whether there was one.
+fn handle_kept_line(storage: &Storage, group_id: &str, frame: &str) -> OmniResult<bool> {
+    let Some((sender, payload)) = storage.group_opened_line(group_id, frame)? else {
+        return Ok(false);
+    };
+    let sender = serde_json::from_str(&sender)
+        .map_err(|e| OmniError::Internal(format!("member card: {e}")))?;
+    handle_opened_line(storage, group_id, frame, &sender, &payload)?;
+    Ok(true)
+}
+
+/// Lines opened and not handled a minute later — the process ended in between, or the database
+/// refused: taken up again, once a minute, ten times.
+pub(crate) fn finish_opened_lines(storage: &Storage, now: i64) {
+    let lines = storage
+        .take_up_group_opened_lines(now - 60_000, now, 10)
+        .unwrap_or_default();
+    for (group_id, frame) in lines {
+        match handle_kept_line(storage, &group_id, &frame) {
+            Ok(handled) => crate::omni_app_trace_log(
+                "group/opened",
+                &format!("group={group_id} a line opened before: handled={handled}"),
+            ),
+            Err(error) => crate::omni_app_trace_log(
+                "group/opened",
+                &format!("group={group_id} a line opened before waits: {error}"),
+            ),
+        }
+    }
+}
+
 enum Received {
     Gone,
     Commit { still_in: bool, reissue: Option<u64> },
@@ -1903,7 +2051,6 @@ pub(crate) fn receive_mls(
 ) -> OmniResult<()> {
     let gid = group_id_bytes(group_id)?;
     let now = current_unix_ms();
-    let db_path = storage.db_path().to_string_lossy().to_string();
     // A Commit and what it changes here — the view, our messages of a rolled-back epoch sent again,
     // our own change made again — are one transaction with the MLS step that merged it: a failure
     // between them left the group's crypto state and its members here apart (blind audit
@@ -1915,7 +2062,26 @@ pub(crate) fn receive_mls(
             return Ok(Received::Gone);
         }
         let inbound = with_engine(storage, |engine| engine.receive(&gid, mls))?;
-        let Inbound::Commit { outcome, view, put_back } = inbound else {
+        let Inbound::Commit {
+            outcome,
+            view,
+            put_back,
+        } = inbound
+        else {
+            if let Inbound::Application {
+                sender, payload, ..
+            } = &inbound
+            {
+                let sender = serde_json::to_string(sender)
+                    .map_err(|e| OmniError::Internal(format!("member card: {e}")))?;
+                storage.keep_group_opened_line(
+                    group_id,
+                    &frame_hash(mls),
+                    &sender,
+                    payload,
+                    now,
+                )?;
+            }
             return Ok(Received::Other(inbound));
         };
         for member_pub in &put_back {
@@ -1928,6 +2094,13 @@ pub(crate) fn receive_mls(
             }
             CommitOutcome::LostIgnored => return Ok(Received::Commit { still_in: false, reissue: None }),
             CommitOutcome::Merged | CommitOutcome::ReplacedLoser { .. } => {}
+        }
+        // Our leaf went out and came back in by one Commit: the group still has us, we only need the
+        // Welcome. Any member can make such a Commit with a KeyPackage of ours from elsewhere; taken for
+        // a removal it had our projects of the group deleted here.
+        if !view.active && storage.get_group(group_id)?.is_some_and(|group| put_back.contains(&group.my_member_pub)) {
+            crate::app_group_branches::wait_to_be_put_back(storage, group_id, view.epoch, now)?;
+            return Ok(Received::Commit { still_in: false, reissue: None });
         }
         let still_in = apply_view(storage, group_id, &view, now)?;
         let mut reissue = None;
@@ -1961,168 +2134,10 @@ pub(crate) fn receive_mls(
         Received::Other(inbound) => inbound,
     };
     match inbound {
-        Inbound::Application { sender, payload, .. } => {
-            let Ok(payload) = serde_json::from_slice::<GroupAppPayloadV1>(&payload) else {
-                return Ok(());
-            };
-            omni_protocol::validate_group_app_payload_v1(&payload)?;
-            let group = storage
-                .get_group(group_id)?
-                .ok_or_else(|| OmniError::InvalidInput("unknown group".into()))?;
-            if sender.member_pub == group.my_member_pub {
-                return Ok(()); // our own message echoed back
-            }
-            // What the handlers below trust the sender's account for, they get only when proven.
-            let sender = card_with_proven_account(&sender);
-            // A device its account revoked: nothing it says counts, even before a Commit takes it out
-            // (one that ignores its order to wipe still holds the epoch's keys).
-            if card_device_revoked(storage, &sender) {
-                crate::omni_app_trace_log("group/revoked", &format!("group={group_id} a line from a revoked device dropped"));
-                return Ok(());
-            }
-            // Only a member in the group now is heard (code audit 2026-11-09, OMNI-02): one that said
-            // it left holds the epoch's keys until an admin's Commit takes it out, and one taken out
-            // still opens a line of an epoch before its removal that comes late.
-            let Some(sender_record) = storage.list_group_members(group_id)?.into_iter().find(|m| m.member_pub == sender.member_pub) else {
-                crate::omni_app_trace_log("group/ingest", &format!("group={group_id} a line from one not in the group dropped"));
-                return Ok(());
-            };
-            if sender_record.status == "left" {
-                crate::omni_app_trace_log("group/ingest", &format!("group={group_id} a line from a member that left dropped"));
-                return Ok(());
-            }
-            // It opened in our epoch: the sender is on our branch, whatever it asked before.
-            let _ = storage.drop_group_readd_request(group_id, &sender.member_pub);
-            // Heard in the group: its Welcome, if we kept one for it, arrived.
-            let _ = storage.drop_group_invitee_welcomes_of(group_id, &sender.account_id);
-            if !crate::app_group_history::keep_member_line(storage, group_id, &sender, &payload) {
-                return Ok(());
-            }
-            match payload.kind {
-                GroupAppKindV1::History => {
-                    crate::app_group_history::receive_history(storage, group_id, &group, &payload)?;
-                    crate::record_group_changed_event(&db_path, group_id);
-                }
-                GroupAppKindV1::MessageDelete => {
-                    crate::app_message_actions::receive_group_delete(storage, &group.dialog_key, &sender, &payload)?;
-                    crate::record_group_changed_event(&db_path, group_id);
-                }
-                GroupAppKindV1::MessagePin => {
-                    crate::app_message_actions::receive_group_pin(storage, &group.dialog_key, &payload)?;
-                    crate::record_group_changed_event(&db_path, group_id);
-                }
-                GroupAppKindV1::Text if storage.message_is_deleted(&payload.message_id)? => {}
-                // Here already (a resend), or the id is another chat's: nothing of it is stored again.
-                GroupAppKindV1::Text if storage.message_exists(&payload.message_id)? => {
-                    let _ = crate::app_message_actions::message_id_taken_elsewhere(storage, &payload.message_id, &group.dialog_key);
-                }
-                GroupAppKindV1::Text => {
-                    // The line and what belongs to it (the reply, the mentions, its author) as one: written
-                    // apart, a failure between them left the line without them, and the line sent again
-                    // was taken for one already here (blind audit 2026-11-13, pass 18).
-                    let (record, deleted) = storage.with_immediate_transaction("group text line", |storage| {
-                        let record = storage.insert_incoming_message(
-                            &payload.message_id,
-                            &group.dialog_key,
-                            &payload.body,
-                            shown_line_time(payload.authored_at_unix_ms, now),
-                        )?;
-                        storage.remember_received_message_reply(&payload.message_id, payload.reply_to.as_deref())?;
-                        storage.remember_message_mentions(&payload.message_id, &payload.mentions)?;
-                        storage.insert_group_message_meta(
-                            group_id,
-                            &GroupMessageMeta {
-                                message_id: payload.message_id.clone(),
-                                sender_pub: Some(sender.member_pub.clone()),
-                                sender_name: sender.display_name.clone(),
-                                kind: "text".into(),
-                            },
-                        )?;
-                        let deleted = crate::app_message_actions::apply_pending_message_deletes(storage, &payload.message_id)?;
-                        Ok((record, deleted))
-                    })?;
-                    if deleted {
-                        crate::record_group_changed_event(&db_path, group_id);
-                    } else {
-                        crate::record_inbound_message_event(&db_path, &group.dialog_key, &record.id, &payload.body);
-                    }
-                }
-                GroupAppKindV1::Reaction => {
-                    crate::app_message_reactions::receive_group_reaction(storage, &group.dialog_key, &sender, &payload)?;
-                    crate::record_group_changed_event(&db_path, group_id);
-                }
-                GroupAppKindV1::Attachment => {
-                    crate::app_group_attachments::receive_offer(storage, group_id, &group, &sender, &payload)?;
-                }
-                GroupAppKindV1::Control => {
-                    if let Ok(control) = serde_json::from_str::<GroupCallControlV1>(&payload.body) {
-                        let emits = crate::app_group_calls::handle_group_call_control(
-                            storage,
-                            group_id,
-                            &sender.member_pub,
-                            &control,
-                        )?;
-                        for reply in &emits {
-                            publish_group_call_control_via(storage, group_id, reply)?;
-                        }
-                    }
-                }
-                GroupAppKindV1::Dissolve => {
-                    let by_admin = sender_record.role == "admin";
-                    if !by_admin {
-                        crate::omni_app_trace_log("group/ingest", &format!("group={group_id} dissolve from a non-admin ignored"));
-                        return Ok(());
-                    }
-                    // The group's MLS state goes with its row marked dissolved, as one: apart, a failure
-                    // between them left a group shown as ours with no keys to open it (pass 18).
-                    in_mls_transaction(storage, "group dissolved", |storage| {
-                        with_engine(storage, |engine| engine.delete_group(&gid))?;
-                        storage.upsert_group(&GroupRecord {
-                            my_status: "dissolved".into(),
-                            updated_at_unix_ms: now,
-                            ..group
-                        })?;
-                        insert_system_line(storage, group_id, &omni_types::ui_text("Группа удалена ({0})", &[&sender.display_name]), now)
-                    })?;
-                    crate::app_group_calls::end_group_call_here(&db_path, group_id);
-                    crate::record_group_changed_event(&db_path, group_id);
-                }
-                GroupAppKindV1::Profile => {
-                    if crate::app_group_member_profiles::receive_profile(storage, &sender, &payload.body)? {
-                        crate::record_group_changed_event(&db_path, group_id);
-                    }
-                }
-                GroupAppKindV1::ProfileAsk => {
-                    crate::app_group_member_profiles::answer_profile_ask(storage, group_id)?;
-                }
-                GroupAppKindV1::WorkspaceRefs => {
-                    crate::app_workspace::receive_refs(storage, group_id, &sender, &payload.body, now)?;
-                }
-                GroupAppKindV1::WorkspaceRule => {
-                    crate::app_workspace::receive_rule(storage, group_id, &sender, &payload.body)?;
-                }
-                GroupAppKindV1::WorkspaceApprove => {
-                    crate::app_workspace::receive_approval(storage, group_id, &sender, &payload.body, now)?;
-                }
-                GroupAppKindV1::WorkspaceFiles => {
-                    crate::app_workspace::custody::receive(storage, group_id, &sender, &payload.body)?;
-                }
-                GroupAppKindV1::WorkspaceAgents => {
-                    crate::app_workspace::agents::receive(storage, group_id, &sender, &payload.body)?;
-                }
-                GroupAppKindV1::Leave => {
-                    storage.set_group_member_status(group_id, &sender.member_pub, "left")?;
-                    crate::record_group_changed_event(&db_path, group_id);
-                    // An admin turns the farewell into a Commit (concurrent admins: the rank rule).
-                    let pubs = vec![sender.member_pub.clone()];
-                    in_mls_transaction(storage, "group_own_commit", |storage| {
-                        if let Ok(commit) = with_engine(storage, |engine| engine.remove_members(&gid, &pubs)) {
-                            own_commit_bookkeeping(storage, group_id, &commit, &OwnChange::Remove { member_pubs: pubs })?;
-                        }
-                        Ok(())
-                    })?;
-                }
-            }
+        Inbound::Application {
+            sender, payload, ..
+        } => {
+            handle_opened_line(storage, group_id, &frame_hash(mls), &sender, &payload)?;
         }
         Inbound::Commit { .. } => {}
         Inbound::Future { epoch } => {
@@ -2142,13 +2157,263 @@ pub(crate) fn receive_mls(
             crate::app_group_branches::on_welcome(storage, transport, group_id, &welcome, now)?;
         }
         Inbound::Ignored(reason) => {
-            crate::omni_app_trace_log("group/ingest", &format!("group={group_id} ignored: {reason}"));
+            // Opened before, and its handling failed: the keys do not open it again, the kept line does.
+            if handle_kept_line(storage, group_id, &frame_hash(mls))? {
+                return Ok(());
+            }
+            crate::omni_app_trace_log(
+                "group/ingest",
+                &format!("group={group_id} ignored: {reason}"),
+            );
         }
         // Not kept here, so not handled: the frame is to come again (the mesh's RetryAWhile, and after
         // a restart), once we are nearer its epoch. Taken as handled, an honest message of a member far ahead of us after a
         // long time offline was lost for good (blind audit 2026-11-13, pass 20).
         Inbound::TooFarAhead { epoch, current } => {
             return Err(crate::not_yet(format!("group={group_id} epoch {epoch} is too far ahead of ours ({current})")));
+        }
+    }
+    Ok(())
+}
+
+/// What a line of the group says, done here. `now` — when it came.
+fn take_group_line(
+    storage: &Storage,
+    group_id: &str,
+    sender: &omni_group_mls::MemberCard,
+    payload: &[u8],
+    now: i64,
+) -> OmniResult<()> {
+    let gid = group_id_bytes(group_id)?;
+    let db_path = storage.db_path().to_string_lossy().to_string();
+    let Ok(payload) = serde_json::from_slice::<GroupAppPayloadV1>(payload) else {
+        return Ok(());
+    };
+    omni_protocol::validate_group_app_payload_v1(&payload)?;
+    let group = storage
+        .get_group(group_id)?
+        .ok_or_else(|| OmniError::InvalidInput("unknown group".into()))?;
+    if sender.member_pub == group.my_member_pub {
+        return Ok(()); // our own message echoed back
+    }
+    // What the handlers below trust the sender's account for, they get only when proven.
+    let sender = card_with_proven_account(sender);
+    // A device its account revoked: nothing it says counts, even before a Commit takes it out
+    // (one that ignores its order to wipe still holds the epoch's keys).
+    if card_device_revoked(storage, &sender) {
+        crate::omni_app_trace_log(
+            "group/revoked",
+            &format!("group={group_id} a line from a revoked device dropped"),
+        );
+        return Ok(());
+    }
+    // Only a member in the group now is heard (code audit 2026-11-09, OMNI-02): one that said
+    // it left holds the epoch's keys until an admin's Commit takes it out, and one taken out
+    // still opens a line of an epoch before its removal that comes late.
+    let Some(sender_record) = storage
+        .list_group_members(group_id)?
+        .into_iter()
+        .find(|m| m.member_pub == sender.member_pub)
+    else {
+        crate::omni_app_trace_log(
+            "group/ingest",
+            &format!("group={group_id} a line from one not in the group dropped"),
+        );
+        return Ok(());
+    };
+    if sender_record.status == "left" {
+        crate::omni_app_trace_log(
+            "group/ingest",
+            &format!("group={group_id} a line from a member that left dropped"),
+        );
+        return Ok(());
+    }
+    // It opened in our epoch: the sender is on our branch, whatever it asked before.
+    let _ = storage.drop_group_readd_request(group_id, &sender.member_pub);
+    // Heard in the group: its Welcome, if we kept one for it, arrived.
+    let _ = storage.drop_group_invitee_welcomes_of(group_id, &sender.account_id);
+    if !crate::app_group_history::keep_member_line(storage, group_id, &sender, &payload) {
+        return Ok(());
+    }
+    match payload.kind {
+        GroupAppKindV1::History => {
+            crate::app_group_history::receive_history(storage, group_id, &group, &payload)?;
+            crate::record_group_changed_event(&db_path, group_id);
+        }
+        GroupAppKindV1::MessageDelete => {
+            crate::app_message_actions::receive_group_delete(
+                storage,
+                &group.dialog_key,
+                &sender,
+                &payload,
+            )?;
+            crate::record_group_changed_event(&db_path, group_id);
+        }
+        GroupAppKindV1::MessagePin => {
+            crate::app_message_actions::receive_group_pin(storage, &group.dialog_key, &payload)?;
+            crate::record_group_changed_event(&db_path, group_id);
+        }
+        GroupAppKindV1::Text if storage.message_is_deleted(&payload.message_id)? => {}
+        // Here already (a resend), or the id is another chat's: nothing of it is stored again.
+        GroupAppKindV1::Text if storage.message_exists(&payload.message_id)? => {
+            let _ = crate::app_message_actions::message_id_taken_elsewhere(
+                storage,
+                &payload.message_id,
+                &group.dialog_key,
+            );
+        }
+        GroupAppKindV1::Text => {
+            // The line and what belongs to it (the reply, the mentions, its author) as one: written
+            // apart, a failure between them left the line without them, and the line sent again
+            // was taken for one already here (blind audit 2026-11-13, pass 18).
+            let (record, deleted) =
+                storage.with_immediate_transaction("group text line", |storage| {
+                    let record = storage.insert_incoming_message(
+                        &payload.message_id,
+                        &group.dialog_key,
+                        &payload.body,
+                        shown_line_time(payload.authored_at_unix_ms, now),
+                    )?;
+                    storage.remember_received_message_reply(
+                        &payload.message_id,
+                        payload.reply_to.as_deref(),
+                    )?;
+                    storage.remember_message_mentions(&payload.message_id, &payload.mentions)?;
+                    storage.insert_group_message_meta(
+                        group_id,
+                        &GroupMessageMeta {
+                            message_id: payload.message_id.clone(),
+                            sender_pub: Some(sender.member_pub.clone()),
+                            sender_name: sender.display_name.clone(),
+                            kind: "text".into(),
+                        },
+                    )?;
+                    let deleted = crate::app_message_actions::apply_pending_message_deletes(
+                        storage,
+                        &payload.message_id,
+                    )?;
+                    Ok((record, deleted))
+                })?;
+            if deleted {
+                crate::record_group_changed_event(&db_path, group_id);
+            } else {
+                crate::record_inbound_message_event(
+                    &db_path,
+                    &group.dialog_key,
+                    &record.id,
+                    &payload.body,
+                );
+            }
+        }
+        GroupAppKindV1::Reaction => {
+            crate::app_message_reactions::receive_group_reaction(
+                storage,
+                &group.dialog_key,
+                &sender,
+                &payload,
+            )?;
+            crate::record_group_changed_event(&db_path, group_id);
+        }
+        GroupAppKindV1::Attachment => {
+            crate::app_group_attachments::receive_offer(
+                storage, group_id, &group, &sender, &payload,
+            )?;
+        }
+        GroupAppKindV1::Control => {
+            if let Ok(control) = serde_json::from_str::<GroupCallControlV1>(&payload.body) {
+                let emits = crate::app_group_calls::handle_group_call_control(
+                    storage,
+                    group_id,
+                    &sender.member_pub,
+                    &control,
+                )?;
+                for reply in &emits {
+                    publish_group_call_control_via(storage, group_id, reply)?;
+                }
+            }
+        }
+        GroupAppKindV1::Dissolve => {
+            let by_admin = sender_record.role == "admin";
+            if !by_admin {
+                crate::omni_app_trace_log(
+                    "group/ingest",
+                    &format!("group={group_id} dissolve from a non-admin ignored"),
+                );
+                return Ok(());
+            }
+            // The group's MLS state goes with its row marked dissolved, as one: apart, a failure
+            // between them left a group shown as ours with no keys to open it (pass 18).
+            in_mls_transaction(storage, "group dissolved", |storage| {
+                with_engine(storage, |engine| engine.delete_group(&gid))?;
+                storage.upsert_group(&GroupRecord {
+                    my_status: "dissolved".into(),
+                    updated_at_unix_ms: now,
+                    ..group
+                })?;
+                insert_system_line(
+                    storage,
+                    group_id,
+                    &omni_types::ui_text("Группа удалена ({0})", &[&sender.display_name]),
+                    now,
+                )
+            })?;
+            crate::app_group_calls::end_group_call_here(&db_path, group_id);
+            crate::record_group_changed_event(&db_path, group_id);
+        }
+        GroupAppKindV1::Profile => {
+            if crate::app_group_member_profiles::receive_profile(storage, &sender, &payload.body)? {
+                crate::record_group_changed_event(&db_path, group_id);
+            }
+        }
+        GroupAppKindV1::ProfileAsk => {
+            crate::app_group_member_profiles::answer_profile_ask(storage, group_id)?;
+        }
+        GroupAppKindV1::WorkspaceRefs => {
+            crate::app_workspace::receive_refs(storage, group_id, &sender, &payload.body, now)?;
+        }
+        GroupAppKindV1::WorkspaceRule => {
+            crate::app_workspace::receive_rule(storage, group_id, &sender, &payload.body)?;
+        }
+        GroupAppKindV1::WorkspaceApprove => {
+            crate::app_workspace::receive_approval(storage, group_id, &sender, &payload.body, now)?;
+        }
+        GroupAppKindV1::WorkspaceFiles => {
+            crate::app_workspace::custody::receive(storage, group_id, &sender, &payload.body)?;
+        }
+        GroupAppKindV1::WorkspaceAgents => {
+            crate::app_workspace::agents::receive(storage, group_id, &sender, &payload.body)?;
+        }
+        GroupAppKindV1::Leave => {
+            // The person leaves, with every device of theirs.
+            let pubs = person_pubs(storage, group_id, &sender.member_pub)?;
+            if pubs.contains(&group.my_member_pub) {
+                // Our own other device: this one goes too (`drop_groups_left`). The Commit is
+                // another admin's: we could not take ourselves out.
+                storage.note_group_presence(
+                    group_id,
+                    true,
+                    payload.authored_at_unix_ms.min(now),
+                )?;
+                return Ok(());
+            }
+            for member_pub in &pubs {
+                storage.set_group_member_status(group_id, member_pub, "left")?;
+            }
+            crate::record_group_changed_event(&db_path, group_id);
+            // An admin turns the farewell into a Commit (concurrent admins: the rank rule).
+            in_mls_transaction(storage, "group_own_commit", |storage| {
+                if let Ok(commit) =
+                    with_engine(storage, |engine| engine.remove_members(&gid, &pubs))
+                {
+                    own_commit_bookkeeping(
+                        storage,
+                        group_id,
+                        &commit,
+                        &OwnChange::Remove { member_pubs: pubs },
+                    )?;
+                }
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -2278,10 +2543,30 @@ pub(crate) fn handle_incoming_group_control(
         Some(GroupControlKind::Invite) => {
             let invite: GroupInviteV2 = serde_json::from_str(&control.payload_json).map_err(|_| decode("invite"))?;
             omni_protocol::validate_group_invite_v2(&invite)?;
-            if storage.get_group(&invite.group_id)?.is_some_and(|g| g.my_status == "member") {
-                return Ok(()); // already in
+            let group = storage.get_group(&invite.group_id)?;
+            if group.as_ref().is_some_and(|g| g.my_status == "member") {
+                if !invite.renew
+                    || !may_join_again(storage, &invite.group_id, &receive_context.dialog_key)?
+                {
+                    return Ok(());
+                }
+                crate::omni_app_trace_log(
+                    "group/renew",
+                    &format!(
+                        "group={} joined on a branch that lost: joining again",
+                        invite.group_id
+                    ),
+                );
+                let Some(accepted) = storage.get_group_invite(&invite.group_id)? else {
+                    return Ok(());
+                };
+                return accept_invite_via(storage, transport, &accepted);
             }
-            let previous = storage.get_group_invite(&invite.group_id)?;
+            // An invitation we accepted, its Welcome still awaited. The row stays «accepted» after we
+            // left or were removed too, and then nothing is awaited.
+            let awaited = storage
+                .get_group_invite(&invite.group_id)?
+                .filter(|previous| previous.status == "accepted" && group.is_none());
             let record = GroupInviteRecord {
                 group_id: invite.group_id.clone(),
                 name: invite.name.clone(),
@@ -2295,8 +2580,24 @@ pub(crate) fn handle_incoming_group_control(
                 received_at_unix_ms: current_unix_ms(),
             };
             // A renewal of an invitation we already accepted: answer without asking again.
-            if invite.renew && previous.as_ref().is_some_and(|p| p.status == "accepted") {
+            // Only the one whose invitation it was: another contact that knew the group's id was
+            // answered in the person's name (security review 2026-12-29).
+            let same_inviter = awaited
+                .as_ref()
+                .is_some_and(|a| a.inviter_dialog_key == record.inviter_dialog_key);
+            if invite.renew && same_inviter {
                 return accept_invite_via(storage, transport, &record);
+            }
+            // Someone else's does not take the place of the one accepted a moment ago: its Welcome,
+            // on its way, would be refused. An inviter that stays silent does not hold the place long.
+            if awaited.is_some_and(|a| {
+                !same_inviter
+                    && record
+                        .received_at_unix_ms
+                        .saturating_sub(a.received_at_unix_ms)
+                        < WELCOME_AWAITED_MS
+            }) {
+                return Ok(());
             }
             storage.upsert_group_invite(&record)?;
             crate::record_group_changed_event(&db_path, &invite.group_id);
@@ -2510,6 +2811,15 @@ pub(crate) fn join_from_welcome(
     // Joined in MLS and a member here, as one: apart, a failure between them left MLS state of a
     // group we do not show, and the Welcome again found it joined (blind audit 2026-11-13, pass 18).
     let now = current_unix_ms();
+    let again = storage
+        .get_group(&welcome.group_id)?
+        .is_some_and(|group| group.my_status == "member");
+    // What we said in the branch that lost reached nobody but the one who added us: said again.
+    let unheard = if again {
+        storage.list_group_outbox_since(&welcome.group_id, 0)?
+    } else {
+        Vec::new()
+    };
     in_mls_transaction(storage, "group joined", |storage| {
         with_engine(storage, |engine| engine.join_group_from_welcome(&gid, &bytes))?;
         let view = with_engine(storage, |engine| engine.view(&gid))?;
@@ -2524,8 +2834,26 @@ pub(crate) fn join_from_welcome(
             updated_at_unix_ms: now,
         })?;
         apply_view(storage, &welcome.group_id, &view, now)?;
-        insert_system_line(storage, &welcome.group_id, &omni_types::ui_text("Вы вступили в группу", &[]), now)
+        storage.upsert_profile_meta(
+            &joined_key(&welcome.group_id),
+            &joined_note(view.epoch, from_dialog_key),
+        )?;
+        if again {
+            return Ok(());
+        }
+        insert_system_line(
+            storage,
+            &welcome.group_id,
+            &omni_types::ui_text("Вы вступили в группу", &[]),
+            now,
+        )
     })?;
+    for payload in unheard
+        .iter()
+        .filter_map(|json| serde_json::from_str::<GroupAppPayloadV1>(json).ok())
+    {
+        let _ = send_app_payload(storage, &welcome.group_id, &payload);
+    }
     crate::app_group_member_profiles::introduce_after_join(storage, &welcome.group_id);
     open_pending_inbound(storage, transport, &welcome.group_id)
 }
@@ -2665,15 +2993,17 @@ pub(crate) fn own_device_dialog(storage: &Storage, dialog_key: &str) -> OmniResu
         .any(|(_, dialog)| omni_types::normalize_dialog_key(dialog) == wanted))
 }
 
-/// The account on the other end of `dialog_key`: a contact's, or ours for our own other device.
-fn dialog_account(storage: &Storage, dialog_key: &str) -> OmniResult<Option<omni_identity::AccountId>> {
-    if let Some(account) = storage.resolve_contact_for_dialog(dialog_key)?.and_then(|contact| contact.remote_account_id) {
-        return Ok(Some(account));
+/// The account on the other end of `dialog_key`: a contact's, or ours for our own other device. A
+/// dialog is named by an instance id anyone can claim, so a claim to one with an owner is checked
+/// against this (`hello_speaks_for_its_node`, `verify_first_contact_bootstrap`).
+pub(crate) fn dialog_account(storage: &Storage, dialog_key: &str) -> OmniResult<Option<omni_identity::AccountId>> {
+    let ours = storage.get_local_account()?.map(|account| account.descriptor.account_id);
+    let contacts = storage.resolve_contact_for_dialog(dialog_key)?.and_then(|contact| contact.remote_account_id);
+    // A contact made of our own account by mistake owns no dialog: ours are our devices' only.
+    if contacts.is_some() && contacts != ours {
+        return Ok(contacts);
     }
-    if own_device_dialog(storage, dialog_key)? {
-        return Ok(storage.get_local_account()?.map(|account| account.descriptor.account_id));
-    }
-    Ok(None)
+    Ok(if own_device_dialog(storage, dialog_key)? { ours } else { None })
 }
 
 /// Tell our other device on `dialog_key` it is not in this group yet (it answers with a `device_join`).

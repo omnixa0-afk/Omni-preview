@@ -155,6 +155,11 @@ fn asked_recently(storage: &Storage, group_id: &str, now: i64) -> bool {
         .is_some_and(|invite| invite.status == "accepted" && now - invite.received_at_unix_ms < DEVICE_JOIN_ASK_EVERY_MS)
 }
 
+/// The person left it, on this device or another of theirs: nobody brings this one back.
+fn group_was_left(storage: &Storage, group_id: &str) -> bool {
+    storage.group_presence(group_id).ok().flatten().is_some_and(|(left, _)| left)
+}
+
 /// Our own device says we are not in `offer`'s group: ask it to add us, unless we are in or asked.
 pub(crate) fn answer_device_offer(
     storage: &Storage,
@@ -163,7 +168,9 @@ pub(crate) fn answer_device_offer(
     offer: &omni_protocol::GroupInviteV2,
 ) -> OmniResult<()> {
     let now = crate::current_unix_ms();
-    if storage.get_group(&offer.group_id)?.is_some_and(|g| g.my_status == "member") || asked_recently(storage, &offer.group_id, now) {
+    if storage.get_group(&offer.group_id)?.is_some_and(|g| g.my_status == "member") || group_was_left(storage, &offer.group_id)
+        || asked_recently(storage, &offer.group_id, now)
+    {
         return Ok(());
     }
     let request = device_join_request(storage, &offer.group_id, &offer.name, dialog_key, "ваше устройство", now)?;
@@ -235,6 +242,7 @@ pub(crate) fn group_rejoin_round(storage: &Storage, transport: &crate::Transport
             continue;
         }
         if storage.get_group(&group.group_id).ok().flatten().is_some_and(|g| g.my_status == "member")
+            || group_was_left(storage, &group.group_id)
             || asked_recently(storage, &group.group_id, now)
         {
             continue;

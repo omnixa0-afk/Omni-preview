@@ -100,11 +100,12 @@ internal static class OwnerSessionPower
 
     /// The window in front belongs to a process above ours — run as administrator: Task Manager, an
     /// elevated app. Windows (UIPI) drops every injected event aimed at it, without a word, so the
-    /// controller's mouse and keys are dead until it leaves the front (live 2026-12-11: a full-screen
-    /// elevated app left the controller nothing to do). Unknown counts as not — never invent an obstacle.
-    internal static bool ForegroundIsAboveUs()
+    /// controller's mouse and keys are dead until it leaves the front: a click on another window takes it
+    /// from there (PastAdminWindow). Unknown counts as not — never invent an obstacle.
+    internal static bool ForegroundIsAboveUs() => IsAboveUs(GetForegroundWindow());
+
+    internal static bool IsAboveUs(IntPtr window)
     {
-        IntPtr window = GetForegroundWindow();
         if (window == IntPtr.Zero || OurIntegrity.Value is not { } ours)
         {
             return false;

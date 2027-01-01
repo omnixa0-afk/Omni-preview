@@ -10,7 +10,7 @@ namespace Omni.Windows.App;
 
 // «Публичные релеи» (Settings → «Связь»): the directory of relays their owners opened to everyone
 // (docs/decisions/public-relay-directory.md). Search only when asked, filter and sort the loaded list
-// here, «В запасные» pins one into «Узлы сети и релеи» by its node, «Сидеть через него» makes the profile
+// here, «В запасные» adds one to the relays above by its node, «Сидеть через него» makes the profile
 // go only through it (stage 3; the banner above the list says through whom and whether it holds). Plus
 // the operator's own switch «Быть релеем для всех».
 public sealed partial class MainWindow
@@ -30,7 +30,10 @@ public sealed partial class MainWindow
     private StackPanel SettingsPublicRelaysListPanel => ResolveSectionElement<StackPanel>(SettingsSectionHost, nameof(SettingsPublicRelaysListPanel));
     private ToggleSwitch SettingsPublicRelayToggle => ResolveSectionElement<ToggleSwitch>(SettingsSectionHost, nameof(SettingsPublicRelayToggle));
     private TextBox SettingsPublicRelayNameTextBox => ResolveSectionElement<TextBox>(SettingsSectionHost, nameof(SettingsPublicRelayNameTextBox));
+    private NumberBox SettingsPublicRelayLimitNumberBox => ResolveSectionElement<NumberBox>(SettingsSectionHost, nameof(SettingsPublicRelayLimitNumberBox));
     private TextBlock SettingsPublicRelayStatusTextBlock => ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsPublicRelayStatusTextBlock));
+    private Grid SettingsRelayFilterGrid => ResolveSectionElement<Grid>(SettingsSectionHost, nameof(SettingsRelayFilterGrid));
+    private StackPanel SettingsPublicRelayOptionsPanel => ResolveSectionElement<StackPanel>(SettingsSectionHost, nameof(SettingsPublicRelayOptionsPanel));
     private InfoBar SettingsPinnedRelayInfoBar => ResolveSectionElement<InfoBar>(SettingsSectionHost, nameof(SettingsPinnedRelayInfoBar));
     private Button SettingsUnpinRelayButton => ResolveSectionElement<Button>(SettingsSectionHost, nameof(SettingsUnpinRelayButton));
     private CheckBox SettingsPinnedRelayHiddenCheckBox => ResolveSectionElement<CheckBox>(SettingsSectionHost, nameof(SettingsPinnedRelayHiddenCheckBox));
@@ -42,7 +45,15 @@ public sealed partial class MainWindow
             SettingsFindRelaysButton.Click += async (_, _) => await FindPublicRelaysAsync();
             SettingsRelayFilterTextBox.TextChanged += (_, _) => RenderPublicRelays();
             SettingsRelaySortComboBox.SelectionChanged += (_, _) => RenderPublicRelays();
-            SettingsPublicRelayToggle.Toggled += (_, _) => ApplyPublicRelayRole();
+            SettingsPublicRelayToggle.Toggled += (_, _) =>
+            {
+                ShowPublicRelayOptions();
+                ApplyPublicRelayRole();
+            };
+            Features.Shared.SettingRow.HideWhenEmpty(SettingsPublicRelayStatusTextBlock);
+            Features.Shared.SettingRow.HideWhenEmpty(SettingsFindRelaysStatusTextBlock);
+            // Kept whether the switch is on or not: others' traffic also goes through a node nobody lists.
+            SettingsPublicRelayLimitNumberBox.ValueChanged += (_, _) => ApplyPublicRelayRole();
             SettingsPublicRelayNameTextBox.LostFocus += (_, _) =>
             {
                 if (SettingsPublicRelayToggle.IsOn)
@@ -194,6 +205,7 @@ public sealed partial class MainWindow
             publicRelayRoleLoading = true;
             SettingsPublicRelayToggle.IsOn = role.On;
             SettingsPublicRelayNameTextBox.Text = role.Name;
+            SettingsPublicRelayLimitNumberBox.Value = role.LimitMbit ?? double.NaN;
             publicRelayRoleLoading = false;
             SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(role);
         }
@@ -203,6 +215,10 @@ public sealed partial class MainWindow
             publicRelayRoleLoading = false;
         }
     }
+
+    // The name in the list and where the entry goes mean nothing while the switch is off.
+    private void ShowPublicRelayOptions()
+        => SettingsPublicRelayOptionsPanel.Visibility = SettingsPublicRelayToggle.IsOn ? Visibility.Visible : Visibility.Collapsed;
 
     private void ApplyPublicRelayRole()
     {
@@ -214,7 +230,11 @@ public sealed partial class MainWindow
         bool on = SettingsPublicRelayToggle.IsOn;
         try
         {
-            rustBridge.SetPublicRelayRole(on, (SettingsPublicRelayNameTextBox.Text ?? string.Empty).Trim());
+            double limit = SettingsPublicRelayLimitNumberBox.Value;
+            rustBridge.SetPublicRelayRole(
+                on,
+                (SettingsPublicRelayNameTextBox.Text ?? string.Empty).Trim(),
+                double.IsNaN(limit) ? null : Math.Max(1, (int)limit));
             SettingsPublicRelayStatusTextBlock.Text = DescribePublicRelayRole(rustBridge.GetPublicRelayRole());
         }
         catch (Exception ex)
@@ -293,6 +313,7 @@ public sealed partial class MainWindow
     {
         StackPanel list = SettingsPublicRelaysListPanel;
         list.Children.Clear();
+        SettingsRelayFilterGrid.Visibility = foundPublicRelays.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
         string filter = (SettingsRelayFilterTextBox.Text ?? string.Empty).Trim();
         IEnumerable<Core.PublicRelay> shown = foundPublicRelays.Where(relay =>
             filter.Length == 0 ||
@@ -350,7 +371,7 @@ public sealed partial class MainWindow
             VerticalAlignment = VerticalAlignment.Center,
             IsEnabled = relay.Udp.Count > 0,
         };
-        ToolTipService.SetToolTip(spare, Loc.T("Добавить в «Узлы сети и релеи»: через него пойдёт связь, когда напрямую не выйдет."));
+        ToolTipService.SetToolTip(spare, Loc.T("Добавить к своим релеям: через него пойдёт связь, когда напрямую не выйдет."));
         spare.Click += (_, _) => AddPublicRelayAsSpare(relay);
 
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };

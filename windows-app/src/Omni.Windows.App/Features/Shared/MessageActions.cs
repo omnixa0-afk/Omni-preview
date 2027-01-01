@@ -17,7 +17,7 @@ internal static class MessageActions
     internal static string? UiTestForwardTo { get; set; }
 
     /// Who is on the mesh right now, for the people's lines in the forward list.
-    internal static Func<IReadOnlySet<string>>? LinkedAccounts { get; set; }
+    internal static Func<IReadOnlyDictionary<string, ContactPresenceDotKind>>? LinkedAccounts { get; set; }
 
     /// The person's answer: null to keep them, else whether to delete for everyone. `everyone` names
     /// who else loses them; null when only here is possible.
@@ -65,15 +65,39 @@ internal static class MessageActions
             return;
         }
 
-        DataPackage package = new();
-        package.SetText(text);
-        Clipboard.SetContent(package);
+        ClipboardText.Set(text);
     }
 
     /// Picks chats and groups and sends the rows there. What it could not send, it says; null when all went.
+    /// A second press while the first is still reading the chats or asking does nothing: two dialogs at once
+    /// throw, and an error out of a button's handler closes the app.
     internal static async Task<string?> ForwardAsync(XamlRoot root, RustBridge bridge, IReadOnlyList<MessageRow> rows)
     {
-        IReadOnlySet<string> linked = LinkedAccounts?.Invoke() ?? new HashSet<string>();
+        if (forwarding)
+        {
+            return null;
+        }
+
+        forwarding = true;
+        try
+        {
+            return await PickAndForwardAsync(root, bridge, rows);
+        }
+        catch (Exception ex)
+        {
+            return Loc.F("Не удалось: {0}", ex.Message);
+        }
+        finally
+        {
+            forwarding = false;
+        }
+    }
+
+    private static bool forwarding;
+
+    private static async Task<string?> PickAndForwardAsync(XamlRoot root, RustBridge bridge, IReadOnlyList<MessageRow> rows)
+    {
+        IReadOnlyDictionary<string, ContactPresenceDotKind> linked = LinkedAccounts?.Invoke() ?? new Dictionary<string, ContactPresenceDotKind>();
         List<ForwardChoice> targets = await Task.Run(() => ListTargets(bridge, linked));
         List<ForwardChoice>? chosen = UiTestForwardTo is { } wanted
             ? targets.Where(t => t.Title.Contains(wanted, StringComparison.OrdinalIgnoreCase)).ToList()
@@ -163,7 +187,7 @@ internal static class MessageActions
         }
     }
 
-    private static List<ForwardChoice> ListTargets(RustBridge bridge, IReadOnlySet<string> linked)
+    private static List<ForwardChoice> ListTargets(RustBridge bridge, IReadOnlyDictionary<string, ContactPresenceDotKind> linked)
     {
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         List<ForwardChoice> targets = [];

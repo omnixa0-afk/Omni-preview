@@ -170,7 +170,7 @@ public sealed partial class WorkspacesSectionControl
     // «Сегодня», «Вчера», «2 ноября».
     private static string DayOf(long unixMs)
     {
-        DateTime at = DateTimeOffset.FromUnixTimeMilliseconds(unixMs).LocalDateTime.Date;
+        DateTime at = UnixTime.Local(unixMs).Date;
         DateTime today = DateTime.Now.Date;
         if (at == today) return Loc.T("Сегодня");
         if (at == today.AddDays(-1)) return Loc.T("Вчера");

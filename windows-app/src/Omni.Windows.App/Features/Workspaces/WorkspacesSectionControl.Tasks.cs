@@ -48,6 +48,7 @@ public sealed partial class WorkspacesSectionControl
         bool Live() => page == projectTicket;
         string onlyWho = "", onlyLabel = "";
         bool busy = false, dialogOpen = false, dragging = false;
+        int writes = 0; // A read begun before a write ends after it with the older board.
         // A card is carried by the board itself, not by the system's drag and drop (whose start takes a
         // third of a second): its copy follows the pointer, the column under it shows where it lands.
         List<DropColumn> drops = new();
@@ -67,7 +68,7 @@ public sealed partial class WorkspacesSectionControl
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(who, Loc.T("Исполнитель"));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(labels, Loc.T("Метка"));
         Button add = PlainButton(Loc.T("Новая задача"), true, null);
-        Button refresh = PlainButton(Loc.T("Обновить"), false, null);
+        Button refresh = PlainButton(Loc.T("Обновить список"), false, null);
         // Board or list: the same tasks; the list reads on any width and takes no sideways scroll.
         Action<string> markView = _ => { };
         Action redraw = () => { };
@@ -111,22 +112,9 @@ public sealed partial class WorkspacesSectionControl
 
         async Task<bool> Run(WorkspaceFilesRequest request, string done)
         {
-            if (busy) return false;
-            busy = true;
-            try
-            {
-                WorkspaceTasks? after = (await Task.Run(() => core.WorkspaceFiles(request))).Tasks;
-                if (!Live()) return true;
-                if (after is not null) { board = after; Draw(); }
-                Say(done);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Say(WorkspaceErrorText.ForCoreMessage(ex.Message), StatusKind.Failed);
-                return false;
-            }
-            finally { busy = false; }
+            string? refused = await Write(request);
+            Say(refused ?? done, refused is null ? StatusKind.Done : StatusKind.Failed);
+            return refused is null;
         }
 
         // The same write for a dialog: what went wrong comes back to it, to be said there; null — written.
@@ -134,6 +122,7 @@ public sealed partial class WorkspacesSectionControl
         {
             if (busy) return Loc.T("Предыдущее изменение ещё записывается — попробуйте ещё раз.");
             busy = true;
+            writes++;
             try
             {
                 WorkspaceTasks? after = (await Task.Run(() => core.WorkspaceFiles(request))).Tasks;
@@ -146,10 +135,11 @@ public sealed partial class WorkspacesSectionControl
 
         async Task Reload()
         {
+            int before = writes;
             try
             {
                 WorkspaceTasks? fresh = (await Task.Run(() => core.WorkspaceFiles(new("tasks", id, TasksRepo)))).Tasks;
-                if (!Live() || fresh is null) return;
+                if (!Live() || fresh is null || before != writes) return;
                 board = fresh;
                 if (BoardSignature(fresh) + "|" + onlyWho + "|" + onlyLabel != drawn) Draw();
             }
@@ -485,15 +475,15 @@ public sealed partial class WorkspacesSectionControl
             ContentDialog dialog = new()
             {
                 XamlRoot = XamlRoot, RequestedTheme = MainWindowPresentation.ActiveTheme,
-                Title = Loc.T("Новая задача"), Content = form,
+                Title = Loc.T("Новая задача"), IsPrimaryButtonEnabled = false,
                 PrimaryButtonText = Loc.T("Создать"), CloseButtonText = Loc.T("Отмена"), DefaultButton = ContentDialogButton.Primary,
             };
             dialogOpen = true;
             try
             {
-                if (await dialog.ShowAsync() != ContentDialogResult.Primary || name.Text.Trim().Length == 0) return;
-                await Run(new("task_new", id, TasksRepo, Title: name.Text, Body: text.Text, Assignee: (assignee.SelectedItem as ComboBoxItem)?.Tag as string, Labels: SplitList(tags.Text)),
-                    Loc.F("Задача «{0}» создана.", name.Text.Trim()));
+                name.TextChanged += (_, _) => dialog.IsPrimaryButtonEnabled = name.Text.Trim().Length > 0;
+                KeepOpenUntilWritten(dialog, form, () => Write(new("task_new", id, TasksRepo, Title: name.Text, Body: text.Text, Assignee: (assignee.SelectedItem as ComboBoxItem)?.Tag as string, Labels: SplitList(tags.Text))));
+                if (await dialog.ShowAsync() == ContentDialogResult.Primary) Say(Loc.F("Задача «{0}» создана.", name.Text.Trim()));
             }
             finally { dialogOpen = false; }
         };
@@ -836,7 +826,7 @@ public sealed partial class WorkspacesSectionControl
         timer.Tick += async (_, _) =>
         {
             if (!Live()) { timer.Stop(); return; }
-            if (!busy && !dialogOpen && !dragging) await Reload();
+            if (Visibility == Visibility.Visible && !busy && !dialogOpen && !dragging) await Reload();
         };
         timer.Start();
     }

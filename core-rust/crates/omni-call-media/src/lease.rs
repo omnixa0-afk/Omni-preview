@@ -7,7 +7,7 @@
 //! never under a shell thread that is still inside it. A cell the conductor let go is "retired":
 //! the lease still holds it alive but refuses new calls.
 //!
-//! A cell that a thread is stuck inside (a hung hardware decoder) is "abandoned": never destroyed,
+//! A cell that a thread is stuck inside (a draw in the graphics driver) is "abandoned": never destroyed,
 //! because destroying a codec under the thread that is inside it would crash the process.
 
 use crate::engine::{
@@ -227,7 +227,7 @@ pub(crate) struct SessionCell {
     abandoned: AtomicBool,
     /// Its packet sink was attached (and so must be detached before the destroy).
     sink_attached: AtomicBool,
-    /// When a gated call into a receiver went in (0 = none in): the hung-decoder watchdog reads it.
+    /// When a gated call into a receiver went in (0 = none in): the conductor gives up one that is stuck.
     call_started_at_ms: AtomicI64,
 }
 
@@ -268,7 +268,7 @@ impl SessionCell {
     }
 
     /// A call into the session, serialized with every other gated call. A receiver call is stamped
-    /// for the hung-decoder watchdog.
+    /// for the conductor's watch over a stuck one.
     pub(crate) fn call<R>(
         &self,
         call: impl FnOnce(&dyn MediaEngine, SessionId) -> R,
@@ -304,7 +304,7 @@ impl SessionCell {
         self.call_started_at_ms.load(Ordering::Acquire)
     }
 
-    /// Diagnostics, without the gate: the shell read its counters this way too. A decoder stuck
+    /// Diagnostics, without the gate: the shell read its counters this way too. A call stuck
     /// in the gate must not stall the negotiation monitor that is about to give it up.
     pub(crate) fn diagnostics_json(&self) -> Option<String> {
         self.engine.session_diagnostics_json(self.id).ok()
@@ -772,7 +772,7 @@ impl RenderShared {
 }
 
 /// The shell's handle on the current receiver: draw through it. Every call is serialized with the
-/// others and watched: one that does not come back within the hung-decoder limit gets the receiver
+/// others and watched: one that does not come back within the limit gets the receiver
 /// given up and a new one built.
 pub struct ReceiverLease {
     cell: Arc<SessionCell>,

@@ -54,6 +54,9 @@ pub(crate) struct RestoreAccountFromInputRequest {
     pub(crate) display_name: String,
     pub(crate) mnemonic: String,
     pub(crate) device_label: String,
+    /// The phrase was made just now, for a new account: nothing to restore.
+    #[serde(default)]
+    pub(crate) new_account: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

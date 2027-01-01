@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <random>
 #include <set>
 #include <tuple>
 #include <unordered_map>
@@ -801,7 +803,7 @@ bool ScoreAv1(const webrtc::Environment& env, const std::vector<Output>& outputs
     return decoder->Release() == WEBRTC_VIDEO_CODEC_OK && decoded;
 }
 
-bool ScoreMft(NativeVideoCodec codec, const std::vector<Output>& outputs, LumaQuality& quality)
+bool ScoreHardware(NativeVideoCodec codec, const std::vector<Output>& outputs, LumaQuality& quality)
 {
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -817,30 +819,26 @@ bool ScoreMft(NativeVideoCodec codec, const std::vector<Output>& outputs, LumaQu
         multithread->SetMultithreadProtected(TRUE);
     }
     const auto& first = outputs.front().image;
-    std::string error;
-    auto decoder = MediaFoundationH264Decoder::Create(device.Get(), first._encodedWidth,
-        first._encodedHeight, error, codec);
+    bool hung = false;
+    auto decoder = LeavableHardwareDecoder::Create(device, first._encodedWidth, first._encodedHeight, codec, hung);
     if (!decoder) {
-        std::cerr << "PSNR: " << error << '\n';
+        std::cerr << "PSNR: no hardware decoder\n";
         return false;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> surface;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
     D3D11_TEXTURE2D_DESC shape{};
     for (size_t i = 0; i < outputs.size(); ++i) {
         const auto& image = outputs[i].image;
-        bool produced = false;
-        UINT subresource = 0;
-        if (decoder->Decode(image.data(), image.size(), surface, subresource, produced) !=
-            OMNI_WEBRTC_MEDIA_STATUS_OK) {
-            std::cerr << "PSNR: " << decoder->LastError() << '\n';
+        const LeavableHardwareDecoder::Picture picture = decoder->Decode(image.data(), image.size());
+        if (picture.status != OMNI_WEBRTC_MEDIA_STATUS_OK) {
+            std::cerr << "PSNR: the decoder failed\n";
             return false;
         }
-        if (!produced) {
+        if (!picture.nv12) {
             continue;
         }
-        const auto input_index = decoder->DecodedInputIndex();
+        const auto input_index = picture.input_index;
         if (!input_index || *input_index > i) {
             std::cerr << "PSNR: MFT did not return a valid input sample time\n";
             return false;
@@ -858,7 +856,7 @@ bool ScoreMft(NativeVideoCodec codec, const std::vector<Output>& outputs, LumaQu
             }
         }
         const D3D11_BOX box{0, 0, 0, shape.Width, shape.Height, 1};
-        context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, surface.Get(), subresource, &box);
+        context->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, picture.nv12.Get(), picture.subresource, &box);
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
             std::cerr << "PSNR: NV12 staging texture cannot be mapped\n";
@@ -873,6 +871,300 @@ bool ScoreMft(NativeVideoCodec codec, const std::vector<Output>& outputs, LumaQu
             return false;
         }
     }
+    return true;
+}
+
+/// A picture the decoder kept for one frame costs that one frame, not every one until the next key
+/// frame (docs/bugs/a-drained-decoder-waited-for-a-key-frame.md).
+bool HeldPictureCostsOneFrame()
+{
+    constexpr int kFrames = 60, kHeldAt = 20;
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    constexpr D3D_FEATURE_LEVEL feature = D3D_FEATURE_LEVEL_11_1;
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &feature, 1,
+            D3D11_SDK_VERSION, &device, nullptr, nullptr))) return false;
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    const Document document;
+    std::vector<uint8_t> luma(kWidth * kHeight);
+    const std::vector<uint8_t> chroma(kWidth * kHeight / 2, 128);
+    std::string error;
+    auto encoder = MediaFoundationH264Encoder::Create(kWidth, kHeight, 30, 2'000'000, error);
+    auto decoder = MediaFoundationH264Decoder::Create(device.Get(), kWidth, kHeight, error);
+    if (!encoder || !decoder) {
+        std::cerr << error << '\n';
+        return false;
+    }
+    int fed = 0, pictures = 0, keyframes = 0;
+    for (int i = 0; i < kFrames; ++i) {
+        document.Render(Workload::Scroll, i, luma.data(), kWidth);
+        EncodedFrame frame;
+        if (encoder->EncodeNv12(luma.data(), kWidth, chroma.data(), kWidth, i * 33'333LL, i == 0,
+                static_cast<uint32_t>(i) * 3000u, frame) != OMNI_WEBRTC_MEDIA_STATUS_OK) return false;
+        if (frame.data.empty()) continue;
+        if (fed > kHeldAt) keyframes += frame.frame_type == webrtc::VideoFrameType::kVideoFrameKey;
+        if (fed++ == kHeldAt) decoder->SweepHoldNextPicture();
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> surface;
+        UINT subresource = 0;
+        bool produced = false;
+        if (decoder->Decode(frame.data.data(), frame.data.size(), surface, subresource, produced) !=
+            OMNI_WEBRTC_MEDIA_STATUS_OK) return false;
+        pictures += produced;
+    }
+    std::cout << "h264: fed " << fed << ", pictures " << pictures
+              << ", key frames after the held one " << keyframes << '\n';
+    // One more late picture may come by chance: the decoder holds one now and then by itself.
+    if (fed <= kHeldAt + 20 || keyframes != 0 || pictures < fed - 2) return false;
+    return true;
+}
+
+/// HEVC decoded on every card that can (omni_d3d11_hevc_decoder.h): the right picture for each access unit at
+/// once, through a change of size; a lost picture and a broken stream end in an error, not in a wrong picture
+/// or a crash, and the next key frame brings the picture back.
+class HevcOnOneCard {
+public:
+    explicit HevcOnOneCard(IDXGIAdapter1* adapter)
+    {
+        constexpr D3D_FEATURE_LEVEL feature = D3D_FEATURE_LEVEL_11_1;
+        if (FAILED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, &feature, 1,
+                D3D11_SDK_VERSION, &device_, nullptr, &context_))) return;
+        Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+        if (SUCCEEDED(device_.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    }
+
+    bool Decodes() const { return omni_media::D3D11DecodesHevc(device_.Get()); }
+    bool Lost() const { return FAILED(device_->GetDeviceRemovedReason()); }
+
+    std::unique_ptr<omni_media::D3D11HevcDecoder> Open()
+    {
+        std::string error;
+        auto decoder = omni_media::D3D11HevcDecoder::Create(device_.Get(), error);
+        if (!decoder) std::cerr << error << '\n';
+        return decoder;
+    }
+
+    struct Unit {
+        int width = 0, height = 0;
+        bool key = false;
+        std::vector<uint8_t> luma, data;
+    };
+
+    /// Mean square error of the shown part against the source; negative = not that picture.
+    double Error(const omni_media::D3D11HevcDecoder::Picture& picture, const Unit& unit)
+    {
+        if (picture.visible.width != unit.width || picture.visible.height != unit.height) {
+            std::cerr << "shown " << picture.visible.width << 'x' << picture.visible.height << '\n';
+            return -1;
+        }
+        const D3D11_TEXTURE2D_DESC shape{static_cast<UINT>(unit.width), static_cast<UINT>(unit.height), 1, 1,
+            DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device_->CreateTexture2D(&shape, nullptr, &staging))) return -1;
+        const UINT x = static_cast<UINT>(picture.visible.x), y = static_cast<UINT>(picture.visible.y);
+        const D3D11_BOX box{x, y, 0, x + shape.Width, y + shape.Height, 1};
+        context_->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, picture.texture.Get(), picture.subresource, &box);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return -1;
+        double sum = 0;
+        for (int row = 0; row < unit.height; ++row) {
+            const uint8_t* got = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch;
+            const uint8_t* want = unit.luma.data() + static_cast<size_t>(row) * unit.width;
+            for (int column = 0; column < unit.width; ++column) {
+                const int difference = got[column] - want[column];
+                sum += difference * difference;
+            }
+        }
+        context_->Unmap(staging.Get(), 0);
+        return sum / (static_cast<double>(unit.width) * unit.height);
+    }
+
+private:
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+};
+
+/// Access units with their sources. From NVIDIA's encoder the picture is of any size, cut out of whole
+/// blocks; Media Foundation's is given sides that are multiples of 16.
+bool HevcStream(int width, int height, int frames, bool nvenc, std::vector<HevcOnOneCard::Unit>& units)
+{
+    std::string error;
+    std::unique_ptr<omni_media::NvencSession> nvidia;
+    std::unique_ptr<MediaFoundationH264Encoder> other;
+    if (nvenc) {
+        nvidia = omni_media::NvencSession::Create(omni_media::NvencCodec::Hevc, width, height, 30, 6'000'000, error);
+    } else {
+        width -= width % 16;
+        height -= height % 16;
+        other = MediaFoundationH264Encoder::Create(width, height, 30, 6'000'000, error, 0, NativeVideoCodec::H265);
+    }
+    if (!nvidia && !other) {
+        std::cerr << error << '\n';
+        return false;
+    }
+    std::map<uint32_t, std::vector<uint8_t>> sources;
+    const std::vector<uint8_t> chroma(static_cast<size_t>(width) * height / 2, 128);
+    for (int i = 0; i < frames; ++i) {
+        std::vector<uint8_t> luma(static_cast<size_t>(width) * height);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                luma[static_cast<size_t>(y) * width + x] = static_cast<uint8_t>(
+                    40 + (x + i * 5) % 160 + (((x / 32) + (y + i * 3) / 32) % 2) * 40);
+            }
+        }
+        const uint32_t time = static_cast<uint32_t>(i) * 3000u;
+        HevcOnOneCard::Unit unit{width, height, false, {}, {}};
+        uint32_t source = time;
+        if (nvidia) {
+            omni_media::NvencFrame frame;
+            if (!nvidia->Encode(luma.data(), width, chroma.data(), width, i == 0, time, frame, error)) return false;
+            unit.data = std::move(frame.data);
+            unit.key = frame.keyframe;
+        } else {
+            EncodedFrame frame;
+            if (other->EncodeNv12(luma.data(), width, chroma.data(), width, i * 33'333LL, i == 0, time, frame) !=
+                OMNI_WEBRTC_MEDIA_STATUS_OK) return false;
+            unit.data = std::move(frame.data);
+            unit.key = frame.frame_type == webrtc::VideoFrameType::kVideoFrameKey;
+            source = frame.rtp_timestamp;
+        }
+        sources.emplace(time, std::move(luma));
+        if (unit.data.empty()) continue;
+        unit.luma = sources[source];
+        units.push_back(std::move(unit));
+    }
+    return units.size() > 10 && units.front().key;
+}
+
+bool HevcDecodesOnTheCard()
+{
+    using Unit = HevcOnOneCard::Unit;
+    using Shown = std::optional<omni_media::D3D11HevcDecoder::Picture>;
+    std::vector<std::vector<Unit>> streams;
+    for (const bool nvenc : {true, false}) {
+        std::vector<Unit> stream;
+        bool encoded = true;
+        for (const auto& [width, height] : {std::pair{1280, 720}, {640, 360}, {1920, 1080}}) {
+            encoded = encoded && HevcStream(width, height, 40, nvenc, stream);
+        }
+        if (encoded) streams.push_back(std::move(stream));
+    }
+    if (streams.empty()) {
+        std::cout << "SKIP: nothing here encodes HEVC\n";
+        return true;
+    }
+
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    int cards = 0;
+    for (UINT n = 0; factory->EnumAdapters1(n, adapter.ReleaseAndGetAddressOf()) == S_OK; ++n) {
+        DXGI_ADAPTER_DESC1 about{};
+        HevcOnOneCard card(adapter.Get());
+        if (FAILED(adapter->GetDesc1(&about)) || (about.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || !card.Decodes()) continue;
+        ++cards;
+        for (const std::vector<Unit>& stream : streams) {
+            auto decoder = card.Open();
+            if (!decoder) return false;
+            double worst = 0;
+            int64_t decode_us = 0;
+            for (size_t i = 0; i < stream.size(); ++i) {
+                Shown shown;
+                const auto started = std::chrono::steady_clock::now();
+                const bool ok = decoder->Decode(stream[i].data.data(), stream[i].data.size(), shown);
+                decode_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - started).count();
+                const double error = ok && shown ? card.Error(*shown, stream[i]) : -1;
+                if (error < 0 || error > 60) {
+                    std::cerr << "picture " << i << " of " << stream.size() << ": error " << error << ' '
+                              << decoder->LastError() << '\n';
+                    return false;
+                }
+                worst = std::max(worst, error);
+            }
+
+            // A picture is lost: what refers to it is refused.
+            Shown shown;
+            size_t lost = 0;
+            bool refused = false;
+            for (; lost < 12 && !refused; ++lost) {
+                if (lost != 5) refused = !decoder->Decode(stream[lost].data.data(), stream[lost].data.size(), shown);
+            }
+            if (!refused || lost != 7) {
+                std::cerr << "a lost picture was not noticed: " << lost << '\n';
+                return false;
+            }
+            if (!decoder->Decode(stream[0].data.data(), stream[0].data.size(), shown) || !shown ||
+                card.Error(*shown, stream[0]) > 60) {
+                std::cerr << "no picture from the key frame after the loss: " << decoder->LastError() << '\n';
+                return false;
+            }
+
+            // A broken stream. Mostly the first bytes, where the headers are.
+            std::mt19937 random(1);
+            int errors = 0;
+            constexpr int kBroken = 400;
+            for (int i = 0; i < kBroken; ++i) {
+                std::vector<uint8_t> unit = stream[i % 3].data;
+                for (int k = 0; k < 1 + i % 4; ++k) {
+                    unit[random() % (i % 5 == 0 ? unit.size() : std::min<size_t>(unit.size(), 120))] =
+                        static_cast<uint8_t>(random());
+                }
+                if (i % 7 == 0) unit.resize(1 + random() % unit.size());
+                errors += !decoder->Decode(unit.data(), unit.size(), shown);
+            }
+            if (card.Lost()) {
+                std::cerr << "a broken stream took the device down\n";
+                return false;
+            }
+            if (!decoder->Decode(stream[0].data.data(), stream[0].data.size(), shown) || !shown ||
+                card.Error(*shown, stream[0]) > 60) {
+                std::cerr << "no picture from the key frame after a broken stream: " << decoder->LastError() << '\n';
+                return false;
+            }
+            std::cout << "card " << std::hex << about.VendorId << std::dec << ": " << stream.size()
+                      << " pictures, worst error " << worst << ", " << decode_us / static_cast<int64_t>(stream.size())
+                      << " us each, broken units refused " << errors << " of " << kBroken << '\n';
+        }
+    }
+    if (cards == 0) std::cout << "SKIP: no card here decodes HEVC\n";
+    return true;
+}
+
+/// A step of the rate is not a key frame
+/// (docs/bugs/intel-key-frame-on-every-rate-step.md).
+bool RateStepsAreNotKeyFrames()
+{
+    constexpr int kFrames = 150, kSettled = 90;
+    const Document document;
+    std::vector<uint8_t> luma(kWidth * kHeight);
+    const std::vector<uint8_t> chroma(kWidth * kHeight / 2, 128);
+    int measured = 0;
+    for (const UINT vendor : {0x8086u, 0x10DEu}) {
+        for (const auto codec : {NativeVideoCodec::H264, NativeVideoCodec::H265, NativeVideoCodec::Av1}) {
+            std::string error;
+            auto encoder = MediaFoundationH264Encoder::Create(kWidth, kHeight, 30, 2'000'000, error, vendor, codec);
+            if (!encoder) continue;  // no such card here, or it does not encode this codec
+            ++measured;
+            int keyframes = 0;
+            for (int i = 0; i < kFrames; ++i) {
+                // Nudges of a few percent, as EncoderBitrateAdjuster gives about once a second.
+                if (i % 3 == 0) (void)encoder->SetRates(i % 2 ? 1'940'000 : 2'060'000, 30);
+                document.Render(Workload::Scroll, i, luma.data(), kWidth);
+                EncodedFrame frame;
+                if (encoder->EncodeNv12(luma.data(), kWidth, chroma.data(), kWidth, i * 33'333LL, i == 0,
+                        static_cast<uint32_t>(i) * 3000u, frame) != OMNI_WEBRTC_MEDIA_STATUS_OK) return false;
+                if (i >= kFrames - kSettled) {
+                    keyframes += !frame.data.empty() && frame.frame_type == webrtc::VideoFrameType::kVideoFrameKey;
+                }
+            }
+            std::cout << std::hex << vendor << std::dec << ' ' << NativeVideoCodecName(codec) << ": "
+                      << keyframes << " key frames over " << kSettled / 3 << " rate steps\n";
+            if (keyframes != 0) return false;
+        }
+    }
+    if (measured == 0) std::cout << "no hardware encoder here\n";
     return true;
 }
 
@@ -994,7 +1286,7 @@ bool SweepPoint(const Point& point, const Document& document, std::ostream& summ
     const size_t score_target = scored.size();
     LumaQuality quality(document, point.workload.kind, input_indices, std::move(scored));
     const bool quality_ok = score_target == 0 || (point.encoder.codec == NativeVideoCodec::Av1
-        ? ScoreAv1(env, trace.outputs, quality) : ScoreMft(point.encoder.codec, trace.outputs, quality));
+        ? ScoreAv1(env, trace.outputs, quality) : ScoreHardware(point.encoder.codec, trace.outputs, quality));
     size_t submitted = 0, admitted = 0, encoded = 0, steady_keys = 0, bytes = 0;
     size_t size_drops = 0, busy_drops = 0, other_drops = 0, missing_timestamp = 0;
     size_t duplicate_drop_notifications = 0;
@@ -2078,7 +2370,7 @@ bool RunAdaptive(const AdaptiveRun& run, const Document& document, std::ostream&
     const size_t score_target = scored.size();
     LumaQuality quality(document, run.workload.kind, output_indices, std::move(scored));
     const bool quality_ok = score_target == 0 || (run.encoder.codec == NativeVideoCodec::Av1
-        ? ScoreAv1(env, trace.outputs, quality) : ScoreMft(run.encoder.codec, trace.outputs, quality));
+        ? ScoreAv1(env, trace.outputs, quality) : ScoreHardware(run.encoder.codec, trace.outputs, quality));
 
     if (run.experiment) {
         auto& experiment = *run.experiment;
@@ -2447,6 +2739,12 @@ int RunCadenceMain(int argc, char** argv)
 
 int main(int argc, char** argv)
 {
+    // OMNI_SWEEP_INTEL=1 measures the built-in card on a machine whose first choice is NVIDIA.
+    if (std::getenv("OMNI_SWEEP_INTEL") != nullptr) {
+        RememberVerifiedHardwareEncoder(NativeVideoCodec::H264, "Intel\xC2\xAE Quick Sync Video H.264 Encoder MFT");
+        RememberVerifiedHardwareEncoder(NativeVideoCodec::H265, "Intel\xC2\xAE Hardware H265 Encoder MFT");
+        RememberVerifiedHardwareEncoder(NativeVideoCodec::Av1, "Intel\xC2\xAE Hardware Accelerated AV1 Encoder MFT");
+    }
     if (argc == 2) {
         const std::string_view test = argv[1];
         const std::pair<std::string_view, bool (*)()> adaptation_tests[] = {
@@ -2464,6 +2762,16 @@ int main(int argc, char** argv)
             const bool ended = omni_webrtc_media_test_simulated_time_end() == OMNI_WEBRTC_MEDIA_STATUS_OK;
             std::cout << name << ": " << (passed && ended ? "PASS" : "FAIL") << '\n';
             return passed && ended ? 0 : 1;
+        }
+        if (test == "--test-hevc-decoder") {
+            const bool passed = HevcDecodesOnTheCard();
+            std::cout << test.substr(7) << (passed ? ": PASS\n" : ": FAIL\n");
+            return passed ? 0 : 1;
+        }
+        if (test == "--test-held-picture" || test == "--test-rate-steps") {
+            const bool passed = test == "--test-held-picture" ? HeldPictureCostsOneFrame() : RateStepsAreNotKeyFrames();
+            std::cout << test << ": " << (passed ? "PASS" : "FAIL") << '\n';
+            return passed ? 0 : 1;
         }
         if (test == "--test-session-overhead" || test == "--test-screen-overshoot" ||
             test == "--test-camera-overshoot") {

@@ -172,6 +172,42 @@ fn hevc_machine() -> PlatformFacts {
     }
 }
 
+/// Auto picks its card by H.264 (the integrated one, for energy); HEVC goes to the encoder the probe
+/// put first, whichever card that is. A card picked by name encodes itself.
+#[test]
+fn a_picked_card_encodes_hevc_itself_and_auto_leaves_it_to_the_first_proven() {
+    let card = |description: &str, vendor_id, integrated| VideoDevice {
+        description: description.to_string(),
+        vendor_id,
+        integrated,
+        can_encode_h264: true,
+        can_decode_h264: true,
+    };
+    let sender = |codec, picked: Option<&str>| {
+        let mut facts = hevc_machine();
+        facts.probe.video_devices = vec![card("Big", 0x10de, false), card("Small", 0x8086, true)];
+        facts.probe.hardware_encoder_vendors = [("h265".to_string(), vec![0x10de, 0x8086])].into();
+        let mut setup = CallSetup {
+            dialog_key: "dialog".to_string(),
+            facts,
+            ..CallSetup::default()
+        };
+        setup.preferences.encode_device_key = picked.map(str::to_string);
+        let call = start_custom(
+            negotiated(Some((Some(stream(codec, 1280, 720, 1_500_000)), None))),
+            setup,
+            timings(),
+        );
+        call.tick();
+        let at = call.log.find(0, "create sender").expect("a video sender");
+        let entry = call.log.entries()[at].clone();
+        entry.rsplit("encode_vendor=").next().unwrap().to_string()
+    };
+    assert_eq!(sender(H265, Some("Small")), 0x8086.to_string());
+    assert_eq!(sender(H265, None), "0");
+    assert_eq!(sender(H264, None), 0x8086.to_string());
+}
+
 fn hevc_encode(caps: &omni_types::RealtimeMediaCapabilitiesV1) -> (bool, bool) {
     let line = caps.codecs.iter().find(|line| line.codec == H265);
     (
@@ -406,6 +442,41 @@ fn codec_failure_reannounces_the_passport_without_that_codec() {
 }
 
 #[test]
+fn a_broken_h264_encoder_is_made_anew_on_the_same_codec() {
+    let call = start_with(video_call(), hevc_machine());
+    call.tick();
+    let published = call.link.published().len();
+    call.engine
+        .set_sender_diagnostics(r#"{"mft_encode_fallback_requests":1}"#);
+    let mark = call.log.len();
+    call.advance(1_000);
+    assert_eq!(call.log.count(mark, "create sender"), 1);
+    assert_eq!(call.link.published().len(), published, "the passport stays");
+
+    // The new one breaks too, and the pair has HEVC to go to.
+    let mut both = video_call();
+    let caps = call.link.published().last().cloned();
+    both.local_capabilities = caps.clone();
+    both.remote_capabilities = caps;
+    call.link.set_negotiation(both);
+    call.advance(1_000);
+    let last = call
+        .link
+        .published()
+        .last()
+        .cloned()
+        .expect("announced again");
+    let h264 = last
+        .codecs
+        .iter()
+        .find(|line| line.codec == H264)
+        .expect("still decoded");
+    assert!(h264.encode.is_none() && h264.decode.is_some());
+    assert_eq!(hevc_encode(&last), (true, true));
+    call.assert_clean();
+}
+
+#[test]
 fn the_receiver_lease_reads_the_size_of_the_last_frame_drawn() {
     let call = start(video_call());
     call.tick();
@@ -454,7 +525,7 @@ fn the_receivers_counts_are_traced_once_a_second() {
 }
 
 #[test]
-fn hung_decoder_is_given_up_never_destroyed_and_its_codec_struck() {
+fn a_receiver_a_draw_is_stuck_in_is_given_up_never_destroyed() {
     let call = start_with(
         negotiated(Some((
             Some(stream(H264, 1280, 720, 1_500_000)),
@@ -468,7 +539,7 @@ fn hung_decoder_is_given_up_never_destroyed_and_its_codec_struck() {
     let (inside_tx, inside_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let shell = std::thread::spawn(move || {
-        // The shell's draw call, stuck in the decoder.
+        // The shell's draw call, stuck in the graphics driver.
         let _ = lease.with_raw(|_| {
             inside_tx.send(()).unwrap();
             release_rx.recv().unwrap();
@@ -477,18 +548,19 @@ fn hung_decoder_is_given_up_never_destroyed_and_its_codec_struck() {
     });
     inside_rx.recv().unwrap();
     let mark = call.log.len();
+    let published = call.link.published().len();
     call.advance(3_000);
     assert!(call.log.find(mark, "router_set_receiver none").is_some());
     assert_eq!(
-        hevc_encode(call.link.published().last().unwrap()),
-        (true, false),
-        "HEVC no longer decoded here"
+        call.link.published().len(),
+        published,
+        "a draw says nothing about the codec"
     );
     assert!(call
         .link
         .traces()
         .iter()
-        .any(|line| line.starts_with("media/decoder-hung")));
+        .any(|line| line.starts_with("media/receiver-stuck")));
     // The next inbound video builds a fresh one.
     let fresh = call.receive_video();
     assert_ne!(fresh, receiver);
@@ -500,6 +572,39 @@ fn hung_decoder_is_given_up_never_destroyed_and_its_codec_struck() {
     assert!(
         call.engine.is_live(receiver),
         "a session a thread was stuck in is never destroyed"
+    );
+    call.assert_clean();
+}
+
+#[test]
+fn a_decoder_that_hung_in_the_module_costs_its_codec_and_keeps_the_receiver() {
+    let call = start_with(
+        negotiated(Some((
+            Some(stream(H264, 1280, 720, 1_500_000)),
+            Some(stream(H265, 1280, 720, 1_500_000)),
+        ))),
+        hevc_machine(),
+    );
+    call.tick();
+    let receiver = call.receive_video();
+    call.engine
+        .set_receiver_diagnostics(r#"{"call_frames_decoded":9,"call_hw_decoder_hangs":1}"#);
+    call.advance(1_000);
+    assert_eq!(
+        hevc_encode(call.link.published().last().unwrap()),
+        (true, false),
+        "HEVC no longer decoded here"
+    );
+    assert!(
+        call.engine.is_live(receiver),
+        "the module went on by itself"
+    );
+    call.advance(3_000);
+    let hung = |line: &&String| line.starts_with("media/decoder-hung");
+    assert_eq!(
+        call.link.traces().iter().filter(hung).count(),
+        1,
+        "said once"
     );
     call.assert_clean();
 }
@@ -601,7 +706,7 @@ fn muting_reaches_the_microphone_and_the_snapshot() {
 }
 
 #[test]
-fn stop_tears_down_in_the_shells_order_and_never_uses_a_destroyed_handle() {
+fn stop_tears_down_in_order_and_never_uses_a_destroyed_handle() {
     let call = start(video_call());
     call.tick();
     let receiver = call.receive_video();
@@ -611,10 +716,11 @@ fn stop_tears_down_in_the_shells_order_and_never_uses_a_destroyed_handle() {
     let order = [
         "wire_inbound off".to_string(),
         "destroy router".to_string(),
+        // Before whatever may wait for the graphics driver: the microphone is not left open.
+        "destroy capture".to_string(),
         "destroy hub".to_string(),
         format!("destroy sender #{sender}"),
         format!("destroy receiver #{receiver}"),
-        "destroy capture".to_string(),
         "destroy playback".to_string(),
         "clear_negotiation".to_string(),
     ];

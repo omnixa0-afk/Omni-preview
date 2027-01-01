@@ -132,12 +132,7 @@ public sealed partial class WorkspacesSectionControl
             listScroll.Visibility = talkOnly ? Visibility.Collapsed : Visibility.Visible;
             conversation.Visibility = listOnly ? Visibility.Collapsed : Visibility.Visible;
         }
-        void FollowWidth()
-        {
-            if (!Live()) { Features.Shared.ColumnWidth.PageList.Changed -= FollowWidth; return; }
-            Arrange(root.ActualWidth > 0 ? root.ActualWidth : TalkTwoPanesFrom);
-        }
-        Features.Shared.ColumnWidth.PageList.Changed += FollowWidth;
+        Features.Shared.ColumnWidth.PageList.Follow(root, () => { if (Live()) Arrange(root.ActualWidth > 0 ? root.ActualWidth : TalkTwoPanesFrom); });
         // A wider conversation has wider messages, whichever edge moved.
         linesScroll.SizeChanged += (_, e) =>
         {
@@ -368,7 +363,7 @@ public sealed partial class WorkspacesSectionControl
         FrameworkElement Bubble(WorkspaceTalkLine line, WorkspaceTalkLine? before, WorkspaceTalkLine? after, Dictionary<string, WorkspaceTalkLine> byId)
         {
             static bool SameRun(WorkspaceTalkLine a, WorkspaceTalkLine b) => a.Mine == b.Mine && a.AuthorName == b.AuthorName;
-            static DateTime Day(WorkspaceTalkLine l) => DateTimeOffset.FromUnixTimeMilliseconds(l.AtUnixMs).ToLocalTime().Date;
+            static DateTime Day(WorkspaceTalkLine l) => UnixTime.Local(l.AtUnixMs).Date;
             bool newDay = before is null || Day(before) != Day(line);
             string got = line.SeenBy is { Count: > 0 } seen ? Loc.F(" · ✓ получил{0}: {1}", (seen.Count > 1 ? Loc.T("и") : ""), string.Join(", ", seen)) : "";
             Features.Chats.ChatTranscriptPeer peer = new();
@@ -569,14 +564,10 @@ public sealed partial class WorkspacesSectionControl
                 await Task.Run(() => core.WorkspaceAgents(request));
                 Say(done);
             }
-            catch (Exception ex)
-            {
-                Say(WorkspaceErrorText.ForCoreMessage(ex.Message), StatusKind.Failed);
-                return false;
-            }
+            catch (Exception ex) { return WorkspaceErrorText.ForCoreMessage(ex.Message); }
             await Reload();
-            return true;
-        });
+            return null;
+        }, why => Say(why, StatusKind.Failed));
         composer.TextEdited += (_, _) => UpdateHint();
         composer.ReplyDismissed += (_, _) => SetReply(null);
         composer.SendRequested += (_, _) => _ = Send();
@@ -590,7 +581,8 @@ public sealed partial class WorkspacesSectionControl
         timer.Tick += async (_, _) =>
         {
             if (!Live()) { timer.Stop(); return; }
-            if (!cards.DialogOpen) await Reload();
+            // Left open behind another section, it must not keep reading.
+            if (Visibility == Visibility.Visible && !cards.DialogOpen) await Reload();
         };
         timer.Start();
     }

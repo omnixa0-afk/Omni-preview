@@ -78,6 +78,17 @@ fn maybe_promote_transport_pending_contact_to_approved(
     if contact.relationship_state != ContactRelationshipState::Pending {
         return Ok(Some(contact));
     }
+    // «You are approved» answers a request of ours. A request waiting for OUR word is not theirs to
+    // answer: a stranger's client approved itself so. The two meet when both asked: ours went out too.
+    if contact.pending_request_direction == Some(ContactRequestDirection::Incoming)
+        && !runtime_chat_session_request_signal_sent_for_receive_context(
+            &storage.db_path().to_string_lossy(),
+            receive_context,
+        )?
+    {
+        omni_app_trace_log("promote/gate", "dropped: their request waits for our word, and we asked nothing");
+        return Ok(Some(contact));
+    }
 
     let mut approved = storage.approve_contact(&contact.contact_id, now_unix_ms)?;
     let _ = storage.record_contact_presence_activity(&approved.contact_id, now_unix_ms);
@@ -703,7 +714,7 @@ fn send_fresh_bootstrap_after_rebuild(
         }
     };
     let bootstrap = match bootstrap_session_for_remote_bundle(storage, &bundle, current_unix_ms()) {
-        Ok((_session, bootstrap, _)) => bootstrap,
+        Ok((_session, bootstrap)) => bootstrap,
         Err(error) => {
             omni_app_trace_log("session/rebuild", &format!("skip=bootstrap_failed error={error}"));
             return;
@@ -1188,24 +1199,6 @@ fn handle_incoming_wire_envelope(
                     message.initiator_account_id.clone(),
                 ))?;
             }
-            storage.upsert_message_security_metadata(
-                &format!(
-                    "bootstrap::{}::{}::{}",
-                    message.initiator_account_id,
-                    message.initiator_device_id,
-                    message.created_at_unix_ms
-                ),
-                &receive_context.dialog_key,
-                contact.as_ref().map(|value| &value.contact_id),
-                None,
-                Some(&AccountId(message.initiator_account_id.clone())),
-                Some(&DeviceId(message.initiator_device_id.clone())),
-                MessageEncryptionState::BootstrapSent.as_db_value(),
-                Some(omni_crypto::SessionBootstrapState::ResponderBootstrapAccepted),
-                Some(SecurityPayloadKind::SessionBootstrap.as_db_value()),
-                message.created_at_unix_ms,
-                now_unix_ms,
-            )?;
             let bootstrap_outcome = transport_accept_session_bootstrap(storage, message)?;
             if bootstrap_outcome == InboundBootstrapOutcome::Stale {
                 return Ok(());
@@ -1289,7 +1282,21 @@ fn handle_incoming_wire_envelope(
                     remote_account_id: AccountId(message.initiator_account_id.clone()),
                     remote_device_id: DeviceId(message.initiator_device_id.clone()),
                 };
-                if let Some(session) = storage.get_session_record(&session_address)? {
+                if let Some(mut session) = storage.get_session_record(&session_address)? {
+                    // Our yes first: what follows is for a contact, and they are not ours until they hear it.
+                    if runtime_chat_session_approval_signal_pending_for_receive_context(
+                        &storage.db_path().to_string_lossy(),
+                        receive_context,
+                    )? {
+                        if let Ok(updated_session) = send_contact_approval_signal_for_session(
+                            storage,
+                            &transport,
+                            &session,
+                            Some(&receive_context.dialog_key),
+                        ) {
+                            session = updated_session;
+                        }
+                    }
                     let _ = send_current_public_profile_sync_for_session(
                         storage, &transport, &session, Some(&receive_context.dialog_key),
                     );
@@ -1628,8 +1635,6 @@ fn handle_application_wire_payload(
                     receipt,
                     receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
-                    SecurityPayloadKind::DeliveryReceipt,
                 )
             }
             omni_types::LogicalEventPayloadV1::AttachmentOffer(offer) => {
@@ -1695,7 +1700,6 @@ fn handle_application_wire_payload(
                     request,
                     receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             omni_types::LogicalEventPayloadV1::AttachmentTransferFailed(failure) => {
@@ -1715,9 +1719,7 @@ fn handle_application_wire_payload(
                     storage,
                     transport,
                     failure,
-                    receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             omni_types::LogicalEventPayloadV1::AttachmentDownloaded(downloaded) => {
@@ -1736,9 +1738,7 @@ fn handle_application_wire_payload(
                 persist_attachment_downloaded(
                     storage,
                     downloaded,
-                    receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             omni_types::LogicalEventPayloadV1::AttachmentAccessRevoked(revoked) => {
@@ -1757,9 +1757,7 @@ fn handle_application_wire_payload(
                 persist_attachment_access_revoked(
                     storage,
                     revoked,
-                    receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             omni_types::LogicalEventPayloadV1::ContactPresence(presence) => {
@@ -2228,7 +2226,6 @@ fn handle_application_wire_payload(
                     profile,
                     receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             omni_types::LogicalEventPayloadV1::PublicProfileAvatarSync(profile) => {
@@ -2251,7 +2248,6 @@ fn handle_application_wire_payload(
                     profile,
                     receive_context,
                     &session,
-                    received_message_encryption_state(received_encrypted),
                 )
             }
             // Direct-route hints fed the pre-mesh transport's dialer, which is gone
@@ -2369,15 +2365,30 @@ fn stored_receive_session(
             Some(remote_account_id) => {
                 storage.get_session_for_dialog(&remote_account_id, &receive_context.dialog_key)?
             }
-            // Nobody's dialog: a contact removed since, or one whose request is still on its way. A
-            // device of ours has no contact either, and its session is only a matter of time.
-            None if storage.remote_device_for_dialog(&receive_context.dialog_key)?.is_none() => {
-                return Err(not_yet(format!("no contact behind {}", receive_context.dialog_key)));
-            }
-            None => None,
+            None => match storage.remote_device_for_dialog(&receive_context.dialog_key)? {
+                // Another device of ours, met before its hello: the session we hold with it opens the
+                // frame as a contact's would. Without a session it is only a matter of time.
+                Some(device) => own_device_session(storage, device)?,
+                // Nobody's dialog: a contact removed since, or one whose request is still on its way.
+                None => return Err(not_yet(format!("no contact behind {}", receive_context.dialog_key))),
+            },
         }
     };
     session.ok_or_else(|| OmniError::Transport(MISSING_RECEIVE_SESSION.to_string()))
+}
+
+/// The session with a device of our own account; none for one that was revoked.
+fn own_device_session(storage: &Storage, device: DeviceId) -> OmniResult<Option<omni_crypto::SessionRecord>> {
+    let Some(account) = storage.get_local_account()? else { return Ok(None) };
+    let account_id = account.descriptor.account_id;
+    let ours = storage
+        .list_account_devices(&account_id)?
+        .iter()
+        .any(|record| record.chain.device.device_id == device && record.revoked_at_unix_ms.is_none());
+    if !ours {
+        return Ok(None);
+    }
+    storage.get_session_record(&omni_crypto::SessionAddress { remote_account_id: account_id, remote_device_id: device })
 }
 
 fn established_session_for_receive_context(
@@ -2416,14 +2427,26 @@ fn dialog_contact_is_approved_for_logical_events(
     card.contact.relationship_state == omni_identity::ContactRelationshipState::Approved
 }
 
+/// Whether the peer may put its name and photo into our contact card: a contact, or the person we asked
+/// ourselves. They send it with their yes, and the yes can be the later one to arrive; it is sent once, so a
+/// name dropped here left the contact without one.
+fn dialog_contact_may_send_its_profile(storage: &Storage, dialog_key: &str) -> bool {
+    storage.resolve_contact_card_for_dialog(dialog_key).ok().flatten().is_some_and(|card| {
+        card.contact.relationship_state == omni_identity::ContactRelationshipState::Approved
+            || (card.contact.relationship_state == omni_identity::ContactRelationshipState::Pending
+                && card.contact.pending_request_direction == Some(ContactRequestDirection::Outgoing))
+    })
+}
+
 fn persist_delivery_receipt(
     storage: &Storage,
     receipt: &DeliveryReceiptV1,
     receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
-    payload_kind: SecurityPayloadKind,
 ) -> OmniResult<()> {
+    omni_protocol::validate_delivery_receipt_v1(receipt)?;
+    let now = current_unix_ms();
+    let delivered_at = omni_storage::shown_time(receipt.delivered_at_unix_ms, now);
     // TM-004: a non-Approved session-capable peer must not be able to flip
     // a delivery receipt for messages we never sent them. We only ever send
     // to Approved contacts (gate in send_text), so legitimate receipts come
@@ -2437,7 +2460,7 @@ fn persist_delivery_receipt(
         return storage.record_message_device_receipt(
             &receipt.message_id,
             &session.session_address.remote_device_id,
-            receipt.delivered_at_unix_ms,
+            delivered_at,
         );
     }
     if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
@@ -2446,38 +2469,22 @@ fn persist_delivery_receipt(
     storage.record_delivery_receipt(
         &receipt.message_id,
         &storage.chat_dialog_key_for(&receive_context.dialog_key)?,
-        receipt.delivered_at_unix_ms,
-        current_unix_ms(),
+        delivered_at,
+        now,
     )?;
     // The device that confirmed it is done; the others still get it (multi-device-equal-nodes.md).
     storage.record_message_device_receipt(
         &receipt.message_id,
         &session.session_address.remote_device_id,
-        receipt.delivered_at_unix_ms,
+        delivered_at,
     )?;
     // Сообщение подтверждено — держать его конверт для повторной отправки больше незачем.
     // См. docs/bugs/session-wedged-by-counter-gap.md.
     forget_outgoing_envelope(
         &storage.db_path().to_string_lossy(),
         &receipt.message_id,
+        &session.session_address.storage_key(),
     );
-    let synthetic_id = format!("receipt::{}", receipt.message_id);
-    storage.upsert_message_security_metadata(
-        &synthetic_id,
-        &receive_context.dialog_key,
-        storage
-            .resolve_contact_for_dialog(&receive_context.dialog_key)?
-            .as_ref()
-            .map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(payload_kind.as_db_value()),
-        receipt.delivered_at_unix_ms,
-        current_unix_ms(),
-    )?;
     Ok(())
 }
 
@@ -2526,21 +2533,24 @@ fn handle_incoming_sent_transcript(
     // dialog, not the contact's (`attempt_send_attachment_download_request`).
     if let Some(offer) = &transcript.attachment {
         if storage.get_attachment_runtime_info(&offer.message_id)?.is_none() {
-            storage.store_incoming_attachment_offer(
-                &offer.message_id,
-                &receive_context.dialog_key,
-                &offer.file_name,
-                offer.file_size_bytes,
-                offer.mime_type.as_deref(),
-                &offer.content_id_hex,
-                offer.content_encryption.as_deref(),
-                offer.content_key_hex.as_deref(),
-                offer.content_nonce_seed_hex.as_deref(),
-                offer.content_chunk_size_bytes,
-                offer.created_at_unix_ms,
-            )?;
-            storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
-            accept_received_attachment_presentation(storage, offer)?;
+            // At once: a chat read in between showed the picture or the video as a plain file.
+            storage.with_immediate_transaction("received_attachment_offer", |storage| {
+                storage.store_incoming_attachment_offer(
+                    &offer.message_id,
+                    &receive_context.dialog_key,
+                    &offer.file_name,
+                    offer.file_size_bytes,
+                    offer.mime_type.as_deref(),
+                    &offer.content_id_hex,
+                    offer.content_encryption.as_deref(),
+                    offer.content_key_hex.as_deref(),
+                    offer.content_nonce_seed_hex.as_deref(),
+                    offer.content_chunk_size_bytes,
+                    offer.created_at_unix_ms,
+                )?;
+                storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
+                accept_received_attachment_presentation(storage, offer)
+            })?;
         }
     }
     omni_app_trace_log(
@@ -2678,6 +2688,59 @@ fn send_receipt_to_senders_other_devices(
     }
 }
 
+/// A text or a file that is not to be shown here: deleted here, or taken back, before this copy came; its
+/// id is another chat's message; or written while we had its sender blocked. A block means «I do not see
+/// it» (maintainers' decision 2026-11-11), also when the message comes later, from the sender's queue.
+fn incoming_message_is_not_shown(
+    storage: &Storage,
+    message_id: &str,
+    created_at_unix_ms: i64,
+    receive_context: &ReceivedChatContext,
+) -> OmniResult<bool> {
+    if storage.message_is_deleted(message_id)?
+        || crate::app_message_actions::message_id_taken_elsewhere(storage, message_id, &receive_context.dialog_key)?
+    {
+        return Ok(true);
+    }
+    let written_while_blocked = storage
+        .resolve_contact_for_dialog(&receive_context.dialog_key)?
+        .is_some_and(|contact| storage.contact_was_blocked_at(&contact.contact_id, created_at_unix_ms).unwrap_or(false));
+    if written_while_blocked {
+        omni_app_trace_log(
+            "recv/written_while_blocked",
+            &format!("message={message_id} dialog_key={} not shown", receive_context.dialog_key),
+        );
+    }
+    Ok(written_while_blocked)
+}
+
+/// Does a message that is not shown get its receipt? Yes, or its sender's queue sends it for good. An id of
+/// another chat's message does not: the receipt would speak of a message this contact never sent.
+fn incoming_message_is_answered(storage: &Storage, message_id: &str, receive_context: &ReceivedChatContext) -> OmniResult<bool> {
+    let chat = storage.chat_dialog_key_for(&receive_context.dialog_key)?;
+    if let Some(deleted_from) = storage.message_deleted_from(message_id)? {
+        return Ok(storage.chat_dialog_key_for(&deleted_from)? == chat);
+    }
+    if !storage.message_exists(message_id)? {
+        return Ok(true);
+    }
+    let here = storage.get_message(message_id)?;
+    Ok(here.direction == omni_types::ChatDirection::Incoming && here.dialog_key == chat)
+}
+
+/// The receipt of a message that is not shown, its session stored (`store_receipt_session`).
+fn receipt_only(
+    storage: &Storage,
+    message_id: &str,
+    session: &omni_crypto::SessionRecord,
+) -> OmniResult<omni_messaging::OutgoingWireEnvelope> {
+    let now = current_unix_ms();
+    let receipt = DeliveryReceiptV1 { message_id: message_id.to_string(), delivered_at_unix_ms: now };
+    let mut outgoing = build_encrypted_delivery_receipt_envelope(session, &receipt, now)?;
+    store_receipt_session(storage, &mut outgoing.updated_session)?;
+    Ok(outgoing)
+}
+
 fn accept_incoming_text(
     storage: &Storage,
     chat_text: omni_types::ChatTextV1,
@@ -2687,33 +2750,10 @@ fn accept_incoming_text(
     payload_kind: SecurityPayloadKind,
     on_ready_to_send_receipt: impl FnOnce(&omni_messaging::OutgoingWireEnvelope) -> OmniResult<()>,
 ) -> OmniResult<()> {
-    // Taken back before it got here; or its id is another chat's message.
-    if storage.message_is_deleted(&chat_text.message_id)?
-        || crate::app_message_actions::message_id_taken_elsewhere(storage, &chat_text.message_id, &receive_context.dialog_key)?
-    {
-        return Ok(());
-    }
-    // Written while we had its sender blocked: not shown, ever — a block means «I do not see it»
-    // (maintainers' decision 2026-11-11). It came only now, from the sender's queue, the block lifted.
-    // Answered with a receipt all the same, or the sender's queue sends it for good.
-    let written_while_blocked = storage
-        .resolve_contact_for_dialog(&receive_context.dialog_key)?
-        .is_some_and(|contact| storage.contact_was_blocked_at(&contact.contact_id, chat_text.created_at_unix_ms).unwrap_or(false));
-    if written_while_blocked {
-        omni_app_trace_log(
-            "recv/written_while_blocked",
-            &format!("message={} dialog_key={} not shown", chat_text.message_id, receive_context.dialog_key),
-        );
-        let mut outgoing = build_encrypted_delivery_receipt_envelope(
-            session,
-            &DeliveryReceiptV1 {
-                message_id: chat_text.message_id.clone(),
-                delivered_at_unix_ms: current_unix_ms(),
-            },
-            current_unix_ms(),
-        )?;
-        store_receipt_session(storage, &mut outgoing.updated_session)?;
-        on_ready_to_send_receipt(&outgoing)?;
+    if incoming_message_is_not_shown(storage, &chat_text.message_id, chat_text.created_at_unix_ms, receive_context)? {
+        if incoming_message_is_answered(storage, &chat_text.message_id, receive_context)? {
+            on_ready_to_send_receipt(&receipt_only(storage, &chat_text.message_id, session)?)?;
+        }
         return Ok(());
     }
     storage.insert_incoming_message(
@@ -2756,19 +2796,6 @@ fn accept_incoming_text(
             message_id: chat_text.message_id.clone(),
             delivered_at_unix_ms: current_unix_ms(),
         },
-        current_unix_ms(),
-    )?;
-    storage.upsert_message_security_metadata(
-        &format!("receipt::{}", chat_text.message_id),
-        &receive_context.dialog_key,
-        contact.as_ref().map(|value| &value.contact_id),
-        Some(&outgoing.updated_session.session_address),
-        Some(&outgoing.updated_session.session_address.remote_account_id),
-        Some(&outgoing.updated_session.session_address.remote_device_id),
-        MessageEncryptionState::EncryptedPending.as_db_value(),
-        Some(outgoing.updated_session.bootstrap_state),
-        Some(outgoing.payload_kind.as_db_value()),
-        current_unix_ms(),
         current_unix_ms(),
     )?;
     mark_contact_activity_for_dialog(storage, &receive_context.dialog_key, current_unix_ms())?;
@@ -2825,9 +2852,11 @@ fn handle_incoming_attachment_offer(
     session: &omni_crypto::SessionRecord,
     encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
-    if storage.message_is_deleted(&offer.message_id)?
-        || crate::app_message_actions::message_id_taken_elsewhere(storage, &offer.message_id, &receive_context.dialog_key)?
-    {
+    if incoming_message_is_not_shown(storage, &offer.message_id, offer.created_at_unix_ms, receive_context)? {
+        if incoming_message_is_answered(storage, &offer.message_id, receive_context)? {
+            let outgoing = receipt_only(storage, &offer.message_id, session)?;
+            transport.send_wire_envelope_for_dialog_key(&receive_context.dialog_key, &outgoing.envelope)?;
+        }
         return Ok(());
     }
     storage.insert_incoming_message(
@@ -2840,21 +2869,23 @@ fn handle_incoming_attachment_offer(
         return Ok(());
     }
     storage.remember_received_message_reply(&offer.message_id, offer.reply_to.as_deref())?;
-    storage.store_incoming_attachment_offer(
-        &offer.message_id,
-        &receive_context.dialog_key,
-        &offer.file_name,
-        offer.file_size_bytes,
-        offer.mime_type.as_deref(),
-        &offer.content_id_hex,
-        offer.content_encryption.as_deref(),
-        offer.content_key_hex.as_deref(),
-        offer.content_nonce_seed_hex.as_deref(),
-        offer.content_chunk_size_bytes,
-        offer.created_at_unix_ms,
-    )?;
-    storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
-    accept_received_attachment_presentation(storage, offer)?;
+    storage.with_immediate_transaction("received_attachment_offer", |storage| {
+        storage.store_incoming_attachment_offer(
+            &offer.message_id,
+            &receive_context.dialog_key,
+            &offer.file_name,
+            offer.file_size_bytes,
+            offer.mime_type.as_deref(),
+            &offer.content_id_hex,
+            offer.content_encryption.as_deref(),
+            offer.content_key_hex.as_deref(),
+            offer.content_nonce_seed_hex.as_deref(),
+            offer.content_chunk_size_bytes,
+            offer.created_at_unix_ms,
+        )?;
+        storage.remember_received_attachment_album(&receive_context.dialog_key, offer)?;
+        accept_received_attachment_presentation(storage, offer)
+    })?;
     // As a text line: the daemon's event plane and the notifications see a file too.
     record_inbound_message_event(
         &storage.db_path().to_string_lossy(),
@@ -2885,21 +2916,8 @@ fn handle_incoming_attachment_offer(
         },
         current_unix_ms(),
     )?;
-    storage.upsert_message_security_metadata(
-        &format!("receipt::{}", offer.message_id),
-        &receive_context.dialog_key,
-        contact.as_ref().map(|value| &value.contact_id),
-        Some(&outgoing.updated_session.session_address),
-        Some(&outgoing.updated_session.session_address.remote_account_id),
-        Some(&outgoing.updated_session.session_address.remote_device_id),
-        MessageEncryptionState::EncryptedPending.as_db_value(),
-        Some(outgoing.updated_session.bootstrap_state),
-        Some(outgoing.payload_kind.as_db_value()),
-        current_unix_ms(),
-        current_unix_ms(),
-    )?;
     mark_contact_activity_for_dialog(storage, &receive_context.dialog_key, current_unix_ms())?;
-    storage.store_session_record(&mut outgoing.updated_session)?;
+    store_receipt_session(storage, &mut outgoing.updated_session)?;
     transport.send_wire_envelope_for_dialog_key(&receive_context.dialog_key, &outgoing.envelope)?;
     Ok(())
 }
@@ -2916,23 +2934,7 @@ fn persist_attachment_download_request(
     request: &omni_types::AttachmentDownloadRequestV1,
     receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
-    let contact = storage.resolve_contact_for_dialog(&receive_context.dialog_key)?;
-    storage.upsert_message_security_metadata(
-        &format!("attachment-request::{}", request.message_id),
-        &receive_context.dialog_key,
-        contact.as_ref().map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::AttachmentDownloadRequest.as_db_value()),
-        request.requested_at_unix_ms,
-        current_unix_ms(),
-    )?;
-
     if !attachment_requester_allowed(storage, &request.message_id, &session.session_address)? {
         omni_app_trace_log(
             "attachment/download-request",
@@ -3042,7 +3044,6 @@ fn persist_public_profile_descriptor_sync(
     profile: &omni_types::PublicProfileDescriptorSyncV1,
     receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
     if let Some(changed) = adopt_profile_from_own_device(
         storage,
@@ -3061,32 +3062,16 @@ fn persist_public_profile_descriptor_sync(
     // TM-004: pending / declined peers must not push profile metadata into
     // our contact card. Display name + avatar come from the trusted
     // verification payload / prekey bundle, not from sync events.
-    if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
+    if !dialog_contact_may_send_its_profile(storage, &receive_context.dialog_key) {
         return Ok(());
     }
-    let applied_contact = storage.apply_remote_public_profile_descriptor(
+    storage.apply_remote_public_profile_descriptor(
         Some(&session.session_address.remote_account_id),
         Some(receive_context.remote_instance_id.as_str()),
         &profile.display_name,
         profile.avatar_hash_hex.as_deref(),
         profile.avatar_mime_type.as_deref(),
         profile.updated_at_unix_ms,
-    )?;
-    storage.upsert_message_security_metadata(
-        &format!(
-            "public-profile-descriptor::{}::{}",
-            session.session_address.remote_account_id.0, profile.updated_at_unix_ms
-        ),
-        &receive_context.dialog_key,
-        applied_contact.as_ref().map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::PublicProfileDescriptorSync.as_db_value()),
-        profile.updated_at_unix_ms,
-        current_unix_ms(),
     )?;
     Ok(())
 }
@@ -3097,7 +3082,6 @@ fn persist_public_profile_avatar_sync(
     profile: &omni_types::PublicProfileAvatarSyncV1,
     receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
     if profile.avatar_hash_hex.is_none()
         && profile.avatar_mime_type.is_none()
@@ -3133,34 +3117,16 @@ fn persist_public_profile_avatar_sync(
     // TM-004: mirror of persist_public_profile_descriptor_sync — avatar
     // sync from a non-Approved peer would let them poison our local
     // contact card's avatar field.
-    if !dialog_contact_is_approved_for_logical_events(storage, &receive_context.dialog_key) {
+    if !dialog_contact_may_send_its_profile(storage, &receive_context.dialog_key) {
         return Ok(());
     }
-    let applied_contact = storage.apply_remote_public_profile_avatar(
+    storage.apply_remote_public_profile_avatar(
         Some(&session.session_address.remote_account_id),
         Some(receive_context.remote_instance_id.as_str()),
         profile.avatar_hash_hex.as_deref(),
         profile.avatar_mime_type.as_deref(),
         avatar_bytes.as_deref(),
         profile.updated_at_unix_ms,
-    )?;
-    storage.upsert_message_security_metadata(
-        &format!(
-            "public-profile-avatar::{}::{}::{}",
-            session.session_address.remote_account_id.0,
-            profile.updated_at_unix_ms,
-            profile.avatar_hash_hex.as_deref().unwrap_or("missing")
-        ),
-        &receive_context.dialog_key,
-        applied_contact.as_ref().map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::PublicProfileAvatarSync.as_db_value()),
-        profile.updated_at_unix_ms,
-        current_unix_ms(),
     )?;
     Ok(())
 }
@@ -3259,7 +3225,7 @@ fn open_attachment_receive_writer(
         progress_bytes: blocks.received_bytes(),
         have: blocks.have,
         written_leaves: std::collections::BTreeMap::new(),
-        checkpointed_at_unix_ms: current_unix_ms(),
+        next_checkpoint_at: std::time::Instant::now() + ATTACHMENT_CHECKPOINT_PAUSE,
         content_id,
         block_leaves: std::collections::BTreeMap::new(),
         unsaved_blocks: Vec::new(),
@@ -3412,14 +3378,8 @@ fn persist_attachment_transfer_chunk_with_writer(
         }
         write_checked_attachment_chunk(writer, offset, &data)?;
     }
-    let now_unix_ms = current_unix_ms();
-    if should_checkpoint_attachment_download_progress(
-        writer.file_size_bytes,
-        if writer.is_complete() { writer.file_size_bytes } else { writer.progress_bytes },
-        writer.checkpointed_at_unix_ms,
-        now_unix_ms,
-    ) {
-        checkpoint_attachment_receive_writer(storage, writer, now_unix_ms)?;
+    if writer.is_complete() || std::time::Instant::now() >= writer.next_checkpoint_at {
+        checkpoint_attachment_receive_writer(storage, writer, current_unix_ms())?;
         // Presence activity rides the checkpoint cadence instead of a commit per 1 MB chunk.
         // Start/Complete still mark activity, and this keeps a long transfer's presence fresh.
         let _ = mark_contact_activity_for_dialog(storage, dialog_key, current_unix_ms());
@@ -3483,13 +3443,15 @@ fn checkpoint_attachment_receive_writer(
     writer: &mut AttachmentReceiveWriter,
     now_unix_ms: i64,
 ) -> OmniResult<()> {
+    let started = std::time::Instant::now();
     writer.file.sync_data()?;
     if !writer.unsaved_blocks.is_empty() {
         storage.mark_attachment_blocks_received(&writer.message_id, &writer.unsaved_blocks)?;
         writer.unsaved_blocks.clear();
     }
     storage.mark_attachment_downloading(&writer.message_id, writer.progress_bytes, now_unix_ms)?;
-    writer.checkpointed_at_unix_ms = now_unix_ms;
+    let ended = std::time::Instant::now();
+    writer.next_checkpoint_at = ended + attachment_checkpoint_pause(ended - started);
     Ok(())
 }
 
@@ -3639,28 +3601,21 @@ pub(crate) fn complete_received_attachment(
 /// the receive path, while the actual work (decrypt 2 ms, disk and hash ~0) was a fraction of it.
 /// Time-based instead: independent of file size and chunk size, ~4 writes/sec is more than a
 /// progress bar needs, and completion always checkpoints.
-const ATTACHMENT_PROGRESS_CHECKPOINT_INTERVAL_MS: i64 = 250;
+const ATTACHMENT_CHECKPOINT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+/// The longest pause after a slow one: what a break may cost, and how long the progress bar stands.
+const ATTACHMENT_CHECKPOINT_PAUSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn should_checkpoint_attachment_download_progress(
-    file_size_bytes: i64,
-    bytes_transferred: i64,
-    last_checkpoint_at_unix_ms: i64,
-    now_unix_ms: i64,
-) -> bool {
-    if bytes_transferred >= file_size_bytes {
-        return true;
-    }
-    now_unix_ms.saturating_sub(last_checkpoint_at_unix_ms)
-        >= ATTACHMENT_PROGRESS_CHECKPOINT_INTERVAL_MS
+/// From the end of a checkpoint that took `took` to the next. The chunks and the player wait while one
+/// runs, and on a busy disk it takes seconds: counted from its start, every chunk would bring another.
+fn attachment_checkpoint_pause(took: std::time::Duration) -> std::time::Duration {
+    (took * 4).clamp(ATTACHMENT_CHECKPOINT_PAUSE, ATTACHMENT_CHECKPOINT_PAUSE_MAX)
 }
 
 fn persist_attachment_transfer_failed(
     storage: &Storage,
     transport: &TransportManager,
     failure: &omni_types::AttachmentTransferFailedV1,
-    receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
     if !storage.get_attachment_runtime_info(&failure.message_id)?
         .is_some_and(|runtime| runtime.attachment.state.is_active_download())
@@ -3713,81 +3668,38 @@ fn persist_attachment_transfer_failed(
             }
         }
     }
-    storage.upsert_message_security_metadata(
-        &format!("attachment-failed::{}", failure.message_id),
-        &receive_context.dialog_key,
-        storage
-            .resolve_contact_for_dialog(&receive_context.dialog_key)?
-            .as_ref()
-            .map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::AttachmentTransferFailed.as_db_value()),
-        failure.failed_at_unix_ms,
-        current_unix_ms(),
-    )?;
     Ok(())
 }
 
 fn persist_attachment_downloaded(
     storage: &Storage,
     downloaded: &omni_types::AttachmentDownloadedV1,
-    receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
     let from = &session.session_address;
     if storage.is_own_other_device(&from.remote_account_id, &from.remote_device_id)? {
         return Ok(()); // our own copy fetched it; "downloaded" is about the contact
     }
     storage.mark_attachment_downloaded_by_remote(&downloaded.message_id, current_unix_ms())?;
-    storage.upsert_message_security_metadata(
-        &format!("attachment-downloaded::{}", downloaded.message_id),
-        &receive_context.dialog_key,
-        storage
-            .resolve_contact_for_dialog(&receive_context.dialog_key)?
-            .as_ref()
-            .map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::AttachmentDownloaded.as_db_value()),
-        downloaded.downloaded_at_unix_ms,
-        current_unix_ms(),
-    )?;
     Ok(())
 }
 
 fn persist_attachment_access_revoked(
     storage: &Storage,
     revoked: &omni_types::AttachmentAccessRevokedV1,
-    receive_context: &ReceivedChatContext,
     session: &omni_crypto::SessionRecord,
-    encryption_state: MessageEncryptionState,
 ) -> OmniResult<()> {
     end_attachment_download_runtime(storage, &revoked.message_id);
-    storage.note_remote_attachment_access_revoked(&revoked.message_id, current_unix_ms())?;
-    storage.upsert_message_security_metadata(
-        &format!("attachment-revoked::{}", revoked.message_id),
-        &receive_context.dialog_key,
-        storage
-            .resolve_contact_for_dialog(&receive_context.dialog_key)?
-            .as_ref()
-            .map(|value| &value.contact_id),
-        Some(&session.session_address),
-        Some(&session.session_address.remote_account_id),
-        Some(&session.session_address.remote_device_id),
-        encryption_state.as_db_value(),
-        Some(session.bootstrap_state),
-        Some(SecurityPayloadKind::AttachmentAccessRevoked.as_db_value()),
-        revoked.revoked_at_unix_ms,
-        current_unix_ms(),
-    )?;
+    let from = &session.session_address;
+    if storage.is_own_other_device(&from.remote_account_id, &from.remote_device_id)? {
+        // Taken back on another device of ours: our copy is not served either.
+        if storage.get_attachment_runtime_info(&revoked.message_id)?.is_none() {
+            return Ok(());
+        }
+        storage.revoke_local_attachment_access(&revoked.message_id, current_unix_ms())?;
+    } else {
+        storage.note_remote_attachment_access_revoked(&revoked.message_id, current_unix_ms())?;
+    }
     Ok(())
 }
 
@@ -4087,7 +3999,7 @@ fn handle_session_closed(
                 != Some(omni_types::ChatSessionInteractionKind::Approval)
             && !runtime_chat_session_request_signal_observed(&db_path, &receive_context.dialog_key)?
         {
-            let removed = storage.forget_contact(&contact.contact_id, current_unix_ms())?;
+            let removed = forget_contact_and_its_relays(storage, &contact.contact_id, current_unix_ms())?;
             if let Some(remote_account_id) = removed.remote_account_id.as_ref() {
                 let _ = storage.delete_session_state_for_remote_account(remote_account_id);
             }

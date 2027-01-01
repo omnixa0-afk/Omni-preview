@@ -71,7 +71,7 @@ public sealed partial class MainWindow
         {
             rustBridge.RegisterMeshPairingInvite(token);
             MeshPairingStatusTextBlock.Text =
-                Loc.T("Приглашение принято. Связь установится сама — подтвердите контакт, когда он появится.");
+                Loc.T("Код принят, соединяемся. Не получится за минуту — введите его ещё раз.");
         }
         catch (Exception ex)
         {
@@ -132,9 +132,6 @@ public sealed partial class MainWindow
             return;
         }
 
-        var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-        package.SetText(text);
-        global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-        status.Text = okMessage;
+        status.Text = Features.Shared.ClipboardText.Set(text) ? okMessage : Features.Shared.ClipboardText.Busy;
     }
 }

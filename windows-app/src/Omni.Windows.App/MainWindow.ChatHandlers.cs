@@ -10,6 +10,9 @@ namespace Omni.Windows.App;
 
 public sealed partial class MainWindow
 {
+    /// Text typed and not sent, by 1:1 chat.
+    private readonly Features.Shared.ChatTextDrafts chatTexts = new();
+
     private async void OnSendClicked(object sender, RoutedEventArgs e)
     {
         string body = MessageInputTextBox.Text.Trim();
@@ -36,6 +39,7 @@ public sealed partial class MainWindow
         }
 
         sendingDraft = true;
+        string? textOf = chatTexts.Owner;
         try
         {
             pendingChatAutoScrollToLatest = true;
@@ -48,24 +52,29 @@ public sealed partial class MainWindow
             // Several files go as albums of up to 12, photos and videos apart from files; the text is the
             // caption of the first (docs/decisions/multi-file-messages.md).
             List<OutgoingFile> files = [];
+            RustBridge.SendAttachmentsOutcome? went = null;
             if (hasAttachment)
             {
                 files = await chatDraft.ToOutgoingAsync();
-                await Task.Run(() => rustBridge.SendAttachments(peerSelector, body, files, answering));
+                went = await Task.Run(() => rustBridge.SendAttachments(peerSelector, body, files, answering));
             }
             else
             {
                 rustBridge.SendText(peerSelector, body, answering);
             }
-            MessageInputTextBox.Text = string.Empty;
-            SetChatReply(null);
-            if (hasAttachment)
+            MessageInputTextBox.Text = chatTexts.Sent(textOf, body, MessageInputTextBox.Text);
+            if (chatReplyTo?.MessageId == answering)
             {
-                RemoveSentFromAttachmentDraft(files.Select(file => file.SourceFilePath).ToList());
+                SetChatReply(null);
+            }
+            if (went is not null)
+            {
+                RemoveSentFromAttachmentDraft(went.PathsOf(files));
             }
             // The bubble shows where the message is (sending, delivered…); a line under the input
             // saying "queued" stayed up after it was delivered.
-            SetActionStatus(string.Empty);
+            // The files that did not go stay in the draft: this one says why.
+            SetActionStatus(went?.Partly(files, "send_attachments") ?? string.Empty);
             RefreshMessages();
             RefreshQueueDiagnostics();
             WakeChatRefresh();
@@ -88,63 +97,75 @@ public sealed partial class MainWindow
 
     private bool sendingDraft;
 
-    /// A voice message from the composer: it answers what the text would have answered.
-    private async void OnChatVoiceRecorded(object? sender, Features.Shared.VoiceRecording recording)
+    /// Recordings that did not go wait over the field of their chat.
+    private readonly Features.Shared.UnsentRecordings unsentRecordings = new();
+
+    private void ShowUnsentRecording()
+        => ChatComposerBorder.ShowUnsent(unsentRecordings.First(windowState.CurrentPeerKey));
+
+    /// A voice or a video message from the composer: it answers what the text would have answered.
+    private void OnChatVoiceRecorded(object? sender, Features.Shared.VoiceRecording recording)
+        => _ = SendRecordingAsync(windowState.CurrentPeerKey, new(recording, null, chatReplyTo?.MessageId));
+
+    private void OnChatVideoNoteRecorded(object? sender, Features.Shared.VideoNoteRecording recording)
+        => _ = SendRecordingAsync(windowState.CurrentPeerKey, new(null, recording, chatReplyTo?.MessageId));
+
+    private void OnUnsentRecordingRetried(object? sender, EventArgs e)
     {
-        string? peerSelector = GetApprovedCurrentDialogKey();
-        if (string.IsNullOrWhiteSpace(peerSelector))
+        string? chat = windowState.CurrentPeerKey;
+        if (unsentRecordings.Take(chat) is { } recording)
         {
-            SetActionStatus(Loc.T("Чтобы отправить голосовое, откройте проверенный контакт."));
-            return;
+            _ = SendRecordingAsync(chat, recording);
         }
-
-        string? answering = chatReplyTo?.MessageId;
-        try
-        {
-            pendingChatAutoScrollToLatest = true;
-            await Task.Run(() =>
-            {
-                string file = rustBridge.StageVoiceRecording(recording.Packets, recording.Waveform);
-                rustBridge.SendAttachment(peerSelector, string.Empty, file, null, false, answering, asVoice: true);
-            });
-            SetChatReply(null);
-            SetActionStatus(string.Empty);
-        }
-        catch (Exception ex)
-        {
-            SetActionStatus(Loc.F("Голосовое не отправилось: {0}", NormalizeUserError(ex)));
-        }
-
-        RefreshMessages();
-        RefreshQueueDiagnostics();
-        WakeChatRefresh();
     }
 
-    /// A video message from the composer: it answers what the text would have answered.
-    private async void OnChatVideoNoteRecorded(object? sender, Features.Shared.VideoNoteRecording recording)
+    private void OnUnsentRecordingDropped(object? sender, EventArgs e)
     {
-        string? peerSelector = GetApprovedCurrentDialogKey();
-        if (string.IsNullOrWhiteSpace(peerSelector))
+        _ = unsentRecordings.Take(windowState.CurrentPeerKey);
+        ShowUnsentRecording();
+    }
+
+    private async Task SendRecordingAsync(string? chat, Features.Shared.UnsentRecording recording)
+    {
+        if (chat is null)
         {
-            SetActionStatus(Loc.T("Чтобы отправить видеосообщение, откройте проверенный контакт."));
             return;
         }
 
-        string? answering = chatReplyTo?.MessageId;
+        string profile = windowState.Onboarding.ActiveProfileId ?? string.Empty;
+        ShowUnsentRecording();
+        if (GetApprovedCurrentDialogKey() is not { Length: > 0 } peerSelector)
+        {
+            unsentRecordings.Keep(chat, recording with { Why = Loc.T("сначала проверьте контакт.") });
+            ShowUnsentRecording();
+            return;
+        }
+
         try
         {
             pendingChatAutoScrollToLatest = true;
             await Task.Run(() =>
             {
-                string file = rustBridge.StageVideoNote(recording.Video, recording.Preview);
-                rustBridge.SendAttachment(peerSelector, string.Empty, file, null, false, answering, asVideoNote: true);
+                string file = recording.Voice is { } voice
+                    ? rustBridge.StageVoiceRecording(voice.Packets, voice.Waveform)
+                    : rustBridge.StageVideoNote(recording.Video!.Video, recording.Video.Preview);
+                rustBridge.SendAttachment(peerSelector, string.Empty, file, null, false, recording.ReplyTo,
+                    asVoice: recording.Voice is not null, asVideoNote: recording.Video is not null);
             });
-            SetChatReply(null);
+            if (chatReplyTo?.MessageId == recording.ReplyTo)
+            {
+                SetChatReply(null);
+            }
             SetActionStatus(string.Empty);
         }
         catch (Exception ex)
         {
-            SetActionStatus(Loc.F("Видеосообщение не отправилось: {0}", NormalizeUserError(ex)));
+            // The profile was left meanwhile: nothing of it waits in the next one.
+            if (profile == (windowState.Onboarding.ActiveProfileId ?? string.Empty))
+            {
+                unsentRecordings.Keep(chat, recording with { Why = NormalizeUserError(ex) });
+                ShowUnsentRecording();
+            }
         }
 
         RefreshMessages();
@@ -594,16 +615,21 @@ public sealed partial class MainWindow
             return;
         }
 
-        if (!await ConfirmForgetContactAsync(MainWindowPresentation.ContactTitle(currentChatHeaderSummary.ContactCard.Contact)))
+        // The one asked about: a pressed notification can open another chat under the question.
+        ContactSnapshot asked = currentChatHeaderSummary.ContactCard.Contact;
+        if (!await ConfirmForgetContactAsync(MainWindowPresentation.ContactTitle(asked)))
         {
             return;
         }
 
         try
         {
-            ContactSnapshot removed = rustBridge.ForgetContactAndResetPeer(currentChatHeaderSummary.ContactCard.Contact.ContactId);
+            ContactSnapshot removed = rustBridge.ForgetContactAndResetPeer(asked.ContactId);
             CloseChatContactInfo();
-            CloseCurrentChatSelection();
+            if (currentChatHeaderSummary?.ContactCard?.Contact.ContactId == asked.ContactId)
+            {
+                CloseCurrentChatSelection();
+            }
             windowState.SelectedContactId = null;
             selectedContactCard = null;
             ContactsStatusTextBlock.Text = Loc.F("Контакт {0} удалён из памяти.", MainWindowPresentation.ContactTitle(removed));

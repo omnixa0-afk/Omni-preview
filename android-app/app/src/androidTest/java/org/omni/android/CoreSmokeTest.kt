@@ -203,8 +203,8 @@ class CoreSmokeTest {
             })
             val lan = "192.168.72.53"
             check(lan != route)
-            val tunnel = """{"name":"tun0","hardware":false,"gateway":false,"addresses":["$route"]}"""
-            val card = """{"name":"wlan0","hardware":true,"gateway":true,"addresses":["$lan"]}"""
+            val tunnel = """{"name":"tun0","hardware":false,"gateways":[],"addresses":["$route"]}"""
+            val card = """{"name":"wlan0","hardware":true,"gateways":["192.168.1.1:0"],"addresses":["$lan"]}"""
             suspend fun expect(snapshot: String, address: String) {
                 check(NativeBridge.adapters(snapshot.encodeToByteArray()))
                 withTimeout(12_000) {

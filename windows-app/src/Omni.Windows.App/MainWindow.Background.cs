@@ -52,9 +52,7 @@ public sealed partial class MainWindow
         runInBackground = enabled;
         try
         {
-            JsonObject document = ReadDevicePreferencesDocument();
-            document[RunInBackgroundPreferenceKey] = enabled;
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document[RunInBackgroundPreferenceKey] = enabled);
         }
         catch (Exception ex)
         {
@@ -181,6 +179,7 @@ public sealed partial class MainWindow
         }
 
         shutdownStarted = true;
+        TakeUpdateAlongAtExit();
         AppTrace.Write("app/shutdown", "closing: stopping media");
         _ = ShutDownThenCloseAsync();
     }
@@ -204,4 +203,21 @@ public sealed partial class MainWindow
             return false;
         }
     }
+
+    /// Ends the process whatever the teardown and the dispatcher are doing.
+    private void ExitProcessAfter(int delayMs, string why)
+        => _ = Task.Run(async () =>
+        {
+            await Task.Delay(delayMs);
+            AppTrace.Write("app/shutdown", $"{why} in {delayMs}ms; exiting the process");
+            try
+            {
+                RestoreSystemProxyAtExit();
+                PutUpdateInPlace();
+            }
+            finally
+            {
+                Environment.Exit(0);
+            }
+        });
 }

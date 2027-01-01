@@ -8,7 +8,8 @@
 // the nonce on load (`omni_crypto::derive_rendezvous_bootstrap_secret`), so no raw secret is written at
 // rest — the nonce is the same invite material the user already shares out-of-band. `inviter_node` is the
 // importer side's dial target (None on the inviter side, which doesn't yet know the importer's node).
-// Pruned by absolute `expires_at_ms`. db-file scoped (per profile), like the sibling rendezvous_providers.
+// Pruned by absolute `expires_at_ms`. Each is its profile's: another profile of the database neither answers
+// it nor publishes under it.
 
 /// One outstanding bootstrap-invite row. The bootstrap secret is re-derived from `nonce_hex` on load.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,16 +39,16 @@ impl Storage {
         let key_blob: Option<&[u8]> = inviter_reply_key.as_ref().map(|k| k.as_slice());
         self.connection
             .execute(
-                "INSERT INTO mesh_bootstrap_invites (nonce_hex, inviter_node, inviter_reply_key, expires_at_ms) \
-                 VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT(nonce_hex) DO UPDATE SET inviter_node = ?2, inviter_reply_key = ?3, expires_at_ms = ?4",
-                params![nonce_hex, node_blob, key_blob, expires_at_ms],
+                "INSERT INTO mesh_bootstrap_invites (nonce_hex, inviter_node, inviter_reply_key, expires_at_ms, profile_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(profile_id, nonce_hex) DO UPDATE SET inviter_node = ?2, inviter_reply_key = ?3, expires_at_ms = ?4",
+                params![nonce_hex, node_blob, key_blob, expires_at_ms, self.require_active_profile_id()?.0],
             )
             .map(|_| ())
             .map_err(map_sqlite_error)
     }
 
-    /// Every NON-EXPIRED invite (`expires_at_ms > now_ms`), to repopulate the in-memory set on sign-in.
+    /// Every NON-EXPIRED invite of the active profile (`expires_at_ms > now_ms`), to repopulate the in-memory set on sign-in.
     /// A malformed `inviter_node` blob (wrong length) decodes to `None` rather than failing the load.
     pub fn list_active_bootstrap_invites(
         &self,
@@ -57,11 +58,11 @@ impl Storage {
             .connection
             .prepare(
                 "SELECT nonce_hex, inviter_node, inviter_reply_key, expires_at_ms FROM mesh_bootstrap_invites \
-                 WHERE expires_at_ms > ?1 ORDER BY expires_at_ms ASC",
+                 WHERE expires_at_ms > ?1 AND profile_id = ?2 ORDER BY expires_at_ms ASC",
             )
             .map_err(map_sqlite_error)?;
         let rows = statement
-            .query_map(params![now_ms], |row| {
+            .query_map(params![now_ms, self.require_active_profile_id()?.0], |row| {
                 let node: Option<Vec<u8>> = row.get(1)?;
                 let key: Option<Vec<u8>> = row.get(2)?;
                 Ok(BootstrapInviteRecord {
@@ -79,8 +80,8 @@ impl Storage {
     pub fn remove_bootstrap_invite(&self, nonce_hex: &str) -> OmniResult<usize> {
         self.connection
             .execute(
-                "DELETE FROM mesh_bootstrap_invites WHERE nonce_hex = ?1",
-                params![nonce_hex],
+                "DELETE FROM mesh_bootstrap_invites WHERE nonce_hex = ?1 AND profile_id = ?2",
+                params![nonce_hex, self.require_active_profile_id()?.0],
             )
             .map_err(map_sqlite_error)
     }
@@ -92,8 +93,8 @@ impl Storage {
     pub fn remove_bootstrap_invites_for_inviter(&self, inviter_node: &[u8; 20]) -> OmniResult<usize> {
         self.connection
             .execute(
-                "DELETE FROM mesh_bootstrap_invites WHERE inviter_node = ?1",
-                params![inviter_node.as_slice()],
+                "DELETE FROM mesh_bootstrap_invites WHERE inviter_node = ?1 AND profile_id = ?2",
+                params![inviter_node.as_slice(), self.require_active_profile_id()?.0],
             )
             .map_err(map_sqlite_error)
     }

@@ -337,9 +337,9 @@ pub extern "C" fn omni_android_adapters(json: *const c_char) -> i32 {
     #[derive(serde::Deserialize)]
     struct Interface {
         name: String,
-        addresses: Vec<std::net::Ipv4Addr>,
+        addresses: Vec<std::net::IpAddr>,
         hardware: bool,
-        gateway: bool,
+        gateways: Vec<std::net::SocketAddr>,
     }
     catch_unwind(|| {
         let Ok(text) = parse_utf8_arg(json, "interfaces") else { return 0 };
@@ -348,13 +348,13 @@ pub extern "C" fn omni_android_adapters(json: *const c_char) -> i32 {
             id: item.name.clone(),
             name: item.name,
             description: String::new(),
-            // These are LAN hints only. No manual interface pin or metric is supplied.
+            // No manual interface pin or metric is supplied.
             index_v4: 0,
             index_v6: 0,
             up: true,
-            addresses: item.addresses.into_iter().map(std::net::IpAddr::V4).collect(),
+            addresses: item.addresses,
             hardware: item.hardware,
-            ipv4_gateway: item.gateway,
+            gateways: item.gateways,
             ipv4_metric: 0,
         }).collect();
         omni_net_primitives::adapters::replace_platform_adapters(adapters);

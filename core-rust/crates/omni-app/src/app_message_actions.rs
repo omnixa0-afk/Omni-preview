@@ -14,6 +14,10 @@ use crate::{current_unix_ms, OmniApp};
 
 const GROUP_DIALOG_PREFIX: &str = "group:";
 
+/// The storage screen names this many files, none smaller than this.
+const LARGEST_FILES_SHOWN: usize = 10;
+const LARGE_FILE_BYTES: i64 = 5 * 1024 * 1024;
+
 impl OmniApp {
     /// Takes a message away here; `for_everyone` also takes it from the others, if it is ours.
     pub fn delete_message(&self, message_id: &str, for_everyone: bool) -> OmniResult<()> {
@@ -28,11 +32,7 @@ impl OmniApp {
             };
         // Under the chat's key as it is now: what the other side is told is looked up by it.
         let filed_under = self.stored_dialog_key(&message.dialog_key)?;
-        // The tombstone first: nothing may bring the line back once the row is gone.
-        let here = |storage: &Storage| {
-            storage.record_message_deletion(message_id, &filed_under, now, for_everyone && group_id.is_none())?;
-            storage.delete_message_here(message_id)
-        };
+        let here = |storage: &Storage| storage.delete_message_for_good(message_id, &filed_under, now, for_everyone && group_id.is_none());
         // In a group the others' deletion is queued with the deletion here, as one: a group keeps
         // no unsent deletion to send later, and when queuing it failed after the line was gone
         // here, it reached nobody and could not be asked again (blind audit 2026-11-11, I6; one
@@ -66,6 +66,10 @@ impl OmniApp {
         let cleared = self.storage.with_immediate_transaction("clear_chat_history", |storage| {
             if ask {
                 storage.ask_chat_clear(&chat_dialog_key, up_to)?;
+                // For both sides, so on our other devices too (maintainers' decision 2026-12-29).
+                if let Some(account) = &account {
+                    storage.note_cleared_for_both(&account.0, up_to)?;
+                }
             }
             clear_chat_and_raise_horizon(storage, &chat_dialog_key, account.as_ref(), up_to)
         })?;
@@ -80,6 +84,20 @@ impl OmniApp {
     pub fn chat_files_summary(&self, dialog_key: &str, filter: omni_storage::ChatFilesFilter) -> OmniResult<omni_types::ChatFilesView> {
         let _ = self.ensure_runtime_profile_active("chat_files_summary")?;
         Ok(crate::app_retention::files_view(self.storage.chat_files_summary(&self.stored_dialog_key(dialog_key)?, filter)?))
+    }
+
+    /// What [`Self::delete_kept_file`] would take.
+    pub fn kept_file_summary(&self, message_id: &str) -> OmniResult<omni_types::ChatFilesView> {
+        let _ = self.ensure_runtime_profile_active("kept_file_summary")?;
+        Ok(crate::app_retention::files_view(self.storage.kept_file_summary(message_id)?))
+    }
+
+    /// Deletes one file kept here; its message stays. Returns how many messages lost their file.
+    pub fn delete_kept_file(&self, message_id: &str) -> OmniResult<usize> {
+        let _ = self.ensure_runtime_profile_active("delete_kept_file")?;
+        let deleted = self.storage.delete_kept_file(message_id, current_unix_ms())?;
+        crate::omni_app_trace_log("chat/files-deleted", &format!("message={message_id} files={deleted}"));
+        Ok(deleted)
     }
 
     /// Deletes a chat's files kept here; its messages stay. Returns how many messages lost their file.
@@ -102,7 +120,6 @@ impl OmniApp {
     /// What the storage screen shows: the database, the files, every chat by size, the disk's free space.
     pub fn storage_overview(&self) -> OmniResult<omni_types::StorageOverviewView> {
         let _ = self.ensure_runtime_profile_active("storage_overview")?;
-        let summary = self.storage.storage_summary()?;
         let retention = self.storage.retention_settings()?;
         let mut chats: Vec<omni_types::ChatStorageView> = self
             .storage
@@ -126,17 +143,26 @@ impl OmniApp {
             }
         }
         Ok(omni_types::StorageOverviewView {
-            database_bytes: summary.database_bytes,
-            attachments_folder_bytes: summary
-                .folders
-                .iter()
-                .find(|(name, _)| *name == "attachments")
-                .map_or(0, |(_, bytes)| *bytes),
+            database_bytes: self.storage.database_bytes()?,
             disk_free_bytes: crate::app_disk_pressure::disk_space(&self.storage).map(|space| space.free_bytes),
             disk_low: crate::app_disk_pressure::low_disk_free_bytes(&self.storage).is_some(),
             chats,
             history_days: retention.history_days,
             files_days: retention.files_days,
+            max_file_bytes: retention.max_file_bytes,
+            files_on_low_disk: retention.files_on_low_disk,
+            largest: self
+                .storage
+                .largest_kept_files(LARGE_FILE_BYTES, LARGEST_FILES_SHOWN)?
+                .into_iter()
+                .map(|file| omni_types::KeptFileView {
+                    message_id: file.message_id,
+                    dialog_key: file.dialog_key,
+                    name: file.name,
+                    size_bytes: file.size_bytes,
+                    message_at_unix_ms: file.message_at_unix_ms,
+                })
+                .collect(),
         })
     }
 
@@ -414,7 +440,8 @@ pub(crate) fn send_unsent_message_actions_for_session(
 pub(crate) fn receive_message_delete(storage: &Storage, dialog_key: &str, event: &MessageDeleteV1) -> OmniResult<()> {
     let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
     if storage.message_is_deleted(&event.message_id)? {
-        return Ok(()); // said again: our word that it is gone was lost
+        // Said again: our word that it is gone was lost. A line left beside its tombstone goes now.
+        return if storage.message_exists(&event.message_id)? { storage.delete_message_here(&event.message_id) } else { Ok(()) };
     }
     if !storage.message_exists(&event.message_id)? {
         return storage.record_message_delete_request(&event.message_id, &chat_dialog_key, "", "", event.at_unix_ms, current_unix_ms());
@@ -425,8 +452,7 @@ pub(crate) fn receive_message_delete(storage: &Storage, dialog_key: &str, event:
         crate::omni_app_trace_log("chat/action", &format!("message={} is not the contact's to delete here", event.message_id));
         return Ok(());
     }
-    storage.record_message_deletion(&event.message_id, &chat_dialog_key, event.at_unix_ms, false)?;
-    storage.delete_message_here(&event.message_id)
+    storage.delete_message_for_good(&event.message_id, &chat_dialog_key, event.at_unix_ms, false)
 }
 
 /// Whose 1:1 chat this is; `None` for a group.
@@ -467,9 +493,21 @@ pub(crate) fn receive_chat_clear(
 ) -> OmniResult<()> {
     let chat_dialog_key = storage.chat_dialog_key_for(dialog_key)?;
     let up_to = event.up_to_unix_ms.min(current_unix_ms());
-    let cleared = clear_chat_and_raise_horizon(storage, &chat_dialog_key, Some(from_account), up_to)?;
+    let cleared = take_clear_for_both(storage, &chat_dialog_key, from_account, up_to)?;
     crate::omni_app_trace_log("chat/clear", &format!("dialog={chat_dialog_key} lines={cleared} asked_by_peer=true"));
     Ok(())
+}
+
+/// The chat was cleared for both: the contact told us, or our other device did, whoever of the two
+/// cleared it. Noted for the devices of ours that have not heard: the contact stops asking once one of
+/// them did it.
+pub(crate) fn take_clear_for_both(storage: &Storage, chat_dialog_key: &str, account: &omni_identity::AccountId, up_to: i64) -> OmniResult<usize> {
+    storage.with_immediate_transaction("take_clear_for_both", |storage| {
+        if !storage.note_cleared_for_both(&account.0, up_to)? {
+            return Ok(0);
+        }
+        clear_chat_and_raise_horizon(storage, chat_dialog_key, Some(account), up_to)
+    })
 }
 
 /// An incoming line `message_id` for `dialog_key` names a message that is already here in another
@@ -519,8 +557,7 @@ pub(crate) fn apply_pending_message_deletes(storage: &Storage, message_id: &str)
     }
     for (dialog_key, requester_pub, requester_account, at_unix_ms) in requests {
         if may_delete(storage, message_id, &dialog_key, &requester_pub, &requester_account)? {
-            storage.record_message_deletion(message_id, &dialog_key, at_unix_ms, false)?;
-            storage.delete_message_here(message_id)?;
+            storage.delete_message_for_good(message_id, &dialog_key, at_unix_ms, false)?;
             return Ok(true);
         }
     }
@@ -536,14 +573,10 @@ pub(crate) fn receive_message_pin(storage: &Storage, dialog_key: &str, event: &M
 /// What our own device deleted in a chat: the same lines go here, and sync stops handing them over.
 pub(crate) fn receive_own_device_deletions(storage: &Storage, message_ids: &[String], now_unix_ms: i64) -> OmniResult<()> {
     for id in message_ids {
-        if storage.message_is_deleted(id)? {
-            continue;
-        }
         if storage.message_exists(id)? {
             let message = storage.get_message(id)?;
-            storage.record_message_deletion(id, &message.dialog_key, now_unix_ms, false)?;
-            storage.delete_message_here(id)?;
-        } else {
+            storage.delete_message_for_good(id, &message.dialog_key, now_unix_ms, false)?;
+        } else if !storage.message_is_deleted(id)? {
             // Not here yet: the tombstone all the same (our own device says so), so a copy that
             // comes later — from a device behind on sync — does not bring the line back. Nothing was
             // kept, and the line came back (blind audit 2026-11-13, pass 22).
@@ -570,8 +603,7 @@ pub(crate) fn receive_group_delete(storage: &Storage, dialog_key: &str, sender: 
     if !may_delete(storage, &event.message_id, dialog_key, &sender.member_pub, &sender.account_id)? {
         return Ok(());
     }
-    storage.record_message_deletion(&event.message_id, dialog_key, event.at_unix_ms, false)?;
-    storage.delete_message_here(&event.message_id)
+    storage.delete_message_for_good(&event.message_id, dialog_key, event.at_unix_ms, false)
 }
 
 pub(crate) fn receive_group_pin(storage: &Storage, dialog_key: &str, payload: &GroupAppPayloadV1) -> OmniResult<()> {

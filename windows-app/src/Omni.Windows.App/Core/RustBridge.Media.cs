@@ -42,7 +42,7 @@ internal sealed partial class RustBridge
     /// copy (cleared at the next start) for one in Omni's storage.
     /// </summary>
     public string OpenMediaFileCopy(string path, string fileName)
-        => CallJson(
+        => CallJsonLong(
             () => NativeMethods.omni_media_open_copy(
                 handle,
                 JsonSerializer.Serialize(new MediaFileRequest(path, fileName), OmniJsonSerializerContext.Default.MediaFileRequest)),

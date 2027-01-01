@@ -25,6 +25,19 @@ internal sealed class ColumnWidth(string preferenceKey, double min, double max, 
 
     internal event Action? Changed;
 
+    /// <summary>`arrange` on every change while the page is on screen. This object lives as long as the app:
+    /// a handler left on it kept the whole page in memory.</summary>
+    internal void Follow(Microsoft.UI.Xaml.FrameworkElement page, Action arrange)
+    {
+        page.Loaded += (_, _) =>
+        {
+            Changed -= arrange;
+            Changed += arrange;
+            arrange();
+        };
+        page.Unloaded += (_, _) => Changed -= arrange;
+    }
+
     /// <summary>The person let go of the edge (or reset it): keep the width.</summary>
     internal event Action<double>? Chosen;
 

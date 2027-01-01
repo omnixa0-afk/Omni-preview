@@ -80,13 +80,13 @@ internal sealed partial class RustBridge
             OmniJsonSerializerContext.Default.PublicRelayRole,
             "relay_directory_get_role");
 
-    public void SetPublicRelayRole(bool on, string name)
+    public void SetPublicRelayRole(bool on, string name, int? limitMbit)
     {
         const string operation = "relay_directory_set_role";
         string payload = CallRaw(
             () => NativeMethods.omni_relay_directory_set_role(
                 handle,
-                JsonSerializer.Serialize(new SetPublicRelayRoleRequest(on, name), OmniJsonSerializerContext.Default.SetPublicRelayRoleRequest)),
+                JsonSerializer.Serialize(new SetPublicRelayRoleRequest(on, name, limitMbit), OmniJsonSerializerContext.Default.SetPublicRelayRoleRequest)),
             operation);
         ThrowIfRustError(payload, operation);
     }
@@ -126,7 +126,8 @@ internal sealed partial class RustBridge
 
     internal sealed record SetPublicRelayRoleRequest(
         [property: JsonPropertyName("on")] bool On,
-        [property: JsonPropertyName("name")] string Name);
+        [property: JsonPropertyName("name")] string Name,
+        [property: JsonPropertyName("limit_mbit")] int? LimitMbit);
 
     internal sealed record SetNameFindableRequest(
         [property: JsonPropertyName("on")] bool On);

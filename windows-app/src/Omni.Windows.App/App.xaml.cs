@@ -45,9 +45,10 @@ namespace Omni.Windows.App
             // A test stand restarts Omni on a machine someone is working at (the PC, 2026-10-13): there it
             // must come up without a window in front of them. Dev/validation only; launching the exe
             // again shows the window as always (BringRunningWindowToFront).
-            if (Environment.GetEnvironmentVariable("OMNI_START_HIDDEN") == "1")
+            if (Environment.GetEnvironmentVariable("OMNI_START_HIDDEN") == "1"
+                || Environment.GetCommandLineArgs().Contains(AppUpdate.HiddenArgument))
             {
-                AppTrace.Write("app/start", "started hidden (OMNI_START_HIDDEN)");
+                AppTrace.Write("app/start", "started hidden");
                 window.BootWithoutWindow();
             }
             else

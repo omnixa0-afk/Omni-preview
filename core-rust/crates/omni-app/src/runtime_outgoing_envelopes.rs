@@ -44,6 +44,17 @@ struct CachedOutgoingEnvelope {
     /// полю и инвалидируется.
     session_key: String,
     envelope: omni_types::WireEnvelopeV1,
+    /// Another device of the contact has confirmed the message: kept for this one's catch-up, but no
+    /// longer counted against its receive window.
+    confirmed_elsewhere: bool,
+}
+
+/// The id a session's own bootstrap is remembered under (messages have ids of their own).
+const BOOTSTRAP_ENVELOPE_ID: &str = "session-bootstrap";
+
+/// The peer's device of a session instance key (`session_instance_key` without the ratchet key).
+fn session_device_key(session_key: &str) -> &str {
+    session_key.split_once('#').map_or(session_key, |(device, _)| device)
 }
 
 /// Потолок на профиль. Ограничивает память при большой залежавшейся очереди; вытесняется самая
@@ -74,10 +85,9 @@ fn cached_outgoing_envelope(
 ) -> Option<omni_types::WireEnvelopeV1> {
     let registry = outgoing_envelope_registry().lock().ok()?;
     let entries = registry.get(db_path)?;
-    let (_, cached) = entries.iter().find(|(id, _)| id == message_id)?;
-    if cached.session_key != session_key {
-        return None;
-    }
+    let (_, cached) = entries
+        .iter()
+        .find(|(id, cached)| id == message_id && cached.session_key == session_key)?;
     Some(cached.envelope.clone())
 }
 
@@ -94,10 +104,16 @@ fn outgoing_envelopes_in_flight_for_session(db_path: &str, session_key: &str) ->
     };
     entries
         .iter()
-        .filter(|(_, cached)| cached.session_key == session_key)
+        .filter(|(id, cached)| {
+            cached.session_key == session_key && !cached.confirmed_elsewhere && id != BOOTSTRAP_ENVELOPE_ID
+        })
         .count()
 }
 
+/// One envelope per message AND device: a message goes to every device of the contact, each under its
+/// own session. Kept by message alone, two devices that were away threw out each other's envelope at
+/// every attempt, and each attempt spent a counter on both sessions. An envelope of the same device's
+/// previous session is replaced: nothing can open it any more.
 fn remember_outgoing_envelope(
     db_path: &str,
     message_id: &str,
@@ -108,12 +124,14 @@ fn remember_outgoing_envelope(
         return;
     };
     let entries = registry.entry(db_path.to_string()).or_default();
-    entries.retain(|(id, _)| id != message_id);
+    let device = session_device_key(session_key);
+    entries.retain(|(id, cached)| id != message_id || session_device_key(&cached.session_key) != device);
     entries.push_back((
         message_id.to_string(),
         CachedOutgoingEnvelope {
             session_key: session_key.to_string(),
             envelope: envelope.clone(),
+            confirmed_elsewhere: false,
         },
     ));
     while entries.len() > OUTGOING_ENVELOPE_CACHE_CAP {
@@ -121,11 +139,15 @@ fn remember_outgoing_envelope(
     }
 }
 
-/// Сообщение больше не в полёте (подтверждено или похоронено) — держать его конверт незачем.
-fn forget_outgoing_envelope(db_path: &str, message_id: &str) {
+/// `device` (`SessionAddress::storage_key`) confirmed the message: its envelope is of no more use. The
+/// contact's other devices keep theirs for the catch-up.
+fn forget_outgoing_envelope(db_path: &str, message_id: &str, device: &str) {
     if let Ok(mut registry) = outgoing_envelope_registry().lock() {
         if let Some(entries) = registry.get_mut(db_path) {
-            entries.retain(|(id, _)| id != message_id);
+            entries.retain(|(id, cached)| id != message_id || session_device_key(&cached.session_key) != device);
+            for (_, cached) in entries.iter_mut().filter(|(id, _)| id == message_id) {
+                cached.confirmed_elsewhere = true;
+            }
         }
     }
 }

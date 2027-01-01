@@ -392,6 +392,8 @@ pub fn build_encrypted_logical_event_envelope(
     payload_kind: SecurityPayloadKind,
     now_unix_ms: i64,
 ) -> OmniResult<OutgoingWireEnvelope> {
+    // What the other side would drop is not sent (`decrypt_wire_payload`): the reason is seen here.
+    omni_protocol::validate_logical_event_envelope_v1(event)?;
     build_encrypted_wire_envelope(
         session,
         &WirePayloadV1::LogicalEvent(event.clone()),
@@ -413,6 +415,10 @@ pub enum DecryptedWirePayload {
     /// another build sends a media report every second — about a minute of a call) and the next
     /// ordinary message hit `MAX_RECEIVE_GAP` ("counter exceeded") and the session went into a
     /// resync. Mixed builds on the two test machines are the normal state, not an edge case.
+    ///
+    /// An event past the protocol's limits (`validate_logical_event_envelope_v1`) is here too: until
+    /// 2026-12-29 nothing checked them 1:1, and an offer of a file of 2^63 bytes ended the app when
+    /// its download was pressed.
     Unrecognized(String),
 }
 
@@ -434,6 +440,11 @@ pub fn decrypt_wire_payload(
         return Err(OmniError::InvalidInput(
             "encrypted payload contained a forbidden wire payload kind".to_string(),
         ));
+    }
+    if let WirePayloadV1::LogicalEvent(event) = &payload {
+        if let Err(error) = omni_protocol::validate_logical_event_envelope_v1(event) {
+            return Ok(DecryptedWirePayload::Unrecognized(error.to_string()));
+        }
     }
     Ok(DecryptedWirePayload::Payload(payload))
 }
@@ -701,6 +712,27 @@ mod tests {
             }
             other => panic!("the ordinary message must open after unknown ones: {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_event_past_the_protocol_limits_is_dropped_and_the_session_goes_on() {
+        let (alice, mut bob, mut bob_replay) = established_pair();
+        let mut seal = |alice: &omni_crypto::SessionRecord, id: &str, body: &str| {
+            let event = omni_types::LogicalEventEnvelopeV1::chat_text(id, body, 500);
+            assert_eq!(super::build_encrypted_logical_event_envelope(alice, &event, SecurityPayloadKind::Text, 501).is_ok(), id == "msg-3");
+            let event = WirePayloadV1::LogicalEvent(event);
+            let sent = super::build_encrypted_wire_envelope(alice, &event, SecurityPayloadKind::Text, 501).unwrap();
+            let WirePayloadV1::EncryptedPayload(payload) = &sent.envelope.payload else {
+                panic!("a logical event envelope must be encrypted");
+            };
+            let opened = decrypt_wire_payload(&mut bob, &mut bob_replay, payload).unwrap();
+            (sent.updated_session, matches!(opened, DecryptedWirePayload::Payload(_)))
+        };
+        let (alice, taken) = seal(&alice, "msg-1", &"x".repeat(omni_protocol::CHAT_BODY_MAX_BYTES + 1));
+        assert!(!taken, "a text longer than the limit");
+        let (alice, taken) = seal(&alice, "../msg 2", "hello");
+        assert!(!taken, "an id that is not an id");
+        assert!(seal(&alice, "msg-3", "hello").1);
     }
 
     /// The other half: what happened before, when an unknown kind was an error and the caller

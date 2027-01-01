@@ -47,6 +47,7 @@ pub(crate) fn run_housekeeping_lane(db_path: String, stop: mpsc::Receiver<()>) {
         crate::app_disk_pressure::run_disk_pressure_pass(&storage);
         if last_summary.is_none_or(|at| at.elapsed() >= SUMMARY_EVERY) {
             remove_orphaned_files(&storage);
+            remove_stray_receipts(&storage);
             trace_storage_summary(&storage);
             last_summary = Some(Instant::now());
         }
@@ -72,6 +73,22 @@ fn remove_orphaned_files(storage: &Storage) {
     }
 }
 
+/// A receipt waits this long for the copy of its message from another of our devices.
+const STRAY_RECEIPT_KEPT_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+fn remove_stray_receipts(storage: &Storage) {
+    match storage
+        .remove_receipts_of_unknown_messages(crate::current_unix_ms(), STRAY_RECEIPT_KEPT_MS)
+    {
+        Ok(0) => {}
+        Ok(rows) => omni_app_trace_log(
+            "storage/receipts",
+            &format!("of unknown messages, removed={rows}"),
+        ),
+        Err(error) => omni_app_trace_log("storage/receipts", &format!("FAILED: {error}")),
+    }
+}
+
 /// One `storage/summary` line: what the database and the profile's folders hold, and what it took.
 pub(crate) fn trace_storage_summary(storage: &Storage) {
     let started = Instant::now();
@@ -83,9 +100,27 @@ pub(crate) fn trace_storage_summary(storage: &Storage) {
         Err(error) => omni_app_trace_log("storage/summary", &format!("FAILED: {error}")),
     }
     trace_chat_usage(storage);
+    trace_frame_sources(storage);
 }
 
-/// How many chats the daily `storage/chats` line names, the largest first.
+/// One `storage/frames` line: whose delivery frames are held for others and for us. A device that
+/// makes far more of them than its messages account for shows here.
+fn trace_frame_sources(storage: &Storage) {
+    match storage.durable_frame_sources() {
+        Ok(sources) if sources.is_empty() => {}
+        Ok(sources) => {
+            let named: Vec<String> = sources
+                .iter()
+                .take(SUMMARY_CHATS)
+                .map(|(sender, frames, bytes)| format!("{sender}={frames}/{}KiB", bytes / 1024))
+                .collect();
+            omni_app_trace_log("storage/frames", &format!("senders={} {}", sources.len(), named.join(" ")));
+        }
+        Err(error) => omni_app_trace_log("storage/frames", &format!("FAILED: {error}")),
+    }
+}
+
+/// How many chats the daily `storage/chats` line names (and senders `storage/frames`), the largest first.
 const SUMMARY_CHATS: usize = 5;
 
 /// One `storage/chats` line: the largest chats with their text and kept files (KiB), how many chats

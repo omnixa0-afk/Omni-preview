@@ -39,9 +39,7 @@ public sealed partial class MainWindow
         bool on = SettingsTraceLogToggle.IsOn;
         try
         {
-            JsonObject document = ReadDevicePreferencesDocument();
-            document[TraceLogPreference.Key] = on;
-            WriteDevicePreferencesDocument(document);
+            SaveDevicePreferences(document => document[TraceLogPreference.Key] = on);
             AppTrace.SetEnabled(appDirectory, on);
             AppTrace.Write("app/trace-log", "turned on in settings");
         }

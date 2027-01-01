@@ -15,6 +15,8 @@ const RETENTION_DAYS_MAX: u32 = 3_650;
 const RETENTION_CLOCK_JUMP_MS: i64 = 7 * DAY_MS;
 /// Such a clock is believed once it has kept to its time for a day.
 const RETENTION_CLOCK_BELIEVED_AFTER_MS: i64 = DAY_MS;
+/// A file that came this lately does not go to make room: the person asked for it just now.
+const ROOM_FILE_MIN_AGE_MS: i64 = DAY_MS;
 
 /// The terms, in days; 0 keeps for good.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -24,12 +26,20 @@ pub struct RetentionSettings {
     /// Received files that can be asked for again.
     #[serde(default)]
     pub files_days: u32,
+    /// Files, photos and voice messages kept here may take this much; past it the received ones go, the
+    /// oldest first. 0: any.
+    #[serde(default)]
+    pub max_file_bytes: u64,
+    /// The same when the disk runs low.
+    #[serde(default)]
+    pub files_on_low_disk: bool,
     /// Chats with a history term of their own, by dialog key.
     #[serde(skip)]
     pub chats: std::collections::BTreeMap<String, u32>,
 }
 
 impl RetentionSettings {
+    /// No term is set (room is another matter: `max_file_bytes`, `files_on_low_disk`).
     pub fn keeps_everything(&self) -> bool {
         self.history_days == 0 && self.files_days == 0 && self.chats.values().all(|days| *days == 0)
     }
@@ -47,6 +57,15 @@ impl RetentionSettings {
 /// Whole days: a horizon that moved with every pass would rebuild the account passport every hour.
 fn cutoff(days: u32, now_unix_ms: i64) -> Option<i64> {
     (days > 0).then(|| (now_unix_ms - i64::from(days) * DAY_MS).div_euclid(DAY_MS) * DAY_MS).filter(|at| *at > 0)
+}
+
+/// When the file came here: a link or a copy made at sending keeps the original's own date instead.
+fn came_at(files: &AttachmentFiles) -> Option<i64> {
+    let at = |path: &PathBuf| {
+        let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
+        Some(modified.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
+    };
+    files.own.iter().map(at).collect::<Option<Vec<_>>>()?.into_iter().max()
 }
 
 /// What the terms take now.
@@ -184,17 +203,10 @@ impl Storage {
                              AND p.pinned = 1)",
             &[&cutoff_unix_ms, &LINKED_FILE_MIN_BYTES],
         )?;
-        let came_before = |path: &PathBuf| {
-            fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                .is_some_and(|at| at.as_millis() as i64 <= cutoff_unix_ms)
-        };
         files.retain(|files| {
             !files.own.is_empty()
                 && if files.offered_to_us {
-                    files.own.iter().all(came_before)
+                    came_at(files).is_some_and(|at| at <= cutoff_unix_ms)
                 } else {
                     // By the message: a link keeps the original's own date. One the person renamed or
                     // moved is still theirs under another name.
@@ -202,6 +214,77 @@ impl Storage {
                 }
         });
         Ok(files)
+    }
+
+    /// What files, photos and voice messages kept here take: each content once, and not the links to the
+    /// person's own files.
+    pub fn kept_files_bytes(&self) -> OmniResult<u64> {
+        let mut counted = std::collections::HashSet::new();
+        Ok(self
+            .attachment_files(&self.require_active_profile_id()?, "1", &[])?
+            .into_iter()
+            .filter(|files| !files.linked)
+            .filter_map(|files| Some((files.own.first()?.clone(), files.size_bytes)))
+            .filter(|(copy, _)| counted.insert(copy.clone()))
+            .map(|(_, bytes)| bytes.max(0) as u64)
+            .sum())
+    }
+
+    /// The files that go to free `bytes`: received ones that can be asked for again, those kept longest
+    /// first; never a pinned message's, a voice message or one that came within a day.
+    fn files_for_room(&self, bytes: u64, now_unix_ms: i64) -> OmniResult<Vec<AttachmentFiles>> {
+        if bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut files: Vec<(i64, AttachmentFiles)> = self
+            .attachment_files(
+                &self.require_active_profile_id()?,
+                "a.remote_holder_available != 0 AND a.state = 'downloaded' AND a.local_source_path IS NULL
+                 AND COALESCE(json_extract(a.presentation_json, '$.kind'), '') != 'voice'
+                 AND EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.profile_id = a.profile_id)
+                 AND NOT EXISTS (SELECT 1 FROM message_pins p WHERE p.message_id = a.message_id AND p.profile_id = a.profile_id
+                                 AND p.pinned = 1)",
+                &[],
+            )?
+            .into_iter()
+            .filter_map(|files| Some((came_at(&files)?, files)))
+            .filter(|(at, _)| *at <= now_unix_ms - ROOM_FILE_MIN_AGE_MS)
+            .collect();
+        // The same content of several messages together: its copy goes with the last of them.
+        files.sort_by(|(at, a), (other_at, b)| at.cmp(other_at).then_with(|| a.own.cmp(&b.own)));
+        let mut freed = 0;
+        let mut counted = std::collections::HashSet::new();
+        Ok(files
+            .into_iter()
+            .map(|(_, files)| files)
+            .take_while(|files| {
+                if counted.contains(&files.own[0]) {
+                    return true;
+                }
+                let more = freed < bytes;
+                if more {
+                    freed += files.size_bytes.max(0) as u64;
+                    counted.insert(files.own[0].clone());
+                }
+                more
+            })
+            .collect())
+    }
+
+    /// What [`Self::free_room`] would take.
+    pub fn room_takes(&self, bytes: u64, now_unix_ms: i64) -> OmniResult<ChatFilesSummary> {
+        Ok(summarize_files(&self.files_for_room(bytes, now_unix_ms)?))
+    }
+
+    /// Delete old received files until `bytes` are free, or none is left that may go; the messages stay,
+    /// and each file can be asked for again. Returns what went.
+    pub fn free_room(&self, bytes: u64, now_unix_ms: i64) -> OmniResult<ChatFilesSummary> {
+        self.with_immediate_transaction("free_room", |storage| {
+            let files = storage.files_for_room(bytes, now_unix_ms)?;
+            let summary = summarize_files(&files);
+            storage.delete_kept_files(files, now_unix_ms)?;
+            Ok(summary)
+        })
     }
 
     /// Delete up to `portion` of [`Self::files_past_retention`]; the messages stay, and each file can be
@@ -233,6 +316,6 @@ impl Storage {
         if let Some(cutoff) = settings.files_cutoff(now_unix_ms) {
             files.extend(self.files_past_retention(cutoff)?);
         }
-        Ok(RetentionTakes { lines, files: summarize_files(files) })
+        Ok(RetentionTakes { lines, files: summarize_files(&files) })
     }
 }

@@ -164,7 +164,7 @@ fn a_removal_by_a_non_admin_is_rejected_by_the_others() {
 fn a_member_leaves_and_an_admin_removes_them() {
     let g = group_of(&["alice", "bob", "carol"]);
     // Carol may leave; she forgets the group; an admin removes her with an ordinary commit.
-    g[2].engine().can_leave(GID).unwrap();
+    g[2].engine().can_leave(GID, &[g[2].card.member_pub.clone()]).unwrap();
     g[2].engine().delete_group(GID).unwrap();
     assert!(matches!(g[2].engine().view(GID), Err(GroupError::UnknownGroup)));
     let commit = g[0].engine().remove_members(GID, &[g[2].card.member_pub.clone()]).unwrap();
@@ -172,12 +172,42 @@ fn a_member_leaves_and_an_admin_removes_them() {
     assert_eq!(g[1].engine().view(GID).unwrap().members.len(), 2);
 
     // Negative half: the only admin cannot walk out of a group that still has members…
-    assert!(matches!(g[0].engine().can_leave(GID), Err(GroupError::NotAllowed(_))));
+    assert!(matches!(g[0].engine().can_leave(GID, &[g[0].card.member_pub.clone()]), Err(GroupError::NotAllowed(_))));
     // …but can after naming another admin.
     let promote = g[0].engine().update_meta(GID, |m| m.admins.push(g[1].card.member_pub.clone())).unwrap();
     assert_eq!(outcome(g[1].engine().receive(GID, &promote).unwrap()), CommitOutcome::Merged);
-    g[0].engine().can_leave(GID).unwrap();
+    g[0].engine().can_leave(GID, &[g[0].card.member_pub.clone()]).unwrap();
     assert!(g[1].engine().view(GID).unwrap().members.iter().any(|m| m.is_me && m.is_admin));
+}
+
+/// The admin list holds members only: one taken out, or gone in a group of an older version, is no
+/// admin when let back in, and does not count as the admin who stays.
+#[test]
+fn an_admin_taken_out_is_no_admin_when_let_back_in() {
+    let g = group_of(&["alice", "bob", "carol"]);
+    let bob = g[1].card.member_pub.clone();
+    let promote = g[0].engine().update_meta(GID, |m| m.admins.push(bob.clone())).unwrap();
+    for n in &g[1..] {
+        assert_eq!(outcome(n.engine().receive(GID, &promote).unwrap()), CommitOutcome::Merged);
+    }
+    // Both devices of a person leave together: neither is «the admin who stays».
+    let both = [g[0].card.member_pub.clone(), bob.clone()];
+    g[0].engine().can_leave(GID, &both[..1]).unwrap();
+    assert!(matches!(g[0].engine().can_leave(GID, &both), Err(GroupError::NotAllowed(_))));
+
+    let commit = g[0].engine().remove_members(GID, std::slice::from_ref(&bob)).unwrap();
+    assert_eq!(outcome(g[2].engine().receive(GID, &commit).unwrap()), CommitOutcome::Merged);
+    assert!(matches!(g[0].engine().can_leave(GID, &both[..1]), Err(GroupError::NotAllowed(_))), "the only admin left");
+    // Carol, who is no admin, lets bob back in.
+    g[1].engine().delete_group(GID).unwrap();
+    let back = g[2].engine().add_members(GID, &[g[1].engine().key_package().unwrap()]).unwrap();
+    assert_eq!(outcome(g[0].engine().receive(GID, &back.commit).unwrap()), CommitOutcome::Merged);
+    g[1].engine().join(&back.welcome).unwrap();
+    for n in &g {
+        let view = n.engine().view(GID).unwrap();
+        let admins: Vec<&String> = view.members.iter().filter(|m| m.is_admin).map(|m| &m.card.member_pub).collect();
+        assert_eq!(admins, [&g[0].card.member_pub]);
+    }
 }
 
 #[test]

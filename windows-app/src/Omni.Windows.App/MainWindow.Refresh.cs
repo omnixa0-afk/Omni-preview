@@ -150,12 +150,8 @@ public sealed partial class MainWindow
     }
 
     /// <summary>
-    /// Best-effort: bring up the mesh overlay for the just-activated profile.
-    /// The mesh announces + accepts and its auto-connect worker dials approved
-    /// contacts, so chat and calls can ride the verified mesh Link without an
-    /// <c>om3</c> signaling token. The mesh is an additive transport — the
-    /// legacy path still works — so a failure here must never block sign-in;
-    /// we swallow the error and leave the session on the legacy transport.
+    /// Bring up the mesh for the just-activated profile, in the background: it carries every message and
+    /// call, and sign-in does not wait for it.
     /// </summary>
     private void TryStartMeshOverlay()
     {
@@ -164,7 +160,24 @@ public sealed partial class MainWindow
         // background — mesh is additive, nothing on the UI thread awaits it, and the refresh loop
         // picks up the resulting transport state. (Was synchronous → ~10 s UI freeze, see
         // %TEMP%/omni-boot-timing.log.)
-        _ = System.Threading.Tasks.Task.Run(() =>
+        int attemptOf = Interlocked.Increment(ref meshStart);
+        _ = System.Threading.Tasks.Task.Run(async () =>
+        {
+            // Nothing else starts the mesh, and without it no message goes or comes: a failed start (the
+            // database busy, no address to bind yet) is made again until it works or the profile is left.
+            for (TimeSpan pause = MeshStartFirstPause; !StartMeshOnce(); pause = pause * 2 < MeshStartLongestPause ? pause * 2 : MeshStartLongestPause)
+            {
+                await Task.Delay(pause);
+                if (shutdownStarted || attemptOf != Volatile.Read(ref meshStart))
+                {
+                    return;
+                }
+            }
+
+            DispatcherQueue.TryEnqueue(RefreshTransportStatus);
+        });
+
+        bool StartMeshOnce()
         {
             try
             {
@@ -172,16 +185,21 @@ public sealed partial class MainWindow
                 // ещё холодное — поэтому применяем здесь, где точно успеваем до сокетов.
                 ApplyCongestionModeToCore(LoadPersistedCongestionMode());
                 rustBridge.StartMesh();
+                return true;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    $"StartMesh failed; continuing on legacy transport: {ex.Message}");
+                AppTrace.Write("mesh/start", $"failed, will try again: {ex.Message}");
+                return false;
             }
-
-            DispatcherQueue.TryEnqueue(RefreshTransportStatus);
-        });
+        }
     }
+
+    private static readonly TimeSpan MeshStartFirstPause = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MeshStartLongestPause = TimeSpan.FromMinutes(1);
+
+    /// Grows with every start and stop: a start that is being repeated for a profile left since gives up.
+    private int meshStart;
 
     /// <summary>
     /// Best-effort teardown of the mesh overlay on sign-out / shell exit.
@@ -190,6 +208,7 @@ public sealed partial class MainWindow
     /// </summary>
     private void TryStopMeshOverlay()
     {
+        Interlocked.Increment(ref meshStart);
         try
         {
             rustBridge.StopMesh();

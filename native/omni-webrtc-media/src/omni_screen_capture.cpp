@@ -11,6 +11,7 @@
 // allow_wgc_screen_capturer) and what RustDesk uses. A window share stays on WGC in the shell.
 
 #include "omni_webrtc_media.h"
+#include "omni_shared_monitor.h"
 
 #if defined(_WIN32) && defined(OMNI_WEBRTC_MEDIA_WITH_LIBWEBRTC)
 
@@ -21,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -64,6 +66,12 @@ public:
     /// gets a picture promptly after loss, and the encoder keeps its rate. A still cursor's position
     /// goes to the sink again at the same interval: one lost position is made up for.
     static constexpr int64_t kRepeatIntervalMs = 500;
+    /// How long the shared monitor may be missing before the share ends: a change of mode or a dock
+    /// takes it away for a moment.
+    static constexpr int64_t kMonitorGoneMs = 3'000;
+    /// The full question "where is the monitor" takes over half a millisecond. It is asked again when what
+    /// Windows answers at once has changed, and at this interval in any case.
+    static constexpr int64_t kMonitorAskedAgainMs = 1'000;
 
     struct CursorSink {
         OmniWebRtcMediaScreenCursorShapeFn on_shape = nullptr;
@@ -118,6 +126,7 @@ public:
              << R"(,"changed":)" << changed_.load(std::memory_order_relaxed)
              << R"(,"repeats":)" << repeats_.load(std::memory_order_relaxed)
              << R"(,"temporary_errors":)" << temporary_errors_.load(std::memory_order_relaxed)
+             << R"(,"other_monitor":)" << other_monitor_.load(std::memory_order_relaxed)
              << R"(,"capture_us_max":)" << capture_us_max_.load(std::memory_order_relaxed)
              << R"(,"capture_us_total":)" << capture_us_total_.load(std::memory_order_relaxed)
              << R"(,"deliver_us_max":)" << deliver_us_max_.load(std::memory_order_relaxed)
@@ -149,13 +158,14 @@ private:
                 }
             }
         }
-        if (!chosen.has_value() || !screen->SelectSource(*chosen)) {
+        if (!chosen.has_value() || !webrtc::IsScreenValid(*chosen, &device_key_) || !screen->SelectSource(*chosen)) {
             std::ostringstream error;
             error << "no screen at " << monitor_.left() << ',' << monitor_.top() << ' ' << monitor_.width() << 'x'
                   << monitor_.height();
             started.set_value(error.str());
             return;
         }
+        chosen_ = *chosen;
         // The composer draws only what we hand it: with a cursor sink it gets no cursor at all.
         composer_ = webrtc::DesktopAndCursorComposer::CreateWithoutMouseCursorMonitor(std::move(screen));
         composer_->Start(this);
@@ -184,7 +194,7 @@ private:
             return ticks / per_second * 1'000'000 + ticks % per_second * 1'000'000 / per_second;
         };
         int64_t next_us = now_us();
-        int temporary_in_row = 0;
+        int64_t gone_since_us = -1;
         while (!stopping_.load(std::memory_order_relaxed)) {
             const int64_t began_us = now_us();
             result_ = webrtc::DesktopCapturer::Result::ERROR_TEMPORARY;
@@ -205,9 +215,22 @@ private:
                 break;
             }
             // Temporary errors come while the secure desktop is up (lock screen, UAC) or the mode
-            // changes; the capturer re-creates its duplication itself. Long runs are counted, not
-            // reported: the share goes on and resumes with the desktop.
-            temporary_in_row = result_ == webrtc::DesktopCapturer::Result::SUCCESS ? 0 : temporary_in_row + 1;
+            // changes; the capturer re-creates its duplication itself. They are counted, not reported:
+            // the share goes on and resumes with the desktop. A monitor that is not there any more reads
+            // as one too, and is told apart by asking for it.
+            const bool gone = result_ == webrtc::DesktopCapturer::Result::SUCCESS
+                ? judged_ == OmniSharedFrame::kMonitorGone
+                : MonitorNow().is_empty();
+            if (!gone) {
+                gone_since_us = -1;
+            } else if (gone_since_us < 0) {
+                gone_since_us = now_us();
+            } else if (now_us() - gone_since_us > kMonitorGoneMs * 1000) {
+                if (on_error_ != nullptr) {
+                    on_error_(context_, "the shared monitor is gone");
+                }
+                break;
+            }
 
             next_us += period_us;
             const int64_t after_us = now_us();
@@ -229,6 +252,64 @@ private:
         }
         cursor_monitor_.reset();
         composer_.reset();
+    }
+
+    /// What tells at once whether the monitors are still as they were at the last full question.
+    struct Displays {
+        HMONITOR monitor = nullptr;
+        MONITORINFOEXW info{};
+        webrtc::DesktopRect desktop;
+        int count = 0;
+        int64_t asked_ms = 0;
+    };
+
+    static bool ReadDisplays(Displays& displays)
+    {
+        displays.info = {};
+        displays.info.cbSize = sizeof(displays.info);
+        displays.desktop = webrtc::GetFullscreenRect();
+        displays.count = GetSystemMetrics(SM_CMONITORS);
+        return displays.monitor != nullptr && GetMonitorInfoW(displays.monitor, &displays.info);
+    }
+
+    /// Capture thread. Where the shared monitor is now, empty when it is not there.
+    webrtc::DesktopRect MonitorNow()
+    {
+        const int64_t now_ms = static_cast<int64_t>(GetTickCount64());
+        Displays displays;
+        displays.monitor = asked_.monitor;
+        if (!asked_rect_.is_empty() && now_ms - asked_.asked_ms < kMonitorAskedAgainMs && ReadDisplays(displays) &&
+            displays.count == asked_.count && displays.desktop.equals(asked_.desktop) &&
+            std::wcscmp(displays.info.szDevice, asked_.info.szDevice) == 0 &&
+            EqualRect(&displays.info.rcMonitor, &asked_.info.rcMonitor)) {
+            return asked_rect_;
+        }
+        // Read before the question: a change in between shows on the next frame.
+        if (!webrtc::GetHmonitorFromDeviceIndex(chosen_, &displays.monitor)) {
+            displays.monitor = nullptr;
+        }
+        const bool known = ReadDisplays(displays);
+        displays.asked_ms = now_ms;
+        const webrtc::DesktopRect rect = AskMonitor();
+        asked_ = displays;
+        asked_rect_ = known ? rect : webrtc::DesktopRect();
+        return rect;
+    }
+
+    webrtc::DesktopRect AskMonitor()
+    {
+        other_monitors_seen_ = other_monitors_seen_ || GetSystemMetrics(SM_CMONITORS) > 1;
+        webrtc::DesktopRect now = webrtc::GetScreenRect(chosen_, device_key_);
+        // The only monitor there was, and Windows put another in its place (one switched off leaves a
+        // stand-in): the whole desktop is on it, and the whole desktop is what is shared.
+        webrtc::DesktopCapturer::SourceList screens;
+        if (now.is_empty() && !other_monitors_seen_ && webrtc::GetScreenList(&screens) && screens.size() == 1 &&
+            webrtc::IsScreenValid(screens[0].id, &device_key_)) {
+            chosen_ = screens[0].id;
+            (void)composer_->SelectSource(chosen_);
+            now = webrtc::GetScreenRect(chosen_, device_key_);
+        }
+        return now;
     }
 
     /// Capture thread. Applies a new sink, then asks the monitor for shape and position: they come
@@ -312,6 +393,19 @@ private:
             }
             return;
         }
+        // A frame's corner is counted from the corner of the whole desktop.
+        const webrtc::DesktopRect now = MonitorNow();
+        const webrtc::DesktopVector corner = frame->top_left().add(webrtc::GetFullscreenRect().top_left());
+        judged_ = JudgeSharedFrame({now.left(), now.top(), now.width(), now.height()},
+                                   {corner.x(), corner.y(), frame->size().width(), frame->size().height()});
+        if (judged_ != OmniSharedFrame::kShow) {
+            other_monitor_.fetch_add(1, std::memory_order_relaxed);
+            if (judged_ == OmniSharedFrame::kChooseAgain) {
+                (void)composer_->SelectSource(chosen_);
+            }
+            return;
+        }
+        monitor_ = now;
         capturer_name_.store(frame->capturer_id() == webrtc::DesktopCapturerId::kScreenCapturerWinDirectx ? "dxgi"
                                  : frame->capturer_id() == webrtc::DesktopCapturerId::kScreenCapturerWinGdi ? "gdi"
                                                                                                              : "other",
@@ -327,8 +421,8 @@ private:
         last_delivery_ms_ = now_ms;
         if (on_frame_ != nullptr) {
             const auto began = std::chrono::steady_clock::now();
-            on_frame_(context_, frame->data(), frame->size().width(), frame->size().height(), frame->stride(),
-                      changed ? 1 : 0);
+            on_frame_(context_, frame->data(), monitor_.left(), monitor_.top(), frame->size().width(),
+                      frame->size().height(), frame->stride(), changed ? 1 : 0);
             round_deliver_us_ =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count();
             deliver_us_total_.fetch_add(round_deliver_us_, std::memory_order_relaxed);
@@ -338,7 +432,7 @@ private:
         }
     }
 
-    const webrtc::DesktopRect monitor_;
+    webrtc::DesktopRect monitor_;  // the capture thread's, once it runs
     const int fps_;
     const OmniWebRtcMediaScreenFrameFn on_frame_;
     const OmniWebRtcMediaScreenErrorFn on_error_;
@@ -346,6 +440,12 @@ private:
     std::thread thread_;
     std::atomic<bool> stopping_{false};
     // Capture thread only.
+    webrtc::DesktopCapturer::SourceId chosen_ = 0;
+    std::wstring device_key_;  // tells the chosen monitor from another at the same place in the list
+    bool other_monitors_seen_ = false;
+    Displays asked_;
+    webrtc::DesktopRect asked_rect_;  // empty: ask in full
+    OmniSharedFrame judged_ = OmniSharedFrame::kShow;
     std::unique_ptr<webrtc::DesktopAndCursorComposer> composer_;
     std::unique_ptr<webrtc::MouseCursorMonitor> cursor_monitor_;
     std::unique_ptr<webrtc::MouseCursor> shape_;
@@ -362,6 +462,7 @@ private:
     std::atomic<uint64_t> changed_{0};
     std::atomic<uint64_t> repeats_{0};
     std::atomic<uint64_t> temporary_errors_{0};
+    std::atomic<uint64_t> other_monitor_{0};  // frames not shown: not the shared monitor's
     std::atomic<int64_t> capture_us_max_{0};
     std::atomic<int64_t> capture_us_total_{0};
     std::atomic<int64_t> deliver_us_max_{0};

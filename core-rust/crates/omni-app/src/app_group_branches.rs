@@ -48,6 +48,14 @@ pub(crate) fn note_put_back(storage: &Storage, group_id: &str, member_pub: &str)
     let _ = storage.drop_group_readd_request(group_id, member_pub);
 }
 
+/// A Commit took us out and put us back at once: ask for a Welcome, as after a lost branch.
+pub(crate) fn wait_to_be_put_back(storage: &Storage, group_id: &str, epoch: u64, now: i64) -> OmniResult<()> {
+    storage.note_group_fork(group_id, epoch, false, now)?;
+    storage.mark_group_rejoining(group_id, now)?;
+    omni_app_trace_log("group/branch", &format!("group={group_id} a Commit replaced our leaf at epoch {epoch}: asking for a Welcome"));
+    Ok(())
+}
+
 pub(crate) fn on_fork_seen(storage: &Storage, group_id: &str, epoch: u64, ours_wins: bool, now: i64) -> OmniResult<()> {
     storage.note_group_fork(group_id, epoch, ours_wins, now)?;
     omni_app_trace_log("group/branch", &format!("group={group_id} another branch since epoch {epoch}, ours wins: {ours_wins}"));
@@ -188,7 +196,7 @@ fn branch_round(storage: &Storage, state: &omni_storage::GroupBranchState, now: 
         Some(request) => request.clone(),
         None => with_engine(storage, |engine| engine.rejoin_request())?,
     };
-    storage.enqueue_group_feed(&state.group_id, &request, now)?;
+    crate::app_groups::queue_group_feed(storage, &state.group_id, &request, now)?;
     storage.mark_group_rejoin_requested(&state.group_id, now, &request)?;
     omni_app_trace_log("group/branch", &format!("group={} asked to be put back", state.group_id));
     Ok(())
@@ -206,11 +214,17 @@ fn welcome_round(storage: &Storage, pending: &GroupPendingWelcome, now: i64) -> 
         omni_app_trace_log("group/branch", &format!("group={} our put-back lost its epoch: welcome dropped", pending.group_id));
         return Ok(());
     }
+    if !crate::app_groups::fits_group_feed(&pending.group_id, &pending.welcome)? {
+        // It carries the whole member tree. Kept, it was tried on every tick and never went.
+        storage.drop_group_pending_welcome(&pending.group_id, &pending.member_pub)?;
+        omni_app_trace_log("group/branch", &format!("group={} a welcome of {} bytes no frame takes: dropped", pending.group_id, pending.welcome.len()));
+        return Ok(());
+    }
     // Off the hold and on the queue, as one: dropped first, a queue that did not take it lost the
     // only Welcome the member had (blind audit 2026-11-13, pass 19).
     storage.with_immediate_transaction("put-back welcome out", |storage| {
         storage.drop_group_pending_welcome(&pending.group_id, &pending.member_pub)?;
-        storage.enqueue_group_feed(&pending.group_id, &pending.welcome, now)
+        crate::app_groups::queue_group_feed(storage, &pending.group_id, &pending.welcome, now)
     })?;
     omni_app_trace_log("group/branch", &format!("group={} welcome out", pending.group_id));
     // What was said on this branch, for the member coming back — after the Welcome, in an epoch it

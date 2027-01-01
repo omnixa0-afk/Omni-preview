@@ -28,7 +28,8 @@ public sealed partial class WorkspacesSectionControl
         ShowSwitcher(Place.Overview);
         SetPlaceBar();
         bool Live() => page == projectTicket;
-        bool busy = false;
+        bool busy = false, reading = false;
+        int writes = 0; // A read begun before a command ends after it with the older state.
         CardHost cards = null!;
         WorkspaceAgents? place = null;
         WorkspaceTasks? board = null;
@@ -101,30 +102,29 @@ public sealed partial class WorkspacesSectionControl
             return row;
         }
 
-        async Task<bool> Run(WorkspaceAgentsRequest request, string done)
+        async Task<string?> Write(WorkspaceAgentsRequest request, string done)
         {
-            if (busy) return false;
+            if (busy) return Loc.T("Предыдущее изменение ещё записывается — попробуйте ещё раз.");
             busy = true;
+            writes++;
             try
             {
                 WorkspaceAgents after = await Task.Run(() => core.WorkspaceAgents(request));
-                if (!Live()) return true;
+                if (!Live()) return null;
                 place = after;
                 Draw();
                 SetStatus(done, StatusKind.Done);
-                return true;
+                return null;
             }
-            catch (Exception ex)
-            {
-                if (Live()) SetStatus(WorkspaceErrorText.ForCoreMessage(ex.Message), StatusKind.Failed);
-                return false;
-            }
+            catch (Exception ex) { return WorkspaceErrorText.ForCoreMessage(ex.Message); }
             finally { busy = false; }
         }
 
         async Task Reload()
         {
-            busy = true;
+            if (reading) return;
+            reading = true;
+            int before = writes;
             try
             {
                 (WorkspaceAgents? agents, WorkspaceTasks? tasks) = await Task.Run(() =>
@@ -139,14 +139,14 @@ public sealed partial class WorkspacesSectionControl
                     return (readAgents, readTasks);
                 });
                 if (!Live()) return;
-                place = agents ?? place;
+                if (before == writes) place = agents ?? place;
                 board = tasks ?? board;
                 Draw();
             }
-            finally { busy = false; }
+            finally { reading = false; }
         }
 
-        cards = new(core, id, Run);
+        cards = new(core, id, Write, why => { if (Live()) SetStatus(why, StatusKind.Failed); });
         projectScreenChanged = _ => { if (Live()) Draw(); };
         Draw();
         await Reload();

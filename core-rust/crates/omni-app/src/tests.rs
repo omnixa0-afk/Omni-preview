@@ -489,7 +489,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         };
         // While the Welcome is on its way the invitation stays visible as "joining"...
         let joining = newcomer.list_group_invites().unwrap();
-        assert!(joining.iter().any(|i| i.group_id == group_id && i.status == "accepted"));
+        let again = newcomer.storage.get_group(group_id).unwrap().is_some();
+        assert!(again || joining.iter().any(|i| i.group_id == group_id && i.status == "accepted"));
         let welcome = super::app_groups::add_invitee(&admin.storage, newcomer_dialog, &accept)
             .unwrap()
             .expect("an invited newcomer is added");
@@ -546,6 +547,58 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             super::app_group_attachments::serve_group_pull_stream(&holder_db, asker, holding, &|_| true, None);
         });
         (asking, server)
+    }
+
+    /// A member's long history goes to a newcomer in packets a mesh frame takes, and every line of it
+    /// arrives. As one packet it was over the frame, was refused for good and held the queue of every
+    /// group (audit 2026-12-25, 07 G1).
+    #[test]
+    fn a_long_history_goes_to_a_newcomer_in_packets_the_mesh_takes() {
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-groups-long", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-groups-long", "bob"), "Bob", "Laptop");
+        let gid = alice.create_group("Клуб").unwrap().group_id;
+        for i in 0..100 {
+            alice.send_group_text(&gid, &format!("{i:03} {}", "строка ".repeat(40))).unwrap();
+        }
+        deliver_group_feed(&alice, &[]);
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        let queued = alice.storage.list_group_feed_outbox(1_000).unwrap();
+        assert!(queued.len() > 2, "the Commit and more than one packet: {}", queued.len());
+        for (_, group_id, mls) in &queued {
+            assert!(super::app_groups::fits_group_feed(group_id, mls).unwrap(), "{} bytes", mls.len());
+        }
+        deliver_group_feed(&alice, &[&bob]);
+        let dialog = bob.storage.get_group(&gid).unwrap().unwrap().dialog_key;
+        let mut got: Vec<String> = bob
+            .storage
+            .list_messages_for_dialog(&dialog)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.body.contains("строка"))
+            .map(|m| m.body[..3].to_string())
+            .collect();
+        got.sort();
+        // 96 KB of history at most: the oldest lines give way, with no hole in the rest.
+        assert!(got.len() > 60, "{} lines", got.len());
+        let expected: Vec<String> = (100 - got.len()..100).map(|i| format!("{i:03}")).collect();
+        assert_eq!(got, expected);
+    }
+
+    /// A profile already stuck heals: an item over the frame leaves the queue and those behind it go.
+    #[test]
+    fn an_item_no_frame_takes_does_not_hold_the_groups_behind_it() {
+        let _guard = network_test_guard();
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-groups-stuck", "alice"), "Alice", "Laptop");
+        let one = alice.create_group("Первая").unwrap().group_id;
+        let two = alice.create_group("Вторая").unwrap().group_id;
+        deliver_group_feed(&alice, &[]);
+        assert!(super::app_groups::queue_group_feed(&alice.storage, &one, &[7; 80 * 1024], 1).is_err(), "refused where it is said");
+        alice.storage.enqueue_group_feed(&one, &[7; 80 * 1024], 1).unwrap(); // as an older build queued it
+        alice.send_group_text(&two, "дальше").unwrap();
+        let mesh = redial_mesh(omni_types::TransportPolicy::Auto);
+        super::app_groups::flush_group_feed_outbox(&alice.storage, &mesh);
+        assert!(alice.storage.list_group_feed_outbox(10).unwrap().is_empty());
+        mesh.shutdown();
     }
 
     /// V-15: a Welcome counts only from the one who invited us, and one that does not hold up for the
@@ -671,6 +724,13 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             .unwrap();
         assert!(crate::app_message_actions::apply_pending_message_deletes(&bob.storage, taken).unwrap());
         assert!(!line(&bob, taken) && bob.storage.message_is_deleted(taken).unwrap());
+
+        // A tombstone whose line stayed (the app was closed between the two): the line goes when told again.
+        bob.storage.record_message_deletion("cut-off-line", "direct:alice", 8, false).unwrap();
+        bob.storage.insert_incoming_message("cut-off-line", "direct:alice", "осталась", 8).unwrap();
+        let again = omni_types::MessageDeleteV1 { message_id: "cut-off-line".into(), at_unix_ms: 8 };
+        crate::app_message_actions::receive_message_delete(&bob.storage, "direct:alice", &again).unwrap();
+        assert!(!line(&bob, "cut-off-line"));
     }
 
     /// An incoming line whose id is already another chat's message, or ours, is not taken: its file,
@@ -761,8 +821,11 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let horizon = storage.chat_history_horizon(&account).unwrap();
         assert!(horizon > now - 40 * DAY + 150 && horizon <= now - 30 * DAY, "the term's time: {}", now - horizon);
 
+        app.set_retention(&Change::Room { max_bytes: 5 << 30 }).unwrap();
+        app.set_retention(&Change::LowDisk { on: true }).unwrap();
         let overview = app.storage_overview().unwrap();
         assert_eq!((overview.history_days, overview.files_days), (30, 0));
+        assert_eq!((overview.max_file_bytes, overview.files_on_low_disk), (5 << 30, true));
         assert_eq!(overview.chats.iter().find(|c| c.dialog_key == "group:g1").unwrap().history_days, Some(0));
         app.set_retention(&Change::Chat { dialog_key: "group:g1".into(), days: None }).unwrap();
         assert!(!storage.message_exists("g-old").unwrap(), "as every chat again");
@@ -1659,7 +1722,17 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
             })
             .collect();
 
-        alice.send_group_attachments(&gid, "три файла", &files, None).unwrap();
+        // A picture that cannot be read stops a send half-way: the file before it went, and the answer says so.
+        let broken = dir.join("broken.png");
+        fs::write(&broken, "not a picture").unwrap();
+        let picture = omni_types::OutgoingFile { source_file_path: broken.to_string_lossy().into_owned(), display_file_name: None, as_photo: true, video: None };
+        let half = alice.send_group_attachments(&gid, "", &[files[0].clone(), picture.clone()], None).unwrap();
+        assert_eq!(half.sent, vec![0]);
+        assert_eq!(half.stopped.map(|stop| stop.file), Some(1));
+        assert!(alice.send_group_attachments(&gid, "", &[picture], None).is_err());
+
+        let sent = alice.send_group_attachments(&gid, "три файла", &files, None).unwrap();
+        assert_eq!(sent, omni_types::SendAttachmentsOutcome { sent: vec![0, 1, 2], stopped: None });
 
         let albums = || -> Vec<(String, String, omni_types::AttachmentAlbumV1)> {
             bob.list_group_messages(&gid)
@@ -2930,6 +3003,32 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         );
         // At the laptop the desktop's line is ours.
         assert!(alice.list_group_messages(&gid).unwrap().iter().any(|m| m.body == "с десктопа" && m.is_mine));
+
+        // Left on the desktop: the person left, so the laptop goes too, and Bob sees nobody of them. As
+        // the last admin they could not: Bob is one first.
+        assert!(desktop.leave_group(&gid).is_err());
+        let bob_pub = bob.storage.get_group(&gid).unwrap().unwrap().my_member_pub;
+        alice.set_group_admin(&gid, &bob_pub, true).unwrap();
+        deliver_group_feed(&alice, &[&bob, &desktop]);
+        desktop.leave_group(&gid).unwrap();
+        deliver_group_feed(&desktop, &[&alice, &bob]);
+        assert!(desktop.storage.get_group(&gid).unwrap().is_none());
+        assert_eq!(bob.group_members_view(&gid).unwrap().len(), 1, "both devices are out");
+        assert!(alice.storage.get_group(&gid).unwrap().is_some());
+        super::app_groups::drop_groups_left(&alice.storage, None);
+        assert!(alice.storage.get_group(&gid).unwrap().is_none_or(|group| group.my_status == "deleted"));
+        assert!(alice.list_group_summaries().unwrap().is_empty());
+        // Nobody brings it back: not an offer of a device that has not heard, not an old passport.
+        answer_device_offer(&desktop.storage, &desktop.transport, "dialog:laptop", &offer).unwrap();
+        assert!(desktop.storage.get_group_invite(&gid).unwrap().is_none(), "not asked to be let in");
+        // Told to a device that was away, by either of ours; an invitation the person takes ends it.
+        let (_, told) = desktop.storage.chat_state_after(0, 100).unwrap();
+        assert!(told.iter().any(|item| matches!(item, omni_types::ChatStateItemV1::Group { group_id, left: true, .. } if group_id == &gid)));
+        assert!(!desktop.storage.note_group_presence(&gid, false, 1).unwrap(), "an older word changes nothing");
+        assert!(desktop.storage.note_group_presence(&gid, false, current_unix_ms() + 1).unwrap());
+        assert!(desktop.storage.list_groups_left().unwrap().is_empty());
+        let _ = answer_device_offer(&desktop.storage, &desktop.transport, "dialog:laptop", &offer);
+        assert!(desktop.storage.get_group_invite(&gid).unwrap().is_some());
     }
 
     /// A member who is not our contact: its name and photo come from its own card in the group
@@ -4008,6 +4107,37 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         app.leave_group_call(&group_id).ok();
     }
 
+    /// A member without rights puts the admin «back» with a KeyPackage of hers from elsewhere: she stays a
+    /// member here, her projects stay, and she is in again after asking (audit 2026-12-25, 07 G6).
+    #[test]
+    fn a_member_replaced_by_someone_elses_put_back_keeps_the_group_and_returns() {
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-forced-readd", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-forced-readd", "bob"), "Bob", "Laptop");
+        let gid = alice.create_group("Squad").unwrap().group_id;
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        let id = crate::app_groups::group_id_bytes(&gid).unwrap();
+        let package = crate::app_groups::with_engine(&alice.storage, |engine| engine.key_package()).unwrap();
+        let out = crate::app_groups::with_engine(&bob.storage, |engine| engine.readd_member(&id, &package)).unwrap();
+        crate::app_groups::queue_group_feed(&bob.storage, &gid, &out.commit, current_unix_ms()).unwrap();
+        deliver_group_feed(&bob, &[&alice]);
+
+        assert_eq!(alice.storage.get_group(&gid).unwrap().unwrap().my_status, "member", "not a removal");
+        let active = |app: &OmniApp| crate::app_groups::with_engine(&app.storage, |engine| engine.view(&id)).unwrap().active;
+        assert!(!active(&alice), "her old leaf is gone");
+        // She asks, Bob's own client puts her back, the Welcome brings her in.
+        let mut now = current_unix_ms();
+        super::app_group_branches::group_branch_tick(&alice.storage, now);
+        deliver_group_feed(&alice, &[&bob]);
+        now += 60 * 60 * 1000;
+        super::app_group_branches::group_branch_tick(&bob.storage, now);
+        super::app_group_branches::group_branch_tick(&bob.storage, now + 60_000);
+        deliver_group_feed(&bob, &[&alice]);
+        assert!(active(&alice), "in the group again");
+        alice.send_group_text(&gid, "back").unwrap();
+        deliver_group_feed(&alice, &[&bob]);
+    }
+
     /// Blind audit 2026-11-13, pass 23: a member who said it leaves keeps its leaf until an admin
     /// takes it out; its request to be put back was checked against that tree and could bring it a
     /// new Welcome. Not on its own word.
@@ -4064,6 +4194,134 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         super::app_group_calls::handle_group_call_control(&app.storage, &group_id, &carol_pub, &frame(old, omni_protocol::GroupCallControlKindV1::Join, &[2u8; 32])).unwrap();
         assert_eq!(app.start_group_call(&group_id).unwrap().call_id, bobs, "the call that rang");
         app.leave_group_call(&group_id).ok();
+    }
+
+    /// Security review 2026-12-29: how long a group call rang was told by the caller's clock.
+    #[test]
+    fn a_group_call_rings_by_our_clock() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-group-call-clock", "alice"), "Alice", "Laptop");
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-group-call-clock", "bob"), "Bob", "Laptop");
+        let rings = |begun: i64| {
+            let group_id = app.create_group("Talk").unwrap().group_id;
+            group_join_for_real(&app, &bob, &group_id, "dialog:bob");
+            let invite = omni_protocol::GroupCallControlV1 {
+                version: omni_protocol::GROUP_WIRE_VERSION_V2,
+                call_id: format!("gcall-{begun:013}-aa"),
+                control: omni_protocol::GroupCallControlKindV1::Invite,
+                call_secret_b64: Some(base64::engine::general_purpose::STANDARD.encode([1u8; 32])),
+                muted: None,
+                camera_off: None,
+                screen_sharing: None,
+                screen_control: None,
+                at_unix_ms: begun,
+            };
+            super::app_group_calls::handle_group_call_control(&app.storage, &group_id, &member_pub_of(&app, &group_id, "Bob"), &invite).unwrap();
+            let listed = |now| app.group_call_inbox_at(now).unwrap().into_iter().find(|c| c.group_id == group_id).expect("listed").ringing;
+            (listed(current_unix_ms()), listed(current_unix_ms() + 46_000))
+        };
+        let now = current_unix_ms();
+        assert_eq!(rings(now - 2 * 60_000), (true, false), "a caller two minutes behind");
+        assert_eq!(rings(9_999_999_999_999), (true, false), "a caller far ahead rings no longer than others");
+        assert_eq!(rings(now - 24 * 60 * 60 * 1000), (false, false), "a day old is no news");
+    }
+
+    /// Security review 2026-12-29: an invitation accepted from one contact was answered again for
+    /// another that knew the group's id, and another's plain one took its place.
+    #[test]
+    fn an_accepted_invitation_is_the_inviters_alone_while_its_welcome_is_awaited() {
+        let bob = create_app_with_active_profile(isolated_test_db_path("omni-group-renew", "bob"), "Bob", "Laptop");
+        let gid = "ab".repeat(16);
+        let accepted = |since: i64| {
+            bob.storage
+                .upsert_group_invite(&omni_storage::GroupInviteRecord {
+                    group_id: gid.clone(),
+                    name: "Squad".into(),
+                    inviter_name: "Alice".into(),
+                    inviter_dialog_key: "dialog:alice".into(),
+                    status: "accepted".into(),
+                    received_at_unix_ms: since,
+                })
+                .unwrap();
+        };
+        let invited = |by: &str, renew: bool| {
+            let invite = omni_protocol::GroupInviteV2 {
+                version: omni_protocol::GROUP_WIRE_VERSION_V2,
+                group_id: gid.clone(),
+                name: "Squad".into(),
+                inviter_name: "Alice".into(),
+                renew,
+                authored_at_unix_ms: 1,
+            };
+            let (ctx, control) = group_control_from(by, "invite", serde_json::to_string(&invite).unwrap());
+            let answered = super::app_groups::handle_incoming_group_control(&bob.storage, &bob.transport, &ctx, &control);
+            let row = bob.storage.get_group_invite(&gid).unwrap().unwrap();
+            (row.status, row.inviter_dialog_key, answered.is_ok())
+        };
+        let kept = ("accepted".to_string(), "dialog:alice".to_string(), true);
+        accepted(current_unix_ms());
+        assert_eq!(invited("dialog:mallory", true), kept, "not answered for her");
+        assert_eq!(invited("dialog:mallory", false), kept, "nor put in its place");
+        // Alice's own renewal is answered by itself: here there is no session with her, so it says so.
+        assert_eq!(invited("dialog:alice", true), ("accepted".into(), "dialog:alice".into(), false));
+        accepted(current_unix_ms() - 11 * 60_000);
+        assert_eq!(invited("dialog:carol", true), ("pending".into(), "dialog:carol".into(), true), "a silent inviter does not hold the place");
+        // Removed since: nothing is awaited, a renewal asks again.
+        let removed = bob.create_group("Squad").unwrap().group_id;
+        let mut group = bob.storage.get_group(&removed).unwrap().unwrap();
+        group.group_id = gid.clone();
+        group.my_status = "removed".into();
+        bob.storage.upsert_group(&group).unwrap();
+        accepted(current_unix_ms());
+        assert_eq!(invited("dialog:alice", true), ("pending".into(), "dialog:alice".into(), true));
+    }
+
+    /// Security review 2026-12-29: a ping dated ahead kept its sender «online» until then, and emptied
+    /// the window that limits strangers' requests.
+    #[test]
+    fn a_ping_dated_ahead_counts_as_come_now() {
+        let alice = create_stage5_peer("ping-ahead-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("ping-ahead-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        let bobs_view = alice.app.get_local_prekey_bundle().unwrap();
+        alice.app.accept_session_bootstrap(&bob.app.bootstrap_session_from_prekey_bundle(&bobs_view).unwrap()).unwrap();
+        let session = session_with(&alice.app, &bob.app).expect("a session with Bob");
+        let context = ReceivedChatContext {
+            peer_id: "127.0.0.1:0".to_string(),
+            dialog_key: bob.dialog_key.clone(),
+            remote_instance_id: bob.instance_id.clone(),
+            remote_prekey_bundle: Some(bob.bundle.clone()),
+            initiated_locally: false,
+        };
+        let ping = omni_types::ContactPresencePingV1 {
+            ping_id: "ping-1".into(),
+            sent_at_unix_ms: current_unix_ms() + 60 * 60 * 1000,
+            call_state: None,
+        };
+        crate::persist_contact_presence_ping(&alice.app.storage, &Arc::new(Mutex::new(None)), &ping, &context, &session).unwrap();
+        let seen = alice.app.list_contacts().unwrap().remove(0).presence_last_activity_at_unix_ms.expect("heard from");
+        assert!(seen <= current_unix_ms(), "by our clock");
+    }
+
+    /// Security review 2026-12-29: one comparison of a chat costs reading and sending it whole.
+    #[test]
+    fn a_chats_comparison_is_answered_once_in_a_while() {
+        let peer = create_stage5_peer("history-answer", "Alice", "Alice PC");
+        let db = peer.app.storage.db_path().to_string_lossy().to_string();
+        let from = omni_crypto::SessionAddress {
+            remote_account_id: AccountId("account-1".into()),
+            remote_device_id: DeviceId("device-1".into()),
+        };
+        let of = |contact: &str| crate::HistoryPeer {
+            contact_account_id: AccountId(contact.into()),
+            own_account_id: peer.account.descriptor.account_id.clone(),
+            from_contact: true,
+        };
+        let due = |contact: &str, at| crate::history_answer_is_due(&db, &from, &of(contact), at);
+        assert!(due("a", 100_000));
+        assert!(!due("a", 100_001) && !due("a", 114_999));
+        assert!(due("b", 100_001), "each chat on its own");
+        assert!(due("a", 130_000), "an honest device's next round");
+        assert!(due("a", 1_000), "the clock set back");
     }
 
     /// Blind audit 2026-11-13, pass 23: the passport counted a chat «through» the time it was made,
@@ -4237,7 +4495,7 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let node = omni_mesh_runtime::MeshNodeAddress::from_bytes([0x9Au8; 20]);
         let secret = omni_crypto::derive_rendezvous_bootstrap_secret(&nonce).unwrap();
         let seal = crate::importer_seal(node, [0x5Cu8; 32]).unwrap();
-        app.register_bootstrap_invite(&nonce_hex, secret, seal, current_unix_ms() + 60_000);
+        app.register_bootstrap_invite(&nonce_hex, secret, seal, current_unix_ms() + 60_000, None);
 
         // Simulate a process restart: the in-memory sets are gone, but storage keeps the row.
         app.mesh_bootstrap_invites.lock().unwrap().clear();
@@ -4411,9 +4669,12 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
                 Some("chacha20_poly1305_v1"), Some(&"11".repeat(32)), Some(&"22".repeat(16)), Some(131_072), 1_001,
             )
             .unwrap();
-        let asked = app.storage.mark_attachment_download_requested("backup-photo-1", &photo, "t-photo", 1_002).unwrap();
+        // The real time: one before this run began is a download cut off by the last one, and the worker
+        // puts it back to its partial name.
+        let now = current_unix_ms();
+        let asked = app.storage.mark_attachment_download_requested("backup-photo-1", &photo, "t-photo", now).unwrap();
         app.storage.write_media_file(&asked.temp_download_path.unwrap(), b"a photo").unwrap();
-        app.storage.complete_attachment_download_from_temp("backup-photo-1", 1_003).unwrap();
+        app.storage.complete_attachment_download_from_temp("backup-photo-1", now).unwrap();
         let other = OmniApp::init(AppInitRequest { db_path: other_db_path.to_string_lossy().into_owned() }).unwrap();
         let other_mnemonic = other
             .create_account("Backup Bob", "Bob Laptop")
@@ -4470,8 +4731,8 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         let blobs = attachments_directory_for_db_path(&target_db_path).unwrap().join("blobs");
         assert_eq!(fs::read_dir(blobs).unwrap().count(), 1, "the attachment comes back");
         let restored = Storage::open(&target_db_path).unwrap();
-        let shown = restored.get_attachment_runtime_info("backup-photo-1").unwrap().unwrap().attachment.local_copy_path;
-        let shown = std::path::PathBuf::from(shown.expect("the received photo comes back"));
+        let info = restored.get_attachment_runtime_info("backup-photo-1").unwrap().unwrap();
+        let shown = std::path::PathBuf::from(info.attachment.local_copy_path.expect("the received photo comes back"));
         assert!(shown.starts_with(base_dir.join("target")), "and is found where it is now: {}", shown.display());
         // The opened copy is gone once restored.
         for db in staged {
@@ -5708,6 +5969,92 @@ fn confirm_sign_out_profile(app: &OmniApp, profile_id: &omni_identity::LocalProf
         assert!(bob.list_group_messages(&gid).unwrap().iter().any(|m| m.body == "after the rename"));
     }
 
+    /// Audit 2026-12-29: a newcomer joined by an Add whose branch lost held «member» and took no renewed
+    /// invitation: it stayed alone in a branch nobody else was in.
+    #[test]
+    fn a_newcomer_of_a_branch_that_lost_joins_the_one_that_won() {
+        let [alice, bob, nina] = ["alice", "bob", "nina"]
+            .map(|name| create_app_with_active_profile(isolated_test_db_path("omni-group-lost-add", name), name, "A"));
+        let gid = alice.create_group("Before").unwrap().group_id;
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        // At the same time: the admin (whose Commit wins) renames, Bob adds Nina.
+        alice.rename_group(&gid, "After").unwrap();
+        group_join_for_real(&bob, &nina, &gid, "dialog:nina");
+        nina.send_group_text(&gid, "is anyone here").unwrap();
+        for (_, group_id, mls) in alice.storage.list_group_feed_outbox(1_000).unwrap() {
+            let item = serde_json::to_string(&omni_protocol::GroupFeedItemV2 {
+                version: omni_protocol::GROUP_WIRE_VERSION_V2,
+                group_id,
+                mls_b64: base64::engine::general_purpose::STANDARD.encode(mls),
+            })
+            .unwrap();
+            // Bob's renewed invitation has no 1:1 session to go over here; it is what the rest stands for.
+            let _ = super::app_groups::ingest_group_feed_item(&bob.storage, &bob.transport, &item);
+        }
+        assert_eq!(bob.list_group_summaries().unwrap()[0].name, "After");
+        assert_eq!(bob.list_group_summaries().unwrap()[0].member_count, 2, "the Add was lost");
+
+        let may = |dialog: &str| super::app_groups::may_join_again(&nina.storage, &gid, dialog).unwrap();
+        assert!(may("dialog:admin"), "the one who added her");
+        assert!(!may("dialog:somebody"));
+        for (row, _, _) in nina.storage.list_group_feed_outbox(1_000).unwrap() {
+            nina.storage.delete_group_feed_outbox(row).unwrap();
+        }
+        group_join_for_real(&bob, &nina, &gid, "dialog:nina");
+        assert_eq!(nina.list_group_summaries().unwrap()[0].name, "After");
+        // What she said to the lost branch is said again.
+        deliver_group_feed(&nina, &[&bob]);
+        assert!(bob.list_group_messages(&gid).unwrap().iter().any(|m| m.body == "is anyone here"));
+        // Once the group went on with her in it, nobody joins her anew.
+        deliver_group_feed(&bob, &[&alice]);
+        alice.rename_group(&gid, "Later").unwrap();
+        deliver_group_feed(&alice, &[&bob, &nina]);
+        assert_eq!(nina.list_group_summaries().unwrap()[0].name, "Later");
+        assert!(!may("dialog:admin"));
+    }
+
+    /// Audit 2026-12-29: the keys open a line once. One opened and not stored — the database refused,
+    /// or the process ended in between — was lost: come again, it was only «ignored».
+    #[test]
+    fn a_group_line_that_opened_and_was_not_stored_is_stored_later() {
+        let base = std::env::temp_dir().join("omni-stage-10-app-tests").join(format!("opened-line-{}", unique_suffix()));
+        let db_path = base.join("profile").join("omni.db");
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-opened-line", "alice"), "Alice", "A");
+        let bob = OmniApp::init(AppInitRequest { db_path: db_path.to_string_lossy().into_owned() }).unwrap();
+        bob.create_account("Bob", "Office PC").unwrap();
+        let gid = alice.create_group("Lines").unwrap().group_id;
+        group_join_for_real(&alice, &bob, &gid, "dialog:bob");
+        deliver_group_feed(&alice, &[&bob]);
+        let item = |text: &str| {
+            alice.send_group_text(&gid, text).unwrap();
+            let (_, group_id, mls) = alice.storage.list_group_feed_outbox(1_000).unwrap().pop().unwrap();
+            serde_json::to_string(&omni_protocol::GroupFeedItemV2 {
+                version: omni_protocol::GROUP_WIRE_VERSION_V2,
+                group_id,
+                mls_b64: base64::engine::general_purpose::STANDARD.encode(mls),
+            })
+            .unwrap()
+        };
+        let ingest = |json: &str| super::app_groups::ingest_group_feed_item(&bob.storage, &bob.transport, json);
+        let has = |text: &str| bob.list_group_messages(&gid).unwrap().iter().filter(|m| m.body == text).count();
+        let connection = omni_storage::Storage::open_keyed_connection(&db_path).unwrap();
+        let refuse = "CREATE TRIGGER line_full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;";
+        let (first, second) = (item("comes again"), item("does not come again"));
+        connection.execute_batch(refuse).unwrap();
+        assert!(ingest(&first).is_err() && ingest(&second).is_err());
+        super::app_groups::finish_opened_lines(&bob.storage, current_unix_ms() + 61_000);
+        connection.execute_batch("DROP TRIGGER line_full;").unwrap();
+        ingest(&first).unwrap();
+        assert_eq!((has("comes again"), has("does not come again")), (1, 0));
+        super::app_groups::finish_opened_lines(&bob.storage, current_unix_ms());
+        assert_eq!(has("does not come again"), 0, "not yet a minute since the last try");
+        super::app_groups::finish_opened_lines(&bob.storage, current_unix_ms() + 180_000);
+        assert_eq!((has("comes again"), has("does not come again")), (1, 1));
+        let left: i64 = connection.query_row("SELECT COUNT(*) FROM group_opened_lines", [], |row| row.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
     /// Blind audit 2026-11-13, pass 23: a profile's plain copy (any name but `.omnibackup`) carried
     /// every profile of the database, with their key wraps.
     #[test]
@@ -6492,6 +6839,67 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
         super::verify_first_contact_bootstrap(&bob.storage, &from_alice, &bob_device, &alice_node)
             .expect("from Alice's own node it is taken");
+    }
+
+    /// A dialog is named by an instance id anyone can claim, and it has an owner once it is known: a
+    /// contact's account, or ours for another device of ours. Neither a hello nor a first bootstrap from
+    /// another account's device takes it, and no contact gets a link to it. The owner's own pass.
+    #[test]
+    fn a_dialog_with_an_owner_is_not_taken_by_another_accounts_hello_or_bootstrap() {
+        let _guard = network_test_guard();
+        let victim = create_stage5_peer("dialog-owner-victim", "Victim", "Victim PC");
+        let alice = create_stage5_peer("dialog-owner-alice", "Alice", "Alice PC");
+        let mallory = create_stage5_peer("dialog-owner-mallory", "Mallory", "Mallory PC");
+        link_stage5_contact(&victim.app, &alice, "Alice");
+        link_stage5_contact(&victim.app, &mallory, "Mallory");
+        let laptop = copy_to_second_device(&victim, "dialog-owner-laptop");
+        let laptop_instance = laptop.storage.get_or_create_local_instance_id().unwrap();
+        let laptop_dialog = omni_types::dialog_key_from_instance_id(&laptop_instance);
+        let laptop_chain = laptop.storage.get_local_device_certificate_chain().unwrap().unwrap();
+        victim.app.storage.record_own_device(&laptop_chain, "Laptop", &laptop_dialog, current_unix_ms()).unwrap();
+
+        let victim_bundle = victim.app.get_local_prekey_bundle().unwrap();
+        let victim_device = victim.app.get_local_device().unwrap().unwrap().device_id;
+        let storage = &victim.app.storage;
+        // The device of `app` speaks, naming the dialog of `instance`: is its bootstrap taken, its hello?
+        let speaks = |app: &OmniApp, instance: &str| {
+            let mut bootstrap = app.bootstrap_session_from_prekey_bundle(&victim_bundle).unwrap();
+            bootstrap.initiator_instance_id = instance.to_string();
+            let key = super::session_bootstrap_from_protocol(&bootstrap).unwrap().initiator_identity_signing_key;
+            let node = super::node_address_from_ed25519_pubkey(key.0).unwrap();
+            let omni_transport::TransportRequestPayloadV1::SessionHello(mut hello) =
+                app.transport.build_local_session_hello_envelope().payload
+            else {
+                panic!("a hello");
+            };
+            hello.instance_id = instance.to_string();
+            (
+                super::verify_first_contact_bootstrap(storage, &bootstrap, &victim_device, &node).is_ok(),
+                crate::hello_speaks_for_its_node(storage, node, &hello).is_ok(),
+            )
+        };
+        assert_eq!(speaks(&alice.app, &alice.instance_id), (true, true), "Alice, her own dialog");
+        assert_eq!(speaks(&laptop, &laptop_instance), (true, true), "our laptop, its own dialog");
+        assert_eq!(speaks(&mallory.app, &mallory.instance_id), (true, true), "Mallory, his own dialog");
+        assert_eq!(speaks(&mallory.app, &alice.instance_id), (false, false), "Mallory, Alice's dialog");
+        assert_eq!(speaks(&mallory.app, &laptop_instance), (false, false), "Mallory, our laptop's dialog");
+
+        // The last door: a receive context that names another's dialog links nothing to Mallory.
+        for (dialog_key, instance) in [(&alice.dialog_key, &alice.instance_id), (&laptop_dialog, &laptop_instance)] {
+            let receive_context = ReceivedChatContext {
+                peer_id: "claims".to_string(),
+                dialog_key: dialog_key.clone(),
+                remote_instance_id: instance.clone(),
+                remote_prekey_bundle: Some(mallory.app.get_local_prekey_bundle().unwrap()),
+                initiated_locally: false,
+            };
+            assert!(resolve_transport_contact_for_receive_context(storage, &receive_context).is_err());
+        }
+        let owner = |dialog: &str| {
+            storage.resolve_contact_for_dialog(dialog).unwrap().and_then(|contact| contact.remote_account_id)
+        };
+        assert_eq!(owner(&alice.dialog_key), Some(alice.account.descriptor.account_id.clone()));
+        assert_eq!(owner(&laptop_dialog), None, "our device's dialog is no contact's");
     }
 
     /// V-09: after the receiver rotates its signed prekey, a bootstrap made from its previous bundle
@@ -7913,6 +8321,50 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         .unwrap();
 
         assert!(receipt_was_sent.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Sent again (its receipt was lost) after it was deleted here: stays away, and gets its receipt,
+        // or the sender's queue sends it for good. One deleted from another chat gets none.
+        let storage = &receiver.app.storage;
+        storage.record_message_deletion("receipt-msg", &receive_context.dialog_key, 200, false).unwrap();
+        storage.delete_message_here("receipt-msg").unwrap();
+        storage.insert_incoming_message("another-chats", "dialog:elsewhere", "x", 100).unwrap();
+        storage.insert_incoming_message("deleted-elsewhere", "dialog:elsewhere", "x", 100).unwrap();
+        storage.record_message_deletion("deleted-elsewhere", "dialog:elsewhere", 200, false).unwrap();
+        storage.delete_message_here("deleted-elsewhere").unwrap();
+        for (id, answered) in [("receipt-msg", true), ("another-chats", false), ("deleted-elsewhere", false)] {
+            let receipts = std::cell::Cell::new(0);
+            let session = storage.get_latest_session_for_remote_account(&sender.account.descriptor.account_id).unwrap().unwrap();
+            accept_incoming_text(
+                storage,
+                omni_types::ChatTextV1 { reply_to: None, message_id: id.to_string(), body: "hello".to_string(), created_at_unix_ms: 100 },
+                &receive_context,
+                &session,
+                omni_messaging::MessageEncryptionState::EncryptedReceived,
+                SecurityPayloadKind::Text,
+                |_| {
+                    receipts.set(receipts.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(receipts.get() == 1, answered, "{id}");
+        }
+        assert!(!storage.message_exists("receipt-msg").unwrap());
+    }
+
+    /// A contact's copy of the chat speaks for the messages of that chat only: naming our message to
+    /// somebody else used to mark it delivered and stop its resending.
+    #[test]
+    fn a_delivery_told_by_a_contacts_history_is_of_its_own_chat() {
+        let app = create_app_with_active_profile(isolated_test_db_path("omni-history-delivered", "a"), "A", "Laptop");
+        let storage = &app.storage;
+        // Of now: the queue takes one sent long ago for lost and sends it again.
+        let now = current_unix_ms();
+        storage.insert_outgoing_message("to-c", "dialog:c", "привет", MessageStatus::Sent, now).unwrap();
+        storage.mark_message_delivered_if_sent("to-c", "dialog:b", now + 1).unwrap();
+        assert_eq!(storage.get_message("to-c").unwrap().status, MessageStatus::Sent);
+        storage.mark_message_delivered_if_sent("to-c", "dialog:c", now + 1).unwrap();
+        assert_eq!(storage.get_message("to-c").unwrap().status, MessageStatus::Delivered);
     }
 
     #[test]
@@ -9440,12 +9892,12 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 vec![
                     crate::RelayBundleEntryInput {
                         node_address: Some(relay_node),
-                        endpoint: Some("203.0.113.7:443".to_string()),
+                        endpoint: Some("45.76.0.7:443".to_string()),
                         label: "the relay itself".to_string(),
                         ..Default::default()
                     },
                     crate::RelayBundleEntryInput {
-                        endpoint: Some("203.0.113.8:443".to_string()),
+                        endpoint: Some("45.76.0.8:443".to_string()),
                         label: "another".to_string(),
                         ..Default::default()
                     },
@@ -9470,7 +9922,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .app
             .storage
             .add_network_node(&omni_storage::NewNetworkNode {
-                endpoint: Some("203.0.113.7:443"),
+                endpoint: Some("45.76.0.7:443"),
                 node_address: Some(relay_node.as_slice()),
                 label: "left from before",
                 source: omni_storage::NETWORK_NODE_SOURCE_MANUAL,
@@ -9503,7 +9955,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .generate_relay_bundle(
                 1,
                 vec![crate::RelayBundleEntryInput {
-                    endpoint: Some("203.0.113.1:443".to_string()),
+                    endpoint: Some("45.76.0.1:443".to_string()),
                     label: "a".to_string(),
                     ..Default::default()
                 }],
@@ -9557,9 +10009,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // Two relays; flag only the first as mine.
         let mine = alice
             .app
-            .add_network_node("203.0.113.1:443|tcp=203.0.113.1:8443", "Мой релей")
+            .add_network_node("45.76.0.1:443|tcp=45.76.0.1:8443", "Мой релей")
             .unwrap();
-        let other = alice.app.add_network_node("198.51.100.9:443", "Чужой релей").unwrap();
+        let other = alice.app.add_network_node("45.77.0.9:443", "Чужой релей").unwrap();
         alice.app.set_relay_node_shared(mine, true).unwrap();
 
         let token = alice
@@ -9584,8 +10036,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .filter(|n| n.bundle_id.is_some())
             .collect();
         assert_eq!(tagged.len(), 1, "only the flagged relay propagates");
-        assert_eq!(tagged[0].endpoint.as_deref(), Some("203.0.113.1:443"));
-        assert_eq!(tagged[0].tcp_endpoint.as_deref(), Some("203.0.113.1:8443"));
+        assert_eq!(tagged[0].endpoint.as_deref(), Some("45.76.0.1:443"));
+        assert_eq!(tagged[0].tcp_endpoint.as_deref(), Some("45.76.0.1:8443"));
         let v1 = tagged[0].bundle_version.unwrap();
 
         // Flag the second relay too → my set changed → version bumps → a strictly-newer bundle that
@@ -9723,7 +10175,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // — exactly what the queue does lazily on first send, minus the delivery.
         let bob_domain_bundle = super::prekey_bundle_from_protocol(&bob.bundle).unwrap();
         let now = current_unix_ms();
-        let (alice_session, bootstrap, _) =
+        let (alice_session, bootstrap) =
             super::bootstrap_session_for_remote_bundle(&alice.app.storage, &bob_domain_bundle, now)
                 .unwrap();
 
@@ -9793,7 +10245,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let bob = create_stage5_peer("stale-copy-bob", "Bob", "Bob PC");
         let bob_domain_bundle = super::prekey_bundle_from_protocol(&bob.bundle).unwrap();
         let now = current_unix_ms();
-        let (mut session, _, _) =
+        let (mut session, _) =
             super::bootstrap_session_for_remote_bundle(&alice.app.storage, &bob_domain_bundle, now)
                 .unwrap();
         session.bootstrap_state = omni_crypto::SessionBootstrapState::Established;
@@ -9848,7 +10300,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             let now = current_unix_ms();
             let target = super::prekey_bundle_from_protocol(&to.get_local_prekey_bundle().unwrap()).unwrap();
             for step in 0..2 {
-                let (_, message, _) =
+                let (_, message) =
                     super::bootstrap_session_for_remote_bundle(&from.storage, &target, now + step).unwrap();
                 assert_eq!(
                     super::transport_accept_session_bootstrap(&to.storage, &message).unwrap(),
@@ -9898,7 +10350,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // Alice holds an initiator session toward bob, established at `established_at`.
         let bob_domain_bundle = super::prekey_bundle_from_protocol(&bob.bundle).unwrap();
         let bootstrap_created_at = current_unix_ms();
-        let (mut alice_session, _, _) = super::bootstrap_session_for_remote_bundle(
+        let (mut alice_session, _) = super::bootstrap_session_for_remote_bundle(
             &alice.app.storage,
             &bob_domain_bundle,
             bootstrap_created_at,
@@ -9910,7 +10362,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         // Bob's own bootstrap from the same collision: created BEFORE alice's session established.
         let alice_domain_bundle = super::prekey_bundle_from_protocol(&alice.bundle).unwrap();
-        let (_, mut bob_bootstrap, _) = super::bootstrap_session_for_remote_bundle(
+        let (_, mut bob_bootstrap) = super::bootstrap_session_for_remote_bundle(
             &bob.app.storage,
             &alice_domain_bundle,
             bootstrap_created_at,
@@ -9975,7 +10427,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // where the bundle came from the identity beacon. The bootstrap carries alice's stable id.
         let bob_domain_bundle = super::prekey_bundle_from_protocol(&bob.bundle).unwrap();
         let now = current_unix_ms();
-        let (_alice_session, bootstrap, _) =
+        let (_alice_session, bootstrap) =
             super::bootstrap_session_for_remote_bundle(&alice.app.storage, &bob_domain_bundle, now)
                 .unwrap();
 
@@ -10161,10 +10613,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 .unwrap_or(false)
         });
 
-        // The queue worker also retries a chat that is not the active dialog (it used to wait until
-        // that chat became active): once the bootstrap reissue window has passed the bootstrap is
-        // re-issued, so a second frame must appear. But never faster than that window -- queue
-        // ticks (50 ms here) must not multiply the held frame, so the count stays small.
+        // The queue goes on trying, and the bootstrap reissue window (0.5 s here) passes again and
+        // again: while Bob is away the one held bootstrap is enough.
         let held_frames = || {
             alice
                 .app
@@ -10176,15 +10626,63 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 .export_durable_rows()
                 .len()
         };
-        wait_for_condition(Duration::from_secs(10), || held_frames() >= 2);
-        let held = held_frames();
-        assert!(
-            held <= 3,
-            "durable frames are paced by the bootstrap reissue window, not per tick (held {held})",
-        );
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(held_frames(), 1, "one bootstrap is held, however often the queue tries");
 
         alice.app.stop_mesh();
         bob.app.stop_mesh();
+    }
+
+    /// A contact with a session who is away: every attempt of a waiting message held one more copy of
+    /// it, and every presence probe one more frame, until the quota threw out what else waited.
+    #[test]
+    fn a_message_to_a_contact_who_is_away_is_held_once() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("held-once-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("held-once-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        establish_stage5_session(&alice, &bob);
+        let bob_node = bob.app.mesh_runtime().unwrap().node_address();
+        bob.app.stop_mesh();
+        let runtime = alice.app.mesh_runtime().unwrap();
+        wait_for_condition(Duration::from_secs(40), || !runtime.has_link(&bob_node));
+
+        // The feed from Alice to Bob: the first half of each address (`omni_network::direct_feed_id`).
+        let feed = [&runtime.node_address().as_bytes()[..8], &bob_node.as_bytes()[..8]].concat();
+        let held = || runtime.export_durable_rows().into_iter().filter(|(row_feed, ..)| *row_feed == feed).count();
+        let before = held();
+        let last_heard = || alice.app.list_contacts().unwrap().remove(0).presence_last_activity_at_unix_ms;
+        let heard_before = last_heard();
+        let sent = alice.app.send_text(&bob.dialog_key, "while you are away").unwrap();
+        let attempts = |id: &str| alice.app.storage.queue_attempt_count_for_message(id).unwrap();
+        wait_for_condition(Duration::from_secs(60), || attempts(&sent.id) >= 8);
+        assert_eq!(held() - before, 1, "one message, one held frame");
+        assert_eq!(last_heard(), heard_before, "put by for Bob is not heard from Bob");
+
+        let contact = alice.app.list_contacts().unwrap().remove(0);
+        for _ in 0..3 {
+            crate::send_presence_ping_to_session(
+                &alice.app.storage,
+                &alice.app.transport,
+                &contact,
+                &bob.dialog_key,
+                current_unix_ms(),
+            )
+            .unwrap();
+        }
+        assert_eq!(held() - before, 1, "a probe is for now and is not held");
+
+        alice.app.send_text(&bob.dialog_key, "and another").unwrap();
+        wait_for_condition(Duration::from_secs(10), || held() - before >= 2);
+        assert_eq!(held() - before, 2);
+
+        // What was held reaches Bob when he is back.
+        link_stage5_peers_over_mesh(&alice, &bob);
+        wait_for_message_status(&alice.app, &bob.dialog_key, "while you are away", MessageStatus::Delivered);
+        wait_for_message_status(&alice.app, &bob.dialog_key, "and another", MessageStatus::Delivered);
+        stop_stage5_meshes(&[&alice, &bob]);
     }
 
     /// Environment vs regression (mirrors the sibling mesh tests): if Alice's Link
@@ -10277,7 +10775,12 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 .unwrap_or(false)
         });
 
-        // The invite is spent: nothing left to re-arm on the next start.
+        // The sweep spends the invite.
+        crate::spend_delivered_invites(
+            &alice.app.storage,
+            &alice.app.mesh_bootstrap_invites,
+            &alice.app.mesh_pairing_targets,
+        );
         let leftover = alice
             .app
             .storage
@@ -10378,8 +10881,11 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 reply_to: None,
             })
             .unwrap();
-        assert_eq!(sent.len(), 13);
-        let own_albums: Vec<_> = sent.iter().map(|m| m.attachment.as_ref().unwrap().album.clone()).collect();
+        assert_eq!(sent, omni_types::SendAttachmentsOutcome { sent: (0..13).collect(), stopped: None });
+        let mut own: Vec<_> = client.app.list_messages(server.dialog_key.as_str()).unwrap().messages.into_iter().filter_map(|m| m.attachment).collect();
+        own.sort_by_key(|attachment| attachment.file_name.clone());
+        assert_eq!(own.len(), 13);
+        let own_albums: Vec<_> = own.into_iter().map(|attachment| attachment.album).collect();
         assert!(own_albums[..12].iter().all(|album| album.as_ref().is_some_and(|a| a.count == 12)));
         assert_eq!(own_albums[12], None);
 
@@ -10552,38 +11058,12 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
     /// block closed after the last one is just fetched again) are paced by TIME. The old byte-based rule floored
     /// at 512 KB, which with 1 MB chunks meant a SQLite commit — an fsync — on every single chunk,
     /// and that was the bulk of the receive path's per-chunk cost.
+    /// Counted from the end of the last one and longer after a slow one, or a disk that takes longer
+    /// than the pause would be synced on every chunk again.
     #[test]
-    fn attachment_progress_checkpoints_are_time_paced_and_always_final() {
-        let file_size = 159_077_072_i64;
-        let started_at = 1_700_000_000_000_i64;
-
-        assert!(
-            !super::should_checkpoint_attachment_download_progress(
-                file_size,
-                8 * 1024 * 1024,
-                started_at,
-                started_at + 40,
-            ),
-            "a chunk arriving right after a checkpoint must not trigger another DB write",
-        );
-        assert!(
-            super::should_checkpoint_attachment_download_progress(
-                file_size,
-                8 * 1024 * 1024,
-                started_at,
-                started_at + 300,
-            ),
-            "progress must still be written once the interval has passed",
-        );
-        assert!(
-            super::should_checkpoint_attachment_download_progress(
-                file_size,
-                file_size,
-                started_at,
-                started_at + 1,
-            ),
-            "completion always checkpoints, however recently the last one was written",
-        );
+    fn attachment_progress_checkpoints_are_time_paced_and_leave_a_slow_disk_time_to_work() {
+        let pause = |ms| super::attachment_checkpoint_pause(Duration::from_millis(ms)).as_millis();
+        assert_eq!([pause(0), pause(5), pause(300), pause(6_000)], [250, 250, 1_200, 5_000]);
     }
 
     #[test]
@@ -10667,7 +11147,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             have: vec![false],
             written_leaves: std::collections::BTreeMap::new(),
             progress_bytes: 0,
-            checkpointed_at_unix_ms: 0,
+            next_checkpoint_at: Instant::now(),
             content_id: tree.id,
             block_leaves: std::collections::BTreeMap::new(),
             unsaved_blocks: Vec::new(),
@@ -12241,20 +12721,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             omni_crypto::SessionBootstrapState::Established
         );
 
-        if let Some(receipt_details) = client
-            .app
-            .get_message_security_details(&format!("receipt::{}", sent.id))
-            .unwrap()
-        {
-            assert_eq!(
-                receipt_details.payload_kind,
-                Some(omni_messaging::SecurityPayloadKind::DeliveryReceipt)
-            );
-            assert_eq!(
-            receipt_details.encryption_state,
-            omni_messaging::MessageEncryptionState::EncryptedReceived
+        assert!(
+            client.app.get_message_security_details(&format!("receipt::{}", sent.id)).unwrap().is_none(),
+            "a receipt is no message"
         );
-        }
     }
 
     /// After the client app restarts, delivery continues both ways. Regression for
@@ -12434,6 +12904,49 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
     }
 
+    /// A request waits for our word: its own client saying «you are approved» does not give it
+    /// (audit 2026-12-25, 06 №16). The good path: `receiver_approval_promotes_requester_before_first_reply`.
+    #[test]
+    fn a_stranger_cannot_approve_its_own_request() {
+        let _guard = network_test_guard();
+        let server = create_stage5_peer("self-approve-server", "Bob", "Bob PC");
+        let client = create_stage5_peer("self-approve-client", "Alice", "Alice PC");
+        pair_stage5_over_mesh(&client, &server);
+        let state = || {
+            server
+                .app
+                .storage
+                .find_contact_by_remote_account_id(&client.account.descriptor.account_id)
+                .unwrap()
+                .expect("the request")
+                .relationship_state
+        };
+        assert_eq!(state(), ContactRelationshipState::Pending);
+
+        let now = current_unix_ms();
+        let session_guard = super::lock_app_session_guard(&client.app.session_lock).unwrap();
+        let session = client
+            .app
+            .storage
+            .get_latest_session_for_remote_account(&server.account.descriptor.account_id)
+            .unwrap()
+            .expect("the client's session");
+        let mut outgoing = omni_messaging::build_encrypted_logical_event_envelope(
+            &session,
+            &omni_types::LogicalEventEnvelopeV1::contact_presence_pong("__omni_contact_approved__::1", now, None),
+            SecurityPayloadKind::ContactPresencePong,
+            now,
+        )
+        .unwrap();
+        client.app.storage.store_session_record(&mut outgoing.updated_session).unwrap();
+        drop(session_guard);
+        let transport = client.app.transport_handle.lock().unwrap().clone().expect("the client's transport");
+        transport.send_wire_envelope_for_dialog_key(server.dialog_key.as_str(), &outgoing.envelope).unwrap();
+
+        thread::sleep(Duration::from_millis(1_500));
+        assert_eq!(state(), ContactRelationshipState::Pending, "only Bob's own word approves");
+    }
+
     #[test]
     fn pending_contact_attachment_control_events_are_ignored() {
         let _guard = network_test_guard();
@@ -12464,12 +12977,17 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .unwrap()
             .expect("client session should exist before sending attachment controls");
         let message_id = format!("pending-attachment-control-{}", unique_suffix());
-        let metadata_ids = [
-            format!("attachment-request::{message_id}"),
-            format!("attachment-failed::{message_id}"),
-            format!("attachment-downloaded::{message_id}"),
-            format!("attachment-revoked::{message_id}"),
-        ];
+        let source = std::env::temp_dir().join(format!("{message_id}.txt"));
+        std::fs::write(&source, "sent to someone not approved yet").unwrap();
+        let storage = &server.app.storage;
+        storage.insert_outgoing_message(&message_id, &client.dialog_key, "", omni_types::MessageStatus::Sent, 1).unwrap();
+        storage
+            .prepare_outgoing_attachment(
+                &message_id, &client.dialog_key, source.to_str().unwrap(), None, omni_types::AttachmentMediaProtectionMode::E2eeMedia, 1,
+            )
+            .unwrap();
+        let file = || format!("{:?}", storage.get_attachment_runtime_info(&message_id).unwrap().unwrap());
+        let before = file();
         let now = current_unix_ms();
         let controls = [
             (
@@ -12537,16 +13055,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         thread::sleep(Duration::from_millis(700));
 
-        for metadata_id in metadata_ids {
-            assert!(
-                server
-                    .app
-                    .get_message_security_details(&metadata_id)
-                    .unwrap()
-                    .is_none(),
-                "pending contact attachment control should not persist metadata for {metadata_id}"
-            );
-        }
+        assert_eq!(file(), before, "a pending contact's attachment controls change nothing");
+        let _ = std::fs::remove_file(source);
 
         shutdown_stage5_peer(&client);
         shutdown_stage5_peer(&server);
@@ -14671,6 +15181,270 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         stop_stage5_meshes(&[&inviter, &first, &second]);
     }
 
+    /// The link died between the contact and its request (two phones, 2027-01-01): the requester had the
+    /// person in its contacts and never a link, because the invite was spent and only approved contacts
+    /// are dialed. The invite stays until the request arrives, the person asked is dialed like a contact,
+    /// and a restart does not pair again.
+    #[test]
+    fn a_request_whose_link_died_still_arrives() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("request-link-died-req", "Requester", "Req PC");
+        let inviter = create_stage5_peer("request-link-died-inv", "Inviter", "Inv PC");
+        let invite = inviter.app.generate_mesh_pairing_invite().expect("invite");
+        let node = requester.app.register_mesh_pairing_invite(&invite).expect("import");
+        requester.app.start_mesh().expect("mesh starts");
+
+        // The inviter's hello came, and the link was gone before the request left.
+        let hello = match inviter.app.transport.build_local_session_hello_envelope().payload {
+            omni_transport::TransportRequestPayloadV1::SessionHello(hello) => hello,
+            other => panic!("a session hello, got {other:?}"),
+        };
+        let db_path = requester.app.storage.db_path().to_string_lossy().to_string();
+        crate::finish_mesh_pairing_from_hello(
+            &db_path,
+            &requester.app.mesh_pairing_targets,
+            &requester.app.mesh_dialogs,
+            &requester.app.transport,
+            node,
+            &hello,
+        );
+        assert_eq!(stage5_contact_state(&requester, &inviter), Some(ContactRelationshipState::Pending));
+        let spend = || {
+            crate::spend_delivered_invites(
+                &requester.app.storage,
+                &requester.app.mesh_bootstrap_invites,
+                &requester.app.mesh_pairing_targets,
+            );
+            requester.app.storage.list_active_bootstrap_invites(current_unix_ms()).unwrap().len()
+        };
+        assert_eq!(spend(), 1, "the request is not there yet: the invite stays");
+        let dialed = crate::autoconnect_targets(&requester.app.storage).unwrap();
+        assert!(dialed.iter().any(|(_, target)| *target == node), "the person we asked is dialed: {dialed:?}");
+        assert!(!crate::dht_proxy_origin_is_ours(&db_path, &node), "asked is not approved: it gets no service of ours");
+        assert!(!crate::durable_carrier_nodes(&requester.app.storage).contains(&node), "and carries nothing of ours");
+        requester.app.reload_persisted_bootstrap_invites();
+        assert!(!requester.app.mesh_pairing_targets.lock().unwrap().contains(&node), "a restart does not pair again");
+
+        inviter.app.start_mesh().expect("mesh starts");
+        link_apps_over_mesh(&requester.app, &inviter.app);
+        wait_for_condition(Duration::from_secs(30), || {
+            stage5_contact_state(&inviter, &requester) == Some(ContactRelationshipState::Approved)
+                && stage5_contact_state(&requester, &inviter) == Some(ContactRelationshipState::Approved)
+        });
+        assert_eq!(spend(), 0, "the request arrived: the invite is spent");
+        stop_stage5_meshes(&[&requester, &inviter]);
+    }
+
+    /// The request arrived and waits for «Принять», and we stopped before the sweep that spends the invite:
+    /// the next start must not pair again over the session the request made.
+    #[test]
+    fn a_start_spends_the_invite_of_a_request_that_waits_for_its_answer() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("request-waits-req", "Requester", "Req PC");
+        let receiver = create_stage5_peer("request-waits-rcv", "Receiver", "Rcv PC");
+        pair_stage5_over_mesh(&requester, &receiver);
+        let session = || {
+            requester
+                .app
+                .storage
+                .get_latest_session_for_remote_account(&receiver.account.descriptor.account_id)
+                .unwrap()
+                .map(|session| session.bootstrap_state)
+        };
+        wait_for_condition(Duration::from_secs(30), || session() == Some(omni_crypto::SessionBootstrapState::Established));
+        assert_eq!(stage5_contact_state(&requester, &receiver), Some(ContactRelationshipState::Pending));
+        let node = omni_mesh_runtime::MeshNodeAddress::from_bytes(receiver.app.mesh_node_bytes().unwrap());
+        requester
+            .app
+            .storage
+            .upsert_bootstrap_invite(&"ab".repeat(16), Some(*node.as_bytes()), Some([0x5c; 32]), current_unix_ms() + 60_000)
+            .unwrap();
+        requester.app.reload_persisted_bootstrap_invites();
+        assert!(!requester.app.mesh_pairing_targets.lock().unwrap().contains(&node), "not paired again");
+        assert!(requester.app.storage.list_active_bootstrap_invites(current_unix_ms()).unwrap().is_empty(), "spent");
+        stop_stage5_meshes(&[&requester, &receiver]);
+    }
+
+    /// Both approved each other and the code is spent; both answered a message since.
+    fn assert_stage5_friends(a: &Stage5Peer, b: &Stage5Peer, body: &str) {
+        wait_for_state(
+            Duration::from_secs(40),
+            || format!("a sees {:?}, b sees {:?}", stage5_contact_state(a, b), stage5_contact_state(b, a)),
+            || {
+                stage5_contact_state(a, b) == Some(ContactRelationshipState::Approved)
+                    && stage5_contact_state(b, a) == Some(ContactRelationshipState::Approved)
+            },
+        );
+        for (from, to) in [(a, b), (b, a)] {
+            from.app.send_text(&to.dialog_key, body).expect("queued");
+            wait_for_state(
+                Duration::from_secs(40),
+                || format!("{} has no «{body}»", to.dialog_key),
+                || {
+                    to.app
+                        .list_messages(from.dialog_key.as_str())
+                        .is_ok_and(|history| history.messages.iter().any(|message| message.body == body))
+                },
+            );
+        }
+    }
+
+    /// The inviter's hello reaches `requester` and the link is gone before the request leaves.
+    fn ask_over_a_link_that_dies(requester: &Stage5Peer, inviter: &Stage5Peer, node: omni_mesh_runtime::MeshNodeAddress) {
+        let hello = match inviter.app.transport.build_local_session_hello_envelope().payload {
+            omni_transport::TransportRequestPayloadV1::SessionHello(hello) => hello,
+            other => panic!("a session hello, got {other:?}"),
+        };
+        crate::finish_mesh_pairing_from_hello(
+            &requester.app.storage.db_path().to_string_lossy(),
+            &requester.app.mesh_pairing_targets,
+            &requester.app.mesh_dialogs,
+            &requester.app.transport,
+            node,
+            &hello,
+        );
+        assert_eq!(stage5_contact_state(requester, inviter), Some(ContactRelationshipState::Pending));
+    }
+
+    /// Owner 2027-01-01: the first try got stuck, so the same code is entered again. The request on its way
+    /// is not made twice, and it arrives.
+    #[test]
+    fn the_same_code_entered_again_connects() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("code-again-req", "Requester", "Req PC");
+        let inviter = create_stage5_peer("code-again-inv", "Inviter", "Inv PC");
+        let invite = inviter.app.generate_mesh_pairing_invite().expect("invite");
+        let node = requester.app.register_mesh_pairing_invite(&invite).expect("import");
+        assert_eq!(requester.app.register_mesh_pairing_invite(&invite).expect("again, before any link"), node);
+        requester.app.start_mesh().expect("mesh starts");
+        ask_over_a_link_that_dies(&requester, &inviter, node);
+
+        requester.app.register_mesh_pairing_invite(&invite).expect("again, the request is on its way");
+        assert!(!requester.app.mesh_pairing_targets.lock().unwrap().contains(&node), "not asked a second time");
+        link_apps_over_mesh(&requester.app, &inviter.app);
+        assert_stage5_friends(&requester, &inviter, "after the code came again");
+
+        requester.app.register_mesh_pairing_invite(&invite).expect("again, already a contact");
+        assert_stage5_friends(&requester, &inviter, "the code of a contact changes nothing");
+        stop_stage5_meshes(&[&requester, &inviter]);
+    }
+
+    /// The first try got stuck and the inviter made a new code: the request goes again, as the answer to
+    /// the new one, over the one still on its way.
+    #[test]
+    fn a_new_code_over_a_request_on_its_way_connects() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("new-code-req", "Requester", "Req PC");
+        let inviter = create_stage5_peer("new-code-inv", "Inviter", "Inv PC");
+        let first = inviter.app.generate_mesh_pairing_invite().expect("invite");
+        let node = requester.app.register_mesh_pairing_invite(&first).expect("import");
+        requester.app.start_mesh().expect("mesh starts");
+        ask_over_a_link_that_dies(&requester, &inviter, node);
+        requester.app.register_mesh_pairing_invite(&inviter.app.generate_mesh_pairing_invite().expect("new")).expect("import");
+        link_apps_over_mesh(&requester.app, &inviter.app);
+        assert_stage5_friends(&requester, &inviter, "after the new code");
+        stop_stage5_meshes(&[&requester, &inviter]);
+    }
+
+    /// Owner 2027-01-01: two contacts whose link does not come up. The code carries the inviter's address on
+    /// this network, and entering it dials there; the contact stays the same contact.
+    #[test]
+    fn a_contacts_code_brings_the_link_up() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("contact-code-req", "Requester", "Req PC");
+        let inviter = create_stage5_peer("contact-code-inv", "Inviter", "Inv PC");
+        for peer in [&requester, &inviter] {
+            peer.app.start_mesh().expect("mesh starts");
+        }
+        requester.app.register_mesh_pairing_invite(&inviter.app.generate_mesh_pairing_invite().expect("invite")).expect("import");
+        link_apps_over_mesh(&requester.app, &inviter.app);
+        assert_stage5_friends(&requester, &inviter, "first");
+        let contact = || requester.app.storage.find_contact_by_remote_account_id(&inviter.account.descriptor.account_id).unwrap().unwrap();
+        let before = contact().contact_id;
+
+        let hex = inviter.app.mesh_node_address_hex().unwrap().unwrap();
+        // The address is a new one: the mesh binds another port when it starts again.
+        inviter.app.stop_mesh();
+        wait_for_condition(Duration::from_secs(30), || !requester.app.mesh_has_link(&hex).unwrap_or(true));
+        inviter.app.start_mesh().expect("mesh starts");
+        requester.app.register_mesh_pairing_invite(&inviter.app.generate_mesh_pairing_invite().expect("code")).expect("import");
+        wait_for_condition(Duration::from_secs(40), || requester.app.mesh_has_link(&hex).unwrap_or(false));
+        assert_stage5_friends(&requester, &inviter, "after the contact's code");
+        assert_eq!(contact().contact_id, before);
+        stop_stage5_meshes(&[&requester, &inviter]);
+    }
+
+    /// One side deleted the contact; a code brings it back, whoever deleted.
+    #[test]
+    fn a_code_brings_a_deleted_contact_back() {
+        let _guard = network_test_guard();
+        for who in ["requester", "inviter"] {
+            let requester = create_stage5_peer(&format!("deleted-{who}-req"), "Requester", "Req PC");
+            let inviter = create_stage5_peer(&format!("deleted-{who}-inv"), "Inviter", "Inv PC");
+            for peer in [&requester, &inviter] {
+                peer.app.start_mesh().expect("mesh starts");
+            }
+            requester.app.register_mesh_pairing_invite(&inviter.app.generate_mesh_pairing_invite().expect("invite")).expect("import");
+            link_apps_over_mesh(&requester.app, &inviter.app);
+            assert_stage5_friends(&requester, &inviter, "first");
+            let (gone, other) = if who == "requester" { (&requester, &inviter) } else { (&inviter, &requester) };
+            let contact = gone.app.storage.find_contact_by_remote_account_id(&other.account.descriptor.account_id).unwrap().unwrap();
+            gone.app.forget_contact_and_reset_peer(&contact.contact_id).expect("deleted");
+            requester.app.register_mesh_pairing_invite(&inviter.app.generate_mesh_pairing_invite().expect("new")).expect("import");
+            assert_stage5_friends(&requester, &inviter, "back");
+            stop_stage5_meshes(&[&requester, &inviter]);
+        }
+    }
+
+    /// The same day: the inviter's name came before its yes, was dropped as a stranger's and never sent
+    /// again. From the person we asked it is taken; one who asks us still writes nothing into our list.
+    #[test]
+    fn a_name_that_comes_before_the_yes_is_kept() {
+        let _guard = network_test_guard();
+        let requester = create_stage5_peer("name-before-yes-req", "Requester", "Req PC");
+        let receiver = create_stage5_peer("name-before-yes-rcv", "Receiver", "Rcv PC");
+        pair_stage5_over_mesh(&requester, &receiver);
+        assert!(crate::dialog_contact_may_send_its_profile(&requester.app.storage, &receiver.dialog_key));
+        assert!(!crate::dialog_contact_is_approved_for_logical_events(&requester.app.storage, &receiver.dialog_key));
+        assert!(!crate::dialog_contact_may_send_its_profile(&receiver.app.storage, &requester.dialog_key));
+        stop_stage5_meshes(&[&requester, &receiver]);
+    }
+
+    /// Live 2027-01-01, two phones with new profiles: each saw the other as «Контакт». The phone makes an
+    /// account by a phrase it has just shown, and such a name was stamped "never" and sent to nobody.
+    #[test]
+    fn a_name_typed_with_a_phrase_reaches_the_contact() {
+        let _guard = network_test_guard();
+        let phrase = |name: &str| {
+            let made = OmniApp::init(AppInitRequest { db_path: isolated_test_db_path("omni-phrase-name", name) }).unwrap();
+            made.create_account(name, "Phone").unwrap().recovery_phrase_v2.unwrap().mnemonic
+        };
+        let bob = create_stage5_peer("phrase-name-bob", "Bob", "Bob PC");
+        bob.app.start_mesh().expect("mesh starts");
+        for new in [true, false] {
+            let app = OmniApp::init(AppInitRequest { db_path: isolated_test_db_path("omni-phrase-name", "phone") }).unwrap();
+            let account = if new {
+                app.create_account_from_mnemonic("Anna", phrase("made"), "Phone").unwrap()
+            } else {
+                app.restore_account_from_mnemonic("Anna", phrase("restored"), "Phone").unwrap()
+            };
+            app.select_active_profile(&account.local_profile_summary.as_ref().unwrap().profile_id).unwrap();
+            let at = app.storage.get_local_account().unwrap().unwrap().public_profile_updated_at_unix_ms;
+            assert_eq!(at == Some(0), !new, "only a restored name gives way to the account's real one: {at:?}");
+            app.start_mesh().expect("mesh starts");
+            app.register_mesh_pairing_invite(&bob.app.generate_mesh_pairing_invite().expect("invite")).expect("import");
+            link_apps_over_mesh(&app, &bob.app);
+            let seen = || bob.app.storage.find_contact_by_remote_account_id(&account.descriptor.account_id).unwrap();
+            wait_for_state(
+                Duration::from_secs(40),
+                || format!("new={new}: {:?}", seen().map(|contact| contact.public_display_name)),
+                || seen().is_some_and(|contact| contact.public_display_name.as_deref() == Some("Anna")),
+            );
+            app.stop_mesh();
+        }
+        bob.app.stop_mesh();
+    }
+
     /// Second half: each side imported the other's invite — two requests crossing. Both sides must
     /// end as contacts (`should_auto_approve_crossed_request`), not as two "Запрос отправлен".
     #[test]
@@ -15021,8 +15795,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .generate_relay_bundle(
                 1,
                 vec![crate::RelayBundleEntryInput {
-                    endpoint: Some("203.0.113.1:443".to_string()),
-                    tcp_endpoint: Some("203.0.113.1:8443".to_string()),
+                    endpoint: Some("45.76.0.1:443".to_string()),
+                    tcp_endpoint: Some("45.76.0.1:8443".to_string()),
                     label: "A-relay".to_string(),
                     ..Default::default()
                 }],
@@ -15044,7 +15818,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .expect("applies for approved first-party");
         let after_v1 = tagged_relays(&receiver);
         assert_eq!(after_v1.len(), 1, "receiver auto-learned Alice's relay over the live channel");
-        assert_eq!(after_v1[0].endpoint.as_deref(), Some("203.0.113.1:443"));
+        assert_eq!(after_v1[0].endpoint.as_deref(), Some("45.76.0.1:443"));
 
         // Rotation: Alice publishes v2 (a different relay) → strict-newer replaces the set.
         let token_v2 = alice
@@ -15052,7 +15826,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .generate_relay_bundle(
                 2,
                 vec![crate::RelayBundleEntryInput {
-                    endpoint: Some("203.0.113.9:443".to_string()),
+                    endpoint: Some("45.76.0.9:443".to_string()),
                     label: "A-relay-rotated".to_string(),
                     ..Default::default()
                 }],
@@ -15062,7 +15836,28 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .expect("applies the rotated set");
         let after_v2 = tagged_relays(&receiver);
         assert_eq!(after_v2.len(), 1, "rotation replaced the prior set");
-        assert_eq!(after_v2[0].endpoint.as_deref(), Some("203.0.113.9:443"));
+        assert_eq!(after_v2[0].endpoint.as_deref(), Some("45.76.0.9:443"));
+
+        // One that lists our own network, and more than a person's few: eight public ones are taken.
+        let entry = |endpoint: String| crate::RelayBundleEntryInput { endpoint: Some(endpoint), label: "R".to_string(), ..Default::default() };
+        let mut many = vec![entry("192.168.1.1:53".into()), entry("127.0.0.1:443".into())];
+        many.extend((1..=200).map(|n| entry(format!("45.77.0.{n}:443"))));
+        let token_v3 = alice.app.generate_relay_bundle(3, many).unwrap();
+        persist_relay_set_update(&receiver.app.storage, &update_for(token_v3.clone()), &ctx).unwrap();
+        let taken = tagged_relays(&receiver);
+        assert_eq!(taken.len(), 8);
+        assert!(taken.iter().all(|relay| relay.endpoint.as_deref().is_some_and(|e| e.starts_with("45.77.0."))));
+
+        // Blocked: her relays go, what the person added stays; unblocked, they may come again.
+        receiver.app.add_network_node("45.77.0.250:443", "mine").unwrap();
+        let mesh = redial_mesh(omni_types::TransportPolicy::Auto);
+        receiver.app.storage.decline_contact(&pending.contact_id, current_unix_ms()).unwrap();
+        crate::refuse_direct_links_with_blocked(&receiver.app.storage, &mesh);
+        assert!(tagged_relays(&receiver).is_empty(), "a blocked contact's relays are dropped");
+        assert!(receiver.app.storage.list_network_nodes().unwrap().iter().any(|n| n.label == "mine"));
+        receiver.app.storage.approve_contact(&pending.contact_id, current_unix_ms()).unwrap();
+        persist_relay_set_update(&receiver.app.storage, &update_for(token_v3), &ctx).unwrap();
+        assert_eq!(tagged_relays(&receiver).len(), 8);
 
         // Mis-attributed: a bundle signed by Mallory arriving over Alice's session → rejected
         // (first-party — a contact may propagate only its OWN set; no transitive re-share).
@@ -15071,7 +15866,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .generate_relay_bundle(
                 5,
                 vec![crate::RelayBundleEntryInput {
-                    endpoint: Some("198.51.100.9:443".to_string()),
+                    endpoint: Some("45.76.0.99:443".to_string()),
                     label: "M-relay".to_string(),
                     ..Default::default()
                 }],
@@ -15080,10 +15875,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         persist_relay_set_update(&receiver.app.storage, &update_for(mallory_token), &ctx)
             .expect("rejects quietly");
         let after_spoof = tagged_relays(&receiver);
-        assert_eq!(after_spoof.len(), 1, "a foreign-issuer bundle over Alice's session is rejected");
+        assert_eq!(after_spoof.len(), 8, "a foreign-issuer bundle over Alice's session is rejected");
         assert!(after_spoof
             .iter()
-            .all(|n| n.endpoint.as_deref() != Some("198.51.100.9:443")));
+            .all(|n| n.endpoint.as_deref() != Some("45.76.0.99:443")));
     }
 
     // TM-006 follow-up (2026-05-21): entry-point regression tests for
@@ -16156,6 +16951,74 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let after = current_call_runtime(&db_path).unwrap().expect("the call is still there");
         assert_eq!(after.summary.state, CallState::Connecting, "still waiting for an answer");
         set_current_call_runtime(&db_path, None).unwrap();
+    }
+
+    /// Security review 2026-12-29: the caller moved his own ringing call to «reconnecting», his next
+    /// hello made it active, and the shell opened the microphone without an answer.
+    #[test]
+    fn a_ringing_call_is_not_made_active_by_its_caller() {
+        let peer = create_stage5_peer("ringing-reconnect", "Alice", "Alice PC");
+        let db_path = peer.app.storage.db_path().to_string_lossy().to_string();
+        let mut runtime = test_active_call_runtime(CallState::Ringing);
+        runtime.summary.contact_id = None;
+        runtime.summary.direction = CallDirection::Incoming;
+        runtime.summary.connected_at_unix_ms = None;
+        let from = omni_crypto::SessionAddress {
+            remote_account_id: runtime.remote_account_id.clone(),
+            remote_device_id: runtime.remote_device_id.clone(),
+        };
+        let (context, _) = group_control_from(&runtime.summary.dialog_key, "", String::new());
+        let reconnect = omni_types::CallReconnectV1 {
+            call_id: runtime.summary.call_id.clone(),
+            reconnecting_at_unix_ms: current_unix_ms(),
+        };
+        let state = |answered: Option<i64>| {
+            let mut runtime = runtime.clone();
+            runtime.summary.connected_at_unix_ms = answered;
+            set_current_call_runtime(&db_path, Some(runtime)).unwrap();
+            crate::handle_incoming_call_reconnect(&peer.app.storage, &reconnect, &from).unwrap();
+            let paused = current_call_runtime(&db_path).unwrap().unwrap().summary.state;
+            crate::handle_call_session_activated(&peer.app.storage, &context).unwrap();
+            (paused, current_call_runtime(&db_path).unwrap().unwrap().summary.state)
+        };
+        assert_eq!(state(None), (CallState::Ringing, CallState::Ringing));
+        assert_eq!(state(Some(current_unix_ms())), (CallState::Reconnecting, CallState::Active), "an answered one comes back");
+        set_current_call_runtime(&db_path, None).unwrap();
+    }
+
+    /// Media is sealed on its own threads while the call's record changes (a mute, a link flap): no
+    /// counter — the AEAD nonce — is used twice, and what is sealed meanwhile is not forgotten.
+    #[test]
+    fn a_change_of_the_call_does_not_roll_the_media_counter_back() {
+        let peer = create_stage5_peer("counter-kept", "Alice", "Alice PC");
+        let db_path = peer.app.storage.db_path().to_string_lossy().to_string();
+        let mut runtime = test_active_call_runtime(CallState::Active);
+        runtime.summary.contact_id = None;
+        let dialog = runtime.summary.dialog_key.clone();
+        crate::install_call_media_keys(&mut runtime, &hex::encode([7_u8; 32]), true).unwrap();
+        set_current_call_runtime(&db_path, Some(runtime)).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let sealed = std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let mut sealed = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    sealed.push(crate::seal_direct_call_datagram(&db_path, &dialog, b"same").unwrap());
+                }
+                sealed
+            });
+            for step in 0..20 {
+                let muted = peer.app.set_local_mic_muted("call-test", step % 2 == 0).unwrap();
+                assert_eq!(muted.local_mic_muted, step % 2 == 0);
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            sender.join().unwrap()
+        });
+        // The same bytes under the same key and nonce would come out the same.
+        let different: std::collections::HashSet<_> = sealed.iter().collect();
+        assert_eq!(different.len(), sealed.len(), "a counter was used twice");
+        set_current_call_runtime(&db_path, None).unwrap();
+        assert!(peer.app.set_local_mic_muted("call-test", true).is_err(), "a call that is over does not come back");
+        assert!(current_call_runtime(&db_path).unwrap().is_none());
     }
 
     fn test_active_call_runtime(state: CallState) -> ActiveCallRuntime {
@@ -17713,7 +18576,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             "другой пир — чужой конверт отдавать нельзя"
         );
 
-        forget_outgoing_envelope(&db_path, "msg-1");
+        forget_outgoing_envelope(&db_path, "msg-1", "acct-a::dev-a");
         assert!(
             cached_outgoing_envelope(&db_path, "msg-1", "acct-a::dev-a").is_none(),
             "подтверждённое сообщение не должно оставаться в кэше"
@@ -17805,7 +18668,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         );
 
         // Расписка о доставке освобождает место — иначе противодавление стало бы вечным.
-        forget_outgoing_envelope(&db_path, "msg-0");
+        forget_outgoing_envelope(&db_path, "msg-0", "acct-a::dev-a");
         assert_eq!(
             outgoing_envelopes_in_flight_for_session(&db_path, "acct-a::dev-a"),
             4,
@@ -17817,6 +18680,38 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             outgoing_envelopes_in_flight_for_session(&db_path, "acct-a::dev-a"),
             0
         );
+    }
+
+    /// A message goes to every device of the contact, each under its own session.
+    #[test]
+    fn each_device_of_the_contact_keeps_its_own_pending_envelope() {
+        let db_path = isolated_test_db_path("omni-outgoing-cache", "two-devices");
+        let (laptop, desktop) = ("acct-a::laptop#key-1", "acct-a::desktop#key-1");
+        let marker = |session: &str| {
+            cached_outgoing_envelope(&db_path, "msg-1", session)
+                .as_ref()
+                .and_then(cached_envelope_marker)
+        };
+        let count = |session: &str| outgoing_envelopes_in_flight_for_session(&db_path, session);
+        remember_outgoing_envelope(&db_path, "msg-1", laptop, &wire_envelope_for_cache_test("for-laptop"));
+        remember_outgoing_envelope(&db_path, "msg-1", desktop, &wire_envelope_for_cache_test("for-desktop"));
+        assert_eq!(marker(laptop).as_deref(), Some("for-laptop"));
+        assert_eq!(marker(desktop).as_deref(), Some("for-desktop"));
+        assert_eq!((count(laptop), count(desktop)), (1, 1));
+
+        // The desktop's session is made anew: its old envelope goes, the laptop's stays.
+        let desktop_anew = "acct-a::desktop#key-2";
+        remember_outgoing_envelope(&db_path, "msg-1", desktop_anew, &wire_envelope_for_cache_test("anew"));
+        assert_eq!(marker(desktop), None);
+        assert_eq!(marker(laptop).as_deref(), Some("for-laptop"));
+
+        // The laptop confirms: the desktop's is still at hand for the catch-up, and takes no room in
+        // its window.
+        forget_outgoing_envelope(&db_path, "msg-1", "acct-a::laptop");
+        assert_eq!(marker(laptop), None);
+        assert_eq!(marker(desktop_anew).as_deref(), Some("anew"));
+        assert_eq!((count(laptop), count(desktop_anew)), (0, 0));
+        clear_outgoing_envelopes_for_profile(&db_path);
     }
 
     #[test]
@@ -18415,22 +19310,24 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
 
         // Bob answers once; BOTH of Alice's devices get it.
         bob.app.send_text(&alice.dialog_key, "to both of you").unwrap();
-        // (The laptop does not have the desktop's own message yet: copies to own devices are 2.4.)
-        for (device, expected) in [(&alice.app, 2), (&desktop, 3)] {
-            wait_for_message_count(device, &bob.dialog_key, expected);
-            assert!(device
-                .list_messages(&bob.dialog_key)
-                .unwrap()
-                .messages
-                .iter()
-                .any(|message| message.body == "to both of you"));
+        for device in [&alice.app, &desktop] {
+            wait_for_message_status(device, &bob.dialog_key, "to both of you", MessageStatus::Delivered);
         }
+        // Nobody linked Alice's two devices: they looked for each other and met through Bob, and the
+        // laptop got its copy of what the desktop wrote.
+        wait_for_condition(Duration::from_secs(15), || {
+            alice.app.list_messages(&bob.dialog_key).is_ok_and(|history| {
+                history.messages.iter().any(|message| {
+                    message.body == "from the desktop" && message.direction == ChatDirection::Outgoing
+                })
+            })
+        });
 
         // The desktop goes offline; Bob writes; the laptop confirms it. Back online, the desktop
         // still gets it — the sender catches a returning device up.
         desktop.stop_mesh();
         bob.app.send_text(&alice.dialog_key, "while you were away").unwrap();
-        wait_for_message_count(&alice.app, &bob.dialog_key, 3);
+        wait_for_message_count(&alice.app, &bob.dialog_key, 4);
         wait_for_message_status(
             &bob.app,
             &alice.dialog_key,
@@ -18634,6 +19531,43 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         set_current_call_runtime(&bob_db, None).unwrap();
         ping_is_answered();
         assert!(current_call(&alice.app).is_none(), "the call the peer no longer has is over here too");
+    }
+
+    /// Leaving the profile in a call: the other side hears of it at once, not when the link is given up.
+    #[test]
+    fn leaving_the_profile_hangs_up_first() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("leave-call-alice", "Alice", "Alice PC");
+        let bob = create_stage5_peer("leave-call-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        link_stage5_peers_over_mesh(&alice, &bob);
+        alice.app.send_text(&bob.dialog_key, "hello").unwrap();
+        wait_for_message_count(&bob.app, &alice.dialog_key, 1);
+        let call = alice.app.place_call(&bob.dialog_key).unwrap();
+        wait_for_condition(Duration::from_secs(10), || current_call(&bob.app).is_some());
+        bob.app.accept_call(&call.call_id).unwrap();
+        wait_for_condition(Duration::from_secs(10), || {
+            current_call(&alice.app).is_some_and(|ongoing| ongoing.state == CallState::Active)
+        });
+
+        let profile = alice.app.get_active_profile_id().unwrap().unwrap();
+        let preview = alice.app.preview_sign_out_profile(&profile).unwrap();
+        let token = preview.and_then(|preview| preview.confirmation_token);
+        alice.app.confirm_sign_out_profile(&profile, token.as_deref()).unwrap();
+        wait_for_condition(Duration::from_secs(5), || current_call(&bob.app).is_none());
+    }
+
+    /// Leaving the profile in a group call: out of it before the profile is locked.
+    #[test]
+    fn leaving_the_profile_leaves_its_group_call() {
+        let alice = create_app_with_active_profile(isolated_test_db_path("omni-leave-group-call", "alice"), "Alice", "Laptop");
+        let group = alice.create_group("Squad").unwrap().group_id;
+        alice.start_group_call(&group).unwrap();
+        let db = alice.storage.db_path().to_string_lossy().to_string();
+        let profile = alice.get_active_profile_id().unwrap().unwrap();
+        alice.end_call_of_leaving_profile(&profile);
+        assert_eq!(crate::app_group_calls::group_call_in_progress(&db), None);
     }
 
     /// A file one of Alice's devices sends to Bob shows on her other device too, and that device
@@ -19703,7 +20637,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             assert!(crate::hello_reply_due(&mut throttle, node, start));
         }
         let first = omni_mesh_runtime::MeshNodeAddress::from_bytes([0; 20]);
-        assert!(!crate::hello_reply_due(&mut throttle, first, start), "within the window: not again");
+        for _ in 1..crate::HELLO_REPLIES {
+            assert!(crate::hello_reply_due(&mut throttle, first, start), "a device started again is answered");
+        }
+        assert!(!crate::hello_reply_due(&mut throttle, first, start), "past the limit of the window: not again");
         let later = start + crate::HELLO_REPLY_EVERY;
         assert!(crate::hello_reply_due(&mut throttle, omni_mesh_runtime::MeshNodeAddress::from_bytes([200; 20]), later));
         assert_eq!(throttle.len(), 1, "the nodes past the window are forgotten");
@@ -19820,8 +20757,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: "I agreed to it".into(),
             created_at_unix_ms: 20,
             attachment: None,
+            reply_to: None,
         };
-        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[forged], 1_001);
+        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[forged], false, 1_001);
         crate::check_recovered_chat(&alice.app.storage, &peer, 1_001);
         assert_eq!(alice.app.storage.get_chat_history_check(&bob_account).unwrap(), Some(omni_storage::ChatHistoryCheck::Mismatch));
     }
@@ -19853,6 +20791,32 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(!open_dir.exists(), "its plain copies went with it");
     }
 
+    /// Copies run without the app, so the profile may be left under them: what was being made for it
+    /// is refused and leaves nothing on the disk.
+    #[test]
+    fn a_copy_that_outlives_its_profile_leaves_nothing() {
+        let db_path = isolated_test_db_path("omni-copy-sign-out", "alice");
+        let app = OmniApp::init(AppInitRequest { db_path: db_path.clone() }).unwrap();
+        let account = app.create_account("Alice", "Laptop").unwrap();
+        let profile_id = account.local_profile_summary.as_ref().unwrap().profile_id.clone();
+        let kept = app.profile_files("test").unwrap().stage_outgoing_file(&b"kept"[..]).unwrap().path;
+        assert!(Path::new(&kept).is_file());
+
+        let files = app.profile_files("test").unwrap();
+        let saved = Path::new(&db_path).with_file_name("saved");
+        let backup = app.current_backup(saved.join("alice.omnibackup"), true).unwrap();
+        confirm_sign_out_profile(&app, &profile_id);
+
+        assert!(files.stage_outgoing_file(&b"late"[..]).is_err());
+        assert!(files.open_media_file_copy(&kept, "kept.txt").is_err());
+        assert!(backup.write().is_err());
+        assert!(fs::read_dir(&saved).map_or(true, |mut left| left.next().is_none()), "no half-made backup");
+        let staged = fs::read_dir(Path::new(&kept).parent().unwrap()).unwrap().count();
+        assert_eq!(staged, 1, "only the file taken in before");
+        let open = crate::media_open_copies_dir(app.storage.db_path()).unwrap();
+        assert!(fs::read_dir(open).map_or(true, |mut left| left.next().is_none()), "no plain copy");
+    }
+
     /// What a contact wrote while we had it blocked is not shown when it comes after the block is
     /// lifted (maintainers' decision 2026-11-11): a block means «I do not see it». It is answered with a
     /// receipt, so its sender stops sending it; what it writes after the block is lifted is shown.
@@ -19870,15 +20834,20 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         alice.app.block_contact(&contact.contact_id).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         bob.app.send_text(alice.dialog_key.as_str(), "while blocked").unwrap();
+        let file = Path::new(&bob.db_path).with_file_name("blocked.txt");
+        fs::write(&file, b"a file").unwrap();
+        let mode = omni_types::AttachmentMediaProtectionMode::E2eeMedia;
+        bob.app.send_attachment(alice.dialog_key.as_str(), "file while blocked", file.to_string_lossy(), None, mode).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         alice.app.approve_contact(&contact.contact_id).unwrap();
         link_stage5_peers_over_mesh(&alice, &bob);
         wait_for_message_status(&bob.app, alice.dialog_key.as_str(), "while blocked", MessageStatus::Delivered);
+        wait_for_message_status(&bob.app, alice.dialog_key.as_str(), "file while blocked", MessageStatus::Delivered);
         bob.app.send_text(alice.dialog_key.as_str(), "after").unwrap();
         wait_for_message_status(&bob.app, alice.dialog_key.as_str(), "after", MessageStatus::Delivered);
         let shown: Vec<String> = alice.app.list_messages(bob.dialog_key.as_str()).unwrap().messages.into_iter().map(|m| m.body).collect();
         assert!(shown.contains(&"before".to_string()) && shown.contains(&"after".to_string()), "{shown:?}");
-        assert!(!shown.contains(&"while blocked".to_string()), "what came while blocked is not shown: {shown:?}");
+        assert!(!shown.iter().any(|body| body.contains("while blocked")), "what came while blocked is not shown: {shown:?}");
         alice.app.stop_mesh();
         bob.app.stop_mesh();
     }
@@ -20233,7 +21202,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(!crate::hello_wants_answer(&answer, &mut throttle, stranger, start), "a reply is not answered");
         assert!(!crate::hello_wants_answer(&answer, &mut throttle, stranger, late), "nor a late one");
         assert!(crate::hello_wants_answer(&first, &mut throttle, stranger, start), "a hello is");
-        assert!(!crate::hello_wants_answer(&first, &mut throttle, stranger, start), "once per limit");
+        for _ in 1..crate::HELLO_REPLIES {
+            assert!(crate::hello_wants_answer(&first, &mut throttle, stranger, start));
+        }
+        assert!(!crate::hello_wants_answer(&first, &mut throttle, stranger, start), "so many in a window");
         assert!(crate::hello_wants_answer(&first, &mut throttle, stranger, late), "and again past it");
 
         // On the wire: an unmarked hello says nothing new, an old node's hello reads as unmarked.
@@ -20419,13 +21391,14 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: format!("line {id}"),
             created_at_unix_ms: at,
             attachment: None,
+            reply_to: None,
         };
         // Nothing unread: the line handed over is old talk, it lights nothing.
-        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("old", 50)], 1_000);
+        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("old", 50)], false, 1_000);
         assert_eq!(alice.app.storage.count_unread_in_dialog(&chat.chat_dialog_key).unwrap(), 0);
         // A message nobody opened, then a later line handed over.
         alice.app.storage.insert_incoming_message("unopened", &chat.chat_dialog_key, "news", 100).unwrap();
-        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("later", 200)], 1_000);
+        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("later", 200)], false, 1_000);
         assert_eq!(
             alice.app.storage.count_unread_in_dialog(&chat.chat_dialog_key).unwrap(),
             2,
@@ -20764,6 +21737,83 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         topics: Mutex<std::collections::HashMap<String, Vec<String>>>,
     }
 
+    /// No network: every fetch fails.
+    struct DeadCourier;
+
+    impl crate::RendezvousCourier for DeadCourier {
+        fn publish(&self, _: &str, _: &str, _: &str, _: u32, _: crate::PublishPriority) -> crate::OmniResult<()> {
+            Err(OmniError::Transport("no network".to_string()))
+        }
+        fn fetch(&self, _: &str, _: &str, _: crate::CourierLegs) -> crate::OmniResult<Vec<String>> {
+            Err(OmniError::Transport("no network".to_string()))
+        }
+    }
+
+    /// A mailbox no courier answered for is not an empty one: it is read again in a minute.
+    #[test]
+    fn a_mailbox_no_courier_answered_for_is_read_again_soon() {
+        let now = 1_800_000_000_000;
+        assert!(crate::read_account_mailbox_with(&DeadCourier, &[7; 32], now).is_none());
+        assert!(crate::read_account_mailbox_with(&MailboxCourier::default(), &[7; 32], now).is_some_and(|notes| notes.is_empty()));
+        crate::note_account_mailbox_unread("mailbox-unread-test", now);
+        let read_at = crate::with_account_mailbox("mailbox-unread-test", |state| state.read_at_unix_ms);
+        assert_eq!(read_at + crate::ACCOUNT_MAILBOX_READ_EVERY_MS - now, 60_000);
+    }
+
+    /// What one device of Bob's hears of Alice's, his other device hears from it — Alice is away; and a file
+    /// whose access is withdrawn on one of his devices is not served by the other.
+    #[test]
+    fn our_other_device_learns_a_contacts_revocation_and_a_withdrawn_file_from_us() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("md-pass-on-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("md-pass-on-bob", "Bob", "Bob PC");
+        let desktop = copy_to_second_device(&alice, "md-pass-on-desktop");
+        let desktop_id = desktop.get_local_device().unwrap().unwrap().device_id;
+        link_apps_over_mesh(&desktop, &alice.app);
+        wait_for_condition(Duration::from_secs(30), || {
+            alice.app.storage.list_own_device_dialogs().unwrap_or_default().iter().any(|(id, _)| id == &desktop_id)
+        });
+        alice.app.stop_mesh();
+        desktop.stop_mesh();
+        alice.app.revoke_own_device(&desktop_id.0, None).unwrap();
+        let alice_account = alice.account.descriptor.account_id.clone();
+        let revocation = alice.app.storage.list_device_revocations(&alice_account).unwrap().remove(0);
+
+        link_stage5_contact(&bob.app, &alice, "Alice");
+        let laptop = copy_to_second_device(&bob, "md-pass-on-laptop");
+        link_apps_over_mesh(&laptop, &bob.app);
+        let bob_account = bob.account.descriptor.account_id.clone();
+        for app in [&bob.app, &laptop] {
+            wait_for_condition(Duration::from_secs(60), || {
+                app.storage.list_own_device_dialogs().unwrap_or_default().iter().any(|(_, dialog)| {
+                    app.storage.get_session_for_dialog(&bob_account, dialog).ok().flatten().is_some_and(|session| {
+                        session.bootstrap_state == omni_crypto::SessionBootstrapState::Established
+                    })
+                })
+            });
+        }
+        {
+            let _session_guard = super::lock_app_session_guard(&bob.app.session_lock).unwrap();
+            crate::apply_received_device_revocation(&bob.app.storage, &bob.app.transport, &revocation, None, "test");
+        }
+        wait_for_condition(Duration::from_secs(30), || laptop.storage.is_device_revoked(&alice_account, &desktop_id).unwrap());
+
+        for storage in [&bob.app.storage, &laptop.storage] {
+            storage.insert_incoming_message("shared-file", &alice.dialog_key, "", current_unix_ms()).unwrap();
+            storage
+                .store_incoming_attachment_offer(
+                    "shared-file", &alice.dialog_key, "a.txt", 4, Some("text/plain"), &"ab".repeat(32),
+                    Some("chacha20_poly1305_v1"), Some(&"11".repeat(32)), Some(&"22".repeat(24)), Some(131_072), current_unix_ms(),
+                )
+                .unwrap();
+        }
+        bob.app.revoke_attachment_access("shared-file").unwrap();
+        wait_for_condition(Duration::from_secs(30), || {
+            laptop.storage.get_attachment_runtime_info("shared-file").unwrap().unwrap().attachment.state
+                == omni_types::AttachmentTransferState::Revoked
+        });
+    }
+
     impl crate::RendezvousCourier for MailboxCourier {
         fn publish(
             &self,
@@ -20830,7 +21880,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         }
 
         let desktop_db = desktop.storage.db_path().to_string_lossy().to_string();
-        let notes = crate::read_account_mailbox_with(&courier, &secret, now + 60_000);
+        let notes = crate::read_account_mailbox_with(&courier, &secret, now + 60_000).unwrap();
         assert_eq!(notes.len(), 3);
         crate::with_account_mailbox(&desktop_db, |state| state.inbox.extend(notes));
         crate::apply_account_mailbox_inbox(&desktop.storage, &desktop.transport);
@@ -20954,7 +22004,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let now = crate::current_unix_ms();
         let note = crate::build_account_mailbox_note(&alice.app.storage, now).expect("a revocation is worth a note");
         assert_eq!(crate::publish_account_mailbox_with(&courier, &secret, &note, now), 1);
-        let notes = crate::read_account_mailbox_with(&courier, &secret, now + 60_000);
+        let notes = crate::read_account_mailbox_with(&courier, &secret, now + 60_000).unwrap();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].revocations.len(), 1);
         let desktop_db = desktop.storage.db_path().to_string_lossy().to_string();
@@ -21129,6 +22179,16 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             .find(|peer| peer.account_id == bob_account)
             .expect("Alice rendezvouses with Bob");
         let notice = peer.revocation_notice.clone().expect("Bob may not have heard: the beacon carries a mark");
+        // His account seen since — another device of his — is not this one told; told itself, it needs no mark.
+        let contact = alice.app.storage.find_contact_by_remote_account_id(&bob_account).unwrap().unwrap();
+        alice.app.storage.record_contact_presence_seen(&contact.contact_id, crate::current_unix_ms() + 1_000).unwrap();
+        let bob_device = bob.app.get_local_device().unwrap().unwrap().device_id;
+        let notice_now = |device| crate::revocation_notice_for(&alice.app.storage, device, crate::current_unix_ms());
+        assert!(notice_now(&bob_device).is_some());
+        crate::note_revocation_told(&alice.app.storage, &bob_device, &desktop_id);
+        assert!(notice_now(&bob_device).is_none());
+        assert!(notice_now(&omni_identity::DeviceId("dev-bobs-other".to_string())).is_some());
+
         let courier = MailboxCourier::default();
         let now = crate::current_unix_ms();
         let alice_db = alice.app.storage.db_path().to_string_lossy().to_string();
@@ -21414,7 +22474,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             },
             || {
                 run_passport_round(&restored);
-                restored.list_contacts().unwrap().iter().any(|contact| contact.petname == "Карина")
+                // The whole passport, not its first contact: it is merged on another thread.
+                crate::load_account_recovery(&restored.storage).is_some_and(|recovery| !recovery.applied.is_empty())
             },
         );
         let contacts = restored.list_contacts().unwrap();
@@ -21429,6 +22490,14 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             restored.storage.find_contact_by_remote_account_id(&eve_account).unwrap().is_none(),
             "a holder the passport does not name is not a contact"
         );
+        // This passport may be older than a true holder (audit 2026-12-25): nothing is left that would keep
+        // such one from coming back with its own.
+        assert!(restored.storage.get_contact_sync_record(&eve_account).unwrap().is_none(), "no removal for our devices");
+        assert!(restored.storage.chat_history_horizon(&eve_account).unwrap() == i64::MIN, "its history may come");
+        assert!(!crate::adopt_passport_holder_mark(&restored.storage, &eve_mark, current_unix_ms()).unwrap());
+        let back = restored.storage.find_contact_by_remote_account_id(&eve_account).unwrap().unwrap();
+        assert_eq!(back.relationship_state, ContactRelationshipState::Pending, "its next mark brings it back");
+        restored.storage.forget_contact(&back.contact_id, current_unix_ms()).unwrap();
         eve.app.stop_mesh();
         assert_eq!(restored.storage.get_local_public_profile_state().unwrap().display_name, "Алиса");
         // Bob still keeps the real passport: nothing smaller replaced it while the device was empty.
@@ -21517,11 +22586,11 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let bob = create_stage5_peer("pp-rules-bob", "Bob", "Bob PC");
         link_stage5_contact(&alice.app, &bob, "Bob");
         let before = alice.app.list_contacts().unwrap();
-        let recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: 0, ..Default::default() };
+        let mut recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: 0, ..Default::default() };
         let summary = crate::apply_recovered_passport(
             &alice.app.storage,
             &crate::AccountPassportV1::default(),
-            &recovery,
+            &mut recovery,
             current_unix_ms(),
         );
         assert!(summary.contains("contacts=0"), "{summary}");
@@ -21539,7 +22608,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             display_name: None,
             bundles_json: Vec::new(),
         });
-        let summary = crate::apply_recovered_passport(&alice.app.storage, &bad, &recovery, current_unix_ms());
+        let summary = crate::apply_recovered_passport(&alice.app.storage, &bad, &mut recovery, current_unix_ms());
         assert!(summary.contains("failed=1"), "{summary}");
         assert_eq!(alice.app.list_contacts().unwrap(), before);
     }
@@ -21572,8 +22641,8 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             }],
             ..Default::default()
         };
-        let recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: 0, ..Default::default() };
-        crate::apply_recovered_passport(storage, &passport, &recovery, now);
+        let mut recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: 0, ..Default::default() };
+        crate::apply_recovered_passport(storage, &passport, &mut recovery, now);
         assert!(!storage.message_exists("h-old").unwrap());
         assert!(storage.message_exists("h-new").unwrap());
         assert!(!storage.message_exists("h-group").unwrap());
@@ -21583,6 +22652,55 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         // And this device's own passport says it on.
         let written = crate::current_passport_content(storage, &alice.account.descriptor.account_id).unwrap();
         assert!(written.chat_horizons.contains(&(account.0.clone(), now - 1_000)));
+    }
+
+    /// Another device of ours wrote with a clock a year ahead: the next passport is numbered past it, or the
+    /// holder would keep that one for the whole year. A number no clock gives is not followed.
+    #[test]
+    fn a_holders_newer_version_is_passed() {
+        let alice = create_stage5_peer("pp-version-alice", "Alice", "Alice Laptop");
+        let storage = &alice.app.storage;
+        let own = alice.account.descriptor.account_id.clone();
+        let secret = storage.get_account_rendezvous_secret().unwrap().unwrap();
+        let now = current_unix_ms();
+        let day = 24 * 60 * 60 * 1000;
+        let holder = AccountId("acc-holder".into());
+        storage.choose_passport_holder(&holder, now).unwrap();
+        let ahead = now + 365 * day;
+        assert!(storage.record_passport_confirmed(&holder, ahead, now).unwrap());
+        let next = crate::refresh_own_passport(storage, &secret, &own, now).unwrap().unwrap();
+        assert_eq!(next.version, ahead + 1);
+        assert!(storage.record_passport_confirmed(&holder, i64::MAX, now).unwrap());
+        let next = crate::refresh_own_passport(storage, &secret, &own, now + 2 * day).unwrap().unwrap();
+        assert_eq!(next.version, ahead + 2);
+    }
+
+    /// The name comes with the picture, and an older passport of another holder takes neither back.
+    #[test]
+    fn the_newest_profile_of_all_passports_stands() {
+        let alice = create_stage5_peer("pp-profile-alice", "Alice", "Alice Laptop");
+        let storage = &alice.app.storage;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::new(64, 64)).unwrap();
+        let started = storage.get_local_public_profile_state().unwrap().updated_at_unix_ms;
+        let passport = |name: &str, avatar: Option<&[u8]>, updated_at_unix_ms: i64| crate::AccountPassportV1 {
+            profile: Some(crate::PassportProfileV1 {
+                display_name: name.into(),
+                avatar_mime_type: avatar.map(|_| "image/jpeg".to_string()),
+                avatar_b64: avatar.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+                updated_at_unix_ms,
+            }),
+            ..Default::default()
+        };
+        let mut recovery = crate::AccountRecoveryStateV1 { started_at_unix_ms: started, ..Default::default() };
+        let mut take = |passport: &crate::AccountPassportV1| {
+            crate::apply_recovered_passport(storage, passport, &mut recovery, current_unix_ms());
+            let profile = storage.get_local_public_profile_state().unwrap();
+            (profile.display_name, profile.avatar_bytes.is_some())
+        };
+        assert_eq!(take(&passport("Старое", None, started - 3_000)), ("Старое".to_string(), false));
+        assert_eq!(take(&passport("Алиса", Some(&jpeg), started - 1_000)), ("Алиса".to_string(), true));
+        assert_eq!(take(&passport("Старое", None, started - 2_000)), ("Алиса".to_string(), true), "older, came later");
     }
 
     /// Two hundred contacts with their device bundles do not fit one message; the passport leaves
@@ -21749,6 +22867,29 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         }
     }
 
+    /// Every sweep has a leg of its own; all of them write the one slot the profile claimed, and the contact's
+    /// stays. A sweep nobody answered claims nothing.
+    #[test]
+    fn every_sweep_of_the_dht_leg_writes_the_same_slot() {
+        use crate::DhtOverPeerLeg as _;
+        let db = format!("dht-slots-{}", unique_suffix());
+        let key = [5u8; 32];
+        let silent = FakeSlots::new("friend", false);
+        let friend = FakeSlots::new("friend", true);
+        let theirs = [&key[..], omni_rendezvous::DHT_SLOT_SALTS[0]].concat();
+        friend.kept.borrow_mut().insert(theirs.clone(), b"contact's".to_vec());
+        for (way, times) in [(&silent, 1), (&friend, 8)] {
+            for _ in 0..times {
+                crate::SlotDhtLeg::new(vec![Box::new(way) as Box<dyn crate::DhtSlotWay + '_>])
+                    .for_profile(Some(&db))
+                    .publish(&key, b"ours");
+            }
+        }
+        let kept = friend.kept.borrow();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[&theirs], b"contact's".to_vec());
+    }
+
     /// With our own Mainline dead, a friend's engine goes first; a friend that does not answer is
     /// asked once a sweep, and the pkarr relays — the last hope — take its place (owner, 2026-10-12).
     #[test]
@@ -21832,6 +22973,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         let db_path = app.storage.db_path().to_string_lossy().to_string();
         crate::clear_history_sync_state_for_profile(&db_path);
         let _guard = crate::lock_app_session_guard(&app.session_lock).unwrap();
+        crate::chat_state_round(&app.storage, &app.transport, current_unix_ms());
         crate::history_sync_round(&app.storage, &app.transport, current_unix_ms());
         crate::history_recovery_round(&app.storage, &app.transport, current_unix_ms());
     }
@@ -21988,6 +23130,70 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         assert!(desktop.storage.history_import_source(&line.id).unwrap().is_none(), "from our own device, not «со слов»");
     }
 
+    /// What one device of ours got first and nobody has read comes to the other as unread news, with its
+    /// quote; what is then read, pinned, reacted to, deleted here or cleared by the contact follows.
+    #[test]
+    fn what_was_done_in_a_chat_reaches_our_other_device() {
+        let _guard = network_test_guard();
+        let alice = create_stage5_peer("cs-alice", "Alice", "Alice Laptop");
+        let bob = create_stage5_peer("cs-bob", "Bob", "Bob PC");
+        link_stage5_contact(&alice.app, &bob, "Bob");
+        let desktop = copy_to_second_device(&alice, "cs-alice-desktop");
+        let bob_account = bob.account.descriptor.account_id.clone();
+        let here = &alice.app.storage;
+        let chat = crate::local_chat(here, &bob_account).unwrap().chat_dialog_key;
+        let there_chat = crate::local_chat(&desktop.storage, &bob_account).unwrap().chat_dialog_key;
+        let now = current_unix_ms();
+        for (id, at) in [("cs-1", now - 3_000), ("cs-2", now - 2_000), ("cs-3", now - 1_000)] {
+            here.insert_incoming_message(id, &chat, "новость", at).unwrap();
+        }
+        here.remember_received_message_reply("cs-2", Some("cs-1")).unwrap();
+
+        link_apps_over_mesh(&desktop, &alice.app);
+        let until = |done: &dyn Fn() -> bool| {
+            wait_for_condition(Duration::from_secs(30), || {
+                run_history_round(&alice.app);
+                run_history_round(&desktop);
+                done()
+            })
+        };
+        until(&|| desktop.storage.message_exists("cs-3").unwrap() && desktop.storage.message_exists("cs-1").unwrap());
+        assert_eq!(desktop.storage.count_unread_in_dialog(&there_chat).unwrap(), 3, "nobody has read them");
+        assert_eq!(desktop.take_notifications().unwrap().len(), 3);
+        assert_eq!(desktop.storage.message_reply_to("cs-2").unwrap().as_deref(), Some("cs-1"));
+
+        alice.app.mark_chat_read(&chat).unwrap();
+        alice.app.react_to_message("cs-1", "👍").unwrap();
+        alice.app.pin_message("cs-2", true).unwrap();
+        alice.app.delete_message("cs-3", false).unwrap();
+        until(&|| {
+            desktop.storage.count_unread_in_dialog(&there_chat).unwrap() == 0
+                && desktop.storage.message_reactions("cs-1").unwrap().iter().any(|r| r.mine && r.emoji == "👍")
+                && desktop.storage.message_is_pinned("cs-2").unwrap()
+                && !desktop.storage.message_exists("cs-3").unwrap()
+        });
+
+        // The contact asks one device of ours to clear the chat: it stops asking, and the other clears too.
+        crate::app_message_actions::receive_chat_clear(here, &chat, &bob_account, &omni_types::ChatClearV1 { up_to_unix_ms: now }).unwrap();
+        until(&|| !desktop.storage.message_exists("cs-1").unwrap() && !desktop.storage.message_exists("cs-2").unwrap());
+
+        // We clear it for both on one device: the other of ours clears too, though nobody asked the contact yet.
+        here.insert_incoming_message("cs-4", &chat, "ещё", now + 1).unwrap();
+        until(&|| desktop.storage.message_exists("cs-4").unwrap());
+        alice.app.clear_chat_history(&chat, None, true).unwrap();
+        until(&|| !desktop.storage.message_exists("cs-4").unwrap());
+        assert!(!here.message_exists("cs-4").unwrap(), "and history sync does not bring it back");
+
+        // Everything taken: nothing goes round and round between the two.
+        until(&|| {
+            let taken = |storage: &Storage, by: &OmniApp| {
+                let device = by.storage.get_local_device().unwrap().unwrap().device_id;
+                storage.chat_state_after(storage.chat_state_taken_by(&device).unwrap(), 10).unwrap().1.is_empty()
+            };
+            taken(here, &desktop) && taken(&desktop.storage, &alice.app)
+        });
+    }
+
     /// A file line in history sync brings its file's offer: the taker fetches the file from the device
     /// the line came from — not from the chat's other party, who may be the one that is gone. A file
     /// line counts in the chat's fingerprint like any other; one carrying another message's file
@@ -22024,15 +23230,17 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: "отчёт".into(),
             created_at_unix_ms: 30,
             attachment: file,
+            reply_to: None,
         };
         let lines = [line("f1", Some(offer("f1"))), line("f2", Some(offer("other")))];
         // The wire refuses a line with another message's file outright.
         assert!(omni_protocol::validate_history_sync_message_v1(&omni_types::HistorySyncMessageV1::Lines {
             chat_account_id: bob_account.0.clone(),
             lines: lines.to_vec(),
+            read_through_unix_ms: None,
         })
         .is_err());
-        let added = crate::merge_history_lines(&alice.app.storage, &laptop, "dialog:alice-laptop", &peer, &chat, &lines, 1_000);
+        let added = crate::merge_history_lines(&alice.app.storage, &laptop, "dialog:alice-laptop", &peer, &chat, &lines, false, 1_000);
         assert_eq!(added, 2);
         let file = alice.app.storage.get_attachment_runtime_info("f1").unwrap().expect("the file line keeps its file");
         assert_eq!(file.dialog_key, "dialog:alice-laptop", "fetched from the device that handed it over");
@@ -22061,6 +23269,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: body.into(),
             created_at_unix_ms: at,
             attachment: None,
+            reply_to: None,
         };
         // What the passport counted: two lines.
         let counted = crate::LocalChat {
@@ -22085,14 +23294,14 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             "dialog:bob-pc",
             &peer,
             &chat,
-            &[line("h1", &own, "a", 10), line("x1", &mallory, "not in this chat", 15)],
+            &[line("h1", &own, "a", 10), line("x1", &mallory, "not in this chat", 15)], false,
             1_000,
         );
         assert_eq!(added, 1, "the third account's line is dropped");
         crate::check_recovered_chat(&alice.app.storage, &peer, 1_000);
         assert_eq!(alice.app.storage.get_chat_history_check(&bob_account).unwrap(), Some(omni_storage::ChatHistoryCheck::Incomplete));
         // Bob "remembers" a line from Alice she never wrote, instead of his own.
-        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("h9", &own, "forged", 20)], 1_001);
+        crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("h9", &own, "forged", 20)], false, 1_001);
         crate::check_recovered_chat(&alice.app.storage, &peer, 1_001);
         assert_eq!(alice.app.storage.get_chat_history_check(&bob_account).unwrap(), Some(omni_storage::ChatHistoryCheck::Mismatch));
         let header = alice.app.get_chat_header_contact_summary(contact.primary_dialog_key.clone().unwrap()).unwrap();
@@ -22123,9 +23332,10 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: "a line".into(),
             created_at_unix_ms: at,
             attachment: None,
+            reply_to: None,
         };
         let later = current_unix_ms() + 1_000;
-        let added = crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("old-b-1", before), line("new-b-1", later)], later);
+        let added = crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("old-b-1", before), line("new-b-1", later)], false, later);
         assert_eq!(added, 1);
         assert!(!alice.app.storage.message_exists("old-b-1").unwrap(), "forgotten");
         assert!(alice.app.storage.message_exists("new-b-1").unwrap(), "written after");
@@ -22151,8 +23361,9 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: "deleted on another device".into(),
             created_at_unix_ms: 500,
             attachment: None,
+            reply_to: None,
         };
-        crate::merge_history_lines(&alice.app.storage, &from, "dialog:alice-old-pc", &peer, &chat, &[line], 1_001);
+        crate::merge_history_lines(&alice.app.storage, &from, "dialog:alice-old-pc", &peer, &chat, &[line], false, 1_001);
         assert!(!alice.app.storage.message_exists("x-27").unwrap(), "deleted here before it came");
     }
 
@@ -22175,6 +23386,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: "I agreed to it".into(),
             created_at_unix_ms: at,
             attachment: None,
+            reply_to: None,
         };
         let counted = crate::LocalChat {
             contact_account_id: bob_account.clone(),
@@ -22188,7 +23400,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         recovery.chat_fingerprints.push((bob_account.0.clone(), digest.count, hex::encode(digest.root), 100));
         crate::save_account_recovery(&alice.app.storage, &recovery);
 
-        let added = crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("h1", 10), line("fake-a-0001", 500)], 1_000);
+        let added = crate::merge_history_lines(&alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("h1", 10), line("fake-a-0001", 500)], false, 1_000);
         assert_eq!(added, 1, "the counted line comes back");
         assert!(alice.app.storage.message_exists("h1").unwrap());
         assert!(!alice.app.storage.message_exists("fake-a-0001").unwrap(), "past the count: checked against nothing");
@@ -22213,6 +23425,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
             body: body.into(),
             created_at_unix_ms: at,
             attachment: None,
+            reply_to: None,
         };
         let now = current_unix_ms();
         assert!(crate::load_account_recovery(&alice.app.storage).is_none(), "not being restored");
@@ -22226,7 +23439,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
                 line("o1", &own, "я должна тебе денег", now - 60_000),
                 line("b1", &bob_account, "his own words", now - 50_000),
                 line("b2", &bob_account, "from the future", now + 3_600_000),
-            ],
+            ], false,
             now,
         );
         assert_eq!(added, 1, "only Bob's own line, dated now or before");
@@ -22241,7 +23454,7 @@ fn lifecycle_runtime_gates_block_sensitive_operations_while_locked() {
         recovery.chat_fingerprints.push((bob_account.0.clone(), 1, String::new(), now - 30_000));
         crate::save_account_recovery(&alice.app.storage, &recovery);
         let added = crate::merge_history_lines(
-            &alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("o2", &own, "мои слова", now - 40_000)], now,
+            &alice.app.storage, &from, "dialog:bob-pc", &peer, &chat, &[line("o2", &own, "мои слова", now - 40_000)], false, now,
         );
         assert_eq!(added, 1);
         assert!(alice.app.storage.history_import_source("o2").unwrap().is_some(), "marked «со слов собеседника»");

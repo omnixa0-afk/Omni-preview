@@ -43,26 +43,35 @@ fn duplicate_descriptor(fd: i32) -> OmniResult<std::fs::File> {
 pub extern "C" fn omni_android_stage(handle: *mut OmniAppHandle, json: *const c_char, fd: i32) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         to_result_payload((|| -> OmniResult<_> {
-            #[derive(serde::Deserialize)]
-            struct Staged {
-                kind: String,
-                #[serde(default)]
-                waveform_b64: String,
-                #[serde(default)]
-                preview_b64: String,
-            }
-            let file = duplicate_descriptor(fd)?;
-            let app = &require_handle(handle)?.inner;
-            let staged: Staged = parse_json_request(json, "stage")?;
-            match staged.kind.as_str() {
-                "file" => app.stage_outgoing_file(file),
-                "voice" => app.stage_voice_file(file, &staged.waveform_b64),
-                "video_note" => app.stage_video_note_file(file, &staged.preview_b64),
-                _ => Err(OmniError::InvalidInput("unknown kind of file".into())),
-            }
+            stage_from(handle, json, duplicate_descriptor(fd)?)
         })())
     }))
     .unwrap_or(std::ptr::null_mut())
+}
+
+/// The file is read at the speed of whoever provides it (a cloud's, for one): without the app.
+#[cfg(any(target_os = "android", test))]
+fn stage_from(
+    handle: *mut OmniAppHandle,
+    json: *const c_char,
+    file: impl std::io::Read,
+) -> OmniResult<omni_app::VoiceRecordingStaged> {
+    #[derive(serde::Deserialize)]
+    struct Staged {
+        kind: String,
+        #[serde(default)]
+        waveform_b64: String,
+        #[serde(default)]
+        preview_b64: String,
+    }
+    let staged: Staged = parse_json_request(json, "stage")?;
+    let files = require_handle(handle)?.inner.profile_files("stage")?;
+    match staged.kind.as_str() {
+        "file" => files.stage_outgoing_file(file),
+        "voice" => files.stage_voice_file(file, &staged.waveform_b64),
+        "video_note" => files.stage_video_note_file(file, &staged.preview_b64),
+        _ => Err(OmniError::InvalidInput("unknown kind of file".into())),
+    }
 }
 
 /// Write a message's file out to a descriptor (`{"message_id"}`).
@@ -73,7 +82,8 @@ pub extern "C" fn omni_android_export(handle: *mut OmniAppHandle, json: *const c
         to_result_payload((|| -> OmniResult<()> {
             let file = duplicate_descriptor(fd)?;
             let request: MessageIdRequest = parse_json_request(json, "export")?;
-            require_handle(handle)?.inner.export_document(&request.message_id, file)
+            let export = require_handle(handle)?.inner.document_export(&request.message_id)?;
+            export.write_to(file)
         })())
     }))
     .unwrap_or(std::ptr::null_mut())

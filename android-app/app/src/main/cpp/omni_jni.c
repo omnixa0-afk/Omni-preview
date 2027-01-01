@@ -129,6 +129,42 @@ JNIEXPORT void JNICALL JNI(close)(JNIEnv *env, jobject self, jlong handle) {
     omni_app_free((OmniAppHandle *)(intptr_t)handle);
 }
 
+// New releases: no profile takes part, so no handle.
+extern char *omni_update_check(const char *);
+extern char *omni_update_fetch(const char *);
+extern uint64_t omni_update_progress(void);
+extern void omni_update_stop(void);
+
+static jbyteArray update_request(JNIEnv *env, jbyteArray bytes, char *(*symbol)(const char *)) {
+    char *input = argument(env, bytes);
+    if (!input) return NULL;
+    char *output = symbol(input);
+    free(input);
+    return result(env, output);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(updateCheck)(JNIEnv *env, jobject self, jbyteArray bytes) {
+    (void)self;
+    return update_request(env, bytes, omni_update_check);
+}
+
+JNIEXPORT jbyteArray JNICALL JNI(updateFetch)(JNIEnv *env, jobject self, jbyteArray bytes) {
+    (void)self;
+    return update_request(env, bytes, omni_update_fetch);
+}
+
+JNIEXPORT jlong JNICALL JNI(updateProgress)(JNIEnv *env, jobject self) {
+    (void)env;
+    (void)self;
+    return (jlong)omni_update_progress();
+}
+
+JNIEXPORT void JNICALL JNI(updateStop)(JNIEnv *env, jobject self) {
+    (void)env;
+    (void)self;
+    omni_update_stop();
+}
+
 // Explicit binding list. Kotlin cannot look up arbitrary native symbols.
 #define QUERY(name, symbol) \
     extern char *symbol(OmniAppHandle *); \

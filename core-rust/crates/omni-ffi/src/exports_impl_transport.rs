@@ -41,7 +41,11 @@ fn chat_clear_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *
 fn chat_files_summary_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
         let request: ChatFilesRequest = parse_json_request(request_json, "chat_files_summary request")?;
-        require_handle(handle)?.inner.chat_files_summary(&request.dialog_key, request.filter())
+        let app = &require_handle(handle)?.inner;
+        match &request.message_id {
+            Some(message_id) => app.kept_file_summary(message_id),
+            None => app.chat_files_summary(&request.dialog_key, request.filter()),
+        }
     })();
 
     to_result_payload(result)
@@ -50,7 +54,11 @@ fn chat_files_summary_impl(handle: *mut OmniAppHandle, request_json: *const c_ch
 fn chat_files_delete_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
         let request: ChatFilesRequest = parse_json_request(request_json, "chat_files_delete request")?;
-        require_handle(handle)?.inner.delete_chat_files(&request.dialog_key, request.filter())
+        let app = &require_handle(handle)?.inner;
+        match &request.message_id {
+            Some(message_id) => app.delete_kept_file(message_id),
+            None => app.delete_chat_files(&request.dialog_key, request.filter()),
+        }
     })();
 
     to_result_payload(result)
@@ -140,9 +148,11 @@ fn chat_request_attachment_download_impl(
     let result = (|| -> OmniResult<_> {
         let request: AttachmentDownloadRequest =
             parse_json_request(request_json, "request_attachment_download request")?;
-        require_handle(handle)?
+        // A copy of a file already here may be gigabytes: it is made without the app.
+        let download = require_handle(handle)?
             .inner
-            .request_attachment_download(request.message_id, request.save_path)
+            .begin_attachment_download(request.message_id, request.save_path)?;
+        download.finish()
     })();
 
     to_result_payload(result)
@@ -258,9 +268,8 @@ fn voice_read_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *
 fn media_open_copy_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
         let request: MediaFileRequest = parse_json_request(request_json, "media_open_copy request")?;
-        require_handle(handle)?
-            .inner
-            .open_media_file_copy(request.path, request.file_name)
+        let files = require_handle(handle)?.inner.profile_files("open_media_file_copy")?;
+        files.open_media_file_copy(request.path, request.file_name)
     })();
 
     to_result_payload(result)

@@ -173,6 +173,26 @@ public sealed partial class MessageComposer : UserControl
 
     public void ClearReply() => ReplyPart.Visibility = Visibility.Collapsed;
 
+    /// The recording of this chat that did not go; null — none.
+    internal void ShowUnsent(UnsentRecording? recording)
+    {
+        UnsentPart.Visibility = recording is null ? Visibility.Collapsed : Visibility.Visible;
+        if (recording is not null)
+        {
+            UnsentTextPart.Text = recording.Voice is not null
+                ? Loc.F("Голосовое не отправилось: {0}", recording.Why)
+                : Loc.F("Видеосообщение не отправилось: {0}", recording.Why);
+        }
+    }
+
+    /// «Отправить ещё раз» and the cross of the recording that did not go.
+    public event EventHandler? UnsentRetryRequested;
+    public event EventHandler? UnsentDropRequested;
+
+    private void OnUnsentRetryClicked(object sender, RoutedEventArgs e) => UnsentRetryRequested?.Invoke(this, EventArgs.Empty);
+
+    private void OnUnsentDropClicked(object sender, RoutedEventArgs e) => UnsentDropRequested?.Invoke(this, EventArgs.Empty);
+
     /// Into the message box, the way the focus came (keys or mouse).
     public void FocusInput(FocusState how) => InputPart.Focus(how);
 

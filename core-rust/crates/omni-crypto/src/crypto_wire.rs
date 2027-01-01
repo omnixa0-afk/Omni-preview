@@ -18,11 +18,10 @@ pub fn ephemeral_public_key_to_wire(key: EphemeralPublicKey) -> String {
     hex::encode(key.0)
 }
 
+/// A signature of another length, which a stranger's bytes may hold, is written as it is: it verifies nowhere.
 pub fn signature_to_wire(signature: Signature) -> (String, String) {
-    (
-        hex::encode(&signature.bytes[..32]),
-        hex::encode(&signature.bytes[32..]),
-    )
+    let (r, s) = signature.bytes.split_at(signature.bytes.len().min(32));
+    (hex::encode(r), hex::encode(s))
 }
 
 pub fn identity_public_key_from_wire(value: &str) -> OmniResult<IdentityPublicKey> {

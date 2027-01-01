@@ -78,10 +78,6 @@ impl Storage {
     /// ahead gives way: `i64::MAX` used to lock the person's reaction and the message's update time.
     #[allow(clippy::too_many_arguments)]
     pub fn set_message_reaction(&self, message_id: &str, dialog_key: &str, reactor: &str, mine: bool, emoji: &str, at_unix_ms: i64, unsent: bool, now_unix_ms: i64) -> OmniResult<bool> {
-        let ceiling = now_unix_ms.saturating_add(crate::PIN_CLOCK_AHEAD_MS);
-        if at_unix_ms > ceiling {
-            return Ok(false);
-        }
         let here = self
             .connection
             .query_row(
@@ -93,6 +89,20 @@ impl Storage {
             .map_err(map_sqlite_error)?
             .is_some();
         if !here {
+            return Ok(false);
+        }
+        let changed = self.store_message_reaction(message_id, reactor, mine, emoji, at_unix_ms, unsent, now_unix_ms)?;
+        // A group tells its pins and reactions to every device of its members itself.
+        if changed && !dialog_key.starts_with("group:") {
+            self.note_chat_state_change(CHANGED_REACTION, message_id, reactor)?;
+        }
+        Ok(changed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_message_reaction(&self, message_id: &str, reactor: &str, mine: bool, emoji: &str, at_unix_ms: i64, unsent: bool, now_unix_ms: i64) -> OmniResult<bool> {
+        let ceiling = now_unix_ms.saturating_add(crate::PIN_CLOCK_AHEAD_MS);
+        if at_unix_ms > ceiling {
             return Ok(false);
         }
         let changed = self

@@ -8,7 +8,7 @@
 //! manual choice there resolves to «нет адаптера» and the mesh stays off the network (fail-closed).
 //! An app shell that learns its networks from the platform (Android) can supply the list itself.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// One adapter as the system reports it now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,9 +29,9 @@ pub struct NetworkAdapter {
     /// A network card the system drives as hardware (Ethernet, Wi-Fi, USB tethering) — not a tunnel,
     /// a TAP, a virtual switch or a VPN adapter. Windows: `HardwareInterface` of `MIB_IF_ROW2`.
     pub hardware: bool,
-    /// The adapter has an IPv4 default gateway of its own: it is an uplink to a network, not a
-    /// point-to-point tunnel that only owns routes.
-    pub ipv4_gateway: bool,
+    /// The default gateways of its own. An IPv6 one is usually link-local, so it carries the scope; the
+    /// port is 0.
+    pub gateways: Vec<SocketAddr>,
     /// The system's IPv4 interface metric (lower is preferred); 0 when unknown.
     pub ipv4_metric: u32,
 }
@@ -48,6 +48,12 @@ impl NetworkAdapter {
             })
             .collect();
         v4.iter().copied().find(Ipv4Addr::is_private).or_else(|| v4.first().copied())
+    }
+
+    /// It has an IPv4 default gateway of its own: it is an uplink to a network, not a point-to-point
+    /// tunnel that only owns routes.
+    pub fn has_ipv4_gateway(&self) -> bool {
+        self.gateways.iter().any(SocketAddr::is_ipv4)
     }
 
     /// A native global IPv6 address on this adapter, if any.
@@ -85,7 +91,7 @@ pub fn list_network_adapters() -> std::io::Result<Vec<NetworkAdapter>> {
 mod windows {
     use super::NetworkAdapter;
     use std::ffi::c_void;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
     const AF_UNSPEC: u32 = 0;
     const AF_INET: u16 = 2;
@@ -238,7 +244,7 @@ mod windows {
                     hardware: adapter.oper_status == IF_OPER_STATUS_UP
                         && !adapter.first_unicast.is_null()
                         && is_hardware(adapter.if_index),
-                    ipv4_gateway: has_ipv4_gateway(adapter.first_gateway),
+                    gateways: gateways(adapter.first_gateway),
                     ipv4_metric: adapter.ipv4_metric,
                 });
             }
@@ -261,17 +267,34 @@ mod windows {
         addresses
     }
 
-    fn has_ipv4_gateway(first: *const GatewayAddress) -> bool {
+    fn gateways(first: *const GatewayAddress) -> Vec<SocketAddr> {
+        let mut gateways = Vec::new();
         let mut current = first;
         while !current.is_null() {
             // SAFETY: as in `walk` — a list inside the system-filled buffer.
             let gateway = unsafe { &*current };
-            if matches!(sockaddr_ip(gateway.sockaddr, gateway.sockaddr_length), Some(IpAddr::V4(v4)) if !v4.is_unspecified()) {
-                return true;
+            match sockaddr_ip(gateway.sockaddr, gateway.sockaddr_length) {
+                Some(ip) if ip.is_unspecified() => {}
+                Some(IpAddr::V6(v6)) => {
+                    let scope = sockaddr_scope(gateway.sockaddr, gateway.sockaddr_length);
+                    gateways.push(SocketAddrV6::new(v6, 0, 0, scope).into());
+                }
+                Some(v4) => gateways.push(SocketAddr::new(v4, 0)),
+                None => {}
             }
             current = gateway.next;
         }
-        false
+        gateways
+    }
+
+    /// `sin6_scope_id` of an IPv6 sockaddr.
+    fn sockaddr_scope(sockaddr: *const u8, length: i32) -> u32 {
+        if sockaddr.is_null() || length < 28 {
+            return 0;
+        }
+        // SAFETY: the system says `length` bytes are there.
+        let bytes = unsafe { std::slice::from_raw_parts(sockaddr, 28) };
+        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]])
     }
 
     fn sockaddr_ip(sockaddr: *const u8, length: i32) -> Option<IpAddr> {
@@ -324,8 +347,8 @@ mod tests {
         for adapter in &adapters {
             assert!(!adapter.id.is_empty(), "every adapter has an id: {adapter:?}");
             eprintln!(
-                "{} hardware={} gateway={} metric={} {:?}",
-                adapter.name, adapter.hardware, adapter.ipv4_gateway, adapter.ipv4_metric, adapter.addresses
+                "{} hardware={} gateways={:?} metric={} {:?}",
+                adapter.name, adapter.hardware, adapter.gateways, adapter.ipv4_metric, adapter.addresses
             );
         }
         #[cfg(windows)]
@@ -340,7 +363,7 @@ mod tests {
                     .expect("the route's source address is on a listed adapter");
                 assert!(holder.up, "the route leaves through an adapter that is up: {holder:?}");
                 assert!(
-                    holder.ipv4_gateway || !holder.hardware,
+                    holder.has_ipv4_gateway() || !holder.hardware,
                     "a network card that carries the route has a gateway: {holder:?}"
                 );
             }
@@ -368,7 +391,7 @@ mod tests {
             index_v6: 1,
             up: true,
             hardware: true,
-            ipv4_gateway: true,
+            gateways: vec!["192.168.1.1:0".parse().unwrap()],
             ipv4_metric: 25,
             addresses: vec![
                 "169.254.1.1".parse().unwrap(),

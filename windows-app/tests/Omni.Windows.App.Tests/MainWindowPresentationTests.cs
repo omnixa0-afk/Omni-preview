@@ -203,7 +203,7 @@ public sealed class MainWindowPresentationTests
         string status = MainWindowPresentation.BuildContactStatus(
             contact,
             nowUnixMs,
-            new HashSet<string>());
+            Linked());
 
         Assert.Equal("Недавно в сети", status);
     }
@@ -219,13 +219,13 @@ public sealed class MainWindowPresentationTests
 
         Assert.Equal(
             "Недавно в сети",
-            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, new HashSet<string>()));
+            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, Linked()));
         Assert.Equal(
             "В сети",
             MainWindowPresentation.BuildContactStatus(
                 contact,
                 nowUnixMs,
-                new HashSet<string> { "acct-peer" }));
+                Linked(ContactPresenceDotKind.Live)));
     }
     [Fact]
     public void BuildContactStatus_AnOutgoingRequestSaysWhetherItReachedTheContact()
@@ -241,20 +241,35 @@ public sealed class MainWindowPresentationTests
         ContactConnectionDto Connection(string? request, string? reason = null, AddressFamilyGapDto? gap = null)
             => new("acct-peer", "cannot_reach", null, null, reason ?? "not_approved", false, null, false, null, null, request, gap);
 
-        Assert.Equal("Запрос создан", MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, new HashSet<string>()));
+        Assert.Equal("Запрос создан", MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, Linked()));
         Assert.Equal(
             "Запрос ждёт связи с контактом",
-            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, new HashSet<string>(), Connection("waiting_for_link")));
+            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, Linked(), Connection("waiting_for_link")));
         Assert.Equal(
             "Запрос доставлен, ждём ответа",
-            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, new HashSet<string>(), Connection("delivered")));
+            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, Linked(), Connection("delivered")));
         Assert.Equal(
             "Запрос не доставлен: у вас только IPv6, у контакта только IPv4 — нужен релей",
             MainWindowPresentation.BuildContactStatus(
                 contact,
                 nowUnixMs,
-                new HashSet<string>(),
+                Linked(),
                 Connection("waiting_for_link", "no_common_address_family", new AddressFamilyGapDto("IPv6", "IPv4"))));
+    }
+
+    private static Dictionary<string, ContactPresenceDotKind> Linked(ContactPresenceDotKind? how = null)
+        => how is { } kind ? new() { ["acct-peer"] = kind } : [];
+
+    /// A link through other nodes has a dot of its own and the same word: the person is online either way.
+    [Fact]
+    public void ALinkThroughOtherNodesHasItsOwnDot()
+    {
+        long nowUnixMs = 1_700_000_000_000;
+        ContactSnapshot contact = ApprovedPeerContact(nowUnixMs);
+        ContactPresenceDotKind kind = MainWindowPresentation.MapContactPresenceDotKind(
+            contact, nowUnixMs, Linked(ContactPresenceDotKind.Routed));
+        Assert.Equal(ContactPresenceDotKind.Routed, kind);
+        Assert.Equal("В сети", MainWindowPresentation.MapContactPresenceText(contact, kind));
     }
 
     [Fact]
@@ -265,13 +280,13 @@ public sealed class MainWindowPresentationTests
 
         Assert.Equal(
             ContactPresenceDotKind.Recent,
-            MainWindowPresentation.MapContactPresenceDotKind(contact, nowUnixMs, new HashSet<string>()));
+            MainWindowPresentation.MapContactPresenceDotKind(contact, nowUnixMs, Linked()));
         Assert.Equal(
             ContactPresenceDotKind.Live,
             MainWindowPresentation.MapContactPresenceDotKind(
                 contact,
                 nowUnixMs,
-                new HashSet<string> { "acct-peer" }));
+                Linked(ContactPresenceDotKind.Live)));
     }
 
     [Fact]
@@ -284,7 +299,7 @@ public sealed class MainWindowPresentationTests
         // поля замирают, подпись совпадает, строка не перерисовывается.
         long nowUnixMs = 1_700_000_000_000;
         ContactSnapshot contact = ApprovedPeerContact(nowUnixMs) with { PresenceState = "online" };
-        var linked = new HashSet<string> { "acct-peer" };
+        var linked = Linked(ContactPresenceDotKind.Live);
 
         string live = MainWindowPresentation.BuildContactItemSignature(
             contact,
@@ -292,8 +307,8 @@ public sealed class MainWindowPresentationTests
             MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, linked));
         string dropped = MainWindowPresentation.BuildContactItemSignature(
             contact,
-            MainWindowPresentation.MapContactPresenceDotKind(contact, nowUnixMs, new HashSet<string>()),
-            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, new HashSet<string>()));
+            MainWindowPresentation.MapContactPresenceDotKind(contact, nowUnixMs, Linked()),
+            MainWindowPresentation.BuildContactStatus(contact, nowUnixMs, Linked()));
 
         Assert.NotEqual(live, dropped);
     }
@@ -323,7 +338,7 @@ public sealed class MainWindowPresentationTests
             PresenceLastSeenAtUnixMs = nowUnixMs + 5_000,
             PresenceLastActivityAtUnixMs = nowUnixMs + 5_000,
         };
-        var linked = new HashSet<string> { "acct-peer" };
+        var linked = Linked(ContactPresenceDotKind.Live);
 
         string Signature(ContactSnapshot c) => MainWindowPresentation.BuildContactItemSignature(
             c,
@@ -340,8 +355,8 @@ public sealed class MainWindowPresentationTests
         // потому, что считались из разного: слово приходило из ядра (объявленное присутствие пира),
         // точка — из живого линка. Инвариант теперь один: обе — проекции одного решения.
         long nowUnixMs = 1_700_000_000_000;
-        var linked = new HashSet<string> { "acct-peer" };
-        var notLinked = new HashSet<string>();
+        var linked = Linked(ContactPresenceDotKind.Live);
+        var notLinked = Linked();
 
         // Самый коварный случай: пир объявил себя офлайн, но линк с ним живой.
         ContactSnapshot staleOffline = ApprovedPeerContact(nowUnixMs) with { PresenceState = "offline" };

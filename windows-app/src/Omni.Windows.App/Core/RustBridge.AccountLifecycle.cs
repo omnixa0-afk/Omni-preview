@@ -38,7 +38,7 @@ internal sealed partial class RustBridge
 
     public void ExportCurrentDatabaseBackup(string destinationPath)
     {
-        string payload = CallRaw(
+        string payload = CallRawLong(
             () => NativeMethods.omni_identity_export_current_database_backup(
                 handle,
                 JsonSerializer.Serialize(

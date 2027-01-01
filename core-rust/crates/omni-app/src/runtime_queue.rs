@@ -18,7 +18,7 @@ const MAX_INBOUND_ATTACHMENTS_PER_DIALOG: i64 = 8;
 // cut it short). The first tick looks at once.
 const ATTACHMENT_PREPARATION_SCAN_EVERY_MS: i64 = 10_000;
 // How long a download may sit without progress before the request is sent again. Progress
-// checkpoints are written every 250 ms while chunks arrive (ATTACHMENT_PROGRESS_CHECKPOINT_INTERVAL_MS),
+// checkpoints are written every 250 ms while chunks arrive, 5 s at most on a slow disk (ATTACHMENT_CHECKPOINT_PAUSE),
 // so nothing moving for this long on a connected dialog is a real stall and not pacing. See
 // docs/bugs/attachment-transfer-never-starts.md.
 const ATTACHMENT_DOWNLOAD_REQUEST_RETRY_AFTER_MS: i64 = 20_000;
@@ -55,6 +55,8 @@ struct QueueWorkerState {
     reconcile_requests_seen: u64,
     // Deletions, clears, pins and reactions the other side has not said it took.
     action_retries: crate::app_message_actions::ActionRetries,
+    // The profile whose downloads cut off in their last step were put back.
+    cut_off_downloads_of: Option<omni_identity::LocalProfileId>,
     // Downloads that were requested and have not moved a byte since, keyed by message_id.
     stalled_downloads: std::collections::HashMap<String, StalledDownloadWatch>,
 }
@@ -102,6 +104,20 @@ fn run_queue_worker(
     }
 }
 
+/// A download the app was closed in the last step of (checked, being moved into place) goes through that step
+/// now: nothing else looks at one in that state, and it stood at «Проверка» for good.
+fn finish_cut_off_downloads(storage: &Storage, now_unix_ms: i64) -> OmniResult<()> {
+    static STARTED_AT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let started_at = *STARTED_AT.get_or_init(current_unix_ms);
+    for message_id in storage.put_back_cut_off_downloads(started_at, now_unix_ms)? {
+        let done = storage
+            .get_attachment_runtime_info(&message_id)?
+            .map(|runtime| complete_received_attachment(storage, &runtime, runtime.active_transfer_id.as_deref().unwrap_or_default()));
+        omni_app_trace_log("attachment/cut-off", &format!("message={message_id} put back, finished={done:?}"));
+    }
+    Ok(())
+}
+
 fn process_queue_tick(
     storage: &Storage,
     transport: &TransportManager,
@@ -113,6 +129,11 @@ fn process_queue_tick(
     }
 
     let now = current_unix_ms();
+    let active = storage.get_active_profile_id()?;
+    if worker_state.cut_off_downloads_of != active {
+        worker_state.cut_off_downloads_of = active;
+        finish_cut_off_downloads(storage, now)?;
+    }
     let snapshot = transport.snapshot();
     crate::tick_cost::mark("signed-in+snapshot");
     {
@@ -277,6 +298,8 @@ fn process_queue_tick(
             );
             let _ = tell_devices_our_couriers(storage, transport, &mut worker_state.courier_sets_told);
             account_passport_round(storage, transport, now);
+            // Before the lines: a deletion told first keeps its line from being handed over.
+            chat_state_round(storage, transport, now);
             history_sync_round(storage, transport, now);
             history_recovery_round(storage, transport, now);
             crate::app_group_rejoin::group_rejoin_round(storage, transport, now);
@@ -613,6 +636,12 @@ fn send_presence_ping_to_session(
     let Some(remote_account_id) = contact.remote_account_id.clone() else {
         return Ok(());
     };
+    // Asks who is there now. Held for a contact who is away, the probes of every 10 seconds pushed out
+    // the messages waiting for them; with no link the attempt only keeps its pace.
+    if !transport.has_link_for_dialog_key(dialog_key) {
+        storage.record_contact_presence_sent(&contact.contact_id, now_unix_ms)?;
+        return Ok(());
+    }
     let ping_id = format!(
         "presence-{}-{}",
         now_unix_ms,
@@ -643,7 +672,7 @@ fn send_presence_ping_to_session(
         return Ok(());
     };
     storage.store_session_record(&mut outgoing.updated_session)?;
-    transport.send_wire_envelope_for_dialog_key(dialog_key, &outgoing.envelope)?;
+    transport.send_wire_envelope_now_or_never(dialog_key, &outgoing.envelope)?;
     storage.record_contact_presence_sent(&contact.contact_id, now_unix_ms)?;
     // Проба заводится в СЕССИИ, а не в диалоге: ответ на неё — единственное доказательство, что
     // наше исходящее плечо живо. См. docs/decisions/reachability-belongs-to-the-session.md.
@@ -1978,6 +2007,7 @@ fn established_session_with_device(
         Some(session) if now_unix_ms - session.updated_at_unix_ms < SESSION_BOOTSTRAP_REISSUE_AFTER_MS => {
             Ok(None)
         }
+        Some(session) if bootstrap_waits_for_them(storage, transport, &session, device_dialog_key) => Ok(None),
         waiting => {
             let Some(mut bundle) = storage.get_remote_prekey_bundle(account_id, device_id)? else {
                 return Ok(None);
@@ -1986,13 +2016,14 @@ fn established_session_with_device(
             if waiting.is_some() {
                 bundle.one_time_prekey = None;
             }
-            let (session, bootstrap, _observed_at) =
+            let (session, bootstrap) =
                 bootstrap_session_for_remote_bundle(storage, &bundle, now_unix_ms)?;
             let envelope = omni_messaging::wrap_session_bootstrap(bootstrap)?;
             if let Err(error) = transport.send_wire_envelope_for_dialog_key(device_dialog_key, &envelope) {
                 bootstrap_did_not_go_out(storage, session);
                 return Err(error);
             }
+            remember_bootstrap(storage, &session, &envelope);
             omni_app_trace_log(
                 "session/start",
                 &format!("device={} session bootstrap sent ({waits})", device_id.0),
@@ -2307,62 +2338,31 @@ fn send_existing_message_to_device(
             {
                 return Ok(SendExistingMessageOutcome::DeferredUntilSessionEstablished);
             }
+            if bootstrap_waits_for_them(storage, transport, &existing_session, &target.dialog_key) {
+                return Ok(SendExistingMessageOutcome::DeferredUntilSessionEstablished);
+            }
             let mut bundle = remote_bundle()?;
             bundle.one_time_prekey = None;
-            let (session, bootstrap, observed_at) =
+            let (session, bootstrap) =
                 bootstrap_session_for_remote_bundle(storage, &bundle, now_unix_ms)?;
-            let envelope = omni_messaging::wrap_session_bootstrap(bootstrap.clone())?;
+            let envelope = omni_messaging::wrap_session_bootstrap(bootstrap)?;
             if let Err(error) = transport.send_wire_envelope_for_dialog_key(&target.dialog_key, &envelope) {
                 bootstrap_did_not_go_out(storage, session);
                 return Err(error);
             }
-            storage.upsert_message_security_metadata(
-                &format!(
-                    "bootstrap::{}::{}::{}",
-                    session.session_address.remote_account_id.0,
-                    session.session_address.remote_device_id.0,
-                    observed_at
-                ),
-                &existing.dialog_key,
-                Some(&contact.contact_id),
-                Some(&session.session_address),
-                Some(&session.session_address.remote_account_id),
-                Some(&session.session_address.remote_device_id),
-                MessageEncryptionState::BootstrapSent.as_db_value(),
-                Some(omni_crypto::SessionBootstrapState::InitiatorBootstrapCreated),
-                Some(SecurityPayloadKind::SessionBootstrap.as_db_value()),
-                observed_at,
-                now_unix_ms,
-            )?;
+            remember_bootstrap(storage, &session, &envelope);
             return Ok(SendExistingMessageOutcome::DeferredUntilSessionEstablished);
         }
         None => {
             let bundle = remote_bundle()?;
-            let (session, bootstrap, observed_at) =
+            let (session, bootstrap) =
                 bootstrap_session_for_remote_bundle(storage, &bundle, now_unix_ms)?;
-            let envelope = omni_messaging::wrap_session_bootstrap(bootstrap.clone())?;
+            let envelope = omni_messaging::wrap_session_bootstrap(bootstrap)?;
             if let Err(error) = transport.send_wire_envelope_for_dialog_key(&target.dialog_key, &envelope) {
                 bootstrap_did_not_go_out(storage, session);
                 return Err(error);
             }
-            storage.upsert_message_security_metadata(
-                &format!(
-                    "bootstrap::{}::{}::{}",
-                    session.session_address.remote_account_id.0,
-                    session.session_address.remote_device_id.0,
-                    observed_at
-                ),
-                &existing.dialog_key,
-                Some(&contact.contact_id),
-                Some(&session.session_address),
-                Some(&session.session_address.remote_account_id),
-                Some(&session.session_address.remote_device_id),
-                MessageEncryptionState::BootstrapSent.as_db_value(),
-                Some(omni_crypto::SessionBootstrapState::InitiatorBootstrapCreated),
-                Some(SecurityPayloadKind::SessionBootstrap.as_db_value()),
-                observed_at,
-                now_unix_ms,
-            )?;
+            remember_bootstrap(storage, &session, &envelope);
             return Ok(SendExistingMessageOutcome::DeferredUntilSessionEstablished);
         }
     };
@@ -2467,6 +2467,10 @@ fn send_existing_message_to_device(
         existing.created_at_unix_ms,
         current_unix_ms(),
     )?;
+    // Under the key the session has AFTER this envelope: the first one sent after hearing from the peer
+    // starts a new chain and changes it. Remembered under the key before, the next attempt did not find
+    // it and encrypted the message a second time.
+    let session_key = session_instance_key(&session);
     remember_outgoing_envelope(&db_path, &existing.id, &session_key, &outgoing.envelope);
     // Счётчик отправки — В ТРАССЕ, потому что весь разбор заклинивания до сих пор выводил разрыв
     // КОСВЕННО (по числу отказов на той стороне), а прямого числа не было ни у кого. Пишем только
@@ -2500,7 +2504,7 @@ fn finish_encrypted_send(
     contact_id: &ContactId,
     envelope: &omni_types::WireEnvelopeV1,
 ) -> OmniResult<SendExistingMessageOutcome> {
-    transport.send_wire_envelope_for_dialog_key(device_dialog_key, envelope)?;
+    let delivery = transport.send_wire_envelope_for_dialog_key_reporting(device_dialog_key, envelope)?;
     // Increment 3 (delivery-reliability-model.md): once a message has used up the fast-retry budget
     // still unconfirmed, ALSO back it with durable store-and-forward. A mesh `Sent` only means
     // "handed to QUIC" — over a relay whose route to the peer isn't re-established yet (e.g. right
@@ -2512,7 +2516,11 @@ fn finish_encrypted_send(
     if attempts_so_far == DURABLE_BACKSTOP_AFTER_ATTEMPTS {
         let _ = transport.hold_durable_for_dialog_key(device_dialog_key, envelope);
     }
-    storage.record_contact_presence_activity(contact_id, current_unix_ms())?;
+    // Only over a link that answers: put by for later, or into a silent one, it says nothing of the contact —
+    // one waiting message kept somebody gone for weeks «recently online».
+    if delivery == omni_transport::WireEnvelopeDelivery::Live {
+        storage.record_contact_presence_activity(contact_id, current_unix_ms())?;
+    }
     Ok(SendExistingMessageOutcome::Sent)
 }
 
@@ -2525,11 +2533,41 @@ fn bootstrap_did_not_go_out(storage: &Storage, mut session: omni_crypto::Session
     let _ = storage.store_session_record(&mut session);
 }
 
+/// Remember the bootstrap a session went out with, for [`bootstrap_waits_for_them`].
+fn remember_bootstrap(
+    storage: &Storage,
+    session: &omni_crypto::SessionRecord,
+    envelope: &omni_types::WireEnvelopeV1,
+) {
+    remember_outgoing_envelope(
+        &storage.db_path().to_string_lossy(),
+        BOOTSTRAP_ENVELOPE_ID,
+        &session_instance_key(session),
+        envelope,
+    );
+}
+
+/// The device is away and this session's bootstrap is held for it: another one would only take more
+/// room among what waits for the device. Once there is a link, a lost one is sent again as before.
+fn bootstrap_waits_for_them(
+    storage: &Storage,
+    transport: &TransportManager,
+    session: &omni_crypto::SessionRecord,
+    dialog_key: &str,
+) -> bool {
+    cached_outgoing_envelope(
+        &storage.db_path().to_string_lossy(),
+        BOOTSTRAP_ENVELOPE_ID,
+        &session_instance_key(session),
+    )
+    .is_some_and(|envelope| transport.waits_for_peer_to_return(dialog_key, &envelope))
+}
+
 fn bootstrap_session_for_remote_bundle(
     storage: &Storage,
     bundle: &omni_crypto::PrekeyBundle,
     now_unix_ms: i64,
-) -> OmniResult<(omni_crypto::SessionRecord, SessionBootstrapMessageV1, i64)> {
+) -> OmniResult<(omni_crypto::SessionRecord, SessionBootstrapMessageV1)> {
     #[cfg(test)]
     if answers_no_session_bootstraps(&storage.db_path().to_string_lossy()) {
         return Err(OmniError::Transport("this profile opens no sessions (test)".to_string()));
@@ -2568,7 +2606,7 @@ fn bootstrap_session_for_remote_bundle(
         invite_claim_hex: None,
     };
 
-    Ok((session, bootstrap_v1, now_unix_ms))
+    Ok((session, bootstrap_v1))
 }
 
 #[cfg(test)]

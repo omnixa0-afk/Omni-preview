@@ -149,6 +149,7 @@ internal static partial class NativeMethods
             LoadDiscoverabilityExports();
             LoadExitExports();
             LoadNotificationExports();
+            LoadUpdateExports();
             LoadScreenControlExports();
             LoadCallMediaExports();
             LoadMediaFileExports();

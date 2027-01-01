@@ -5,7 +5,9 @@ using System.Threading.Tasks;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Shapes;
 using Omni.Windows.App.Core;
+using Omni.Windows.App.Presentation;
 
 namespace Omni.Windows.App;
 
@@ -23,9 +25,11 @@ public sealed partial class MainWindow
     private bool suppressDhtEntryNodeToggle;
     private bool suppressProviderModeChange;
 
-    // The status line of each courier row, by courier id — refreshed in place by the live poll, so a
-    // row (and its mode box) is not rebuilt under the user's hand every few seconds.
-    private readonly System.Collections.Generic.Dictionary<long, TextBlock> providerStatusLines = new();
+    // What moves in each courier row, by courier id — refreshed in place by the live poll, so a row (and
+    // its mode box) is not rebuilt under the user's hand every few seconds.
+    private readonly System.Collections.Generic.Dictionary<long, (Ellipse Dot, TextBlock Line, ComboBox Mode)> providerStatusLines = new();
+    private System.Collections.Generic.IReadOnlyList<Core.RendezvousProviderDto> shownProviders = [];
+    private RustBridge.DhtRendezvousStatus? shownDhtStatus;
 
     // Live DHT-status poll: runs only while the page showing it is on screen (started/stopped in
     // MainWindow.SettingsPages.cs). Each tick reads dht_rendezvous_status OFF the UI thread
@@ -36,8 +40,17 @@ public sealed partial class MainWindow
     private StackPanel SettingsProvidersListPanel =>
         ResolveSectionElement<StackPanel>(SettingsSectionHost, nameof(SettingsProvidersListPanel));
 
-    private TextBlock SettingsDhtRendezvousStatusTextBlock =>
-        ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsDhtRendezvousStatusTextBlock));
+    private Ellipse SettingsProvidersDot =>
+        ResolveSectionElement<Ellipse>(SettingsSectionHost, nameof(SettingsProvidersDot));
+
+    private TextBlock SettingsProvidersTitleTextBlock =>
+        ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsProvidersTitleTextBlock));
+
+    private TextBlock SettingsProvidersDetailTextBlock =>
+        ResolveSectionElement<TextBlock>(SettingsSectionHost, nameof(SettingsProvidersDetailTextBlock));
+
+    private Expander SettingsProvidersExpander =>
+        ResolveSectionElement<Expander>(SettingsSectionHost, nameof(SettingsProvidersExpander));
 
     private ToggleSwitch SettingsDhtEntryNodeToggle =>
         ResolveSectionElement<ToggleSwitch>(SettingsSectionHost, nameof(SettingsDhtEntryNodeToggle));
@@ -98,6 +111,7 @@ public sealed partial class MainWindow
         if (!rendezvousProvidersAddWired)
         {
             SettingsAddProviderButton.Click += OnAddRendezvousProviderClicked;
+            Features.Shared.SettingRow.HideWhenEmpty(SettingsProvidersStatusTextBlock);
             rendezvousProvidersAddWired = true;
         }
 
@@ -125,7 +139,7 @@ public sealed partial class MainWindow
     // spawn side takes the same path via app_rendezvous.rs::helper_launch). Checking only for the file
     // lied on single-file — it reported "rebuild the app" while self-exec would launch the leg fine.
     private static bool DhtHelperLaunchable() =>
-        File.Exists(Path.Combine(AppContext.BaseDirectory, "omni-dht-helper.exe")) ||
+        File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "omni-dht-helper.exe")) ||
         Core.HelperMode.SelfExecSupported;
 
     // Entry-node (server) role: show the toggle state + the public entry address to share. Applies on
@@ -156,7 +170,7 @@ public sealed partial class MainWindow
             else if (TryGetDhtStatus() is { Enabled: false })
             {
                 SettingsDhtEntryNodeStatusTextBlock.Text =
-                    Loc.T("Включите Mainline в списке выше — без него движок не запускается, и точка входа не работает.");
+                    Loc.T("Включите Mainline на странице «Связь» — без него точка входа не работает.");
             }
             else if (!DhtHelperLaunchable())
             {
@@ -212,11 +226,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-        package.SetText(endpoint);
-        global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-        SettingsDhtEntryNodeStatusTextBlock.Text =
-            Loc.T("Адрес скопирован — друг добавит его у себя в «Узлы входа в рой».");
+        SettingsDhtEntryNodeStatusTextBlock.Text = Features.Shared.ClipboardText.Set(endpoint)
+            ? Loc.T("Адрес скопирован — друг добавит его у себя в «Узлы входа в рой».")
+            : Features.Shared.ClipboardText.Busy;
     }
 
     private void RefreshDhtBootstrap()
@@ -324,11 +336,9 @@ public sealed partial class MainWindow
         try
         {
             string token = rustBridge.ExportDhtBootstrapBundle();
-            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
-            package.SetText(token);
-            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
-            SettingsDhtBootstrapBundleStatusTextBlock.Text =
-                Loc.T("Список скопирован как токен om3dhtboot:. Опубликуйте его внутри сегмента — импортировать сможет кто угодно.");
+            SettingsDhtBootstrapBundleStatusTextBlock.Text = Features.Shared.ClipboardText.Set(token)
+                ? Loc.T("Список скопирован как токен om3dhtboot:. Опубликуйте его внутри сегмента — импортировать сможет кто угодно.")
+                : Features.Shared.ClipboardText.Busy;
         }
         catch (Exception ex)
         {
@@ -464,12 +474,8 @@ public sealed partial class MainWindow
             return; // unknown — keep whatever the interim/refresh set
         }
 
-        SettingsDhtRendezvousStatusTextBlock.Text =
-            !status.Enabled ? Loc.T("⚪ Mainline выключен — включите его в списке выше, чтобы настройки ниже работали.")
-            : !status.Running ? Loc.T("🟡 Mainline запускается…")
-            : status.NodeCount <= 0 && status.EmptyForMs >= DhtBlockedAfterMs ? DhtBlockedStatus(status.WayIn, status.FriendProxy)
-            : status.NodeCount <= 0 ? Loc.T("🟡 Подключаемся к рою Mainline…")
-            : Loc.F("🟢 Подключено к рою Mainline · {0} {1}", status.NodeCount, NodesWord(status.NodeCount));
+        shownDhtStatus = status;
+        ShowProviderStatuses();
 
         // Immediate-apply also makes the entry-node public address appear without a manual refresh —
         // flip the status text from "поднимается…" to ready and show the shareable address live.
@@ -482,16 +488,23 @@ public sealed partial class MainWindow
         }
     }
 
+    /// How our own node in the swarm is doing: the line of the Mainline row.
+    private static (LinkDot Dot, string Text) DescribeDht(RustBridge.DhtRendezvousStatus status) =>
+        !status.Running ? (LinkDot.Warning, Loc.T("Запускается…"))
+        : status.NodeCount > 0 ? (LinkDot.Good, Loc.F("На связи {0} {1}", status.NodeCount, NodesWord(status.NodeCount)))
+        : status.EmptyForMs >= DhtBlockedAfterMs ? DhtBlockedStatus(status.WayIn, status.FriendProxy)
+        : (LinkDot.Warning, Loc.T("Подключаемся…"));
+
     /// Our own Mainline sees no swarm: the network drops DHT traffic. The core then goes in through a
     /// friend's engine or the pkarr relays and says which way the last op went.
-    private static string DhtBlockedStatus(string? wayIn, bool friendProxy) => wayIn switch
+    private static (LinkDot Dot, string Text) DhtBlockedStatus(string? wayIn, bool friendProxy) => wayIn switch
     {
-        "friend" => Loc.T("🟡 Сеть не пропускает Mainline — в рой идём через друга (его узел ищет за нас)."),
-        "pkarr relays" => Loc.T("🟡 Сеть не пропускает Mainline — в рой идём через pkarr-relay (по HTTPS)."),
-        "none" => Loc.T("🟠 Сеть не пропускает Mainline, и обходы (через друга, через pkarr-relay) сейчас не отвечают. Поиск идёт через другие курьеры (ntfy, Nostr)."),
+        "friend" => (LinkDot.Warning, Loc.T("Сеть не пропускает Mainline — ищем через друга.")),
+        "pkarr relays" => (LinkDot.Warning, Loc.T("Сеть не пропускает Mainline — ищем через pkarr-relay (по HTTPS).")),
+        "none" => (LinkDot.Bad, Loc.T("Сеть не пропускает Mainline, обходы не отвечают. Ищем через другие ящики.")),
         // Not tried yet: the way in is taken by the next search for a contact (every few minutes).
-        _ when friendProxy => Loc.T("🟡 Сеть не пропускает Mainline — на связи друг, через которого можно ходить в рой; обход включится при следующем поиске контактов."),
-        _ => Loc.T("🟠 Сеть не пропускает Mainline — ни один узел роя не отвечает. Обход через pkarr-relay включится при следующем поиске контактов; пока ищем через ntfy и Nostr."),
+        _ when friendProxy => (LinkDot.Warning, Loc.T("Сеть не пропускает Mainline — со следующего поиска пойдём через друга.")),
+        _ => (LinkDot.Bad, Loc.T("Сеть не пропускает Mainline — со следующего поиска пойдём через pkarr-relay.")),
     };
 
     /// Russian plural for "узел" (1 узел / 2–4 узла / 5+ узлов, with the 11–14 exception).
@@ -542,6 +555,8 @@ public sealed partial class MainWindow
         {
             list.Children.Add(BuildRendezvousProviderRow(provider, explained.Add(provider.Kind)));
         }
+
+        ApplyProviderStatuses(providers);
     }
 
     // How many couriers this profile posts to and looks at, and how many of them live inside the local
@@ -623,33 +638,43 @@ public sealed partial class MainWindow
             || (b[0] == 169 && b[1] == 254);
     }
 
+    // One line while the box works: a dot and the host. Words come under it when there is something to say.
     private Border BuildRendezvousProviderRow(Core.RendezvousProviderDto provider, bool explainKind)
     {
         var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        Ellipse dot = NewLinkDot();
+        grid.Children.Add(dot);
+
         var info = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        info.Children.Add(new TextBlock { Text = ProviderTitle(provider) });
-        info.Children.Add(new TextBlock
+        info.Children.Add(new TextBlock { Text = ProviderTitle(provider), TextWrapping = TextWrapping.Wrap });
+        string about = string.Join(" · ", new[]
         {
-            Text = explainKind ? ProviderTradeOff(provider) : ProviderSourceLabel(provider.Source),
-            Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
-            TextWrapping = TextWrapping.WrapWholeWords,
-        });
-        var status = new TextBlock
+            explainKind ? ProviderTradeOff(provider) : string.Empty,
+            ProviderSourceLabel(provider.Source),
+        }.Where(part => part.Length > 0));
+        if (about.Length > 0)
         {
-            Text = ProviderStatusText(provider),
-            Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
-            TextWrapping = TextWrapping.WrapWholeWords,
-        };
-        providerStatusLines[provider.Id] = status;
-        info.Children.Add(status);
-        Grid.SetColumn(info, 0);
+            info.Children.Add(new TextBlock
+            {
+                Text = about,
+                Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"],
+            });
+        }
+
+        var line = new TextBlock { Style = (Style)Application.Current.Resources["SettingCaptionTextStyle"] };
+        Features.Shared.SettingRow.HideWhenEmpty(line);
+        info.Children.Add(line);
+        Grid.SetColumn(info, 1);
         grid.Children.Add(info);
 
-        var controls = new StackPanel { Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         var mode = new ComboBox { MinWidth = 200 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(mode, ProviderTitle(provider));
+        providerStatusLines[provider.Id] = (dot, line, mode);
         mode.Items.Add(Loc.T("Читать и публиковать"));
         mode.Items.Add(Loc.T("Только читать"));
         mode.Items.Add(Loc.T("Выключен"));
@@ -684,12 +709,12 @@ public sealed partial class MainWindow
         controls.Children.Add(mode);
         if (provider.Removable)
         {
-            var remove = new Button { Content = Loc.T("Удалить"), HorizontalAlignment = HorizontalAlignment.Right };
+            var remove = new Button { Content = Loc.T("Удалить") };
             remove.Click += (_, _) => RemoveRendezvousProvider(id);
             controls.Children.Add(remove);
         }
 
-        Grid.SetColumn(controls, 1);
+        Grid.SetColumn(controls, 2);
         grid.Children.Add(controls);
 
         return new Border
@@ -699,17 +724,21 @@ public sealed partial class MainWindow
         };
     }
 
-    // The row title: the host for a web courier, Mainline by name.
-    private static string ProviderTitle(Core.RendezvousProviderDto provider)
+    /// The dot at the start of a row (a mailbox, a relay).
+    private static Ellipse NewLinkDot(LinkDot dot = LinkDot.Idle) => new()
     {
-        if (provider.Kind == "dht")
-        {
-            return "Mainline (BitTorrent DHT)";
-        }
+        Width = 8,
+        Height = 8,
+        VerticalAlignment = VerticalAlignment.Center,
+        Fill = MainWindowPresentation.LinkDotBrush(dot),
+    };
 
-        string host = Uri.TryCreate(provider.Url, UriKind.Absolute, out Uri? parsed) ? parsed.Authority : provider.Url;
-        return provider.Kind == "ntfy" ? $"ntfy · {host}" : $"Nostr · {host}";
-    }
+    private static string ProviderTitle(Core.RendezvousProviderDto provider) => provider.Kind switch
+    {
+        "dht" => "Mainline (BitTorrent DHT)",
+        "ntfy" => $"ntfy · {MainWindowPresentation.CourierHost(provider)}",
+        _ => $"Nostr · {MainWindowPresentation.CourierHost(provider)}",
+    };
 
     // Who sees what, and what the courier is good at — the consequence of keeping it, not its protocol.
     private static string ProviderTradeOff(Core.RendezvousProviderDto provider) => provider.Kind switch
@@ -720,50 +749,46 @@ public sealed partial class MainWindow
         _ => Loc.T("Мгновенно. Реле видит ваш IP и контакты, которых вы находите через него"),
     };
 
-    // What the courier did last, in the user's terms.
-    private static string ProviderStatusText(Core.RendezvousProviderDto provider)
-    {
-        if (provider.Mode == "off")
-        {
-            return Loc.T("⚪ Выключен");
-        }
-
-        string ago = provider.StatusAgeSecs is long secs ? $" · {AgoText(secs)}" : string.Empty;
-        string detail = string.IsNullOrWhiteSpace(provider.StatusDetail) ? string.Empty : $": {provider.StatusDetail}";
-        return provider.Status switch
-        {
-            "ok" => Loc.F("🟢 Работает{0}", ago),
-            "quota" => Loc.F("🟠 Лимит на сегодня исчерпан — публикации идут через другие способы{0}", ago),
-            "cooling" => Loc.F("🟡 Пауза после сбоя, скоро попробуем снова{0}", ago),
-            "fail" => Loc.F("🔴 Не отвечает{0}{1}", detail, ago),
-            _ => Loc.T("⚪ Ещё не использовался"),
-        };
-    }
-
-    private static string AgoText(long secs) => secs switch
-    {
-        < 60 => Loc.T("только что"),
-        < 3600 => Loc.F("{0} мин назад", secs / 60),
-        _ => Loc.F("{0} ч назад", secs / 3600),
-    };
-
-    // Refresh each row's status line in place (the live poll).
+    // The live poll: each row's dot and line in place, and the one line for all.
     private void ApplyProviderStatuses(System.Collections.Generic.IReadOnlyList<Core.RendezvousProviderDto> providers)
     {
-        foreach (Core.RendezvousProviderDto provider in providers)
-        {
-            if (providerStatusLines.TryGetValue(provider.Id, out TextBlock? line))
-            {
-                line.Text = ProviderStatusText(provider);
-            }
-        }
+        shownProviders = providers;
+        ShowProviderStatuses();
     }
 
-    // Where this courier came from: a default, one the user added, or one a friend's pairing invite
-    // contributed (so a first contact on a restrictive network converges on a working shared set).
+    private void ShowProviderStatuses()
+    {
+        foreach (Core.RendezvousProviderDto provider in shownProviders)
+        {
+            if (!providerStatusLines.TryGetValue(provider.Id, out (Ellipse Dot, TextBlock Line, ComboBox Mode) row))
+            {
+                continue;
+            }
+
+            bool swarm = provider.Kind == "dht" && provider.Mode != "off" && shownDhtStatus is { Enabled: true };
+            (LinkDot dot, string text) = swarm ? DescribeDht(shownDhtStatus!) : MainWindowPresentation.DescribeCourier(provider);
+            row.Dot.Fill = MainWindowPresentation.LinkDotBrush(dot);
+            // «Выключен» stands in the box beside it, «Работает» is the green dot itself.
+            row.Line.Text = provider.Mode == "off" || (dot == LinkDot.Good && !swarm) ? string.Empty : text;
+            // The network's own words help only who asks: in the hint, not on the page.
+            string error = provider.Mode == "off" || provider.Status != "fail" ? string.Empty : provider.StatusDetail;
+            ToolTipService.SetToolTip(row.Dot, string.IsNullOrWhiteSpace(error) ? text : $"{text}\n{error}");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(row.Mode, text);
+        }
+
+        (LinkDot all, string title, string detail) = MainWindowPresentation.SummarizeCouriers(shownProviders);
+        SettingsProvidersDot.Fill = MainWindowPresentation.LinkDotBrush(all);
+        SettingsProvidersTitleTextBlock.Text = title;
+        SettingsProvidersDetailTextBlock.Text = detail;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
+            SettingsProvidersExpander, $"{Loc.T("Почтовые ящики")}: {title}. {detail}");
+    }
+
+    // Where this courier came from, unless it is a default: the user added it, or a friend's pairing
+    // invite contributed it (so a first contact on a restrictive network converges on a working shared set).
     private static string ProviderSourceLabel(string source) => source switch
     {
-        "base" => Loc.T("по умолчанию"),
+        "base" => string.Empty,
         "invite" => Loc.T("из приглашения друга"),
         _ => Loc.T("добавлен вами"),
     };

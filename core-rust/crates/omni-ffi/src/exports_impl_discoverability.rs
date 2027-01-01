@@ -66,7 +66,9 @@ fn relay_directory_get_role_impl(handle: *mut OmniAppHandle) -> *mut c_char {
 fn relay_directory_set_role_impl(handle: *mut OmniAppHandle, request_json: *const c_char) -> *mut c_char {
     let result = (|| -> OmniResult<_> {
         let request: SetPublicRelayRoleRequest = parse_json_request(request_json, "set_public_relay_role request")?;
-        require_handle(handle)?.inner.set_public_relay_role(request.on, &request.name)
+        let app = &require_handle(handle)?.inner;
+        app.set_public_relay_limit(request.limit_mbit)?;
+        app.set_public_relay_role(request.on, &request.name)
     })();
     to_result_payload(result)
 }

@@ -143,12 +143,20 @@ impl Storage {
             .iter()
             .map(|chain| chain.device.device_id.clone())
             .collect();
-        let newly_applied = known.is_none_or(|known| new_version > known);
+        // Of our own account: what this device has done, not what it has seen. The device that moved the
+        // account shows the new certificate in its greeting, which comes before the move: judged by the
+        // highest version seen, a kept device that was away never took its new certificate, and went on
+        // trusting the devices left behind (audit 2026-12-25).
+        let newly_applied = if own.is_some() {
+            let certified = self.get_local_device_certificate_chain()?.map_or(0, |chain| chain.working.version);
+            let taken = self.latest_own_account_move()?.map_or(0, |last| last.working.version);
+            new_version > certified.max(taken)
+        } else {
+            known.is_none_or(|known| new_version > known)
+        };
         let this_device_kept = own.as_ref().is_some_and(|device_id| kept.contains(device_id));
 
-        if newly_applied {
-            self.register_working_key_certificate(&key_move.working, now_unix_ms)?;
-        }
+        self.register_working_key_certificate(&key_move.working, now_unix_ms)?;
         let mut devices_superseded = 0;
         if own.is_some() {
             if newly_applied {
@@ -159,7 +167,9 @@ impl Storage {
             if let Some(seed) = own_working_seed {
                 self.adopt_working_key_seed(&account_id, key_move, seed, password_unlock_key, now_unix_ms)?;
             }
-        } else if newly_applied {
+        } else {
+            // Also when the version was seen before, in a greeting: that put every older device out, the
+            // kept ones too, and only the move says which are kept.
             for chain in &key_move.devices {
                 self.connection
                     .execute(
@@ -477,7 +487,11 @@ impl Storage {
         let mut superseded = 0;
         for record in existing {
             let device_id = record.chain.device.device_id.clone();
-            if kept.contains(&device_id) || record.revoked_at_unix_ms.is_some() {
+            // One certified by the new key joined after the move, which cannot name it.
+            if kept.contains(&device_id)
+                || record.revoked_at_unix_ms.is_some()
+                || record.chain.working.version >= key_move.working.version
+            {
                 continue;
             }
             self.mark_superseded(&account_id, &device_id, key_move.working.version, now_unix_ms)?;

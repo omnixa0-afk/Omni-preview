@@ -577,6 +577,14 @@ fn receive_loop(
 ) {
     let mut buf = vec![0u8; 65_535];
     while !stop.load(Ordering::Acquire) {
+        // The wait is a peek: on Windows a receive cancelled by its timeout loses the datagram that
+        // arrives at that moment — loss the profile did not ask for. A peek into one byte copies
+        // nothing; that the datagram is longer is an error on Windows, and the read below takes it.
+        if let Err(error) = socket.peek_from(&mut [0u8; 1]) {
+            if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+                continue;
+            }
+        }
         let (n, src) = match socket.recv_from(&mut buf) {
             Ok(received) => received,
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,

@@ -169,7 +169,13 @@ impl State {
             negotiated_height: self.video.negotiated_height,
             negotiated_fps: self.video.negotiated_fps,
             negotiated_bitrate_bps: self.video.negotiated_bitrate_bps,
-            encode_vendor_id: encode.vendor_id,
+            // Auto picks its card by H.264; another codec goes to the encoder the probe put first,
+            // whichever card that is. A card picked by name does the work itself.
+            encode_vendor_id: if encode.explicit || stream.codec == omni_types::RealtimeVideoCodec::H264 {
+                encode.vendor_id
+            } else {
+                0
+            },
             decode_vendor_id: 0,
             decode_software: false,
             screen_content: screen,
@@ -705,7 +711,7 @@ impl Inner {
     }
 
     /// The router would not let a session go: it may still deliver into it, so the session is
-    /// given up (never destroyed), as a hung decoder is.
+    /// given up (never destroyed), as a stuck one is.
     pub(super) fn detach_refused(&self, what: &str, cell: Option<&Arc<SessionCell>>, error: &str) {
         if let Some(cell) = cell {
             cell.abandon();

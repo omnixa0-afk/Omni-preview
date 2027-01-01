@@ -55,6 +55,8 @@ impl Storage {
                     reconnect_deadline_unix_ms = excluded.reconnect_deadline_unix_ms,
                     updated_at_unix_ms = excluded.updated_at_unix_ms,
                     remote_control_json = excluded.remote_control_json
+                -- An ended call stays ended: a change made just before its end may be stored after it.
+                WHERE call_sessions.state <> 'ended' OR excluded.state = 'ended'
                 ",
                 params![
                     profile_id.0,
